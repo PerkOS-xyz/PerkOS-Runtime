@@ -153,6 +153,33 @@ export class Connections extends Service {
   }
 
   /**
+   * Ask every connected provider again whether it answers, as the app starts, and keep its fresh model list.
+   * A provider that does not answer is reported, not marked failed: the computer may simply be offline.
+   * @returns one result per connected provider.
+   */
+  async recheck(): Promise<Array<{ label: string; ok: boolean; reason?: string }>> {
+    const results: Array<{ label: string; ok: boolean; reason?: string }> = []
+    for (const [id, stored] of this.stored) {
+      const provider = this.registered.get(id)
+      if (provider === undefined || stored.error !== undefined) continue
+      const key = provider.method === 'key' ? await this.ctx.secrets.get(secretRef(id)) : undefined
+      if (provider.method === 'key' && key === undefined) {
+        results.push({ label: provider.label, ok: false, reason: 'its key cannot be read on this computer' })
+        continue
+      }
+      try {
+        const models = await provider.check(key, AbortSignal.timeout(CHECK_TIMEOUT_MS))
+        this.stored.set(id, { ...stored, models, checkedAt: Date.now() })
+        results.push({ label: provider.label, ok: true })
+      } catch (error) {
+        results.push({ label: provider.label, ok: false, reason: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    if (results.some(result => result.ok)) this.save()
+    return results
+  }
+
+  /**
    * Mark a connected provider as failing, so runtimes skip it until the person connects it again.
    * @param providerId - the provider.
    * @param detail - what the person should do, such as connecting with a new key.

@@ -10,6 +10,7 @@ import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Bots } from './bots'
 import { Chats } from './chats'
+import { Checks } from './checks'
 import { Connections } from './connections'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
@@ -44,11 +45,14 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Bots, { dataDir: options.dataDir })
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
-  await ctx.plugin(Work)
+  await ctx.plugin(Work, { dataDir: options.dataDir })
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
+  await ctx.plugin(Checks)
+  // The checks run while the welcome screen is up; the app does not wait for them.
+  void ctx.checks.run()
   return ctx
 }

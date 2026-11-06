@@ -42,7 +42,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work)
+  await ctx.plugin(Work, { dataDir })
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }

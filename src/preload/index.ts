@@ -52,6 +52,9 @@ const api: PerkosApi = {
     approve: id => call('tasks.approve', id),
     sendBack: (id, note) => call('tasks.sendBack', id, note),
   },
+  checks: {
+    list: () => call('checks.list'),
+  },
   profile: {
     get: () => call('profile.get'),
     update: patch => call('profile.update', patch),

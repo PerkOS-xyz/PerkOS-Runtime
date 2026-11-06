@@ -180,4 +180,19 @@ describe('connections', () => {
     expect(ctx.connections.views()[0]?.state).toBe('off')
     await ctx.fiber.dispose()
   })
+
+  it('asks connected providers again at start, and reports one that no longer answers without dropping it', async () => {
+    const kilo = await fakeProvider({ models: ['good-model'] })
+    const groq = await fakeProvider({ key: 'gsk_right', models: ['good-model'] })
+    const ctx = await core([provider('kilo', kilo, false), provider('groq', groq, true)])
+    await ctx.connections.connect('kilo')
+    await ctx.connections.connect('groq', 'gsk_right')
+    await ctx.secrets.set('connection/groq', 'gsk_revoked')
+    expect(await ctx.connections.recheck()).toEqual([
+      { label: 'KILO', ok: true },
+      { label: 'GROQ', ok: false, reason: 'GROQ did not accept that key. Copy it again from GROQ and paste it here.' },
+    ])
+    expect(ctx.connections.views().map(view => view.state)).toEqual(['on', 'on'])
+    await ctx.fiber.dispose()
+  })
 })
