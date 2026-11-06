@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -63,9 +63,9 @@ describe('bots', () => {
     expect(sparky?.name).toBe('Sparky')
     expect(sparky?.runtime).toBe('builtin')
 
-    const writer = ctx.bots.create({ name: '  Writer ', hue: 400, runtime: 'echo', model: '', instructions: 'Write.' })
+    const writer = ctx.bots.create({ name: '  Writer ', role: ' marketing ', runtime: 'echo', model: '', instructions: 'Write.' })
     expect(writer.name).toBe('Writer')
-    expect(writer.hue).toBe(40)
+    expect(writer.role).toBe('marketing')
     ctx.bots.update(writer.id, { name: 'Editor' })
 
     await ctx.fiber.dispose()
@@ -73,15 +73,25 @@ describe('bots', () => {
     expect(ctx.bots.list().map(bot => bot.name)).toEqual(['Sparky', 'Editor'])
   })
 
+  it('gives bots saved before roles existed a role, so none is lost', async () => {
+    await ctx.fiber.dispose()
+    writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
+      { id: 'a', name: 'Sparky', hue: 24, runtime: 'ollama', model: '', instructions: '', createdAt: 1 },
+      { id: 'b', name: 'Researcher', hue: 205, runtime: 'ollama', model: '', instructions: '', createdAt: 2 },
+    ]))
+    ctx = await boot()
+    expect(ctx.bots.list().map(bot => [bot.name, bot.role])).toEqual([['Sparky', 'assistant'], ['Researcher', '']])
+  })
+
   it('refuses a bot without a name', () => {
-    expect(() => ctx.bots.create({ name: ' ', hue: 0, runtime: 'echo', model: '', instructions: '' })).toThrow('A bot needs a name.')
+    expect(() => ctx.bots.create({ name: ' ', role: '', runtime: 'echo', model: '', instructions: '' })).toThrow('A bot needs a name.')
   })
 })
 
 describe('turns', () => {
   it('streams the runtime answer, names the source and stores both messages', async () => {
     const dispose = ctx.effect(() => ctx.runtimes.add(echoRuntime()))
-    const bot = ctx.bots.create({ name: 'Echo', hue: 0, runtime: 'echo', model: '', instructions: '' })
+    const bot = ctx.bots.create({ name: 'Echo', role: '', runtime: 'echo', model: '', instructions: '' })
     const events = collect(ctx)
 
     ctx.chats.send(bot.id, 'hello')
@@ -94,7 +104,7 @@ describe('turns', () => {
   })
 
   it('reports a missing runtime instead of failing silently', async () => {
-    const bot = ctx.bots.create({ name: 'Orphan', hue: 0, runtime: 'gone', model: '', instructions: '' })
+    const bot = ctx.bots.create({ name: 'Orphan', role: '', runtime: 'gone', model: '', instructions: '' })
     const events = collect(ctx)
     ctx.chats.send(bot.id, 'hello')
     await until(() => events.length > 0)
@@ -103,7 +113,7 @@ describe('turns', () => {
 
   it('stops a running turn and keeps the partial answer marked as stopped', async () => {
     ctx.effect(() => ctx.runtimes.add(echoRuntime(20)))
-    const bot = ctx.bots.create({ name: 'Slow', hue: 0, runtime: 'echo', model: '', instructions: '' })
+    const bot = ctx.bots.create({ name: 'Slow', role: '', runtime: 'echo', model: '', instructions: '' })
     const events = collect(ctx)
     ctx.chats.send(bot.id, 'a long message here')
     await until(() => events.some(event => event.type === 'turn/text'))

@@ -112,7 +112,7 @@ button { cursor: pointer; }
 .bot-item {
   width: 100%;
   display: grid;
-  grid-template-columns: 34px 1fr auto;
+  grid-template-columns: 40px 1fr auto;
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
@@ -150,24 +150,25 @@ button { cursor: pointer; }
 
 .new-bot:hover { color: var(--text); border-color: var(--ember-soft); background: rgba(255, 106, 43, 0.06); }
 
-/* ── orb ──────────────────────────────────────────────────────────── */
+/* ── agent orb (PerkOS avatar system) ─────────────────────────────── */
 
-.orb {
-  --h: 24;
+.agent-orb {
   position: relative;
-  border-radius: 50%;
-  background:
-    radial-gradient(circle at 32% 28%, hsl(calc(var(--h) + 20) 100% 86%) 0%, transparent 32%),
-    radial-gradient(circle at 50% 55%, hsl(var(--h) 92% 58%) 0%, hsl(calc(var(--h) - 18) 85% 34%) 62%, hsl(calc(var(--h) - 30) 70% 14%) 100%);
-  box-shadow: 0 0 0 1px hsl(var(--h) 90% 70% / 0.18), 0 8px 28px -6px hsl(var(--h) 95% 55% / 0.55);
+  display: inline-grid;
+  place-items: center;
   flex: none;
+  border-radius: 50%;
 }
 
-.orb[data-thinking='true'] { animation: breathe 1.6s ease-in-out infinite; }
+.agent-orb-initials { font-weight: 600; letter-spacing: -0.02em; }
+
+.agent-orb-badge { position: absolute; display: grid; place-items: center; border-radius: 50%; }
+
+.agent-orb[data-thinking='true'] { animation: breathe 1.6s ease-in-out infinite; }
 
 @keyframes breathe {
-  0%, 100% { transform: scale(1); box-shadow: 0 0 0 1px hsl(var(--h) 90% 70% / 0.2), 0 8px 28px -6px hsl(var(--h) 95% 55% / 0.5); }
-  50% { transform: scale(1.06); box-shadow: 0 0 0 1px hsl(var(--h) 90% 70% / 0.35), 0 10px 44px -4px hsl(var(--h) 95% 55% / 0.85); }
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); filter: brightness(1.18); }
 }
 
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
@@ -222,7 +223,9 @@ button { cursor: pointer; }
 
 .msg.user { align-self: flex-end; background: var(--surface); border: 1px solid var(--line); border-radius: 16px 16px 4px 16px; padding: 10px 14px; }
 
-.msg.assistant { align-self: flex-start; padding: 2px 2px; white-space: pre-wrap; }
+.msg-row { display: flex; align-items: flex-start; gap: 10px; align-self: flex-start; max-width: 76ch; animation: rise 320ms ease both; }
+
+.msg.assistant { padding: 4px 2px; white-space: pre-wrap; }
 
 .msg .stamp { display: block; margin-top: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
 
@@ -316,11 +319,24 @@ button { cursor: pointer; }
 
 .hint { font-size: 12px; color: var(--text-muted); }
 
-.swatches { display: flex; gap: 8px; }
+.roles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 
-.swatch { width: 26px; height: 26px; border: 2px solid transparent; padding: 0; }
+.role {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+}
 
-.swatch[aria-pressed='true'] { border-color: var(--text); }
+.role:hover { color: var(--text); border-color: var(--line-strong); }
+
+.role[aria-pressed='true'] { color: var(--text); border-color: rgba(255, 178, 122, 0.55); background: rgba(255, 106, 43, 0.08); }
 
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 

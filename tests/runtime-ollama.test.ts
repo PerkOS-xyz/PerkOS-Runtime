@@ -83,7 +83,7 @@ describe('runtime-ollama', () => {
   it('streams chat with the bot instructions as the system message and thinking off', async () => {
     ctx = await boot(await fakeOllama(['qwen3.5:4b']))
     const runtime = ctx.runtimes.get('ollama')
-    const bot = { id: 'b', name: 'B', hue: 0, runtime: 'ollama', model: '', instructions: 'Be brief.', createdAt: 0 }
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Be brief.', createdAt: 0 }
     let text = ''
     for await (const chunk of runtime?.chat({ bot, model: 'qwen3.5:4b', messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal }) ?? []) {
       if (chunk.type === 'text') text += chunk.delta

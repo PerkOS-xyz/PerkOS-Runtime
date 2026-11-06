@@ -25,7 +25,7 @@ export interface BotsConfig {
 
 const SPARKY: BotDraft = {
   name: 'Sparky',
-  hue: 24,
+  role: 'assistant',
   runtime: 'builtin',
   model: '',
   instructions:
@@ -33,12 +33,19 @@ const SPARKY: BotDraft = {
     + 'Help the person set up their bots and connect the agents they already use. Keep answers short: numbered steps, plain words.',
 }
 
-function isBot(value: unknown): value is Bot {
-  if (typeof value !== 'object' || value === null) return false
+/**
+ * Read one stored bot. Bots saved before roles existed carried a colour
+ * instead: Sparky becomes the assistant and the others get a free role, so
+ * their avatar falls back to a colour from their name.
+ */
+function readBot(value: unknown): Bot | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
   const bot = value as Record<string, unknown>
-  return typeof bot['id'] === 'string' && typeof bot['name'] === 'string' && typeof bot['hue'] === 'number'
-    && typeof bot['runtime'] === 'string' && typeof bot['model'] === 'string'
-    && typeof bot['instructions'] === 'string' && typeof bot['createdAt'] === 'number'
+  const { id, name, runtime, model, instructions, createdAt } = bot
+  if (typeof id !== 'string' || typeof name !== 'string' || typeof runtime !== 'string' || typeof model !== 'string'
+    || typeof instructions !== 'string' || typeof createdAt !== 'number') return undefined
+  const role = typeof bot['role'] === 'string' ? bot['role'] : (name === 'Sparky' ? 'assistant' : '')
+  return { id, name, role, runtime, model, instructions, createdAt }
 }
 
 export class Bots extends Service {
@@ -49,7 +56,7 @@ export class Bots extends Service {
     super(ctx, 'bots')
     this.file = join(config.dataDir, 'bots.json')
     const stored = readJson(this.file, null)
-    this.items = Array.isArray(stored) ? stored.filter(isBot) : []
+    this.items = Array.isArray(stored) ? stored.map(readBot).filter((bot): bot is Bot => bot !== undefined) : []
     if (stored === null) {
       this.items = [{ ...SPARKY, id: randomUUID(), createdAt: Date.now() }]
       writeJson(this.file, this.items)
@@ -112,7 +119,7 @@ function clean(draft: BotDraft): BotDraft {
   if (name === '') throw new Error('A bot needs a name.')
   return {
     name,
-    hue: Math.round(((draft.hue % 360) + 360) % 360),
+    role: draft.role.trim().slice(0, 40),
     runtime: draft.runtime,
     model: draft.model.trim(),
     instructions: draft.instructions.trim().slice(0, 8000),
