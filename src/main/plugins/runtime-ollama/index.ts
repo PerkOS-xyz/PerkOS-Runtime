@@ -12,7 +12,8 @@ import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
-import { field, ndjson } from './ndjson'
+import { field } from '../../core/json'
+import { ndjson } from './ndjson'
 
 export const name = 'runtime-ollama'
 export const inject = ['runtimes']
@@ -72,8 +73,8 @@ class OllamaRuntime implements BotRuntime {
         return {
           ...base,
           state: 'unavailable',
-          detail: 'Ollama is not installed. Install it to run models on this computer with no account and no key.',
-          actions: [{ id: 'install', label: 'Get Ollama', primary: true, href: 'https://ollama.com/download' }],
+          detail: 'Optional. If you use Ollama, your bots can run its models too. The built-in model works without it.',
+          actions: [{ id: 'install', label: 'Get Ollama', href: 'https://ollama.com/download' }],
         }
       }
       return {

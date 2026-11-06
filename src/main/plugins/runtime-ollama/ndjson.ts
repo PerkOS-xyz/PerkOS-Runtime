@@ -24,13 +24,3 @@ export async function* ndjson(body: ReadableStream<Uint8Array>): AsyncGenerator<
   const rest = buffer.trim()
   if (rest !== '') yield JSON.parse(rest) as unknown
 }
-
-/**
- * Read a field from a parsed JSON object.
- * @param value - parsed JSON.
- * @param key - field name.
- * @returns the field value, or undefined.
- */
-export function field(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined
-}

@@ -58,10 +58,10 @@ afterEach(async () => {
 })
 
 describe('bots', () => {
-  it('starts with Sparky on the local runtime and keeps changes across restarts', async () => {
+  it('starts with Sparky on the built-in model and keeps changes across restarts', async () => {
     const [sparky] = ctx.bots.list()
     expect(sparky?.name).toBe('Sparky')
-    expect(sparky?.runtime).toBe('ollama')
+    expect(sparky?.runtime).toBe('builtin')
 
     const writer = ctx.bots.create({ name: '  Writer ', hue: 400, runtime: 'echo', model: '', instructions: 'Write.' })
     expect(writer.name).toBe('Writer')

@@ -95,6 +95,6 @@ describe('runtime-ollama', () => {
     ctx = await boot('http://127.0.0.1:9')
     const status = await ctx.runtimes.get('ollama')?.status()
     expect(['unavailable', 'needs-setup']).toContain(status?.state)
-    expect(status?.detail).toMatch(/Ollama is (not installed|installed but not running)/)
+    expect(status?.detail).toMatch(/Optional\. If you use Ollama|Ollama is installed but not running/)
   })
 })
