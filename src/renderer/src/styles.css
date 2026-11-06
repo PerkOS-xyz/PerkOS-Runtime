@@ -88,13 +88,13 @@ button { cursor: pointer; }
 
 .wordmark {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 12px;
   padding: 0 8px 22px;
   -webkit-app-region: drag;
 }
 
-.wordmark strong { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+.wordmark img { height: 24px; width: auto; display: block; }
 
 .wordmark span { font-family: var(--font-mono); font-size: 11px; color: var(--ember-soft); letter-spacing: 0.08em; text-transform: uppercase; }
 

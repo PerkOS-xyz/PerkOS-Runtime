@@ -30,7 +30,7 @@ const SPARKY: BotDraft = {
   model: '',
   instructions:
     'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '
-    + 'Help the person set up their bots and connect the agents they already use. Keep answers short: numbered steps, plain words.',
+    + 'Help the person set up their agents and connect the agents they already use. Keep answers short: numbered steps, plain words.',
 }
 
 /**
@@ -95,7 +95,7 @@ export class Bots extends Service {
   update(id: string, patch: Partial<BotDraft>): Bot {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
-    if (current === undefined) throw new Error('That bot no longer exists.')
+    if (current === undefined) throw new Error('That agent no longer exists.')
     const next: Bot = { ...current, ...clean({ ...current, ...patch }) }
     this.items[index] = next
     this.save()
@@ -116,7 +116,7 @@ export class Bots extends Service {
 
 function clean(draft: BotDraft): BotDraft {
   const name = draft.name.trim().slice(0, 60)
-  if (name === '') throw new Error('A bot needs a name.')
+  if (name === '') throw new Error('An agent needs a name.')
   return {
     name,
     role: draft.role.trim().slice(0, 40),

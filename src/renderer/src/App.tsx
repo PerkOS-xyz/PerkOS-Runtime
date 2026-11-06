@@ -3,6 +3,7 @@ import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/co
 import { BotDialog } from './BotDialog'
 import { AgentOrb } from './avatars/AgentOrb'
 import { RuntimePanel } from './RuntimePanel'
+import logoName from './assets/logo-name.png'
 
 interface LiveTurn {
   turnId: string
@@ -91,9 +92,9 @@ export function App() {
 
   return (
     <div className="app">
-      <nav className="rail" aria-label="Your bots">
-        <div className="wordmark"><strong>PerkOS Bot</strong><span>local</span></div>
-        <div className="eyebrow">Your bots</div>
+      <nav className="rail" aria-label="Your agents">
+        <div className="wordmark"><img src={logoName} alt="PerkOS" /><span>Agent</span></div>
+        <div className="eyebrow">Your agents</div>
         <ul className="bot-list">
           {bots.map((item, index) => {
             const runtime = runtimeOf(item)
@@ -112,11 +113,11 @@ export function App() {
             )
           })}
         </ul>
-        <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New bot</button>
+        <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New agent</button>
       </nav>
 
       {bot === undefined
-        ? <main className="stage"><div className="transcript"><div className="empty"><h2>No bot selected</h2><p>Create a bot to start.</p></div></div></main>
+        ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.botId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ botId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
 
       <RuntimePanel runtimes={runtimes} />
@@ -184,7 +185,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           <div className="empty">
             <AgentOrb name={bot.name} role={bot.role} size={88} />
             <h2>Say hello to {bot.name}</h2>
-            <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This bot\'s runtime is not available.'}</p>
+            <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
           </div>
         )}
         {history.map(message => (

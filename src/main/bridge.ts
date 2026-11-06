@@ -14,7 +14,7 @@ function text(value: unknown, label: string): string {
 }
 
 function draft(value: unknown): BotDraft {
-  if (typeof value !== 'object' || value === null) throw new Error('A bot needs its fields.')
+  if (typeof value !== 'object' || value === null) throw new Error('An agent needs its fields.')
   const fields = value as Record<string, unknown>
   return {
     name: text(fields['name'], 'name'),
@@ -40,10 +40,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'runtimes.list': () => ctx.runtimes.statuses(),
     'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
     'runtimes.refresh': () => ctx.runtimes.refresh(),
-    'chats.history': botId => ctx.chats.history(text(botId, 'bot')),
+    'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
     'chats.send': (botId, message) => ctx.chats.send(text(botId, 'bot'), text(message, 'message')),
-    'chats.stop': botId => ctx.chats.stop(text(botId, 'bot')),
-    'chats.clear': botId => ctx.chats.clear(text(botId, 'bot')),
+    'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
+    'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')

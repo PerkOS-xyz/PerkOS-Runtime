@@ -81,7 +81,7 @@ export class Chats extends Service {
    */
   send(botId: string, text: string): { turnId: string } {
     const bot = this.ctx.bots.get(botId)
-    if (bot === undefined) throw new Error('That bot no longer exists.')
+    if (bot === undefined) throw new Error('That agent no longer exists.')
     if (this.running.has(botId)) throw new Error(`${bot.name} is still answering. Stop it first or wait.`)
     const content = text.trim()
     if (content === '') throw new Error('Write a message first.')
@@ -101,7 +101,7 @@ export class Chats extends Service {
     }
     const bot = this.ctx.bots.get(botId)
     if (bot === undefined) {
-      emit({ type: 'turn/error', botId, turnId, error: 'That bot no longer exists.' })
+      emit({ type: 'turn/error', botId, turnId, error: 'That agent no longer exists.' })
       return
     }
     const picked = await this.pick(bot)
@@ -136,7 +136,7 @@ export class Chats extends Service {
       emit({ type: 'turn/done', botId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, turnId, error: failure })
-    else if (answer === '') emit({ type: 'turn/error', botId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The bot returned an empty answer.' })
+    else if (answer === '') emit({ type: 'turn/error', botId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The agent returned an empty answer.' })
   }
 
   /**
@@ -160,12 +160,12 @@ export class Chats extends Service {
         }
       }
     }
-    if (ownStatus === undefined) return { error: 'This bot\'s runtime is not available. Check "This computer" on the right.' }
+    if (ownStatus === undefined) return { error: 'This agent\'s runtime is not available. Check "This computer" on the right.' }
     return { error: `${ownStatus.detail} See "This computer" on the right.` }
   }
 
   private fileOf(botId: string): string {
-    if (!/^[\w-]+$/.test(botId)) throw new Error('Invalid bot id.')
+    if (!/^[\w-]+$/.test(botId)) throw new Error('Invalid agent id.')
     return join(this.dir, `${botId}.json`)
   }
 }
