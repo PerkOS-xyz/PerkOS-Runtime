@@ -7,8 +7,11 @@
 export interface Bot {
   id: string
   name: string
-  /** Orb colour, 0-359. */
-  hue: number
+  /**
+   * Role preset id (`assistant`, `researcher`, `builder`…) or free role text.
+   * It sets the bot's avatar: colour and glyph come from the PerkOS avatar system.
+   */
+  role: string
   /** Runtime id, such as `ollama`. */
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */

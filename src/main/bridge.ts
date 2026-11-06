@@ -18,7 +18,7 @@ function draft(value: unknown): BotDraft {
   const fields = value as Record<string, unknown>
   return {
     name: text(fields['name'], 'name'),
-    hue: typeof fields['hue'] === 'number' ? fields['hue'] : 24,
+    role: typeof fields['role'] === 'string' ? fields['role'] : '',
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
