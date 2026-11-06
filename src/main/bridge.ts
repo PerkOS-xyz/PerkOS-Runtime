@@ -16,6 +16,10 @@ function text(value: unknown, label: string): string {
   return value
 }
 
+function optionalText(value: unknown, label: string): string | undefined {
+  return value === undefined || value === null ? undefined : text(value, label)
+}
+
 function draft(value: unknown): BotDraft {
   if (typeof value !== 'object' || value === null) throw new Error('An agent needs its fields.')
   const fields = value as Record<string, unknown>
@@ -81,14 +85,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
     'projects.remove': id => {
       for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
-      ctx.projectChat.clear(text(id, 'project'))
+      ctx.projectChat.remove(text(id, 'project'))
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
-    'projects.chat.history': id => ctx.projectChat.history(text(id, 'project')),
-    'projects.chat.send': (id, message) => ctx.projectChat.send(text(id, 'project'), text(message, 'message')),
-    'projects.chat.stop': id => ctx.projectChat.stop(text(id, 'project')),
-    'projects.chat.clear': id => ctx.projectChat.clear(text(id, 'project')),
+    'projects.chat.history': (id, botId) => ctx.projectChat.history(text(id, 'project'), optionalText(botId, 'agent')),
+    'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
+    'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),
+    'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
     'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),

@@ -1,12 +1,19 @@
 /**
- * The `projectChat` service: each project's chat, shown beside its board.
- * Sparky answers there as the project's coordinator, with the board in view:
- * the goal, the team, and every task with its column, owner and latest work.
- * The conversation is kept with the others as `chats/project-<projectId>.json`.
+ * The `projectChat` service: the chats shown beside a project's board.
+ *
+ * The project chat is shared by the whole team and coordinated by Sparky:
+ * Sparky answers every message with the board in view, and the teammates it
+ * brings in with `@Name` (or the person does) answer after it, each with its
+ * own work on the board in view. Each agent also has its own chat inside the
+ * project, about the work it does there. Conversations are kept with the
+ * others under the ids from `projectChatId`.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { projectChatId } from '../../shared/chats'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
+
+export { projectChatId }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -14,43 +21,119 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** The most tasks the brief lists, newest last. */
+/** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40
-/** How much of a task's latest work the brief quotes. */
+/** How much of a task's latest work a brief quotes. */
 const WORK_EXCERPT = 280
+/** The most teammates who answer after Sparky, per message. */
+const FOLLOWERS = 3
 
-/** @returns the conversation id of a project's chat. */
-export const projectChatId = (projectId: string): string => `project-${projectId}`
+const PLAIN = 'Keep it short, in plain text: the chat shows no Markdown, so no asterisks or headings.'
 
 const excerpt = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length <= WORK_EXCERPT ? flat : `${flat.slice(0, WORK_EXCERPT - 1)}…`
 }
 
-/**
- * What Sparky knows when it answers in a project's chat.
- * @param input - the project, its business, team and board, and Sparky.
- * @returns instructions added to Sparky's own.
- */
-export function projectBrief(input: { project: Project; business: string; team: readonly Bot[]; tasks: readonly Task[]; sparky: Bot }): string {
-  const { project, business, team, tasks, sparky } = input
-  const nameOf = (id: string | undefined): string => (id === undefined ? 'nobody yet' : team.find(bot => bot.id === id)?.name ?? 'an agent no longer here')
-  const shown = tasks.slice(-BRIEF_TASKS)
-  const lines = shown.map(task => {
+export interface BriefInput {
+  project: Project
+  business: string
+  team: readonly Bot[]
+  tasks: readonly Task[]
+  sparky: Bot
+}
+
+const nameIn = (team: readonly Bot[]) => (id: string | undefined): string => (id === undefined ? 'nobody yet' : team.find(bot => bot.id === id)?.name ?? 'an agent no longer here')
+
+/** The board, one task per line, with the latest work where there is some. */
+function boardLines(tasks: readonly Task[], team: readonly Bot[]): string[] {
+  const nameOf = nameIn(team)
+  return tasks.slice(-BRIEF_TASKS).map(task => {
     const head = `- [${task.status}] ${task.name} · ${nameOf(task.agentId)} · ${task.priority}`
     const work = task.result === undefined || (task.status !== 'Review' && task.status !== 'Done') ? '' : `\n  Latest work: ${excerpt(task.result)}`
     const error = task.error === undefined ? '' : `\n  Last attempt failed: ${excerpt(task.error)}`
     return `${head}${work}${error}`
   })
+}
+
+function boardSection(tasks: readonly Task[], team: readonly Bot[]): string {
+  if (tasks.length === 0) return 'The board is empty.'
+  const shown = Math.min(tasks.length, BRIEF_TASKS)
+  return `The board now, one task per line as "[column] task · owner · priority"${tasks.length > shown ? ` (the latest ${shown} of ${tasks.length})` : ''}:\n${boardLines(tasks, team).join('\n')}`
+}
+
+const teamSection = (team: readonly Bot[], sparky: Bot, you: string): string =>
+  `The team:\n${team.map(bot => `- ${bot.name}: ${bot.id === sparky.id ? 'coordinator' : bot.role || 'generalist'}${bot.id === you ? ' (you)' : ''}`).join('\n')}`
+
+/**
+ * What Sparky knows when it answers in the project chat.
+ * @param input - the project, its business, team and board, and Sparky.
+ * @returns instructions added to Sparky's own.
+ */
+export function projectBrief(input: BriefInput): string {
+  const { project, business, team, tasks, sparky } = input
+  const teammates = team.filter(bot => bot.id !== sparky.id)
   return [
-    `You are in the chat of the project "${project.name}" for ${business}, shown next to its board. You coordinate this project.`,
+    `You are in the project chat of "${project.name}" for ${business}, shown next to its board. You coordinate this chat and this project; the whole team is in it.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
-    `The team:\n${team.map(bot => `- ${bot.name}: ${bot.id === sparky.id ? 'coordinator (you)' : bot.role || 'generalist'}`).join('\n')}`,
-    tasks.length === 0
-      ? 'The board is empty.'
-      : `The board now, one task per line as "[column] task · owner · priority"${tasks.length > shown.length ? ` (the latest ${shown.length} of ${tasks.length})` : ''}:\n${lines.join('\n')}`,
-    'Answer about this project: what is done, what waits for the person\'s review, what is next and who should do it. Keep answers short, in plain text: the chat shows no Markdown, so no asterisks or headings. You cannot move cards or start tasks from this chat; when the person wants new tasks, name them briefly and say that "Plan with Sparky" above the board adds them, or that they can add one by hand.',
+    teamSection(team, sparky, sparky.id),
+    boardSection(tasks, team),
+    `Answer about this project: what is done, what waits for the person's review, what is next and who should do it. ${PLAIN} You cannot move cards or start tasks from this chat; when the person wants new tasks, name them briefly and say that "Plan with Sparky" above the board adds them, or that they can add one by hand.`,
+    teammates.length === 0
+      ? 'You have no teammates in this business yet.'
+      : `When a teammate should answer (the person asks for them, or the question is about their task), end your message with one line per teammate, at most ${FOLLOWERS}, in the form "@Name: what they should answer". They answer next in this chat. Only bring in teammates from the team above.`,
   ].join('\n\n')
+}
+
+/**
+ * What an agent knows in the project: its own tasks first, then the rest of the board.
+ * @param input - the project and its board, and the agent.
+ * @param where - `team` in the project chat, `own` in the agent's own chat inside the project.
+ * @returns instructions added to the agent's own.
+ */
+export function memberBrief(input: BriefInput & { agent: Bot }, where: 'team' | 'own'): string {
+  const { project, business, team, tasks, sparky, agent } = input
+  const own = tasks.filter(task => task.agentId === agent.id)
+  const others = tasks.filter(task => task.agentId !== agent.id)
+  const mine = own.map(task => [
+    `- [${task.status}] ${task.name} · ${task.priority}`,
+    task.prompt === '' ? '' : `  What to do: ${excerpt(task.prompt)}`,
+    task.feedback === undefined ? '' : `  The person sent it back with: ${excerpt(task.feedback)}`,
+    task.result === undefined ? '' : `  Your latest work: ${excerpt(task.result)}`,
+    task.error === undefined ? '' : `  Your last attempt failed: ${excerpt(task.error)}`,
+  ].filter(line => line !== '').join('\n'))
+  return [
+    where === 'team'
+      ? `You are ${agent.name} in the project chat of "${project.name}" for ${business}. ${sparky.name} coordinates the chat and has brought you in; the person and your teammates read it.`
+      : `You are ${agent.name}, talking with the person about your work on the project "${project.name}" for ${business}, next to its board.`,
+    project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
+    teamSection(team, sparky, agent.id),
+    own.length === 0 ? 'You have no tasks on this board yet.' : `Your tasks on the board:\n${mine.join('\n')}`,
+    others.length === 0 ? '' : `The rest of the board, as "[column] task · owner":\n${others.slice(-BRIEF_TASKS).map(task => `- [${task.status}] ${task.name} · ${nameIn(team)(task.agentId)}`).join('\n')}`,
+    `Answer from your work on this project. ${PLAIN} You cannot move cards or start tasks from this chat.`,
+  ].filter(part => part !== '').join('\n\n')
+}
+
+/**
+ * The teammates brought into the project chat: those the person names with
+ * `@Name`, then those Sparky hands over to, in the order they are named.
+ * @param team - who can be brought in.
+ * @param texts - the person's message, then Sparky's answer.
+ * @returns agent ids, at most three.
+ */
+export function mentioned(team: readonly Bot[], texts: readonly string[]): string[] {
+  const found: Array<{ id: string; at: number }> = []
+  texts.forEach((text, order) => {
+    const lower = text.toLowerCase()
+    for (const bot of team) {
+      const handle = `@${bot.name.toLowerCase()}`
+      let at = lower.indexOf(handle)
+      // A longer name that starts with this one is not this one.
+      while (at >= 0 && /[\p{L}\p{N}_]/u.test(lower[at + handle.length] ?? '')) at = lower.indexOf(handle, at + 1)
+      if (at >= 0) found.push({ id: bot.id, at: order * 1e9 + at })
+    }
+  })
+  return [...new Set(found.sort((a, b) => a.at - b.at).map(item => item.id))].slice(0, FOLLOWERS)
 }
 
 export class ProjectChat extends Service {
@@ -62,42 +145,80 @@ export class ProjectChat extends Service {
 
   /**
    * @param projectId - project id.
-   * @returns the project's chat, oldest first.
+   * @param botId - an agent, for its own chat inside the project; none for the project chat.
+   * @returns the conversation, oldest first.
    */
-  history(projectId: string): ChatMessage[] {
-    this.projectOf(projectId)
-    return this.ctx.chats.history(projectChatId(projectId))
+  history(projectId: string, botId?: string): ChatMessage[] {
+    const project = this.projectOf(projectId)
+    if (botId !== undefined) this.memberOf(project, botId)
+    return this.ctx.chats.history(projectChatId(projectId, botId))
   }
 
   /**
-   * Ask Sparky in the project's chat. The answer arrives as `turn/*` events.
+   * Write in the project chat, where Sparky answers and brings teammates in, or
+   * in an agent's own chat inside the project. Answers arrive as `turn/*` events.
    * @param projectId - project id.
    * @param text - the person's message.
-   * @returns the turn id.
+   * @param botId - an agent, for its own chat inside the project; none for the project chat.
+   * @returns the first answer's turn id.
    */
-  send(projectId: string, text: string): { turnId: string } {
-    this.projectOf(projectId)
+  send(projectId: string, text: string, botId?: string): { turnId: string } {
+    const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
-    if (sparky === undefined) throw new Error('Sparky is not here to answer. Add an agent named Sparky.')
-    return this.ctx.chats.converse({ id: projectChatId(projectId), botId: sparky.id, brief: () => this.brief(projectId, sparky) }, text)
+    if (botId !== undefined) {
+      const agent = this.memberOf(project, botId)
+      return this.ctx.chats.converse({ id: projectChatId(projectId, botId), botId: agent.id, brief: () => this.brief(projectId, agent.id, 'own') }, text)
+    }
+    if (sparky === undefined) throw new Error('Sparky coordinates the project chat. Add an agent named Sparky.')
+    return this.ctx.chats.converse({
+      id: projectChatId(projectId),
+      botId: sparky.id,
+      shared: true,
+      brief: speaker => this.brief(projectId, speaker, 'team'),
+      next: ({ message, answer }) => mentioned(this.team(project).filter(bot => bot.id !== sparky.id), [message, answer]),
+    }, text)
   }
 
-  /** @param projectId - project whose running answer is stopped. */
-  stop(projectId: string): void {
-    this.ctx.chats.stop(projectChatId(projectId))
+  /** Stop the answer running in the project chat, or in an agent's chat inside the project. */
+  stop(projectId: string, botId?: string): void {
+    this.ctx.chats.stop(projectChatId(projectId, botId))
   }
 
-  /** @param projectId - project whose chat is deleted, also when the project goes. */
-  clear(projectId: string): void {
-    this.ctx.chats.clear(projectChatId(projectId))
+  /** Delete the project chat, or an agent's chat inside the project. */
+  clear(projectId: string, botId?: string): void {
+    this.ctx.chats.clear(projectChatId(projectId, botId))
   }
 
-  private brief(projectId: string, sparky: Bot): string {
+  /** @param projectId - project whose chats all go, as the project does. */
+  remove(projectId: string): void {
+    this.clear(projectId)
+    for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
+  }
+
+  private brief(projectId: string, speaker: string, where: 'team' | 'own'): string {
     const project = this.ctx.projects.project(projectId)
-    if (project === undefined) return ''
-    const team = this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
-    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
-    return projectBrief({ project, business, team, tasks: this.ctx.projects.board(projectId), sparky })
+    const sparky = sparkyOf(this.ctx.bots.list())
+    const agent = this.ctx.bots.get(speaker)
+    if (project === undefined || sparky === undefined || agent === undefined) return ''
+    const input = {
+      project,
+      business: this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business',
+      team: this.team(project),
+      tasks: this.ctx.projects.board(projectId),
+      sparky,
+    }
+    return where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
+  }
+
+  /** The project's team: its business's agents, and Sparky. */
+  private team(project: Project): Bot[] {
+    return this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
+  }
+
+  private memberOf(project: Project, botId: string): Bot {
+    const agent = this.team(project).find(bot => bot.id === botId)
+    if (agent === undefined) throw new Error('That agent does not work for this project\'s business.')
+    return agent
   }
 
   private projectOf(projectId: string): Project {

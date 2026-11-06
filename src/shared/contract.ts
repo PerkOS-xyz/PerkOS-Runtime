@@ -244,6 +244,8 @@ export interface ChatMessage {
   source?: string
   /** True when the answer stopped early (stopped by the person or an error). */
   partial?: boolean
+  /** In a chat where several agents speak: the agent who wrote it. */
+  botId?: string
 }
 
 /** Events the core pushes to clients. */
@@ -291,12 +293,16 @@ export interface PerkosApi {
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
     plan(id: string): Promise<PlannedTask[]>
-    /** The project's chat, where Sparky answers with the board in view. Turns carry `chatId` `project-<id>`. */
+    /**
+     * The project chat, coordinated by Sparky, where teammates answer when Sparky
+     * or the person brings them in with @Name; or, with `botId`, that agent's own
+     * chat about its work in the project. Turns carry the `chatId` from `projectChatId`.
+     */
     chat: {
-      history(id: string): Promise<ChatMessage[]>
-      send(id: string, text: string): Promise<{ turnId: string }>
-      stop(id: string): Promise<void>
-      clear(id: string): Promise<void>
+      history(id: string, botId?: string): Promise<ChatMessage[]>
+      send(id: string, text: string, botId?: string): Promise<{ turnId: string }>
+      stop(id: string, botId?: string): Promise<void>
+      clear(id: string, botId?: string): Promise<void>
     }
   }
   tasks: {

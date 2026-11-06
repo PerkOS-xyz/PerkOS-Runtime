@@ -8,17 +8,20 @@ import { sparkyOf } from '../src/shared/setup'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
-import { ProjectChat, projectBrief, projectChatId } from '../src/main/core/project-chat'
+import { ProjectChat, mentioned, projectBrief, projectChatId } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 
 let dataDir: string
 let requests: RuntimeChatRequest[]
+/** What each agent answers, by name; anyone else says "Two tasks left." */
+let answers: Record<string, string>
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-agent-project-chat-'))
   requests = []
+  answers = {}
 })
 
 afterEach(() => {
@@ -30,7 +33,7 @@ const echo: BotRuntime = {
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     requests.push(request)
-    yield { type: 'text', delta: 'Two tasks left.' }
+    yield { type: 'text', delta: answers[request.bot.name] ?? 'Two tasks left.' }
   },
 }
 
@@ -74,7 +77,7 @@ describe('project chat', () => {
 
     const instructions = requests[0]?.bot.instructions ?? ''
     expect(instructions.startsWith(sparky.instructions)).toBe(true)
-    expect(instructions).toContain('the project "Launch day"')
+    expect(instructions).toContain('the project chat of "Launch day"')
     expect(instructions).toContain('Project goal: Open on Friday.')
     expect(instructions).toContain('- [Review] Write the menu · Scout · High')
     expect(instructions).toContain('Latest work: Six drinks and two cakes.')
@@ -84,6 +87,57 @@ describe('project chat', () => {
     expect(existsSync(join(dataDir, 'chats', `${projectChatId(launch.id)}.json`))).toBe(false)
     expect(() => ctx.projectChat.send('missing', 'Hello')).toThrow('That project no longer exists.')
     await ctx.fiber.dispose()
+  })
+
+  it('brings in the teammates Sparky or the person name, each with its own work in view', async () => {
+    const ctx = await core()
+    const sparky = sparkyOf(ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is missing.')
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'echo', model: '', instructions: '' })
+    const barista = ctx.bots.create({ name: 'Barista', role: 'support', runtime: 'echo', model: '', instructions: '' })
+    const launch = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    ctx.projects.createTask({ projectId: launch.id, name: 'Write the menu', prompt: 'Six drinks.', agentId: scout.id })
+    answers = { Sparky: 'The menu is with Scout.\n@Scout: how far along is it?', Scout: 'Four of six drinks are written.', Barista: 'Ready to taste.' }
+
+    ctx.projectChat.send(launch.id, 'How is the menu going? @Barista too')
+    await until(() => ctx.projectChat.history(launch.id).length === 4)
+    const chat = ctx.projectChat.history(launch.id)
+    // The person named Barista, so Barista answers before Scout, whom Sparky brought in.
+    expect(chat.map(message => [message.botId, message.content])).toEqual([
+      [undefined, 'How is the menu going? @Barista too'],
+      [sparky.id, 'The menu is with Scout.\n@Scout: how far along is it?'],
+      [barista.id, 'Ready to taste.'],
+      [scout.id, 'Four of six drinks are written.'],
+    ])
+    const scoutTurn = requests.find(request => request.bot.name === 'Scout')
+    expect(scoutTurn?.messages).toHaveLength(1)
+    expect(scoutTurn?.messages[0]?.content).toContain('The person: How is the menu going? @Barista too')
+    expect(scoutTurn?.messages[0]?.content).toContain('Barista: Ready to taste.')
+    expect(scoutTurn?.bot.instructions).toContain('Your tasks on the board:\n- [Backlog] Write the menu · Medium\n  What to do: Six drinks.')
+    expect(scoutTurn?.bot.instructions).toContain('Sparky coordinates the chat')
+
+    // Each agent has its own chat inside the project, apart from the project chat and its own chat.
+    answers.Scout = 'I am on the menu.'
+    ctx.projectChat.send(launch.id, 'What are you on?', scout.id)
+    await until(() => ctx.projectChat.history(launch.id, scout.id).length === 2)
+    expect(ctx.projectChat.history(launch.id, scout.id).map(message => message.content)).toEqual(['What are you on?', 'I am on the menu.'])
+    expect(ctx.chats.history(scout.id)).toEqual([])
+    expect(requests.at(-1)?.bot.instructions).toContain('talking with the person about your work on the project "Launch day"')
+
+    ctx.projectChat.remove(launch.id)
+    expect(existsSync(join(dataDir, 'chats', `${projectChatId(launch.id)}.json`))).toBe(false)
+    expect(existsSync(join(dataDir, 'chats', `${projectChatId(launch.id, scout.id)}.json`))).toBe(false)
+    expect(() => ctx.projectChat.send(launch.id, 'Hello', 'someone-else')).toThrow('That agent does not work for this project')
+    await ctx.fiber.dispose()
+  })
+
+  it('finds @names in order, ignoring longer names and keeping at most three', () => {
+    const bot = (id: string, name: string) => ({ id, name, role: '', runtime: 'echo', model: '', instructions: '', createdAt: 0 })
+    const team = [bot('a', 'Scout'), bot('b', 'Barista'), bot('c', 'Ana Paula'), bot('d', 'Chef')]
+    expect(mentioned(team, ['@Scoutmaster and @barista', 'Then @Ana Paula: check.'])).toEqual(['b', 'c'])
+    expect(mentioned(team, ['@Chef @Scout', '@Barista @Ana Paula'])).toEqual(['d', 'a', 'b'])
+    expect(mentioned(team, ['nobody here'])).toEqual([])
   })
 
   it('briefs Sparky on an empty board and says who coordinates', () => {
