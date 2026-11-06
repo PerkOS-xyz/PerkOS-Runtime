@@ -1,7 +1,7 @@
 /**
  * The `bots` service: the person's bots, kept in `<dataDir>/bots.json`.
- * The first start creates Sparky on the local runtime so there is always
- * someone to talk to.
+ * The first start creates Sparky on the built-in local model so there is
+ * always someone to talk to, even before anything else is installed.
  */
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -26,7 +26,7 @@ export interface BotsConfig {
 const SPARKY: BotDraft = {
   name: 'Sparky',
   hue: 24,
-  runtime: 'ollama',
+  runtime: 'builtin',
   model: '',
   instructions:
     'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '

@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ChatMessage, CoreEvent } from '../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import type { BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -26,6 +27,13 @@ export interface ChatsConfig {
 
 /** How many earlier messages a turn sends to the runtime. */
 const HISTORY_WINDOW = 40
+
+/** Runtimes on this computer that can stand in for each other. */
+const LOCAL_RUNTIMES = ['builtin', 'ollama']
+
+function usable(status: RuntimeStatus): boolean {
+  return status.state === 'ready' || (status.state !== 'unavailable' && status.models.length > 0)
+}
 
 function isMessage(value: unknown): value is ChatMessage {
   if (typeof value !== 'object' || value === null) return false
@@ -92,17 +100,16 @@ export class Chats extends Service {
       this.ctx.emit('turn/event', event)
     }
     const bot = this.ctx.bots.get(botId)
-    const runtime = bot === undefined ? undefined : this.ctx.runtimes.get(bot.runtime)
-    if (bot === undefined || runtime === undefined) {
-      emit({ type: 'turn/error', botId, turnId, error: 'This bot\'s runtime is not available. Check "This computer" on the right.' })
+    if (bot === undefined) {
+      emit({ type: 'turn/error', botId, turnId, error: 'That bot no longer exists.' })
       return
     }
-    const status = await runtime.status()
-    if (status.state === 'unavailable' || (status.state === 'needs-setup' && status.models.length === 0)) {
-      emit({ type: 'turn/error', botId, turnId, error: `${status.detail} See "This computer" on the right.` })
+    const picked = await this.pick(bot)
+    if ('error' in picked) {
+      emit({ type: 'turn/error', botId, turnId, error: picked.error })
       return
     }
-    const model = bot.model !== '' ? bot.model : status.defaultModel
+    const { runtime, status, model } = picked
     const source = model === '' ? status.label : `${status.label} · ${model}`
     emit({ type: 'turn/start', botId, turnId, source })
 
@@ -130,6 +137,31 @@ export class Chats extends Service {
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, turnId, error: failure })
     else if (answer === '') emit({ type: 'turn/error', botId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The bot returned an empty answer.' })
+  }
+
+  /**
+   * Choose the runtime for a turn: the bot's own when it can answer, or the
+   * other local runtime when the bot runs locally and only that one is ready
+   * (the built-in model when Ollama is missing, or Ollama when the built-in
+   * model is not downloaded). The turn's source line names what answered.
+   */
+  private async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
+    const own = this.ctx.runtimes.get(bot.runtime)
+    const ownStatus = own === undefined ? undefined : await own.status()
+    if (own !== undefined && ownStatus !== undefined && usable(ownStatus)) {
+      return { runtime: own, status: ownStatus, model: bot.model !== '' ? bot.model : ownStatus.defaultModel }
+    }
+    if (LOCAL_RUNTIMES.includes(bot.runtime)) {
+      for (const id of LOCAL_RUNTIMES) {
+        const other = id === bot.runtime ? undefined : this.ctx.runtimes.get(id)
+        const otherStatus = other === undefined ? undefined : await other.status()
+        if (other !== undefined && otherStatus !== undefined && otherStatus.state === 'ready' && otherStatus.defaultModel !== '') {
+          return { runtime: other, status: otherStatus, model: otherStatus.defaultModel }
+        }
+      }
+    }
+    if (ownStatus === undefined) return { error: 'This bot\'s runtime is not available. Check "This computer" on the right.' }
+    return { error: `${ownStatus.detail} See "This computer" on the right.` }
   }
 
   private fileOf(botId: string): string {
