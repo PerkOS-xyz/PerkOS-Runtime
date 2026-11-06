@@ -1,3 +1,5 @@
+import type { AgentAvatar } from './avatars'
+
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
@@ -9,9 +11,14 @@ export interface Bot {
   name: string
   /**
    * Role preset id (`assistant`, `researcher`, `builder`…) or free role text.
-   * It sets the bot's avatar: colour and glyph come from the PerkOS avatar system.
+   * A new agent's avatar starts from it.
    */
   role: string
+  /**
+   * The agent's look from the PerkOS avatar system: an archetype id or a small photo.
+   * The core gives every agent one; a client that meets an agent without one draws the role's default.
+   */
+  avatar?: AgentAvatar
   /** Runtime id, such as `ollama`. */
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */

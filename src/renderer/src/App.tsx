@@ -109,7 +109,7 @@ export function App() {
             return (
               <li key={item.id}>
                 <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={view === 'chat' && item.id === selectedId} onClick={() => { setSelectedId(item.id); setView('chat') }}>
-                  <AgentOrb name={item.name} role={item.role} size={40} status={runtime?.state === 'ready' ? 'available' : 'resting'} thinking={live[item.id] !== undefined} />
+                  <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={live[item.id] !== undefined} />
                   <span>
                     <span className="name">{item.name}</span>
                     <br />
@@ -167,6 +167,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   const [draft, setDraft] = useState('')
   const end = useRef<HTMLDivElement>(null)
   const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+  const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: 'end' })
@@ -183,7 +184,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   return (
     <main className="stage">
       <header className="stage-head">
-        <AgentOrb name={bot.name} role={bot.role} size={52} status={runtime?.state === 'ready' ? 'available' : 'resting'} thinking={live !== undefined} />
+        <AgentOrb name={bot.name} role={bot.role} {...face} size={56} status={runtime?.state === 'ready' ? 'available' : null} thinking={live !== undefined} />
         <div>
           <h1>{bot.name}</h1>
           <div className="source">
@@ -199,7 +200,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
       <div className="transcript" aria-live="polite">
         {history.length === 0 && live === undefined && (
           <div className="empty">
-            <AgentOrb name={bot.name} role={bot.role} size={88} />
+            <AgentOrb name={bot.name} role={bot.role} {...face} size={120} />
             <h2>Say hello to {bot.name}</h2>
             <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
           </div>
@@ -208,7 +209,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           message.role === 'assistant'
             ? (
               <div key={`${message.at}-${message.role}`} className="msg-row">
-                <AgentOrb name={bot.name} role={bot.role} size={28} />
+                <AgentOrb name={bot.name} role={bot.role} {...face} size={30} />
                 <div className="msg assistant">
                   {message.content}
                   {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
@@ -219,7 +220,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
         ))}
         {live !== undefined && (
           <div className="msg-row">
-            <AgentOrb name={bot.name} role={bot.role} size={28} thinking />
+            <AgentOrb name={bot.name} role={bot.role} {...face} size={30} thinking />
             <div className="msg assistant">
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
             </div>

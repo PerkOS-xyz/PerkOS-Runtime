@@ -1,9 +1,39 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import { ImagePlus } from 'lucide-react'
+import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
-import { AgentOrb } from './avatars/AgentOrb'
+import { AgentOrb, avatarImage } from './avatars/AgentOrb'
+import sparkyHead from './avatars/sparky-head.webp'
 import { agentVisual, ROLE_CHOICES } from './avatars/agentVisuals'
 
-/** Create or edit an agent: name, role (its avatar), where it runs, model and instructions. */
+const PHOTO_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+
+/**
+ * Turn a picked image into the small square JPEG an avatar keeps, as PerkOS App does.
+ * @param file - the image the person picked.
+ * @returns a data URL of at most 96 by 96 pixels.
+ */
+async function readPhoto(file: File): Promise<string> {
+  if (!PHOTO_TYPES.includes(file.type) || file.size > 5 * 1024 * 1024) throw new Error('Pick a PNG, JPEG or WebP image under 5 MB.')
+  const bitmap = await createImageBitmap(file)
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 96
+    const context = canvas.getContext('2d', { alpha: false })
+    if (context === null) throw new Error('This image cannot be read here.')
+    const edge = Math.min(bitmap.width, bitmap.height)
+    context.fillStyle = '#15100e'
+    context.fillRect(0, 0, 96, 96)
+    context.drawImage(bitmap, (bitmap.width - edge) / 2, (bitmap.height - edge) / 2, edge, edge, 0, 0, 96, 96)
+    const jpeg = canvas.toDataURL('image/jpeg', 0.76)
+    if (!isAgentAvatar(jpeg)) throw new Error('That photo is too detailed to keep. Try a simpler one.')
+    return jpeg
+  } finally {
+    bitmap.close()
+  }
+}
+
+/** Create or edit an agent: name, role, avatar, where it runs, model and instructions. */
 export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   bot?: Bot
   runtimes: RuntimeStatus[]
@@ -18,19 +48,24 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
     instructions: '',
   })
   const [error, setError] = useState<string | undefined>()
+  // Until the person picks a face, a new agent wears its role's; an existing agent keeps its own.
+  const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
+  const upload = useRef<HTMLInputElement>(null)
   const runtime = runtimes.find(item => item.id === draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
+  const avatar = picked ?? defaultAvatar(draft.role, draft.name)
 
   const save = (): void => {
     setError(undefined)
-    const task = bot === undefined ? window.perkos.bots.create(draft) : window.perkos.bots.update(bot.id, draft)
+    const fields = { ...draft, avatar }
+    const task = bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
     task.then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
   }
 
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} size={44} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
@@ -52,6 +87,45 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
           <input aria-label="Or describe the role" placeholder="Or describe the role, for example Copywriter" maxLength={40}
             value={ROLE_CHOICES.some(choice => choice.id === draft.role) ? '' : draft.role}
             onChange={event => set({ role: event.target.value })} />
+        </div>
+        <div className="field">
+          <label id="bot-avatar-label">Avatar</label>
+          <div className="faces" role="group" aria-labelledby="bot-avatar-label">
+            {bot?.avatar === SPARKY_AVATAR && (
+              <button type="button" className="face" aria-pressed={avatar === SPARKY_AVATAR} aria-label="Sparky" title="Sparky" onClick={() => setPicked(SPARKY_AVATAR)}>
+                <img src={sparkyHead} alt="" />
+              </button>
+            )}
+            {typeof avatar === 'string' && avatar !== SPARKY_AVATAR && (
+              <button type="button" className="face" aria-pressed="true" aria-label="Your photo" title="Your photo">
+                <img src={avatar} alt="" className="face-photo" />
+              </button>
+            )}
+            {AVATAR_ARCHETYPES.map(item => (
+              <button key={item.id} type="button" className="face" aria-pressed={avatar === item.id} aria-label={item.label} title={item.label} onClick={() => setPicked(item.id)}>
+                <img src={avatarImage(item.id)} alt="" loading="lazy" />
+              </button>
+            ))}
+            <button type="button" className="face face-upload" aria-label="Upload a photo" title="Upload a photo" onClick={() => upload.current?.click()}>
+              <ImagePlus aria-hidden="true" />
+            </button>
+          </div>
+          <input
+            ref={upload}
+            type="file"
+            hidden
+            accept={PHOTO_TYPES.join(',')}
+            onChange={event => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file === undefined) return
+              setError(undefined)
+              readPhoto(file).then(setPicked, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+            }}
+          />
+          <span className="hint">
+            {picked === undefined ? 'Follows the role until you pick one.' : <button type="button" className="link-button" onClick={() => setPicked(undefined)}>Use the role's avatar</button>}
+          </span>
         </div>
         <div className="field">
           <label htmlFor="bot-runtime">Runs on</label>

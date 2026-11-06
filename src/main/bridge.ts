@@ -4,6 +4,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { type BrowserWindow, ipcMain, shell } from 'electron'
+import { isAgentAvatar } from '../shared/avatars'
 import type { BotDraft, CoreEvent } from '../shared/contract'
 
 export const EVENT_CHANNEL = 'perkos:event'
@@ -19,6 +20,8 @@ function draft(value: unknown): BotDraft {
   return {
     name: text(fields['name'], 'name'),
     role: typeof fields['role'] === 'string' ? fields['role'] : '',
+    // Anything but a catalog id or a small JPEG is dropped, and the agent gets its role's default.
+    ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
