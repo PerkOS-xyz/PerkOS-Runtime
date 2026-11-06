@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Bot, ChatMessage, ConnectionView, CoreEvent, Org, Profile, Project, RuntimeStatus, Task, WorkState } from '../../shared/contract'
+import type { Bot, ChatMessage, ConnectionView, CoreEvent, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { AgentOrb } from './avatars/AgentOrb'
@@ -22,8 +22,8 @@ interface LiveTurn {
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
-/** How long the welcome stays up while the check runs, so it reads as a screen and not a flash. */
-const WELCOME_MS = 1200
+/** How long the welcome's loading line takes; the startup checks run meanwhile. */
+const WELCOME_MS = 10000
 
 export function App() {
   const [bots, setBots] = useState<Bot[]>([])
@@ -41,6 +41,7 @@ export function App() {
   const [projectId, setProjectId] = useState<string | undefined>()
   const [tasks, setTasks] = useState<Task[]>([])
   const [work, setWork] = useState<WorkState[]>([])
+  const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
@@ -49,13 +50,29 @@ export function App() {
   const [screen, setScreen] = useState<'welcome' | 'setup' | 'app'>('welcome')
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
+  const [showing, setShowing] = useState(false)
   const selectedRef = useRef<string | undefined>(undefined)
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
 
+  // The welcome's line and timer start once the window is on screen: the window opens hidden until its first paint.
   useEffect(() => {
-    const shown = setTimeout(() => setWelcomed(true), WELCOME_MS)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const begin = (): void => {
+      if (timer !== undefined || document.visibilityState !== 'visible') return
+      setShowing(true)
+      timer = setTimeout(() => setWelcomed(true), WELCOME_MS)
+    }
+    begin()
+    document.addEventListener('visibilitychange', begin)
+    return () => {
+      document.removeEventListener('visibilitychange', begin)
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [])
+
+  useEffect(() => {
     void Promise.all([
       window.perkos.bots.list().then(list => {
         setBots(list)
@@ -70,6 +87,7 @@ export function App() {
       }),
       window.perkos.projects.list().then(setProjects),
       window.perkos.tasks.work().then(setWork),
+      window.perkos.checks.list().then(setChecks),
     ]).finally(() => setLoaded(true))
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
@@ -96,6 +114,9 @@ export function App() {
           return
         case 'work':
           setWork(event.work)
+          return
+        case 'checks':
+          setChecks(event.checks)
           return
         case 'turn/start':
           setLive(turns => ({ ...turns, [event.botId]: { turnId: event.turnId, source: event.source, text: '' } }))
@@ -129,7 +150,6 @@ export function App() {
       }
     })
     return () => {
-      clearTimeout(shown)
       off()
       window.removeEventListener('focus', refresh)
     }
@@ -184,7 +204,7 @@ export function App() {
       <div className="first-run">
         <Embers />
         {screen === 'welcome'
-          ? <Welcome phase={!loaded ? 'checking' : configured ? 'ready' : 'setup'} onStart={() => setScreen('setup')} />
+          ? <Welcome phase={!loaded || !welcomed ? 'checking' : configured ? 'ready' : 'setup'} duration={WELCOME_MS} running={showing} checks={checks} onStart={() => setScreen('setup')} />
           : (
             <SetupWizard
               runtimes={runtimes}
