@@ -1,0 +1,242 @@
+/**
+ * The `work` service: agents doing the tasks on a project's board, and Sparky
+ * planning them. A started task goes to In progress, its agent works on it
+ * one task at a time, and the finished work waits in Review until the person
+ * approves it or sends it back with a note. Nothing reaches Done without the
+ * person's OK. Sparky's plan is only a proposal; the window adds the tasks the
+ * person accepts.
+ */
+import { type Context, Service } from '@deepseek-ai/cordis'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import type { Bot, PlannedTask, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
+import { field } from './json'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    work: Work
+  }
+  interface Events {
+    /** A task was queued, started, progressed or finished. */
+    'work/changed'(work: WorkState[]): void
+  }
+}
+
+/** How often streamed work is pushed to the window. */
+const PROGRESS_MS = 400
+/** The most tasks one plan proposes. */
+const PLAN_LIMIT = 8
+const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
+
+interface Run {
+  state: WorkState
+  controller: AbortController
+}
+
+const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
+
+/**
+ * The prompt an agent works a task from: the project's goal, the task, and the person's last note.
+ * @param input - the project, its business's name, the task, and the agent.
+ * @returns the prompt.
+ */
+export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot }): string {
+  const { project, business, task } = input
+  return [
+    `You are working on a task in the project "${project.name}" for ${business}.`,
+    project.goal === '' ? '' : `Project goal: ${project.goal}`,
+    `Your task: ${task.name}`,
+    task.prompt === '' ? '' : `What to do: ${task.prompt}`,
+    task.feedback === undefined ? '' : `The person sent your last attempt back with this note: ${task.feedback}`,
+    task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
+    'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.',
+  ].filter(line => line !== '').join('\n\n')
+}
+
+/**
+ * Read Sparky's plan: the first JSON object in the reply, with a `tasks` list.
+ * @param reply - what Sparky answered.
+ * @param team - the agents who can take tasks.
+ * @returns the proposed tasks, each given to a teammate by name when one matches.
+ */
+export function readPlan(reply: string, team: readonly Bot[]): PlannedTask[] {
+  const start = reply.indexOf('{')
+  const end = reply.lastIndexOf('}')
+  let parsed: unknown
+  try {
+    parsed = start < 0 || end <= start ? undefined : JSON.parse(reply.slice(start, end + 1))
+  } catch {
+    parsed = undefined
+  }
+  const tasks = field(parsed, 'tasks')
+  if (!Array.isArray(tasks)) throw new Error('Sparky\'s plan could not be read. Try again, or add tasks by hand.')
+  const byName = new Map(team.map(bot => [bot.name.trim().toLowerCase(), bot.id]))
+  return tasks.slice(0, PLAN_LIMIT).flatMap(item => {
+    const name = field(item, 'name')
+    if (typeof name !== 'string' || name.trim() === '') return []
+    const prompt = field(item, 'prompt')
+    const priority = field(item, 'priority')
+    const agent = field(item, 'agent')
+    const agentId = typeof agent === 'string' ? byName.get(agent.trim().toLowerCase()) : undefined
+    return [{
+      name: name.trim().slice(0, 120),
+      prompt: typeof prompt === 'string' ? prompt.trim().slice(0, 8000) : '',
+      priority: PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
+      ...(agentId === undefined ? {} : { agentId }),
+    }]
+  })
+}
+
+export class Work extends Service {
+  static readonly inject = ['projects', 'bots', 'chats', 'orgs']
+
+  private readonly runs = new Map<string, Run>()
+  private lastPush = 0
+
+  constructor(ctx: Context) {
+    super(ctx, 'work')
+  }
+
+  /** @returns the tasks agents are on now or waiting for. */
+  states(): WorkState[] {
+    return [...this.runs.values()].map(run => ({ ...run.state }))
+  }
+
+  /**
+   * Have the task's agent do it. Each agent works one task at a time; later ones wait their turn.
+   * @param taskId - the task.
+   */
+  start(taskId: string): void {
+    if (this.runs.has(taskId)) return
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (task.agentId === undefined) throw new Error('Give the task to an agent first.')
+    if (this.ctx.bots.get(task.agentId) === undefined) throw new Error('That agent no longer exists.')
+    this.ctx.projects.record(taskId, { status: 'In progress', error: null })
+    this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
+    this.push(true)
+    this.next(task.agentId)
+  }
+
+  /** @param taskId - the task to stop, working or waiting. */
+  stop(taskId: string): void {
+    const run = this.runs.get(taskId)
+    if (run === undefined) return
+    if (run.state.state === 'working') {
+      run.controller.abort()
+      return
+    }
+    this.runs.delete(taskId)
+    this.ctx.projects.record(taskId, { status: 'Backlog' })
+    this.push(true)
+  }
+
+  /**
+   * Accept the work: the task moves to Done and keeps its result.
+   * @param taskId - the task.
+   * @returns the task.
+   */
+  approve(taskId: string): Task {
+    return this.ctx.projects.record(taskId, { status: 'Done', feedback: null })
+  }
+
+  /**
+   * Return the work with a note, and have the agent do it again.
+   * @param taskId - the task.
+   * @param note - what to change.
+   */
+  sendBack(taskId: string, note: string): void {
+    const trimmed = note.trim()
+    if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+    this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000) })
+    this.start(taskId)
+  }
+
+  /**
+   * Ask Sparky for tasks that move the project toward its goal, each given to the teammate whose role fits.
+   * @param projectId - the project.
+   * @param signal - aborts the request.
+   * @returns the proposed tasks; nothing is added to the board.
+   */
+  async plan(projectId: string, signal: AbortSignal = AbortSignal.timeout(180_000)): Promise<PlannedTask[]> {
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const bots = this.ctx.bots.list()
+    const sparky = sparkyOf(bots)
+    if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
+    const team = bots.filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
+    const board = this.ctx.projects.board(projectId)
+    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
+    const prompt = [
+      `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
+      project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
+      `The team, one per line as "name: role":\n${team.map(bot => `- ${bot.name}: ${bot === sparky ? 'coordinator' : bot.role || 'generalist'}`).join('\n')}`,
+      board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
+      `Propose up to ${PLAN_LIMIT - 2} new tasks that move the project toward its goal without repeating the board. Give each one to the teammate whose role fits best; keep the coordinating for yourself.`,
+      'Reply with JSON only, no other text, in this form:',
+      '{"tasks":[{"name":"short title","prompt":"what to do and what to hand back","agent":"teammate name","priority":"High"}]}',
+    ].join('\n\n')
+    const reply = await this.ask(sparky, prompt, signal)
+    return readPlan(reply, team)
+  }
+
+  /** Start the agent's next waiting task when it is free. */
+  private next(agentId: string): void {
+    const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
+    if (runs.some(run => run.state.state === 'working')) return
+    const run = runs.find(item => item.state.state === 'queued')
+    if (run === undefined) return
+    run.state.state = 'working'
+    this.push(true)
+    void this.work(run).finally(() => {
+      this.runs.delete(run.state.taskId)
+      this.push(true)
+      this.next(agentId)
+    })
+  }
+
+  private async work(run: Run): Promise<void> {
+    const { taskId } = run.state
+    const task = this.ctx.projects.task(taskId)
+    const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
+    const agent = task?.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
+    if (task === undefined || project === undefined || agent === undefined) return
+    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
+    try {
+      const answer = await this.ask(agent, workPrompt({ project, business, task, agent }), run.controller.signal, delta => {
+        run.state.text += delta
+        this.push(false)
+      })
+      if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
+      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null })
+    } catch (error) {
+      const stopped = run.controller.signal.aborted
+      // The task may have been deleted while its agent worked; then there is nothing to record.
+      if (this.ctx.projects.task(taskId) === undefined) return
+      this.ctx.projects.record(taskId, { status: 'Backlog', error: stopped ? 'Stopped before it was done.' : error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /** Run one prompt on the agent's runtime and collect the whole answer. */
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void): Promise<string> {
+    const picked = await this.ctx.chats.pick(agent)
+    if ('error' in picked) throw new Error(picked.error)
+    // Stopped while the runtime was being chosen: do not start the request at all.
+    if (signal.aborted) throw new Error('Stopped.')
+    let answer = ''
+    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal })
+    for await (const chunk of chunks) {
+      if (chunk.type !== 'text') continue
+      answer += chunk.delta
+      onText?.(chunk.delta)
+    }
+    if (signal.aborted) throw new Error('Stopped.')
+    return answer
+  }
+
+  /** Tell the window; streamed text at most every PROGRESS_MS, state changes at once. */
+  private push(now: boolean): void {
+    if (!now && Date.now() - this.lastPush < PROGRESS_MS) return
+    this.lastPush = Date.now()
+    this.ctx.emit('work/changed', this.states())
+  }
+}

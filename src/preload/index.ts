@@ -39,12 +39,18 @@ const api: PerkosApi = {
     create: draft => call('projects.create', draft),
     update: (id, patch) => call('projects.update', id, patch),
     remove: id => call('projects.remove', id),
+    plan: id => call('projects.plan', id),
   },
   tasks: {
     list: projectId => call('tasks.list', projectId),
     create: draft => call('tasks.create', draft),
     update: (id, patch) => call('tasks.update', id, patch),
     remove: id => call('tasks.remove', id),
+    work: () => call('tasks.work'),
+    start: id => call('tasks.start', id),
+    stop: id => call('tasks.stop', id),
+    approve: id => call('tasks.approve', id),
+    sendBack: (id, note) => call('tasks.sendBack', id, note),
   },
   profile: {
     get: () => call('profile.get'),

@@ -144,8 +144,11 @@ export class Chats extends Service {
    * other local runtime when the bot runs locally and only that one is ready
    * (the built-in model when Ollama is missing, or Ollama when the built-in
    * model is not downloaded). The turn's source line names what answered.
+   * Task work uses the same choice.
+   * @param bot - the agent.
+   * @returns the runtime, its status and the model, or a sentence saying why none can answer.
    */
-  private async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
+  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
     if (own !== undefined && ownStatus !== undefined && usable(ownStatus)) {

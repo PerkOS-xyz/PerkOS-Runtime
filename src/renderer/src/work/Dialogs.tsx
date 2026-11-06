@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from 'react'
-import type { Bot, Project, Task, TaskPriority, TaskStatus } from '../../../shared/contract'
+import type { Bot, Project, Task, TaskPriority, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
@@ -88,16 +88,22 @@ export function ProjectDialog({ project, orgId, onSaved, onClose }: { project?: 
   )
 }
 
-/** Create or edit a task on a project's board. */
-export function TaskDialog({ task, projectId, status, agents, onClose }: {
+/**
+ * Create or edit a task on a project's board, have its agent do it, and review
+ * the work: approve it to Done, or send it back with a note.
+ */
+export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
   task?: Task
   projectId: string
   /** The column a new task starts in. */
   status?: TaskStatus
   /** The agents who can take it: the business's, and Sparky. */
   agents: Bot[]
+  /** The agent's run, while it works on this task or waits to. */
+  run?: WorkState
   onClose: () => void
 }) {
+  const [note, setNote] = useState<string | undefined>()
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
   const [agentId, setAgentId] = useState(task?.agentId ?? '')
@@ -105,12 +111,24 @@ export function TaskDialog({ task, projectId, status, agents, onClose }: {
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
   const agent = agents.find(item => item.id === agentId)
+  const fields = { name, prompt, agentId, priority, status: column }
   const save = (): void => {
     setError(undefined)
-    const fields = { name, prompt, agentId, priority, status: column }
     const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
+  /** Save what the dialog shows, then hand the task to its agent. */
+  const start = (): void => {
+    setError(undefined)
+    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
+    saving.then(saved => window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
+  }
+  const act = (action: Promise<unknown>): void => {
+    setError(undefined)
+    action.then(onClose, (failure: unknown) => setError(reason(failure)))
+  }
+  const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined
+  const canStart = run === undefined && agent !== undefined && column !== 'Done' && !inReview
   return (
     <Frame title={task === undefined ? 'New task' : 'Edit task'} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
@@ -151,10 +169,46 @@ export function TaskDialog({ task, projectId, status, agents, onClose }: {
             </select>
           </div>
         </div>
+        {run !== undefined && (
+          <div className="work-box" data-live="true">
+            <div className="work-head">
+              {agent !== undefined && <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={run.state === 'working'} />}
+              <span>{run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task.` : `${agent?.name ?? 'The agent'} is working on it.`}</span>
+              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>
+            </div>
+            {run.text !== '' && <pre className="work-text">{run.text}</pre>}
+          </div>
+        )}
+        {run === undefined && task?.result !== undefined && (
+          <div className="work-box">
+            <div className="work-head"><span>{task.status === 'Done' ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
+            <pre className="work-text">{task.result}</pre>
+          </div>
+        )}
+        {run === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+        {inReview && task !== undefined && (note === undefined
+          ? (
+            <div className="review-actions">
+              <span>Is this what you wanted?</span>
+              <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
+              <button type="button" className="primary" onClick={() => act(window.perkos.tasks.approve(task.id))}>Approve</button>
+            </div>
+          )
+          : (
+            <div className="field review-note">
+              <label htmlFor="review-note">What should change?</label>
+              <textarea id="review-note" autoFocus value={note} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote(event.target.value)} />
+              <div className="review-actions">
+                <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
+                <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agent?.name ?? 'the agent'}</button>
+              </div>
+            </div>
+          ))}
         <div className="dialog-actions">
           {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
           <span className="dialog-spacer" />
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{task?.result === undefined ? `Have ${agent.name} do it` : `Have ${agent.name} redo it`}</button>}
           <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
         </div>
       </form>

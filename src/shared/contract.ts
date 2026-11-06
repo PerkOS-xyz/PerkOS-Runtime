@@ -68,8 +68,32 @@ export interface Task {
   status: TaskStatus
   priority: TaskPriority
   agentId?: string
+  /** The agent's finished work from its last run, waiting in Review or kept once Done. */
+  result?: string
+  /** Why the last run stopped without a result. */
+  error?: string
+  /** The person's note when they sent the work back. */
+  feedback?: string
   createdAt: number
   updatedAt: number
+}
+
+/** A task an agent is on now, or waiting for its turn. Gone once the run ends. */
+export interface WorkState {
+  taskId: string
+  projectId: string
+  agentId: string
+  state: 'queued' | 'working'
+  /** The answer so far. */
+  text: string
+}
+
+/** A task Sparky proposes for a project; nothing is added until the person accepts it. */
+export interface PlannedTask {
+  name: string
+  prompt: string
+  priority: TaskPriority
+  agentId?: string
 }
 
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId'>>
@@ -158,6 +182,7 @@ export type CoreEvent =
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
   | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | { type: 'work'; work: WorkState[] }
   | { type: 'turn/start'; botId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; turnId: string; text: string }
@@ -190,12 +215,23 @@ export interface PerkosApi {
     update(id: string, patch: Partial<Pick<Project, 'name' | 'goal'>>): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
+    /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
+    plan(id: string): Promise<PlannedTask[]>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
+    /** The tasks agents are on now. */
+    work(): Promise<WorkState[]>
+    /** Have the assigned agent do the task; the work arrives in Review. */
+    start(id: string): Promise<void>
+    stop(id: string): Promise<void>
+    /** Accept the work in Review: the task moves to Done. */
+    approve(id: string): Promise<Task>
+    /** Return the work with a note; the agent does it again. */
+    sendBack(id: string, note: string): Promise<void>
   }
   profile: {
     get(): Promise<Profile>

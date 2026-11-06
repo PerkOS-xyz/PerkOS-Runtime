@@ -14,6 +14,7 @@ import { Connections } from './connections'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { Projects } from './projects'
+import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
 
@@ -41,6 +42,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Bots, { dataDir: options.dataDir })
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
+  await ctx.plugin(Work)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)

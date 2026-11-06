@@ -1,18 +1,27 @@
 import { useState } from 'react'
-import { SquareKanban, Plus } from 'lucide-react'
-import type { Bot, Project, Task, TaskStatus } from '../../../shared/contract'
+import { Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
+import type { Bot, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { STATUSES, TaskDialog } from './Dialogs'
+import { PlanDialog } from './PlanDialog'
 
 /**
  * A project's board: one column per status, as in PerkOS Cloud. Drag a card to
- * move it, or open it to change anything, its column included.
+ * move it, or open it to change anything, its column included. Agents work
+ * started tasks live on their cards; finished work waits in Review for the
+ * person. Sparky proposes tasks for the team.
  */
-export function ProjectBoard({ project, tasks, agents, onEdit }: { project: Project; tasks: Task[]; agents: Bot[]; onEdit: () => void }) {
+export function ProjectBoard({ project, tasks, agents, work, onEdit }: { project: Project; tasks: Task[]; agents: Bot[]; work: WorkState[]; onEdit: () => void }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
+  const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
   const done = tasks.filter(task => task.status === 'Done').length
+  const ready = tasks.filter(task => task.status === 'Backlog' && task.agentId !== undefined && !work.some(item => item.taskId === task.id))
+  const startReady = (): void => {
+    setError(undefined)
+    for (const task of ready) window.perkos.tasks.start(task.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
 
   const move = (taskId: string, status: TaskStatus): void => {
     setOver(undefined)
@@ -32,6 +41,8 @@ export function ProjectBoard({ project, tasks, agents, onEdit }: { project: Proj
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
+          <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
+          {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
           <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>
         </div>
       </header>
@@ -58,24 +69,33 @@ export function ProjectBoard({ project, tasks, agents, onEdit }: { project: Proj
               <ul className="board-cards">
                 {column.map((task, index) => {
                   const agent = agents.find(item => item.id === task.agentId)
+                  const run = work.find(item => item.taskId === task.id)
                   return (
                     <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
                       <button
                         type="button"
                         className="board-card"
+                        data-working={run?.state === 'working'}
                         draggable
                         onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
                         onClick={() => setDialog({ task })}
                       >
                         <span className="board-card-name">{task.name}</span>
-                        {task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                        {run === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                        {run !== undefined && (
+                          <span className="board-card-live" role="status">
+                            {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
+                          </span>
+                        )}
+                        {run === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                        {run === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
                         <span className="board-card-foot">
                           <span className="priority" data-priority={task.priority}>{task.priority}</span>
                           {agent === undefined
                             ? <span className="board-card-agent muted">Nobody yet</span>
                             : (
                               <span className="board-card-agent">
-                                <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} />
+                                <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working'} />
                                 {agent.name}
                               </span>
                             )}
@@ -92,13 +112,15 @@ export function ProjectBoard({ project, tasks, agents, onEdit }: { project: Proj
       </div>
       {dialog !== undefined && (
         <TaskDialog
-          {...(dialog.task === undefined ? {} : { task: dialog.task })}
+          {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           projectId={project.id}
           agents={agents}
+          {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
           onClose={() => setDialog(undefined)}
         />
       )}
+      {planning && <PlanDialog project={project} agents={agents} onClose={() => setPlanning(false)} />}
     </main>
   )
 }

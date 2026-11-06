@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Bot, ChatMessage, ConnectionView, CoreEvent, Org, Profile, Project, RuntimeStatus, Task } from '../../shared/contract'
+import type { Bot, ChatMessage, ConnectionView, CoreEvent, Org, Profile, Project, RuntimeStatus, Task, WorkState } from '../../shared/contract'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { AgentOrb } from './avatars/AgentOrb'
@@ -40,6 +40,7 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [projectId, setProjectId] = useState<string | undefined>()
   const [tasks, setTasks] = useState<Task[]>([])
+  const [work, setWork] = useState<WorkState[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
@@ -68,6 +69,7 @@ export function App() {
         setActiveOrgId(result.activeOrgId)
       }),
       window.perkos.projects.list().then(setProjects),
+      window.perkos.tasks.work().then(setWork),
     ]).finally(() => setLoaded(true))
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
@@ -91,6 +93,9 @@ export function App() {
           return
         case 'tasks':
           if (event.projectId === projectRef.current) setTasks(event.tasks)
+          return
+        case 'work':
+          setWork(event.work)
           return
         case 'turn/start':
           setLive(turns => ({ ...turns, [event.botId]: { turnId: event.turnId, source: event.source, text: '' } }))
@@ -212,7 +217,7 @@ export function App() {
               return (
                 <li key={item.id}>
                   <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={view === 'chat' && item.id === selectedId} onClick={() => { setSelectedId(item.id); setView('chat') }}>
-                    <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={live[item.id] !== undefined} />
+                    <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={live[item.id] !== undefined || work.some(run => run.agentId === item.id && run.state === 'working')} />
                     <span>
                       <span className="name">{item.name}</span>
                       <br />
@@ -245,7 +250,7 @@ export function App() {
       </nav>
 
       {view === 'project' && project !== undefined
-        ? <ProjectBoard project={project} tasks={tasks} agents={agents} onEdit={() => setProjectDialog({ project })} />
+        ? <ProjectBoard project={project} tasks={tasks} agents={agents} work={work.filter(run => run.projectId === project.id)} onEdit={() => setProjectDialog({ project })} />
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
         : bot === undefined
