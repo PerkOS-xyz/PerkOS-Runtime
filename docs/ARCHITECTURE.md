@@ -1,0 +1,57 @@
+# PerkOS Bot architecture
+
+PerkOS Bot is a local-first desktop app where a person creates bots and works with them. A bot runs on a runtime: a local model, the person's own agent CLI signed in with their own subscription, or their own Hermes or OpenClaw agent on this machine or another one. With a PerkOS subscription, bots can also run in PerkOS Cloud.
+
+## Principles
+
+1. **Local first.** Everything works on the person's machine with no account. Bots, chats, tasks and settings live in the app's data folder. PerkOS Cloud is an optional plugin that a subscription turns on.
+2. **Everything is a plugin.** The core is a small set of services on [Cordis](https://www.npmjs.com/package/@deepseek-ai/cordis) (the plugin framework behind DeepSeek Harness, MIT). Runtimes, integrations, the task board, panels and channels are plugins that register through reversible effects, so loading and unloading leaves nothing behind. Built-in plugins load first, then the person's plugins, then their configuration.
+3. **A headless core.** The core runs in the Electron main process (Node). The window is a client: it talks to the core through one typed IPC contract and one event stream, so a web or remote client can use the same contract later.
+4. **The vendor's own login.** Subscriptions are used through the vendor's official CLI or app server, signed in by the person: Claude Code, Codex, Grok, and later Muse. The app never reads, stores or forwards those tokens. Keys the app does store (Hermes, OpenClaw, PerkOS) go through Electron `safeStorage` (Keychain, DPAPI or libsecret).
+5. **One event shape.** Every runtime turns its native stream into the same events (text delta, tool start and end, approval request, status, done, error), so the chat, the board and the transcript do not care where an answer came from, and the screen always names the source.
+
+## Core services
+
+| Service | Role |
+|---|---|
+| `bots` | Bot definitions: name, colour, runtime, model, instructions. Stored locally. |
+| `runtimes` | Registry of bot runtimes. A runtime plugin registers `detect()`, `models()`, and `chat()` that yields the shared events. |
+| `integrations` | How a person connects a runtime: `none`, `key`, `command` (run the vendor's login), `external` (the vendor CLI holds the login), `pairing` (OpenClaw device pairing), `account` (PerkOS). Kept apart from runtimes, as in OpenCode. |
+| `chats` | Per-bot conversation history, local. |
+| `tasks` | The local task board: tasks with one owner bot, status, dependencies, a claim with heartbeat, result and proof. Works with no account. |
+| `secrets` | `safeStorage`-backed key store. |
+| `bridge` | The IPC contract and event stream the window uses. |
+
+## Runtime plugins (planned order)
+
+| Plugin | Runtime | Connects through |
+|---|---|---|
+| `runtime-ollama` | Local models through Ollama (`127.0.0.1:11434`), detected and started when present, with a recommended model to pull | none |
+| `runtime-claude-code` | The person's `claude` binary, signed in by them | external |
+| `runtime-codex` | The person's `codex` app server, signed in with ChatGPT | external |
+| `runtime-grok` | `grok agent stdio` (ACP), after `grok login` | command |
+| `runtime-muse` | Meta Muse subscription | to be researched |
+| `runtime-hermes` | Local: `hermes gateway attach` ticket + `hermes-gateway-v1` WebSocket. Remote: `hermes serve` with a session token over Tailscale or an SSH tunnel | key / account |
+| `runtime-openclaw` | Gateway WebSocket RPC (`@openclaw/gateway-client`), local or `wss://` remote with device pairing | key + pairing |
+| `cloud-perkos` | PerkOS Cloud agents, PerkOS LLM and task sync with the PerkOS board (`mcp.perkos.xyz`), for subscribers | account |
+
+## Tasks
+
+The local board is the default. A task has one owner bot, as in OpenBot's channels, and can be reassigned. Statuses follow the PerkOS board (Backlog, In progress, Review, Done) so the PerkOS Cloud plugin can sync a project both ways. The PerkOS planner (Sparky), the dispatcher and the web board stay in PerkOS Cloud; the local app works without them.
+
+## Licensing notes
+
+- Cordis, OpenCode and Hermes are MIT: ideas and code can be reused with their notices.
+- OpenBot by nightly-labs is PolyForm Noncommercial since v0.1.12: ideas only, no code.
+- Claude Pro or Max and Gemini consumer logins must never be handled by the app. Claude Code is only ever the person's own unmodified binary.
+
+## Repository layout
+
+```
+src/main/        Electron main process: window, core context, built-in plugins
+  core/          Cordis context, services and the shared event types
+  plugins/       Built-in plugins (one folder each)
+src/preload/     The typed bridge exposed to the window
+src/renderer/    The window (React)
+docs/            Design notes
+```
