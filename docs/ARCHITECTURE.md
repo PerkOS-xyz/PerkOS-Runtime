@@ -14,11 +14,12 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 
 | Service | Role |
 |---|---|
-| `bots` | Bot definitions: name, colour, runtime, model, instructions. Stored locally. |
+| `orgs` | Businesses (organizations in PerkOS Cloud) and which one is open (`orgs.json`). The first start makes a default business. |
+| `bots` | Bot definitions: name, colour, runtime, model, instructions. Each one belongs to a business (`orgId`); Sparky belongs to none and coordinates every business. Stored locally. |
 | `runtimes` | Registry of bot runtimes. A runtime plugin registers `detect()`, `models()`, and `chat()` that yields the shared events. |
 | `connections` | The providers a person can connect, offered by plugins, and the ones they connected (`connections.json`, no keys). Each provider checks itself before it is kept. Methods today: `none` and `key`; next `command` (run the vendor's login), `external` (the vendor CLI holds the login), `pairing` (OpenClaw device pairing), `account` (PerkOS). Kept apart from runtimes, as in OpenCode. |
 | `chats` | Per-bot conversation history, local. |
-| `tasks` | The local task board: tasks with one owner bot, status, dependencies, a claim with heartbeat, result and proof. Works with no account. |
+| `projects` | Built. Each business's projects (`projects.json`) and every project's board (`tasks.json`): tasks with a column (Backlog, In progress, Review, Done, as PerkOS Cloud names them), a priority and an optional agent from the project's business or Sparky. Next: agents work their tasks, with a claim, a result and dependencies. |
 | `secrets` | Keys encrypted with the system keychain through Electron `safeStorage` (`secrets.json`). Refuses to store a key when there is no keychain, such as Linux with the `basic_text` backend. Only the core reads keys. |
 | `bridge` | The IPC contract and event stream the window uses. |
 

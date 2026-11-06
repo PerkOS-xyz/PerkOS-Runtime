@@ -19,6 +19,11 @@ export interface Bot {
    * The core gives every agent one; a client that meets an agent without one draws the role's default.
    */
   avatar?: AgentAvatar
+  /**
+   * The business this agent works for. Sparky has none: it coordinates every business.
+   * A client that meets an agent without one shows it in every business.
+   */
+  orgId?: string
   /** Runtime id, such as `ollama`. */
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
@@ -27,6 +32,47 @@ export interface Bot {
   instructions: string
   createdAt: number
 }
+
+/** A business (an organization in PerkOS Cloud): its agents and its projects. */
+export interface Org {
+  id: string
+  name: string
+  /** The business created at first start; it cannot be removed. */
+  isDefault: boolean
+  createdAt: number
+}
+
+/** A project inside a business. Its tasks live on the project's board. */
+export interface Project {
+  id: string
+  orgId: string
+  name: string
+  /** What the project is for, in one or two sentences. */
+  goal: string
+  createdAt: number
+  updatedAt: number
+}
+
+/** Board columns, as PerkOS Cloud names them. */
+export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
+
+export type TaskPriority = 'High' | 'Medium' | 'Low'
+
+/** One card on a project's board, optionally assigned to one of the business's agents. */
+export interface Task {
+  id: string
+  projectId: string
+  name: string
+  /** What the agent should do. */
+  prompt: string
+  status: TaskStatus
+  priority: TaskPriority
+  agentId?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId'>>
 
 /** The person using the app. There is no account; the name only labels them. */
 export interface Profile {
@@ -109,6 +155,9 @@ export type CoreEvent =
   | { type: 'bots'; bots: Bot[] }
   | { type: 'runtimes'; runtimes: RuntimeStatus[] }
   | { type: 'connections'; connections: ConnectionView[] }
+  | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
+  | { type: 'projects'; projects: Project[] }
+  | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'turn/start'; botId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; turnId: string; text: string }
@@ -127,6 +176,26 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+  }
+  orgs: {
+    list(): Promise<{ orgs: Org[]; activeOrgId: string }>
+    create(name: string): Promise<Org>
+    rename(id: string, name: string): Promise<Org>
+    /** Switch to another business; its agents and projects show. */
+    setActive(id: string): Promise<void>
+  }
+  projects: {
+    list(): Promise<Project[]>
+    create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal'>>): Promise<Project>
+    /** Delete the project and its board. */
+    remove(id: string): Promise<void>
+  }
+  tasks: {
+    list(projectId: string): Promise<Task[]>
+    create(draft: TaskDraft): Promise<Task>
+    update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
+    remove(id: string): Promise<void>
   }
   profile: {
     get(): Promise<Profile>

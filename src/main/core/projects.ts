@@ -1,0 +1,217 @@
+/**
+ * The `projects` service: each business's projects and every project's task
+ * board, kept in `<dataDir>/projects.json` and `<dataDir>/tasks.json`. A task
+ * can be assigned to one of the business's agents, or to Sparky, who works
+ * for every business.
+ */
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Project, Task, TaskDraft, TaskPriority, TaskStatus } from '../../shared/contract'
+import { field } from './json'
+import { readJson, writeJson } from './store'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    projects: Projects
+  }
+  interface Events {
+    /** A project was added, edited or deleted. */
+    'projects/changed'(projects: Project[]): void
+    /** A project's board changed. */
+    'tasks/changed'(projectId: string, tasks: Task[]): void
+  }
+}
+
+export interface ProjectsConfig {
+  dataDir: string
+}
+
+export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
+export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
+
+const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+function readProject(value: unknown): Project | undefined {
+  const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
+  const createdAt = field(value, 'createdAt')
+  const updatedAt = field(value, 'updatedAt')
+  if (id === undefined || orgId === undefined || name === undefined || typeof createdAt !== 'number') return undefined
+  return { id, orgId, name, goal: goal ?? '', createdAt, updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt }
+}
+
+function readTask(value: unknown): Task | undefined {
+  const [id, projectId, name, prompt, agentId] = ['id', 'projectId', 'name', 'prompt', 'agentId'].map(key => text(field(value, key)))
+  const status = field(value, 'status')
+  const priority = field(value, 'priority')
+  const createdAt = field(value, 'createdAt')
+  const updatedAt = field(value, 'updatedAt')
+  if (id === undefined || projectId === undefined || name === undefined || typeof createdAt !== 'number') return undefined
+  return {
+    id,
+    projectId,
+    name,
+    prompt: prompt ?? '',
+    status: TASK_STATUSES.includes(status as TaskStatus) ? (status as TaskStatus) : 'Backlog',
+    priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
+    ...(agentId === undefined || agentId === '' ? {} : { agentId }),
+    createdAt,
+    updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
+  }
+}
+
+function cleanName(name: string, what: string): string {
+  const trimmed = name.trim().slice(0, 120)
+  if (trimmed === '') throw new Error(`A ${what} needs a name.`)
+  return trimmed
+}
+
+export class Projects extends Service {
+  static readonly inject = ['orgs', 'bots']
+
+  private readonly projectsFile: string
+  private readonly tasksFile: string
+  private items: Project[]
+  private tasks: Task[]
+
+  constructor(ctx: Context, config: ProjectsConfig) {
+    super(ctx, 'projects')
+    this.projectsFile = join(config.dataDir, 'projects.json')
+    this.tasksFile = join(config.dataDir, 'tasks.json')
+    const projects = readJson(this.projectsFile, [])
+    const tasks = readJson(this.tasksFile, [])
+    this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
+    this.tasks = Array.isArray(tasks) ? tasks.map(readTask).filter((task): task is Task => task !== undefined) : []
+  }
+
+  /** @returns every project in every business, oldest first. */
+  list(): Project[] {
+    return this.items.map(project => ({ ...project }))
+  }
+
+  /**
+   * @param draft - the business, a name and an optional goal.
+   * @returns the new project.
+   */
+  create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Project {
+    if (!this.ctx.orgs.has(draft.orgId)) throw new Error('That business no longer exists.')
+    const now = Date.now()
+    const project: Project = { id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
+    this.items.push(project)
+    this.saveProjects()
+    return { ...project }
+  }
+
+  /**
+   * @param id - the project.
+   * @param patch - a new name or goal.
+   * @returns the updated project.
+   */
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal'>>): Project {
+    const index = this.items.findIndex(project => project.id === id)
+    const current = this.items[index]
+    if (current === undefined) throw new Error('That project no longer exists.')
+    const next: Project = {
+      ...current,
+      ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'project') }),
+      ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
+      updatedAt: Date.now(),
+    }
+    this.items[index] = next
+    this.saveProjects()
+    return { ...next }
+  }
+
+  /** @param id - the project to delete, with its whole board. */
+  remove(id: string): void {
+    this.items = this.items.filter(project => project.id !== id)
+    this.tasks = this.tasks.filter(task => task.projectId !== id)
+    this.saveProjects()
+    this.saveTasks(id)
+  }
+
+  /**
+   * @param projectId - the project.
+   * @returns its board, oldest first.
+   */
+  board(projectId: string): Task[] {
+    return this.tasks.filter(task => task.projectId === projectId).map(task => ({ ...task }))
+  }
+
+  /**
+   * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
+   * @returns the new task.
+   */
+  createTask(draft: TaskDraft): Task {
+    const project = this.items.find(item => item.id === draft.projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const now = Date.now()
+    const task: Task = {
+      id: randomUUID(),
+      projectId: project.id,
+      name: cleanName(draft.name, 'task'),
+      prompt: (draft.prompt ?? '').trim().slice(0, 8000),
+      status: draft.status ?? 'Backlog',
+      priority: draft.priority ?? 'Medium',
+      ...this.assignee(project, draft.agentId),
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.tasks.push(task)
+    this.saveTasks(project.id)
+    return { ...task }
+  }
+
+  /**
+   * @param id - the task.
+   * @param patch - fields to change; an empty `agentId` unassigns it.
+   * @returns the updated task.
+   */
+  updateTask(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Task {
+    const index = this.tasks.findIndex(task => task.id === id)
+    const current = this.tasks[index]
+    if (current === undefined) throw new Error('That task no longer exists.')
+    const project = this.items.find(item => item.id === current.projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const { agentId: _previous, ...rest } = current
+    const next: Task = {
+      ...(patch.agentId === undefined ? current : rest),
+      ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
+      ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
+      ...(patch.status === undefined ? {} : { status: patch.status }),
+      ...(patch.priority === undefined ? {} : { priority: patch.priority }),
+      ...(patch.agentId === undefined ? {} : this.assignee(project, patch.agentId)),
+      updatedAt: Date.now(),
+    }
+    this.tasks[index] = next
+    this.saveTasks(project.id)
+    return { ...next }
+  }
+
+  /** @param id - the task to delete. */
+  removeTask(id: string): void {
+    const task = this.tasks.find(item => item.id === id)
+    if (task === undefined) return
+    this.tasks = this.tasks.filter(item => item.id !== id)
+    this.saveTasks(task.projectId)
+  }
+
+  /** Only an agent of the project's business, or one who works for every business, can take its tasks. */
+  private assignee(project: Project, agentId: string | undefined): { agentId?: string } {
+    if (agentId === undefined || agentId === '') return {}
+    const agent = this.ctx.bots.get(agentId)
+    if (agent === undefined) throw new Error('That agent no longer exists.')
+    if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+    return { agentId }
+  }
+
+  private saveProjects(): void {
+    writeJson(this.projectsFile, this.items)
+    this.ctx.emit('projects/changed', this.list())
+  }
+
+  private saveTasks(projectId: string): void {
+    writeJson(this.tasksFile, this.tasks)
+    this.ctx.emit('tasks/changed', projectId, this.board(projectId))
+  }
+}

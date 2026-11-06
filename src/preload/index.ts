@@ -28,6 +28,24 @@ const api: PerkosApi = {
     act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
     refresh: () => call('runtimes.refresh'),
   },
+  orgs: {
+    list: () => call('orgs.list'),
+    create: name => call('orgs.create', name),
+    rename: (id, name) => call('orgs.rename', id, name),
+    setActive: id => call('orgs.setActive', id),
+  },
+  projects: {
+    list: () => call('projects.list'),
+    create: draft => call('projects.create', draft),
+    update: (id, patch) => call('projects.update', id, patch),
+    remove: id => call('projects.remove', id),
+  },
+  tasks: {
+    list: projectId => call('tasks.list', projectId),
+    create: draft => call('tasks.create', draft),
+    update: (id, patch) => call('tasks.update', id, patch),
+    remove: id => call('tasks.remove', id),
+  },
   profile: {
     get: () => call('profile.get'),
     update: patch => call('profile.update', patch),

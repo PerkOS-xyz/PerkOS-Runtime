@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
+import { Orgs } from '../src/main/core/orgs'
 import { Chats } from '../src/main/core/chats'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -15,6 +16,7 @@ let ctx: Context
 async function boot(): Promise<Context> {
   const root = new Context()
   await root.plugin(Runtimes)
+  await root.plugin(Orgs, { dataDir })
   await root.plugin(Bots, { dataDir })
   await root.plugin(Chats, { dataDir })
   return root
