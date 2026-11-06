@@ -33,7 +33,13 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 | `runtime-muse` | Meta Muse subscription | to be researched |
 | `runtime-hermes` | Local: `hermes gateway attach` ticket + `hermes-gateway-v1` WebSocket. Remote: `hermes serve` with a session token over Tailscale or an SSH tunnel | key / account |
 | `runtime-openclaw` | Gateway WebSocket RPC (`@openclaw/gateway-client`), local or `wss://` remote with device pairing | key + pairing |
+| `runtime-free` | Free cloud models with no Docker: FreeLLMAPI's provider catalog (key pages, keyless providers such as Kilo Gateway and OVHcloud) and its fallback routing, ported from FreeLLMAPI (MIT); also connects to a FreeLLMAPI the person already runs | key / none |
 | `cloud-perkos` | PerkOS Cloud agents, PerkOS LLM and task sync with the PerkOS board (`mcp.perkos.xyz`), for subscribers | account |
+
+## Other planned plugins
+
+- `voice`: continuous voice with Sparky, as PerkOS Runtime does: speech to text and text to speech on this computer first, or the vendor's voice (for example xAI with the person's subscription).
+- `avatars`: bots use the PerkOS App avatar system for Sparky and the other agents, so a bot looks the same in PerkOS Bot, PerkOS App and PerkOS Cloud.
 
 ## Tasks
 
