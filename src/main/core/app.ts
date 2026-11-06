@@ -25,6 +25,8 @@ export interface CoreOptions {
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
   defaultName: string
+  /** Opens a web page in the person's browser. */
+  openUrl?: (url: string) => void
 }
 
 /**
@@ -47,6 +49,6 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
-  await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir })
+  await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   return ctx
 }
