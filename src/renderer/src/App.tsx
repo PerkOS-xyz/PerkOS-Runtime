@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Bot, ChatMessage, ConnectionView, CoreEvent, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
+import { House } from 'lucide-react'
+import type { Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { AgentOrb } from './avatars/AgentOrb'
@@ -10,6 +11,7 @@ import { Embers } from './welcome/Embers'
 import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
 import { BusinessSwitcher } from './work/BusinessSwitcher'
+import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { ProjectBoard } from './work/ProjectBoard'
 
@@ -34,7 +36,8 @@ export function App() {
   const [notice, setNotice] = useState<{ botId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
-  const [view, setView] = useState<'chat' | 'settings' | 'project'>('chat')
+  const [view, setView] = useState<'home' | 'chat' | 'settings' | 'project'>('home')
+  const [summary, setSummary] = useState<HomeSummary | undefined>()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [activeOrgId, setActiveOrgId] = useState('')
   const [projects, setProjects] = useState<Project[]>([])
@@ -182,6 +185,53 @@ export function App() {
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
 
+  // Home: Sparky's conversation, and a fresh summary whenever the work changes while Home is open.
+  const sparky = sparkyOf(bots)
+  useEffect(() => {
+    if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
+  }, [view, sparky?.id])
+  useEffect(() => {
+    if (view !== 'home' || screen !== 'app') return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const load = (): void => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => void window.perkos.home.summary().then(next => { if (alive) setSummary(next) }), 300)
+    }
+    load()
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'turn/done' || event.type === 'runtimes') load()
+    })
+    return () => {
+      alive = false
+      if (timer !== undefined) clearTimeout(timer)
+      off()
+    }
+  }, [view, screen])
+
+  /** Open an agent's chat, switching to its business first when it works for another one. */
+  const openChat = (botId: string, orgId?: string): void => {
+    if (orgId !== undefined && orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
+    setSelectedId(botId)
+    setView('chat')
+  }
+  /** Open a project's board, switching to its business first. */
+  const openProject = (id: string, orgId: string): void => {
+    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
+    setProjectId(id)
+    setView('project')
+  }
+  const pickNode = (node: GraphNode): void => {
+    const [kind, id = ''] = node.id.split(/:(.*)/)
+    if (kind === 'agent') openChat(id, node.orgId)
+    else if (kind === 'project') openProject(id, node.orgId ?? activeOrgId)
+    else if (kind === 'task') {
+      const project = summary?.graph.links.find(link => link.source === node.id && link.kind === 'on')?.target.replace('project:', '')
+      if (project !== undefined) openProject(project, node.orgId ?? activeOrgId)
+    } else if (kind === 'org' && id !== activeOrgId) void window.perkos.orgs.setActive(id)
+    else if (kind === 'model') openSettings('models')
+  }
+
   // Switching business leaves the other business's agent and project behind.
   useEffect(() => {
     if (activeOrgId === '') return
@@ -228,6 +278,9 @@ export function App() {
     <div className="app">
       <nav className="rail" aria-label="Your agents">
         <div className="wordmark"><img src={logoName} alt="PerkOS" /><span>Agent</span></div>
+        <button type="button" className="rail-home" aria-current={view === 'home'} onClick={() => setView('home')}>
+          <House aria-hidden="true" />Home
+        </button>
         <BusinessSwitcher orgs={orgs} activeOrgId={activeOrgId} onNew={() => setBusinessDialog({})} onRename={org => setBusinessDialog({ org })} />
         <div className="rail-scroll">
           <div className="eyebrow">Agents</div>
@@ -269,7 +322,26 @@ export function App() {
         <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
       </nav>
 
-      {view === 'project' && project !== undefined
+      {view === 'home'
+        ? (
+          <HomeView
+            profile={profile}
+            sparky={sparky}
+            summary={summary}
+            bots={bots}
+            orgs={orgs}
+            activeOrgId={activeOrgId}
+            history={sparky !== undefined && selectedId === sparky.id ? history : []}
+            live={sparky === undefined ? undefined : live[sparky.id]}
+            notice={sparky !== undefined && notice?.botId === sparky.id ? notice.text : undefined}
+            onOpenChat={openChat}
+            onOpenProject={openProject}
+            onPickNode={pickNode}
+            onSent={message => setHistory(messages => [...messages, message])}
+            onNotice={text => { if (sparky !== undefined) setNotice({ botId: sparky.id, text }) }}
+          />
+        )
+        : view === 'project' && project !== undefined
         ? <ProjectBoard project={project} tasks={tasks} agents={agents} work={work.filter(run => run.projectId === project.id)} onEdit={() => setProjectDialog({ project })} />
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />

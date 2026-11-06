@@ -55,6 +55,9 @@ const api: PerkosApi = {
   checks: {
     list: () => call('checks.list'),
   },
+  home: {
+    summary: () => call('home.summary'),
+  },
   profile: {
     get: () => call('profile.get'),
     update: patch => call('profile.update', patch),

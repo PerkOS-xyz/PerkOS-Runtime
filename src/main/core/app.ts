@@ -12,6 +12,7 @@ import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
 import { Connections } from './connections'
+import { Home } from './home'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { Projects } from './projects'
@@ -52,6 +53,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Checks)
+  await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
   return ctx

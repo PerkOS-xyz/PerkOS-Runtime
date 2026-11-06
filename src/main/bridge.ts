@@ -97,6 +97,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'tasks.approve': id => ctx.work.approve(text(id, 'task')),
     'tasks.sendBack': (id, note) => ctx.work.sendBack(text(id, 'task'), text(note, 'note')),
     'checks.list': () => ctx.checks.list(),
+    'home.summary': () => ctx.home.summary(),
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),

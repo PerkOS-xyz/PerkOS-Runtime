@@ -98,6 +98,54 @@ export interface PlannedTask {
 
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId'>>
 
+/** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
+export interface GraphNode {
+  id: string
+  type: 'sparky' | 'business' | 'agent' | 'project' | 'task' | 'model'
+  label: string
+  /** The business it belongs to, so a click can open it there. */
+  orgId?: string
+  /** For agents and models: whether they can answer now. For tasks: the column. */
+  state?: string
+}
+
+export interface GraphLink {
+  source: string
+  target: string
+  kind: 'works for' | 'belongs to' | 'on' | 'assigned to' | 'thinks with' | 'coordinates'
+}
+
+/** A conversation to pick up, from any business. */
+export interface RecentChat {
+  botId: string
+  orgId?: string
+  at: number
+  /** The last message, shortened. */
+  snippet: string
+  fromAgent: boolean
+}
+
+/** A project to pick up, from any business. */
+export interface ProjectProgress {
+  projectId: string
+  orgId: string
+  name: string
+  total: number
+  done: number
+  review: number
+  working: number
+  at: number
+}
+
+/** What Home shows: where to pick up, and the system as a graph. */
+export interface HomeSummary {
+  chats: RecentChat[]
+  projects: ProjectProgress[]
+  /** Work waiting for the person's review, from any business. */
+  review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
+  graph: { nodes: GraphNode[]; links: GraphLink[] }
+}
+
 /** One check the app runs as it starts, shown on the welcome screen. */
 export interface StartupCheck {
   id: string
@@ -242,6 +290,9 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
+  }
+  home: {
+    summary(): Promise<HomeSummary>
   }
   /** The checks the app runs as it starts. */
   checks: {
