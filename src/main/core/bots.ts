@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { defaultAvatar, isAgentAvatar } from '../../shared/avatars'
 import type { Bot, BotDraft } from '../../shared/contract'
 import { readJson, writeJson } from './store'
 
@@ -45,7 +46,8 @@ function readBot(value: unknown): Bot | undefined {
   if (typeof id !== 'string' || typeof name !== 'string' || typeof runtime !== 'string' || typeof model !== 'string'
     || typeof instructions !== 'string' || typeof createdAt !== 'number') return undefined
   const role = typeof bot['role'] === 'string' ? bot['role'] : (name === 'Sparky' ? 'assistant' : '')
-  return { id, name, role, runtime, model, instructions, createdAt }
+  const avatar = isAgentAvatar(bot['avatar']) ? bot['avatar'] : defaultAvatar(role, name)
+  return { id, name, role, avatar, runtime, model, instructions, createdAt }
 }
 
 export class Bots extends Service {
@@ -58,7 +60,10 @@ export class Bots extends Service {
     const stored = readJson(this.file, null)
     this.items = Array.isArray(stored) ? stored.map(readBot).filter((bot): bot is Bot => bot !== undefined) : []
     if (stored === null) {
-      this.items = [{ ...SPARKY, id: randomUUID(), createdAt: Date.now() }]
+      this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now() }]
+      writeJson(this.file, this.items)
+    } else if (Array.isArray(stored) && stored.some(bot => !isAgentAvatar((bot as Record<string, unknown> | null)?.['avatar']))) {
+      // Agents saved before avatars existed keep the look they get now, even if their role changes later.
       writeJson(this.file, this.items)
     }
   }
@@ -117,9 +122,11 @@ export class Bots extends Service {
 function clean(draft: BotDraft): BotDraft {
   const name = draft.name.trim().slice(0, 60)
   if (name === '') throw new Error('An agent needs a name.')
+  const role = draft.role.trim().slice(0, 40)
   return {
     name,
-    role: draft.role.trim().slice(0, 40),
+    role,
+    avatar: isAgentAvatar(draft.avatar) ? draft.avatar : defaultAvatar(role, name),
     runtime: draft.runtime,
     model: draft.model.trim(),
     instructions: draft.instructions.trim().slice(0, 8000),

@@ -1,66 +1,62 @@
 /**
- * AgentOrb, the agent's visual identity everywhere in PerkOS: a role-tinted
- * gradient circle with a role glyph and initials. A colleague badge, never a
- * robot. Same rules as PerkOS App (`PerkOS/app/components/AgentOrb.tsx`):
- * under 24 px a plain circle, from 24 px the glyph, from 40 px the initials
- * with the glyph as a badge at the top right. PerkOS Bot adds `thinking`:
- * the orb breathes while the bot answers.
+ * The agent's face everywhere in the window, drawn the way PerkOS App draws
+ * it (`PerkOS/app/components/AgentIdentityAvatar.tsx`): the agent's 3D
+ * companion (or its owner's photo) over a soft glow, with a status dot.
+ * Sparky wears its own samurai head with the PerkOS pink glow, as in PerkOS App.
+ * While the agent answers, the glow brightens and the companion floats.
  */
 import type { CSSProperties } from 'react'
-import { agentInitials, agentVisual } from './agentVisuals'
+import { type AgentAvatar, archetypeOf, defaultAvatar, SPARKY_AVATAR } from '../../../shared/avatars'
+import sparkyHead from './sparky-head.webp'
 
-export function AgentOrb({ name, role, size = 40, status, thinking = false }: {
-  /** Display name: drives initials and the fallback hue. */
+const images = import.meta.glob<string>('./v3/*.webp', { eager: true, query: '?url', import: 'default' })
+
+/** Image URL per archetype id, from the bundled `NN-slug.webp` files. */
+const IMAGE_BY_ID = new Map(Object.entries(images).map(([path, url]) => [Number(/\/(\d+)-/.exec(path)?.[1]), url]))
+
+/**
+ * @param id - an archetype id.
+ * @returns the URL of its image.
+ */
+export function avatarImage(id: number): string | undefined {
+  return IMAGE_BY_ID.get(id)
+}
+
+const STATUS_COLOR = { available: '#35e08a', resting: '#64748b' } as const
+/** The PerkOS pink Sparky glows with in PerkOS App. */
+const SPARKY_COLOR = '#ec1b69'
+const THINKING_COLOR = '#a78bfa'
+
+export function AgentOrb({ name, role, avatar, size = 40, status, thinking = false }: {
+  /** Display name; with the role it picks the look when the agent has none stored. */
   name: string
-  /** Role preset id or free role text. */
   role?: string | null
+  avatar?: AgentAvatar
   size?: number
-  /** Halo: available (green) or resting (muted). */
+  /** Status dot: available (green) or resting (muted look). */
   status?: 'available' | 'resting' | null
   thinking?: boolean
 }) {
-  const { hue, Icon } = agentVisual({ presetId: role ?? null, role: role ?? null, name })
-  const showInitials = size >= 40
-  const showGlyph = size >= 24
-  const ring = status === 'available'
-    ? '0 0 0 2px var(--bg), 0 0 0 4px hsla(150, 60%, 66%, 0.85)'
-    : status === 'resting'
-      ? '0 0 0 2px var(--bg), 0 0 0 4px hsla(24, 12%, 50%, 0.4)'
-      : ''
-  const style: CSSProperties = {
-    ['--h' as string]: hue,
-    width: size,
-    height: size,
-    background: `radial-gradient(circle at 30% 30%, hsla(${hue}, 70%, 60%, 0.55), hsla(${hue}, 70%, 35%, 0.25))`,
-    boxShadow: [
-      `0 0 0 1px hsla(${hue}, 60%, 55%, 0.35)`,
-      size >= 48 ? `0 0 ${Math.round(size / 5)}px 2px hsla(${hue}, 65%, 50%, 0.18)` : '',
-      ring,
-    ].filter(Boolean).join(', '),
-    filter: status === 'resting' ? 'saturate(0.45)' : undefined,
-    opacity: status === 'resting' ? 0.78 : 1,
-  }
-  const ink = `hsla(${hue}, 85%, 88%, 0.95)`
+  const look = avatar ?? defaultAvatar(role ?? '', name)
+  const sparky = look === SPARKY_AVATAR
+  const photo = typeof look === 'string' && !sparky ? look : undefined
+  const archetype = archetypeOf(typeof look === 'number' ? look : 1)
+  const own = sparky ? SPARKY_COLOR : `hsl(${archetype.hue} 90% 58%)`
+  const color = thinking ? (sparky ? SPARKY_COLOR : THINKING_COLOR) : status === undefined || status === null ? own : STATUS_COLOR[status]
+  const muted = status === 'resting' && !thinking
+  const style: CSSProperties = { width: size, height: size, opacity: muted ? 0.62 : 1 }
+  const dot = Math.max(7, Math.round(size * 0.18))
   return (
-    <span className="agent-orb" style={style} data-thinking={thinking} aria-hidden="true">
-      {showInitials
-        ? <span className="agent-orb-initials" style={{ fontSize: Math.max(11, Math.round(size * 0.34)), color: ink }}>{agentInitials(name)}</span>
-        : showGlyph ? <Icon style={{ width: Math.round(size * 0.5), height: Math.round(size * 0.5), color: ink }} /> : null}
-      {showInitials && showGlyph && (
-        <span
-          className="agent-orb-badge"
-          style={{
-            width: Math.round(size * 0.38),
-            height: Math.round(size * 0.38),
-            right: -Math.round(size * 0.04),
-            top: -Math.round(size * 0.04),
-            background: `hsla(${hue}, 60%, 28%, 0.95)`,
-            boxShadow: `0 0 0 1.5px hsla(${hue}, 60%, 60%, 0.5)`,
-          }}
-        >
-          <Icon style={{ width: Math.round(size * 0.22), height: Math.round(size * 0.22), color: `hsla(${hue}, 90%, 85%, 1)` }} />
-        </span>
-      )}
+    <span className="agent-face" style={style} data-thinking={thinking} aria-hidden="true">
+      <span className="agent-face-glow" style={{ background: color, boxShadow: `0 0 ${Math.max(10, Math.round(size * 0.28))}px ${color}` }} />
+      {sparky
+        ? <img className="agent-face-art agent-face-sparky" src={sparkyHead} alt="" draggable={false} style={muted ? { filter: 'grayscale(.7) saturate(.55)' } : undefined} />
+        : photo !== undefined
+        ? <img className="agent-face-photo" src={photo} alt="" draggable={false} />
+        : <img className="agent-face-art" src={avatarImage(archetype.id)} alt="" draggable={false} decoding="async" style={muted ? { filter: 'grayscale(.7) saturate(.55)' } : undefined} />}
+      {(status !== undefined && status !== null) || thinking
+        ? <span className="agent-face-dot" style={{ width: dot, height: dot, background: color, boxShadow: `0 0 8px ${color}` }} />
+        : null}
     </span>
   )
 }
