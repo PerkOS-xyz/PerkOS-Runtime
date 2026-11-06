@@ -56,8 +56,8 @@ export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConne
         <h2>Choose how Sparky thinks.</h2>
         <p className="lead">Sparky and your agents think with it. Start on this computer with no account, or with a free model online. Your subscriptions can join later.</p>
         <ul className="options">
-          {runtimes.map(runtime => {
-            const free = !runtime.local
+          {runtimes.filter(runtime => runtime.subscription !== true || runtime.state !== 'unavailable').map(runtime => {
+            const free = runtime.id === 'free'
             const inUse = runtime.state === 'ready' && sparky?.runtime === runtime.id
             return (
               <li key={runtime.id} className="option" data-state={runtime.state} data-in-use={inUse}>
