@@ -8,15 +8,20 @@ export interface LiveTurn {
   source: string
   text: string
   status?: string
+  /** The agent answering. */
+  botId?: string
 }
 
 /**
- * A conversation with one agent who answers: the messages, the answer as it
- * streams, and the box to write in. Used by an agent's own chat and by a
- * project's chat, where Sparky answers.
+ * A conversation: the messages, the answer as it streams, and the box to write
+ * in. Used by an agent's own chat and by a project's chats. Where several
+ * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, history, live, notice, placeholder, empty, compact = false, onSend, onStop }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, compact = false, onSend, onStop }: {
+  /** Who answers, or who answers first. */
   speaker: Bot
+  /** Where several agents speak: who can, so each answer shows its author. */
+  team?: Bot[]
   history: ChatMessage[]
   live: LiveTurn | undefined
   notice: string | undefined
@@ -29,7 +34,10 @@ export function Conversation({ speaker, history, live, notice, placeholder, empt
 }) {
   const [draft, setDraft] = useState('')
   const end = useRef<HTMLDivElement>(null)
-  const face = speaker.avatar === undefined ? {} : { avatar: speaker.avatar }
+  const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
+  const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
+  const named = team !== undefined
+  const liveAuthor = authorOf(live?.botId)
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: 'end' })
@@ -46,23 +54,25 @@ export function Conversation({ speaker, history, live, notice, placeholder, empt
     <>
       <div className="transcript" data-compact={compact} aria-live="polite">
         {history.length === 0 && live === undefined && empty}
-        {history.map(message => (
-          message.role === 'assistant'
-            ? (
-              <div key={`${message.at}-${message.role}`} className="msg-row">
-                <AgentOrb name={speaker.name} role={speaker.role} {...face} size={compact ? 26 : 30} />
-                <div className="msg assistant">
-                  {message.content}
-                  {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
-                </div>
+        {history.map(message => {
+          if (message.role === 'user') return <div key={`${message.at}-${message.role}`} className="msg user">{message.content}</div>
+          const author = authorOf(message.botId)
+          return (
+            <div key={`${message.at}-${message.role}-${message.botId ?? ''}`} className="msg-row">
+              <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
+              <div className="msg assistant">
+                {named && <span className="msg-author">{author.name}</span>}
+                {message.content}
+                {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
               </div>
-            )
-            : <div key={`${message.at}-${message.role}`} className="msg user">{message.content}</div>
-        ))}
+            </div>
+          )
+        })}
         {live !== undefined && (
           <div className="msg-row">
-            <AgentOrb name={speaker.name} role={speaker.role} {...face} size={compact ? 26 : 30} thinking />
+            <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
             <div className="msg assistant">
+              {named && <span className="msg-author">{liveAuthor.name}</span>}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
             </div>
           </div>
