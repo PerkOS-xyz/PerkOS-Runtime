@@ -1,10 +1,9 @@
 import { useState } from 'react'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
-import { Orb } from './Orb'
+import { AgentOrb } from './avatars/AgentOrb'
+import { agentVisual, ROLE_CHOICES } from './avatars/agentVisuals'
 
-const HUES = [24, 8, 340, 280, 205, 165, 95, 45]
-
-/** Create or edit a bot: name, colour, where it runs, model and instructions. */
+/** Create or edit a bot: name, role (its avatar), where it runs, model and instructions. */
 export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   bot?: Bot
   runtimes: RuntimeStatus[]
@@ -13,7 +12,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
 }) {
   const [draft, setDraft] = useState<BotDraft>(() => bot ?? {
     name: '',
-    hue: HUES[Math.floor(Math.random() * HUES.length)] ?? 24,
+    role: 'researcher',
     runtime: runtimes[0]?.id ?? 'ollama',
     model: '',
     instructions: '',
@@ -29,21 +28,30 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   }
 
   return (
-    <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><Orb hue={draft.hue} size={30} />{bot === undefined ? 'New bot' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New bot' : draft.name} role={draft.role} size={44} />{bot === undefined ? 'New bot' : `Edit ${bot.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
           <input id="bot-name" autoFocus value={draft.name} maxLength={60} placeholder="Researcher, Writer, Ops…" onChange={event => set({ name: event.target.value })} />
         </div>
         <div className="field">
-          <label>Colour</label>
-          <div className="swatches">
-            {HUES.map(hue => (
-              <button key={hue} type="button" className="swatch orb" style={{ ['--h' as string]: hue }} aria-label={`Colour ${hue}`} aria-pressed={draft.hue === hue} onClick={() => set({ hue })} />
-            ))}
+          <label>Role</label>
+          <div className="roles">
+            {ROLE_CHOICES.map(choice => {
+              const { hue, Icon } = agentVisual({ presetId: choice.id })
+              return (
+                <button key={choice.id} type="button" className="role" aria-pressed={draft.role === choice.id} onClick={() => set({ role: choice.id })}>
+                  <Icon style={{ width: 15, height: 15, color: `hsl(${hue} 80% 72%)` }} aria-hidden="true" />
+                  {choice.label}
+                </button>
+              )
+            })}
           </div>
+          <input aria-label="Or describe the role" placeholder="Or describe the role, for example Copywriter" maxLength={40}
+            value={ROLE_CHOICES.some(choice => choice.id === draft.role) ? '' : draft.role}
+            onChange={event => set({ role: event.target.value })} />
         </div>
         <div className="field">
           <label htmlFor="bot-runtime">Runs on</label>

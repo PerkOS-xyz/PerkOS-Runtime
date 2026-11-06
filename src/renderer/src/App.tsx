@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
 import { BotDialog } from './BotDialog'
-import { Orb } from './Orb'
+import { AgentOrb } from './avatars/AgentOrb'
 import { RuntimePanel } from './RuntimePanel'
 
 interface LiveTurn {
@@ -100,7 +100,7 @@ export function App() {
             return (
               <li key={item.id}>
                 <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={item.id === selectedId} onClick={() => setSelectedId(item.id)}>
-                  <Orb hue={item.hue} size={34} thinking={live[item.id] !== undefined} />
+                  <AgentOrb name={item.name} role={item.role} size={40} status={runtime?.state === 'ready' ? 'available' : 'resting'} thinking={live[item.id] !== undefined} />
                   <span>
                     <span className="name">{item.name}</span>
                     <br />
@@ -166,7 +166,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   return (
     <main className="stage">
       <header className="stage-head">
-        <Orb hue={bot.hue} size={44} thinking={live !== undefined} />
+        <AgentOrb name={bot.name} role={bot.role} size={52} status={runtime?.state === 'ready' ? 'available' : 'resting'} thinking={live !== undefined} />
         <div>
           <h1>{bot.name}</h1>
           <div className="source">
@@ -182,20 +182,30 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
       <div className="transcript" aria-live="polite">
         {history.length === 0 && live === undefined && (
           <div className="empty">
-            <Orb hue={bot.hue} size={72} />
+            <AgentOrb name={bot.name} role={bot.role} size={88} />
             <h2>Say hello to {bot.name}</h2>
             <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This bot\'s runtime is not available.'}</p>
           </div>
         )}
         {history.map(message => (
-          <div key={`${message.at}-${message.role}`} className={`msg ${message.role}`}>
-            {message.content}
-            {message.role === 'assistant' && message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
-          </div>
+          message.role === 'assistant'
+            ? (
+              <div key={`${message.at}-${message.role}`} className="msg-row">
+                <AgentOrb name={bot.name} role={bot.role} size={28} />
+                <div className="msg assistant">
+                  {message.content}
+                  {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
+                </div>
+              </div>
+            )
+            : <div key={`${message.at}-${message.role}`} className="msg user">{message.content}</div>
         ))}
         {live !== undefined && (
-          <div className="msg assistant">
-            {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
+          <div className="msg-row">
+            <AgentOrb name={bot.name} role={bot.role} size={28} thinking />
+            <div className="msg assistant">
+              {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
+            </div>
           </div>
         )}
         {notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
