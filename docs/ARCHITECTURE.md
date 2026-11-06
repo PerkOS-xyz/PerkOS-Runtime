@@ -33,7 +33,15 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 | `runtime-muse` | Meta Muse subscription | to be researched |
 | `runtime-hermes` | Local: `hermes gateway attach` ticket + `hermes-gateway-v1` WebSocket. Remote: `hermes serve` with a session token over Tailscale or an SSH tunnel | key / account |
 | `runtime-openclaw` | Gateway WebSocket RPC (`@openclaw/gateway-client`), local or `wss://` remote with device pairing | key + pairing |
+| `runtime-free` | Free cloud models with no Docker: FreeLLMAPI's provider catalog (key pages, keyless providers such as Kilo Gateway and OVHcloud) and its fallback routing, ported from FreeLLMAPI (MIT); also connects to a FreeLLMAPI the person already runs | key / none |
 | `cloud-perkos` | PerkOS Cloud agents, PerkOS LLM and task sync with the PerkOS board (`mcp.perkos.xyz`), for subscribers | account |
+
+## Other planned plugins
+
+- `knowledge`: a local Obsidian with encryption and a local database, so local bots get better context. Notes are Markdown with frontmatter, `[[links]]`, backlinks and tags, edited inside the app, with scopes for the person, each project and each bot: the day's journal of who said what, remembered facts (editable), and notes shared by all bots. Everything lives in one encrypted SQLite database (SQLCipher-compatible, key held in `safeStorage`), because encrypting notes alone would leave the search index in plain text. The database holds FTS5 for BM25 and local vectors (embeddings from Ollama when present, or a small local model such as all-MiniLM-L6-v2, as PerkOS Floor used). A context engine builds each turn's context from search hits, backlinks, the recent journal and pinned facts, within the model's token budget. Import from and export to a plain Obsidian vault on request. Ported ideas from PerkOS Floor (`kb.ts`, Markdown vault and hybrid search) and Runtime (`packages/vault`, encrypted notes by scope).
+- `knowledge-graph`: a curated map of bots, projects, tasks, decisions, sources and notes, with edges such as mentions, worked on and used. Built without a model, from note frontmatter and turn and task records, as Floor's `/api/kb/graph` did; shown as a Map view.
+- `voice`: continuous voice with Sparky, as PerkOS Runtime does: speech to text and text to speech on this computer first, or the vendor's voice (for example xAI with the person's subscription).
+- `avatars`: bots use the PerkOS App avatar system for Sparky and the other agents, so a bot looks the same in PerkOS Bot, PerkOS App and PerkOS Cloud.
 
 ## Tasks
 

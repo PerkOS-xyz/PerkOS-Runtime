@@ -1,0 +1,120 @@
+/**
+ * The `bots` service: the person's bots, kept in `<dataDir>/bots.json`.
+ * The first start creates Sparky on the local runtime so there is always
+ * someone to talk to.
+ */
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Bot, BotDraft } from '../../shared/contract'
+import { readJson, writeJson } from './store'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    bots: Bots
+  }
+  interface Events {
+    /** The bot list changed. */
+    'bots/changed'(bots: Bot[]): void
+  }
+}
+
+export interface BotsConfig {
+  dataDir: string
+}
+
+const SPARKY: BotDraft = {
+  name: 'Sparky',
+  hue: 24,
+  runtime: 'ollama',
+  model: '',
+  instructions:
+    'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '
+    + 'Help the person set up their bots and connect the agents they already use. Keep answers short: numbered steps, plain words.',
+}
+
+function isBot(value: unknown): value is Bot {
+  if (typeof value !== 'object' || value === null) return false
+  const bot = value as Record<string, unknown>
+  return typeof bot['id'] === 'string' && typeof bot['name'] === 'string' && typeof bot['hue'] === 'number'
+    && typeof bot['runtime'] === 'string' && typeof bot['model'] === 'string'
+    && typeof bot['instructions'] === 'string' && typeof bot['createdAt'] === 'number'
+}
+
+export class Bots extends Service {
+  private readonly file: string
+  private items: Bot[]
+
+  constructor(ctx: Context, config: BotsConfig) {
+    super(ctx, 'bots')
+    this.file = join(config.dataDir, 'bots.json')
+    const stored = readJson(this.file, null)
+    this.items = Array.isArray(stored) ? stored.filter(isBot) : []
+    if (stored === null) {
+      this.items = [{ ...SPARKY, id: randomUUID(), createdAt: Date.now() }]
+      writeJson(this.file, this.items)
+    }
+  }
+
+  /** @returns every bot, oldest first. */
+  list(): Bot[] {
+    return [...this.items]
+  }
+
+  /**
+   * @param id - bot id.
+   * @returns the bot, or undefined.
+   */
+  get(id: string): Bot | undefined {
+    return this.items.find(bot => bot.id === id)
+  }
+
+  /**
+   * @param draft - the new bot's fields.
+   * @returns the stored bot.
+   */
+  create(draft: BotDraft): Bot {
+    const bot: Bot = { ...clean(draft), id: randomUUID(), createdAt: Date.now() }
+    this.items.push(bot)
+    this.save()
+    return bot
+  }
+
+  /**
+   * @param id - bot id.
+   * @param patch - fields to change.
+   * @returns the updated bot.
+   */
+  update(id: string, patch: Partial<BotDraft>): Bot {
+    const index = this.items.findIndex(bot => bot.id === id)
+    const current = this.items[index]
+    if (current === undefined) throw new Error('That bot no longer exists.')
+    const next: Bot = { ...current, ...clean({ ...current, ...patch }) }
+    this.items[index] = next
+    this.save()
+    return next
+  }
+
+  /** @param id - bot id to delete. */
+  remove(id: string): void {
+    this.items = this.items.filter(bot => bot.id !== id)
+    this.save()
+  }
+
+  private save(): void {
+    writeJson(this.file, this.items)
+    this.ctx.emit('bots/changed', this.list())
+  }
+}
+
+function clean(draft: BotDraft): BotDraft {
+  const name = draft.name.trim().slice(0, 60)
+  if (name === '') throw new Error('A bot needs a name.')
+  return {
+    name,
+    hue: Math.round(((draft.hue % 360) + 360) % 360),
+    runtime: draft.runtime,
+    model: draft.model.trim(),
+    instructions: draft.instructions.trim().slice(0, 8000),
+  }
+}
