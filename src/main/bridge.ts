@@ -79,11 +79,23 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
     }),
     'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
-    'projects.remove': id => ctx.projects.remove(text(id, 'project')),
+    'projects.remove': id => {
+      for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
+      ctx.projects.remove(text(id, 'project'))
+    },
+    'projects.plan': id => ctx.work.plan(text(id, 'project')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
     'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),
-    'tasks.remove': id => ctx.projects.removeTask(text(id, 'task')),
+    'tasks.remove': id => {
+      ctx.work.stop(text(id, 'task'))
+      ctx.projects.removeTask(text(id, 'task'))
+    },
+    'tasks.work': () => ctx.work.states(),
+    'tasks.start': id => ctx.work.start(text(id, 'task')),
+    'tasks.stop': id => ctx.work.stop(text(id, 'task')),
+    'tasks.approve': id => ctx.work.approve(text(id, 'task')),
+    'tasks.sendBack': (id, note) => ctx.work.sendBack(text(id, 'task'), text(note, 'note')),
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
@@ -113,6 +125,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),
     ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
     ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
+    ctx.on('work/changed', work => send({ type: 'work', work })),
     ctx.on('turn/event', event => send(event)),
   ]
   return () => {

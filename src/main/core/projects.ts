@@ -41,7 +41,7 @@ function readProject(value: unknown): Project | undefined {
 }
 
 function readTask(value: unknown): Task | undefined {
-  const [id, projectId, name, prompt, agentId] = ['id', 'projectId', 'name', 'prompt', 'agentId'].map(key => text(field(value, key)))
+  const [id, projectId, name, prompt, agentId, result, error, feedback] = ['id', 'projectId', 'name', 'prompt', 'agentId', 'result', 'error', 'feedback'].map(key => text(field(value, key)))
   const status = field(value, 'status')
   const priority = field(value, 'priority')
   const createdAt = field(value, 'createdAt')
@@ -55,10 +55,16 @@ function readTask(value: unknown): Task | undefined {
     status: TASK_STATUSES.includes(status as TaskStatus) ? (status as TaskStatus) : 'Backlog',
     priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
     ...(agentId === undefined || agentId === '' ? {} : { agentId }),
+    ...(result === undefined ? {} : { result }),
+    ...(error === undefined ? {} : { error }),
+    ...(feedback === undefined ? {} : { feedback }),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
   }
 }
+
+/** What a run of the task's agent records. `null` clears a field. */
+export type WorkRecord = Partial<{ status: TaskStatus; result: string | null; error: string | null; feedback: string | null }>
 
 function cleanName(name: string, what: string): string {
   const trimmed = name.trim().slice(0, 120)
@@ -185,6 +191,45 @@ export class Projects extends Service {
     }
     this.tasks[index] = next
     this.saveTasks(project.id)
+    return { ...next }
+  }
+
+  /**
+   * @param id - a task id.
+   * @returns the task, or undefined.
+   */
+  task(id: string): Task | undefined {
+    const task = this.tasks.find(item => item.id === id)
+    return task === undefined ? undefined : { ...task }
+  }
+
+  /**
+   * @param id - a project id.
+   * @returns the project, or undefined.
+   */
+  project(id: string): Project | undefined {
+    const project = this.items.find(item => item.id === id)
+    return project === undefined ? undefined : { ...project }
+  }
+
+  /**
+   * Record what a run of the task's agent produced. Only the work service calls this.
+   * @param id - the task.
+   * @param record - the new column, result, error or note.
+   * @returns the updated task.
+   */
+  record(id: string, record: WorkRecord): Task {
+    const index = this.tasks.findIndex(task => task.id === id)
+    const current = this.tasks[index]
+    if (current === undefined) throw new Error('That task no longer exists.')
+    const next: Task = { ...current, ...(record.status === undefined ? {} : { status: record.status }), updatedAt: Date.now() }
+    for (const key of ['result', 'error', 'feedback'] as const) {
+      const value = record[key]
+      if (value === null) delete next[key]
+      else if (value !== undefined) next[key] = value.slice(0, 40_000)
+    }
+    this.tasks[index] = next
+    this.saveTasks(current.projectId)
     return { ...next }
   }
 
