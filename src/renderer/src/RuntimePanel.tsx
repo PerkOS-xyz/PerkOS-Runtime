@@ -8,7 +8,7 @@ const STATE_LABEL: Record<RuntimeStatus['state'], string> = {
   unavailable: 'Not installed',
 }
 
-/** "This computer": what each runtime can do right now, and the one next step. */
+/** "This computer": what each local runtime can do right now, and the one next step. Online ones live in Connections. */
 export function RuntimePanel({ runtimes }: { runtimes: RuntimeStatus[] }) {
   const [error, setError] = useState<string | undefined>()
 
@@ -23,7 +23,7 @@ export function RuntimePanel({ runtimes }: { runtimes: RuntimeStatus[] }) {
       <h3>This computer</h3>
       <p className="lead">Where your agents run. Everything here works with no account.</p>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-      {runtimes.map(runtime => (
+      {runtimes.filter(runtime => runtime.local).map(runtime => (
         <section className="card" key={runtime.id}>
           <div className="card-head">
             <strong>{runtime.label}</strong>

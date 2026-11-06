@@ -49,6 +49,8 @@ export interface RuntimeStatus {
   label: string
   /** Where answers come from, for example "On this computer". */
   where: string
+  /** True when answers are produced on this computer and never leave it. */
+  local: boolean
   state: RuntimeState
   /** One sentence a person can act on. */
   detail: string
@@ -57,6 +59,31 @@ export interface RuntimeStatus {
   defaultModel: string
   actions: RuntimeAction[]
   progress?: { label: string; percent?: number }
+}
+
+/** A group on the Connections screen. Free providers come first; subscriptions and agents follow. */
+export type ConnectionSection = 'free'
+
+/** What the Connections screen shows about one provider. Keys never leave the core. */
+export interface ConnectionView {
+  providerId: string
+  label: string
+  section: ConnectionSection
+  /** `none` connects with one click; `key` asks the person to paste a key. */
+  method: 'none' | 'key'
+  /** One sentence on what the provider offers. */
+  summary: string
+  /** Where the person gets a key, for `key` providers. */
+  keyUrl?: string
+  /** How a key from this provider starts, shown in the empty field. */
+  keyPlaceholder?: string
+  /** What to know before connecting, such as how the provider uses messages. */
+  caveat?: string
+  /** `on`: connected and checked. `error`: connected once, and `detail` says what to do now. */
+  state: 'off' | 'on' | 'error'
+  detail?: string
+  /** Models the last check listed. */
+  models: string[]
 }
 
 /** One message in a bot's conversation. */
@@ -74,6 +101,7 @@ export interface ChatMessage {
 export type CoreEvent =
   | { type: 'bots'; bots: Bot[] }
   | { type: 'runtimes'; runtimes: RuntimeStatus[] }
+  | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'turn/start'; botId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; turnId: string; text: string }
@@ -92,6 +120,13 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+  }
+  connections: {
+    list(): Promise<ConnectionView[]>
+    /** Check the provider (with the key, when it needs one) and keep it. Rejects with a sentence to show. */
+    connect(providerId: string, key?: string): Promise<ConnectionView>
+    /** Forget the provider and delete its key. */
+    disconnect(providerId: string): Promise<void>
   }
   chats: {
     history(botId: string): Promise<ChatMessage[]>

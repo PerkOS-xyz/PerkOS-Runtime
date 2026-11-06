@@ -9,7 +9,7 @@ import type { RuntimeStatus } from '../../../shared/contract'
 import { field } from '../../core/json'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { BUILTIN_MODEL, BuiltinEngine, unsupportedReason } from './engine'
-import { sse } from './sse'
+import { sse } from '../../core/sse'
 
 export const name = 'runtime-builtin'
 export const inject = ['runtimes']
@@ -28,7 +28,7 @@ class BuiltinRuntime implements BotRuntime {
   constructor(private readonly engine: BuiltinEngine, private readonly onChange: () => void) {}
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Built-in model', where: 'On this computer', models: [] as string[], defaultModel: '' }
+    const base = { id: this.id, label: 'Built-in model', where: 'On this computer', local: true, models: [] as string[], defaultModel: '' }
     const reason = unsupportedReason()
     if (reason !== undefined) return { ...base, state: 'unavailable', detail: reason, actions: [] }
     if (this.install !== undefined) {

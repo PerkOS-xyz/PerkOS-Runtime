@@ -65,7 +65,7 @@ class OllamaRuntime implements BotRuntime {
   }
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Ollama', where: 'On this computer', defaultModel: '', models: [] as string[] }
+    const base = { id: this.id, label: 'Ollama', where: 'On this computer', local: true, defaultModel: '', models: [] as string[] }
     const models = await this.models()
     if (models === undefined) {
       const binary = findOllama()

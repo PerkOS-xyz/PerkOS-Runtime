@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import { Plug } from 'lucide-react'
+import type { Bot, ChatMessage, ConnectionView, CoreEvent, RuntimeStatus } from '../../shared/contract'
 import { BotDialog } from './BotDialog'
+import { ConnectionsView } from './ConnectionsView'
 import { AgentOrb } from './avatars/AgentOrb'
 import { RuntimePanel } from './RuntimePanel'
 import logoName from './assets/logo-name.png'
@@ -22,6 +24,8 @@ export function App() {
   const [live, setLive] = useState<Record<string, LiveTurn>>({})
   const [notice, setNotice] = useState<{ botId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
+  const [connections, setConnections] = useState<ConnectionView[]>([])
+  const [view, setView] = useState<'chat' | 'connections'>('chat')
   const selectedRef = useRef<string | undefined>(undefined)
   selectedRef.current = selectedId
 
@@ -31,6 +35,7 @@ export function App() {
       setSelectedId(current => current ?? list[0]?.id)
     })
     void window.perkos.runtimes.list().then(setRuntimes)
+    void window.perkos.connections.list().then(setConnections)
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
@@ -40,6 +45,9 @@ export function App() {
           return
         case 'runtimes':
           setRuntimes(event.runtimes)
+          return
+        case 'connections':
+          setConnections(event.connections)
           return
         case 'turn/start':
           setLive(turns => ({ ...turns, [event.botId]: { turnId: event.turnId, source: event.source, text: '' } }))
@@ -100,7 +108,7 @@ export function App() {
             const runtime = runtimeOf(item)
             return (
               <li key={item.id}>
-                <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={item.id === selectedId} onClick={() => setSelectedId(item.id)}>
+                <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={view === 'chat' && item.id === selectedId} onClick={() => { setSelectedId(item.id); setView('chat') }}>
                   <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={live[item.id] !== undefined} />
                   <span>
                     <span className="name">{item.name}</span>
@@ -113,10 +121,17 @@ export function App() {
             )
           })}
         </ul>
+        <button type="button" className="rail-link" aria-current={view === 'connections'} onClick={() => setView('connections')}>
+          <Plug aria-hidden="true" />
+          <span>Connections</span>
+          {connections.filter(item => item.state === 'on').length > 0 && <span className="count">{connections.filter(item => item.state === 'on').length}</span>}
+        </button>
         <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New agent</button>
       </nav>
 
-      {bot === undefined
+      {view === 'connections'
+        ? <ConnectionsView connections={connections} />
+        : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.botId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ botId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
 
@@ -130,6 +145,7 @@ export function App() {
           onSaved={saved => {
             setDialog(undefined)
             setSelectedId(saved.id)
+            setView('chat')
           }}
         />
       )}
