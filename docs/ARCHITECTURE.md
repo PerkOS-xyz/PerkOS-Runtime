@@ -38,6 +38,8 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 
 ## Other planned plugins
 
+- `knowledge`: local memory for every bot, ported from PerkOS Floor and Runtime. A vault per person with scopes (the person, each project, each bot): the day's journal of who said what, remembered facts (`memory.md`, editable), and notes shared by all bots. Search is BM25 in memory (MiniSearch), plus optional local embeddings (all-MiniLM-L6-v2, about 23 MB) for hybrid search. Encrypted with the vault key held in `safeStorage`, as Runtime does, with an export to Obsidian-compatible Markdown as Floor stored it. Bots get relevant notes as context on each turn.
+- `knowledge-graph`: a curated map of bots, projects, tasks, decisions, sources and notes, with edges such as mentions, worked on and used. Built without a model, from note frontmatter and turn and task records, as Floor's `/api/kb/graph` did; shown as a Map view.
 - `voice`: continuous voice with Sparky, as PerkOS Runtime does: speech to text and text to speech on this computer first, or the vendor's voice (for example xAI with the person's subscription).
 - `avatars`: bots use the PerkOS App avatar system for Sparky and the other agents, so a bot looks the same in PerkOS Bot, PerkOS App and PerkOS Cloud.
 
