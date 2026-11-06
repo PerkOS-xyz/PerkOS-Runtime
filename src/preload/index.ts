@@ -5,7 +5,16 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import type { CoreEvent, PerkosApi } from '../shared/contract'
 
-const call = <T>(name: string, ...args: unknown[]): Promise<T> => ipcRenderer.invoke(`perkos:${name}`, ...args) as Promise<T>
+/** Electron prefixes an error that crosses IPC with the channel name; the window only needs the core's sentence. */
+const IPC_PREFIX = /^Error invoking remote method '[^']+': (Error: )?/
+
+const call = async <T>(name: string, ...args: unknown[]): Promise<T> => {
+  try {
+    return await (ipcRenderer.invoke(`perkos:${name}`, ...args) as Promise<T>)
+  } catch (error) {
+    throw new Error((error instanceof Error ? error.message : String(error)).replace(IPC_PREFIX, ''))
+  }
+}
 
 const api: PerkosApi = {
   bots: {
@@ -18,6 +27,11 @@ const api: PerkosApi = {
     list: () => call('runtimes.list'),
     act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
     refresh: () => call('runtimes.refresh'),
+  },
+  connections: {
+    list: () => call('connections.list'),
+    connect: (providerId, key) => call('connections.connect', providerId, key),
+    disconnect: providerId => call('connections.disconnect', providerId),
   },
   chats: {
     history: botId => call('chats.history', botId),

@@ -14,7 +14,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as builtin from '../src/main/plugins/runtime-builtin'
 import { BUILTIN_MODEL, unsupportedReason } from '../src/main/plugins/runtime-builtin/engine'
-import { sse } from '../src/main/plugins/runtime-builtin/sse'
+import { sse } from '../src/main/core/sse'
 
 let dir: string
 let server: Server | undefined
@@ -129,7 +129,7 @@ describe('local fallback', () => {
     await ctx.plugin(Bots, { dataDir: dir })
     await ctx.plugin(Chats, { dataDir: dir })
     const status = (id: string, state: RuntimeStatus['state'], models: string[]): RuntimeStatus => ({
-      id, label: id === 'ollama' ? 'Ollama' : 'Built-in model', where: 'On this computer', state, detail: `${id} ${state}`, models, defaultModel: models[0] ?? '', actions: [],
+      id, label: id === 'ollama' ? 'Ollama' : 'Built-in model', where: 'On this computer', local: true, state, detail: `${id} ${state}`, models, defaultModel: models[0] ?? '', actions: [],
     })
     const fake = (id: string, state: RuntimeStatus['state'], models: string[]): BotRuntime => ({
       id,

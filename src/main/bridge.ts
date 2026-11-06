@@ -40,8 +40,11 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'runtimes.list': () => ctx.runtimes.statuses(),
     'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
     'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'connections.list': () => ctx.connections.views(),
+    'connections.connect': (providerId, key) => ctx.connections.connect(text(providerId, 'provider'), key === undefined ? undefined : text(key, 'key')),
+    'connections.disconnect': providerId => ctx.connections.disconnect(text(providerId, 'provider')),
     'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
-    'chats.send': (botId, message) => ctx.chats.send(text(botId, 'bot'), text(message, 'message')),
+    'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
     openExternal: url => {
@@ -60,6 +63,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
   const disposers = [
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('runtimes/changed', runtimes => send({ type: 'runtimes', runtimes })),
+    ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
     ctx.on('turn/event', event => send(event)),
   ]
   return () => {
