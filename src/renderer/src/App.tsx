@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { House, SquareKanban, Users } from 'lucide-react'
 import type { Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
+import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
@@ -15,7 +16,7 @@ import { Welcome } from './welcome/Welcome'
 import { BusinessSwitcher } from './work/BusinessSwitcher'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
-import { ProjectBoard } from './work/ProjectBoard'
+import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
 
@@ -23,9 +24,6 @@ import { ProjectsView } from './work/ProjectsView'
 type LiveAnswer = LiveTurn & { botId: string }
 
 type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings'
-
-/** The conversation id of a project's chat, as the core names it. */
-const projectChatId = (projectId: string | undefined): string => `project-${projectId ?? ''}`
 
 /** The tabs at the top of the rail, with their keyboard shortcuts. */
 const TABS = [
@@ -57,7 +55,10 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([])
   const [projectId, setProjectId] = useState<string | undefined>()
   const [tasks, setTasks] = useState<Task[]>([])
+  // Beside a project's board: the project chat (no agent) or one agent's chat inside the project.
+  const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
+  const [chatHidden, setChatHidden] = useState(readChatHidden)
   const [work, setWork] = useState<WorkState[]>([])
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
@@ -73,6 +74,9 @@ export function App() {
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
+  // The conversation shown beside the board, so its answers land there.
+  const projectChatRef = useRef<string | undefined>(undefined)
+  projectChatRef.current = projectId === undefined ? undefined : projectChatId(projectId, projectSpeaker)
 
   // The welcome's line and timer start once the window is on screen: the window opens hidden until its first paint.
   useEffect(() => {
@@ -153,7 +157,7 @@ export function App() {
           return
         case 'turn/done':
           if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
-          if (event.chatId === projectChatId(projectRef.current)) setProjectHistory(messages => [...messages, event.message])
+          if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
           setLive(turns => {
             const { [event.chatId]: _finished, ...rest } = turns
             return rest
@@ -189,14 +193,26 @@ export function App() {
   }, [selectedId])
 
   useEffect(() => {
-    setProjectHistory([])
+    setProjectSpeaker(undefined)
     if (projectId === undefined) {
       setTasks([])
       return
     }
     void window.perkos.tasks.list(projectId).then(setTasks)
-    window.perkos.projects.chat.history(projectId).then(setProjectHistory, () => setProjectHistory([]))
   }, [projectId])
+
+  useEffect(() => {
+    setProjectHistory([])
+    if (projectId === undefined) return
+    let alive = true
+    window.perkos.projects.chat.history(projectId, projectSpeaker).then(
+      messages => { if (alive) setProjectHistory(messages) },
+      () => { if (alive) setProjectHistory([]) },
+    )
+    return () => {
+      alive = false
+    }
+  }, [projectId, projectSpeaker])
 
   // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the tabs from anywhere.
   useEffect(() => {
@@ -281,11 +297,28 @@ export function App() {
   const answering = (botId: string): boolean => Object.values(live).some(turn => turn.botId === botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
-    const chatId = projectChatId(project.id)
+    const chatId = projectChatId(project.id, projectSpeaker)
     setNotice(current => (current?.chatId === chatId ? undefined : current))
     setProjectHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
-    window.perkos.projects.chat.send(project.id, text).catch((error: unknown) => setNotice({ chatId, text: reason(error) }))
+    window.perkos.projects.chat.send(project.id, text, projectSpeaker).catch((error: unknown) => setNotice({ chatId, text: reason(error) }))
   }
+  /** Inside a project, an agent opens beside the board: Sparky opens the project chat, which it coordinates. */
+  const talkInProject = (botId: string | undefined): void => {
+    setProjectSpeaker(botId === sparky?.id ? undefined : botId)
+    if (chatHidden) {
+      setChatHidden(false)
+      saveChatHidden(false)
+    }
+  }
+  const inProject = view === 'project' && project !== undefined
+  const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
+    <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => setView(id)}>
+      <Icon aria-hidden="true" />
+      <span>{label}</span>
+      {id === 'agents' && <span className="rail-count">{agents.length}</span>}
+      {id === 'projects' && <span className="rail-count">{orgProjects.length}</span>}
+    </button>
+  )
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
   const openSettings = (tab: SettingsTab): void => {
     setSettingsTab(tab)
@@ -321,25 +354,32 @@ export function App() {
     <div className="app">
       <nav className="rail" aria-label="PerkOS Agent">
         <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Agent</span></button>
+        {/* Home spans every business; Agents and Projects belong to the open one, so they sit under its switcher. */}
+        <div className="rail-tabs rail-tabs-home">{TABS.filter(item => item.id === 'home').map(railTab)}</div>
         <BusinessSwitcher orgs={orgs} activeOrgId={activeOrgId} onNew={() => setBusinessDialog({})} onRename={org => setBusinessDialog({ org })} />
-        <div className="rail-tabs">
-          {TABS.map(({ id, label, Icon, key }) => (
-            <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => setView(id)}>
-              <Icon aria-hidden="true" />
-              <span>{label}</span>
-              {id === 'agents' && <span className="rail-count">{agents.length}</span>}
-              {id === 'projects' && <span className="rail-count">{orgProjects.length}</span>}
-            </button>
-          ))}
-        </div>
+        <div className="rail-tabs">{TABS.filter(item => item.id !== 'home').map(railTab)}</div>
         <div className="rail-scroll">
-          <div className="eyebrow">Agents</div>
+          <div className="eyebrow">Agents{inProject && <span className="eyebrow-hint">talk beside the board</span>}</div>
           <ul className="bot-list">
             {agents.map((item, index) => {
               const runtime = runtimeOf(item)
               return (
                 <li key={item.id}>
-                  <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={view === 'chat' && item.id === selectedId} onClick={() => { setSelectedId(item.id); setView('chat') }}>
+                  <button
+                    type="button"
+                    className="bot-item"
+                    style={{ animationDelay: `${index * 40}ms` }}
+                    aria-current={inProject ? (projectSpeaker ?? sparky?.id) === item.id : view === 'chat' && item.id === selectedId}
+                    title={inProject ? `Talk to ${item.name} beside the board` : undefined}
+                    onClick={() => {
+                      if (inProject) {
+                        talkInProject(item.id)
+                        return
+                      }
+                      setSelectedId(item.id)
+                      setView('chat')
+                    }}
+                  >
                     <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={answering(item.id) || work.some(run => run.agentId === item.id && run.state === 'working')} />
                     <span>
                       <span className="name">{item.name}</span>
@@ -404,13 +444,24 @@ export function App() {
             agents={agents}
             work={work.filter(run => run.projectId === project.id)}
             onEdit={() => setProjectDialog({ project })}
+            chatHidden={chatHidden}
+            onToggleChat={() => {
+              setChatHidden(!chatHidden)
+              saveChatHidden(!chatHidden)
+            }}
             chat={(
               <ProjectChat
                 project={project}
                 sparky={sparky}
+                team={agents.filter(item => item.id !== sparky?.id)}
+                tasks={tasks}
+                work={work.filter(run => run.projectId === project.id)}
+                speaker={projectSpeaker}
+                answering={answering}
                 history={projectHistory}
-                live={live[projectChatId(project.id)]}
-                notice={notice?.chatId === projectChatId(project.id) ? notice.text : undefined}
+                live={live[projectChatId(project.id, projectSpeaker)]}
+                notice={notice?.chatId === projectChatId(project.id, projectSpeaker) ? notice.text : undefined}
+                onSpeaker={talkInProject}
                 onSend={sendInProject}
                 onCleared={() => setProjectHistory([])}
               />

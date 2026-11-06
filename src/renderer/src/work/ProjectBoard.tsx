@@ -8,11 +8,21 @@ import { PlanDialog } from './PlanDialog'
 /** Whether the project chat is hidden, remembered on this computer. */
 const CHAT_HIDDEN = 'perkos.projectChat.hidden'
 
-function chatHidden(): boolean {
+/** @returns whether the person hid the chat beside the board. */
+export function readChatHidden(): boolean {
   try {
     return window.localStorage.getItem(CHAT_HIDDEN) === 'true'
   } catch {
     return false
+  }
+}
+
+/** @param hidden - whether the chat beside the board stays hidden next time. */
+export function saveChatHidden(hidden: boolean): void {
+  try {
+    window.localStorage.setItem(CHAT_HIDDEN, String(hidden))
+  } catch {
+    // Not remembered; the choice still holds while the app is open.
   }
 }
 
@@ -23,18 +33,18 @@ function chatHidden(): boolean {
  * person. Sparky proposes tasks for the team. The project's chat sits beside
  * the columns and can be hidden.
  */
-export function ProjectBoard({ project, tasks, agents, work, chat, onEdit }: { project: Project; tasks: Task[]; agents: Bot[]; work: WorkState[]; chat?: ReactNode; onEdit: () => void }) {
+export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = false, onToggleChat, onEdit }: {
+  project: Project
+  tasks: Task[]
+  agents: Bot[]
+  work: WorkState[]
+  chat?: ReactNode
+  chatHidden?: boolean
+  onToggleChat?: () => void
+  onEdit: () => void
+}) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
-  const [hidden, setHidden] = useState(chatHidden)
-  const showChat = chat !== undefined && !hidden
-  const toggleChat = (): void => {
-    setHidden(!hidden)
-    try {
-      window.localStorage.setItem(CHAT_HIDDEN, String(!hidden))
-    } catch {
-      // Not remembered; the choice still holds while the app is open.
-    }
-  }
+  const showChat = chat !== undefined && !chatHidden
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
@@ -63,7 +73,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, onEdit }: { p
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
-          {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={toggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
+          {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
           <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
           {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
           <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>

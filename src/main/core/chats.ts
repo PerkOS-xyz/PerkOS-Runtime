@@ -3,10 +3,11 @@
  * the turn runner that sends a message to the answering agent's runtime and
  * streams the answer as `turn/*` events. An agent's own chat has the agent's
  * id; other conversations, such as a project's chat, name the agent who
- * answers and the context it answers with.
+ * answers and the context it answers with. In a shared conversation several
+ * agents speak: the first one answers, then the ones it hands over to.
  */
 import { randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
@@ -29,12 +30,31 @@ export interface ChatsConfig {
 
 /** A conversation and who answers in it. */
 export interface ChatThread {
-  /** Where it is kept: the agent's id for its own chat, or `project-<id>` for a project's chat. */
+  /** Where it is kept: the agent's id for its own chat, or an id from `projectChatId`. */
   id: string
-  /** The agent who answers. */
+  /** The agent who answers first. */
   botId: string
-  /** Context added to the agent's instructions, read as each turn starts. */
-  brief?: () => string
+  /** Context added to a speaker's instructions, read as its answer starts. */
+  brief?: (botId: string) => string
+  /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
+  shared?: boolean
+  /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
+  next?: (turn: { message: string; answer: string }) => string[]
+}
+
+/** The most teammates who answer after the first speaker, per message. */
+const FOLLOWERS = 3
+
+/**
+ * A shared conversation as one message, so any runtime can read who said what.
+ * @param messages - the conversation, oldest first.
+ * @param nameOf - an agent's name by id.
+ * @param speaker - the agent answering now.
+ * @returns the text the speaker reads.
+ */
+export function transcript(messages: readonly ChatMessage[], nameOf: (botId: string | undefined) => string, speaker: string): string {
+  const lines = messages.slice(-HISTORY_WINDOW).map(message => `${message.role === 'user' ? 'The person' : nameOf(message.botId)}: ${message.content}`)
+  return ['The conversation so far:', '', ...lines, '', `Write ${speaker}'s next message now: only your own words, without your name in front.`].join('\n')
 }
 
 /** How many earlier messages a turn sends to the runtime. */
@@ -110,28 +130,42 @@ export class Chats extends Service {
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    const history = [...this.history(thread.id), { role: 'user' as const, content, at: Date.now() }]
-    writeJson(this.fileOf(thread.id), history)
+    writeJson(this.fileOf(thread.id), [...this.history(thread.id), { role: 'user' as const, content, at: Date.now() }])
     const controller = new AbortController()
     this.running.set(thread.id, controller)
-    void this.run(thread, turnId, history, controller).finally(() => this.running.delete(thread.id))
+    void this.runAll(thread, content, turnId, controller).finally(() => this.running.delete(thread.id))
     return { turnId }
   }
 
-  private async run(thread: ChatThread, turnId: string, history: ChatMessage[], controller: AbortController): Promise<void> {
-    const { botId, id: chatId } = thread
+  /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
+  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController): Promise<void> {
+    const answer = await this.run(thread, thread.botId, turnId, controller)
+    if (thread.shared !== true || thread.next === undefined || answer === '') return
+    const after = [...new Set(thread.next({ message, answer }))].filter(id => id !== thread.botId).slice(0, FOLLOWERS)
+    for (const botId of after) {
+      if (controller.signal.aborted) return
+      await this.run(thread, botId, randomUUID(), controller)
+    }
+  }
+
+  /** @returns the answer, empty when there was none. */
+  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController): Promise<string> {
+    const { id: chatId } = thread
+    const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
       this.ctx.emit('turn/event', event)
     }
     const bot = this.ctx.bots.get(botId)
     if (bot === undefined) {
       emit({ type: 'turn/error', botId, chatId, turnId, error: 'That agent no longer exists.' })
-      return
+      return ''
     }
+    // In a shared conversation the error says whose it is.
+    const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
     const picked = await this.pick(bot)
     if ('error' in picked) {
-      emit({ type: 'turn/error', botId, chatId, turnId, error: picked.error })
-      return
+      emit({ type: 'turn/error', botId, chatId, turnId, error: whose(picked.error) })
+      return ''
     }
     const { runtime, status, model } = picked
     const source = model === '' ? status.label : `${status.label} · ${model}`
@@ -141,9 +175,13 @@ export class Chats extends Service {
     let failure: string | undefined
     try {
       // The conversation's context goes after the agent's own instructions.
-      const brief = thread.brief?.() ?? ''
+      const brief = thread.brief?.(botId) ?? ''
       const speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
-      const chunks = runtime.chat({ bot: speaker, model, messages: history.slice(-HISTORY_WINDOW), signal: controller.signal })
+      const history = this.history(chatId)
+      const messages = shared
+        ? [{ role: 'user' as const, content: transcript(history, id => this.ctx.bots.get(id ?? '')?.name ?? 'An agent', bot.name), at: Date.now() }]
+        : history.slice(-HISTORY_WINDOW)
+      const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal })
       for await (const chunk of chunks) {
         if (chunk.type === 'text') {
           answer += chunk.delta
@@ -158,12 +196,25 @@ export class Chats extends Service {
 
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '') {
-      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source, ...(partial ? { partial } : {}) }
+      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source, ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
       writeJson(this.fileOf(chatId), [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
-    if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
-    else if (answer === '') emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The agent returned an empty answer.' })
+    if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
+    else if (answer === '') emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
+    return answer
+  }
+
+  /**
+   * @param prefix - start of the conversation ids to find.
+   * @returns the ids of the stored conversations that start with it.
+   */
+  ids(prefix: string): string[] {
+    try {
+      return readdirSync(this.dir).filter(file => file.endsWith('.json') && file.startsWith(prefix)).map(file => file.slice(0, -5))
+    } catch {
+      return []
+    }
   }
 
   /**

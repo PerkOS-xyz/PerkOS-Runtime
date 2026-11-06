@@ -41,10 +41,10 @@ const api: PerkosApi = {
     remove: id => call('projects.remove', id),
     plan: id => call('projects.plan', id),
     chat: {
-      history: id => call('projects.chat.history', id),
-      send: (id, text) => call('projects.chat.send', id, text),
-      stop: id => call('projects.chat.stop', id),
-      clear: id => call('projects.chat.clear', id),
+      history: (id, botId) => call('projects.chat.history', id, botId),
+      send: (id, text, botId) => call('projects.chat.send', id, text, botId),
+      stop: (id, botId) => call('projects.chat.stop', id, botId),
+      clear: (id, botId) => call('projects.chat.clear', id, botId),
     },
   },
   tasks: {
