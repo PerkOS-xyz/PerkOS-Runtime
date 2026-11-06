@@ -5,7 +5,7 @@
  */
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
-import { app, BrowserWindow, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { startCore } from './core/app'
@@ -36,9 +36,11 @@ async function main(): Promise<void> {
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
 
+  // Room for a project's chat beside its four columns, on screens that have it.
+  const area = screen.getPrimaryDisplay().workAreaSize
   const window = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: Math.min(1440, area.width),
+    height: Math.min(900, area.height),
     minWidth: 960,
     minHeight: 620,
     title: 'PerkOS Agent',

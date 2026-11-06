@@ -134,13 +134,28 @@ export interface ProjectProgress {
   done: number
   review: number
   working: number
+  /** The agents with tasks on the board. */
+  agentIds: string[]
   at: number
+}
+
+/** An agent's share of the work, across every project. */
+export interface AgentLoad {
+  botId: string
+  backlog: number
+  working: number
+  review: number
+  done: number
+  /** The task the agent is on now. */
+  current?: string
 }
 
 /** What Home shows: where to pick up, and the system as a graph. */
 export interface HomeSummary {
   chats: RecentChat[]
+  /** Every project, the most recently active first. */
   projects: ProjectProgress[]
+  agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
   review: Array<{ taskId: string; projectId: string; orgId: string; name: string; agentId?: string; at: number }>
   graph: { nodes: GraphNode[]; links: GraphLink[] }
@@ -241,11 +256,12 @@ export type CoreEvent =
   | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'work'; work: WorkState[] }
   | { type: 'checks'; checks: StartupCheck[] }
-  | { type: 'turn/start'; botId: string; turnId: string; source: string }
-  | { type: 'turn/text'; botId: string; turnId: string; delta: string }
-  | { type: 'turn/status'; botId: string; turnId: string; text: string }
-  | { type: 'turn/done'; botId: string; turnId: string; message: ChatMessage }
-  | { type: 'turn/error'; botId: string; turnId: string; error: string }
+  // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
+  | { type: 'turn/start'; botId: string; chatId: string; turnId: string; source: string }
+  | { type: 'turn/text'; botId: string; chatId: string; turnId: string; delta: string }
+  | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
+  | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
+  | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
@@ -275,6 +291,13 @@ export interface PerkosApi {
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
     plan(id: string): Promise<PlannedTask[]>
+    /** The project's chat, where Sparky answers with the board in view. Turns carry `chatId` `project-<id>`. */
+    chat: {
+      history(id: string): Promise<ChatMessage[]>
+      send(id: string, text: string): Promise<{ turnId: string }>
+      stop(id: string): Promise<void>
+      clear(id: string): Promise<void>
+    }
   }
   tasks: {
     list(projectId: string): Promise<Task[]>

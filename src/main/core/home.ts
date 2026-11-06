@@ -7,7 +7,7 @@
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { GraphLink, GraphNode, HomeSummary, ProjectProgress, RecentChat } from '../../shared/contract'
+import type { AgentLoad, GraphLink, GraphNode, HomeSummary, ProjectProgress, RecentChat } from '../../shared/contract'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -54,9 +54,24 @@ export class Home extends Service {
         done: tasks.filter(task => task.status === 'Done').length,
         review: tasks.filter(task => task.status === 'Review').length,
         working: tasks.filter(task => task.status === 'In progress').length,
+        agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }
-    }).sort((a, b) => b.at - a.at).slice(0, RECENT)
+    }).sort((a, b) => b.at - a.at)
+
+    const everyTask = [...boards.values()].flat()
+    const agents: AgentLoad[] = bots.map(bot => {
+      const own = everyTask.filter(task => task.agentId === bot.id)
+      const current = own.filter(task => task.status === 'In progress').sort((a, b) => b.updatedAt - a.updatedAt)[0]
+      return {
+        botId: bot.id,
+        backlog: own.filter(task => task.status === 'Backlog').length,
+        working: own.filter(task => task.status === 'In progress').length,
+        review: own.filter(task => task.status === 'Review').length,
+        done: own.filter(task => task.status === 'Done').length,
+        ...(current === undefined ? {} : { current: current.name }),
+      }
+    })
 
     const review = projects.flatMap(project => (boards.get(project.id) ?? [])
       .filter(task => task.status === 'Review' && task.result !== undefined)
@@ -98,6 +113,6 @@ export class Home extends Service {
         }
       }
     }
-    return { chats, projects: progress, review, graph: { nodes, links } }
+    return { chats, projects: progress, agents, review, graph: { nodes, links } }
   }
 }
