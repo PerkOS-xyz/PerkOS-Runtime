@@ -96,6 +96,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'tasks.stop': id => ctx.work.stop(text(id, 'task')),
     'tasks.approve': id => ctx.work.approve(text(id, 'task')),
     'tasks.sendBack': (id, note) => ctx.work.sendBack(text(id, 'task'), text(note, 'note')),
+    'checks.list': () => ctx.checks.list(),
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
@@ -126,6 +127,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
     ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
     ctx.on('work/changed', work => send({ type: 'work', work })),
+    ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
     ctx.on('turn/event', event => send(event)),
   ]
   return () => {

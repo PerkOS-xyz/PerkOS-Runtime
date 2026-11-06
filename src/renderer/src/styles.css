@@ -486,10 +486,33 @@ button { cursor: pointer; }
 .hero-title span { display: block; color: transparent; background: linear-gradient(100deg, #ff8a5c, #ec1b69 70%); -webkit-background-clip: text; background-clip: text; }
 .hero-sub { margin: 0 0 28px; max-width: 46ch; color: var(--text-muted); font-size: 15px; line-height: 1.65; }
 
-.hero-cta { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; min-height: 92px; }
+.hero-cta { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
 .hero-status { margin: 0; display: flex; flex-direction: column; gap: 10px; max-width: 44ch; font-size: 13px; color: var(--text-muted); }
-.hero-wait { width: 220px; height: 3px; border-radius: 3px; overflow: hidden; background: rgba(255, 255, 255, 0.07); }
-.hero-wait i { display: block; width: 40%; height: 100%; background: linear-gradient(90deg, var(--ember), #ec1b69); animation: slide 1.4s cubic-bezier(.4,0,.2,1) infinite; }
+/* The loading line: it fills once, in the time the welcome stays up, with a glowing head. */
+.hero-loading { position: relative; width: min(360px, 100%); height: 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); overflow: visible; }
+.hero-loading i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--ember), #ec1b69);
+  box-shadow: 0 0 14px rgba(236, 27, 105, 0.55);
+}
+.hero-loading[data-running='true'] i { animation: loading-fill var(--loading-ms, 2800ms) cubic-bezier(.35,.1,.25,1) forwards; }
+.hero-loading i::after {
+  content: '';
+  position: absolute;
+  right: -3px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  transform: translateY(-50%);
+  background: #ffd2c2;
+  box-shadow: 0 0 12px 3px rgba(255, 138, 92, 0.75);
+}
+.hero-loading-label { font-family: var(--font-mono); font-size: 11.5px; letter-spacing: 0.04em; color: var(--text-muted); }
+@keyframes loading-fill { from { width: 0; } to { width: 100%; } }
 
 .pill {
   display: inline-flex;
@@ -591,7 +614,8 @@ button { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .hero-copy > *, .wz-card { animation: none; opacity: 1; }
-  .hero-glow, .hero-team, .hero-wait i { animation: none; }
+  .hero-glow, .hero-team { animation: none; }
+  .hero-loading i { animation: none; width: 100%; }
 }
 
 /* ── settings ─────────────────────────────────────────────────────── */
@@ -825,4 +849,27 @@ button { cursor: pointer; }
 
 @media (prefers-reduced-motion: reduce) {
   .board-card[data-working='true'] { animation: none; }
+}
+
+/* ── startup checks on the welcome ────────────────────────────────── */
+
+.startup-checks { list-style: none; margin: 24px 0 0; padding: 0; display: flex; flex-direction: column; gap: 9px; width: min(420px, 100%); }
+.startup-checks li { display: grid; grid-template-columns: 20px 1fr; gap: 10px; align-items: start; animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
+.startup-checks li:nth-child(2) { animation-delay: 80ms; }
+.startup-checks li:nth-child(3) { animation-delay: 160ms; }
+.startup-checks li:nth-child(4) { animation-delay: 240ms; }
+.startup-checks li:nth-child(5) { animation-delay: 320ms; }
+.startup-mark { display: grid; place-items: center; width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; border: 1.5px solid var(--line-strong); font-size: 11px; font-weight: 800; color: var(--text-faint); }
+.startup-mark svg { width: 11px; height: 11px; }
+.startup-checks li[data-state='running'] .startup-mark { border-color: rgba(255, 178, 122, 0.25); border-top-color: var(--ember-soft); animation: spin 0.8s linear infinite; }
+.startup-checks li[data-state='ok'] .startup-mark { border-color: rgba(127, 214, 163, 0.6); background: rgba(127, 214, 163, 0.12); color: var(--ok); }
+.startup-checks li[data-state='warn'] .startup-mark { border-color: rgba(242, 192, 99, 0.6); background: rgba(242, 192, 99, 0.12); color: var(--warn); }
+.startup-text { display: flex; flex-direction: column; min-width: 0; }
+.startup-label { font-size: 13px; font-weight: 650; color: var(--text); }
+.startup-checks li[data-state='waiting'] .startup-label { color: var(--text-faint); }
+.startup-detail { font-size: 12px; line-height: 1.45; color: var(--text-muted); }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .startup-checks li { animation: none; }
+  .startup-checks li[data-state='running'] .startup-mark { animation: none; }
 }

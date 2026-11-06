@@ -6,10 +6,12 @@
  * person's OK. Sparky's plan is only a proposal; the window adds the tasks the
  * person accepts.
  */
+import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, PlannedTask, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { field } from './json'
+import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -86,14 +88,42 @@ export function readPlan(reply: string, team: readonly Bot[]): PlannedTask[] {
   })
 }
 
+export interface WorkConfig {
+  /** The app's data folder; the tasks being worked are noted in `<dataDir>/work.json`. */
+  dataDir: string
+}
+
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs']
 
   private readonly runs = new Map<string, Run>()
+  private readonly journal: string
+  /** Tasks the last session was working on when the app closed. */
+  private readonly unfinished: string[]
   private lastPush = 0
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
+    this.journal = join(config.dataDir, 'work.json')
+    const noted = readJson(this.journal, [])
+    this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
+  }
+
+  /**
+   * Move the tasks the app was working on when it last closed back to Backlog, saying why.
+   * @returns how many tasks were moved.
+   */
+  recover(): number {
+    let moved = 0
+    for (const taskId of this.unfinished.splice(0)) {
+      const task = this.ctx.projects.task(taskId)
+      if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId)) continue
+      const agent = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
+      this.ctx.projects.record(taskId, { status: 'Backlog', error: `PerkOS Agent closed while ${agent?.name ?? 'the agent'} was working on it. Start it again.` })
+      moved += 1
+    }
+    this.note()
+    return moved
   }
 
   /** @returns the tasks agents are on now or waiting for. */
@@ -113,6 +143,7 @@ export class Work extends Service {
     if (this.ctx.bots.get(task.agentId) === undefined) throw new Error('That agent no longer exists.')
     this.ctx.projects.record(taskId, { status: 'In progress', error: null })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
+    this.note()
     this.push(true)
     this.next(task.agentId)
   }
@@ -126,6 +157,7 @@ export class Work extends Service {
       return
     }
     this.runs.delete(taskId)
+    this.note()
     this.ctx.projects.record(taskId, { status: 'Backlog' })
     this.push(true)
   }
@@ -189,6 +221,7 @@ export class Work extends Service {
     this.push(true)
     void this.work(run).finally(() => {
       this.runs.delete(run.state.taskId)
+      this.note()
       this.push(true)
       this.next(agentId)
     })
@@ -231,6 +264,11 @@ export class Work extends Service {
     }
     if (signal.aborted) throw new Error('Stopped.')
     return answer
+  }
+
+  /** Note the tasks being worked, so a session that closes mid-task can be recovered at the next start. */
+  private note(): void {
+    writeJson(this.journal, [...this.runs.keys(), ...this.unfinished])
   }
 
   /** Tell the window; streamed text at most every PROGRESS_MS, state changes at once. */

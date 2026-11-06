@@ -98,6 +98,15 @@ export interface PlannedTask {
 
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId'>>
 
+/** One check the app runs as it starts, shown on the welcome screen. */
+export interface StartupCheck {
+  id: string
+  label: string
+  state: 'waiting' | 'running' | 'ok' | 'warn'
+  /** What the check found, in one sentence. */
+  detail: string
+}
+
 /** The person using the app. There is no account; the name only labels them. */
 export interface Profile {
   name: string
@@ -183,6 +192,7 @@ export type CoreEvent =
   | { type: 'projects'; projects: Project[] }
   | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'work'; work: WorkState[] }
+  | { type: 'checks'; checks: StartupCheck[] }
   | { type: 'turn/start'; botId: string; turnId: string; source: string }
   | { type: 'turn/text'; botId: string; turnId: string; delta: string }
   | { type: 'turn/status'; botId: string; turnId: string; text: string }
@@ -232,6 +242,10 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
+  }
+  /** The checks the app runs as it starts. */
+  checks: {
+    list(): Promise<StartupCheck[]>
   }
   profile: {
     get(): Promise<Profile>
