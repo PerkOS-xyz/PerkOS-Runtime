@@ -81,9 +81,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
     'projects.remove': id => {
       for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
+      ctx.projectChat.clear(text(id, 'project'))
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
+    'projects.chat.history': id => ctx.projectChat.history(text(id, 'project')),
+    'projects.chat.send': (id, message) => ctx.projectChat.send(text(id, 'project'), text(message, 'message')),
+    'projects.chat.stop': id => ctx.projectChat.stop(text(id, 'project')),
+    'projects.chat.clear': id => ctx.projectChat.clear(text(id, 'project')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
     'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),

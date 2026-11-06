@@ -54,7 +54,8 @@ describe('home', () => {
     const summary = await ctx.home.summary()
     expect(summary.review).toEqual([expect.objectContaining({ taskId: menu.id, orgId: home, agentId: scout.id })])
     expect(summary.projects.map(project => project.name).sort()).toEqual(['Launch day', 'Menu board'])
-    expect(summary.projects.find(project => project.name === 'Launch day')).toMatchObject({ total: 1, review: 1, done: 0 })
+    expect(summary.projects.find(project => project.name === 'Launch day')).toMatchObject({ total: 1, review: 1, done: 0, agentIds: [scout.id] })
+    expect(summary.agents.find(agent => agent.botId === scout.id)).toMatchObject({ backlog: 0, working: 0, review: 1, done: 0 })
     expect(summary.chats[0]).toMatchObject({ botId: barista.id, orgId: cafe.id, snippet: 'On it.', fromAgent: true })
 
     const { nodes, links } = summary.graph

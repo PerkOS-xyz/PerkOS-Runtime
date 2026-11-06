@@ -1,7 +1,9 @@
 /**
- * The `chats` service: each bot's conversation in `<dataDir>/chats/<botId>.json`,
- * and the turn runner that sends a message to the bot's runtime and streams
- * the answer as `turn/*` events.
+ * The `chats` service: conversations in `<dataDir>/chats/<chatId>.json`, and
+ * the turn runner that sends a message to the answering agent's runtime and
+ * streams the answer as `turn/*` events. An agent's own chat has the agent's
+ * id; other conversations, such as a project's chat, name the agent who
+ * answers and the context it answers with.
  */
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
@@ -23,6 +25,16 @@ declare module '@deepseek-ai/cordis' {
 
 export interface ChatsConfig {
   dataDir: string
+}
+
+/** A conversation and who answers in it. */
+export interface ChatThread {
+  /** Where it is kept: the agent's id for its own chat, or `project-<id>` for a project's chat. */
+  id: string
+  /** The agent who answers. */
+  botId: string
+  /** Context added to the agent's instructions, read as each turn starts. */
+  brief?: () => string
 }
 
 /** How many earlier messages a turn sends to the runtime. */
@@ -54,75 +66,90 @@ export class Chats extends Service {
   }
 
   /**
-   * @param botId - bot id.
+   * @param chatId - an agent's id, or another conversation's id.
    * @returns the stored conversation, oldest first.
    */
-  history(botId: string): ChatMessage[] {
-    const stored = readJson(this.fileOf(botId), [])
+  history(chatId: string): ChatMessage[] {
+    const stored = readJson(this.fileOf(chatId), [])
     return Array.isArray(stored) ? stored.filter(isMessage) : []
   }
 
-  /** @param botId - bot whose conversation is deleted. */
-  clear(botId: string): void {
-    this.stop(botId)
-    rmSync(this.fileOf(botId), { force: true })
+  /** @param chatId - conversation to delete. */
+  clear(chatId: string): void {
+    this.stop(chatId)
+    rmSync(this.fileOf(chatId), { force: true })
   }
 
-  /** @param botId - bot whose running turn is stopped. */
-  stop(botId: string): void {
-    this.running.get(botId)?.abort()
+  /** @param chatId - conversation whose running turn is stopped. */
+  stop(chatId: string): void {
+    this.running.get(chatId)?.abort()
   }
 
   /**
-   * Start a turn. The answer arrives as `turn/*` events.
+   * Start a turn in an agent's own chat. The answer arrives as `turn/*` events.
    * @param botId - bot to talk to.
    * @param text - the person's message.
    * @returns the turn id.
    */
   send(botId: string, text: string): { turnId: string } {
-    const bot = this.ctx.bots.get(botId)
+    return this.converse({ id: botId, botId }, text)
+  }
+
+  /**
+   * Start a turn in any conversation. The answer arrives as `turn/*` events
+   * that carry the conversation's id.
+   * @param thread - the conversation and who answers in it.
+   * @param text - the person's message.
+   * @returns the turn id.
+   */
+  converse(thread: ChatThread, text: string): { turnId: string } {
+    const bot = this.ctx.bots.get(thread.botId)
     if (bot === undefined) throw new Error('That agent no longer exists.')
-    if (this.running.has(botId)) throw new Error(`${bot.name} is still answering. Stop it first or wait.`)
+    if (this.running.has(thread.id)) throw new Error(`${bot.name} is still answering. Stop it first or wait.`)
     const content = text.trim()
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    const history = [...this.history(botId), { role: 'user' as const, content, at: Date.now() }]
-    writeJson(this.fileOf(botId), history)
+    const history = [...this.history(thread.id), { role: 'user' as const, content, at: Date.now() }]
+    writeJson(this.fileOf(thread.id), history)
     const controller = new AbortController()
-    this.running.set(botId, controller)
-    void this.run(botId, turnId, history, controller).finally(() => this.running.delete(botId))
+    this.running.set(thread.id, controller)
+    void this.run(thread, turnId, history, controller).finally(() => this.running.delete(thread.id))
     return { turnId }
   }
 
-  private async run(botId: string, turnId: string, history: ChatMessage[], controller: AbortController): Promise<void> {
+  private async run(thread: ChatThread, turnId: string, history: ChatMessage[], controller: AbortController): Promise<void> {
+    const { botId, id: chatId } = thread
     const emit = (event: CoreEvent): void => {
       this.ctx.emit('turn/event', event)
     }
     const bot = this.ctx.bots.get(botId)
     if (bot === undefined) {
-      emit({ type: 'turn/error', botId, turnId, error: 'That agent no longer exists.' })
+      emit({ type: 'turn/error', botId, chatId, turnId, error: 'That agent no longer exists.' })
       return
     }
     const picked = await this.pick(bot)
     if ('error' in picked) {
-      emit({ type: 'turn/error', botId, turnId, error: picked.error })
+      emit({ type: 'turn/error', botId, chatId, turnId, error: picked.error })
       return
     }
     const { runtime, status, model } = picked
     const source = model === '' ? status.label : `${status.label} · ${model}`
-    emit({ type: 'turn/start', botId, turnId, source })
+    emit({ type: 'turn/start', botId, chatId, turnId, source })
 
     let answer = ''
     let failure: string | undefined
     try {
-      const chunks = runtime.chat({ bot, model, messages: history.slice(-HISTORY_WINDOW), signal: controller.signal })
+      // The conversation's context goes after the agent's own instructions.
+      const brief = thread.brief?.() ?? ''
+      const speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
+      const chunks = runtime.chat({ bot: speaker, model, messages: history.slice(-HISTORY_WINDOW), signal: controller.signal })
       for await (const chunk of chunks) {
         if (chunk.type === 'text') {
           answer += chunk.delta
-          emit({ type: 'turn/text', botId, turnId, delta: chunk.delta })
+          emit({ type: 'turn/text', botId, chatId, turnId, delta: chunk.delta })
         } else {
-          emit({ type: 'turn/status', botId, turnId, text: chunk.text })
+          emit({ type: 'turn/status', botId, chatId, turnId, text: chunk.text })
         }
       }
     } catch (error) {
@@ -132,11 +159,11 @@ export class Chats extends Service {
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '') {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source, ...(partial ? { partial } : {}) }
-      writeJson(this.fileOf(botId), [...this.history(botId), message])
-      emit({ type: 'turn/done', botId, turnId, message })
+      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
-    if (failure !== undefined) emit({ type: 'turn/error', botId, turnId, error: failure })
-    else if (answer === '') emit({ type: 'turn/error', botId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The agent returned an empty answer.' })
+    if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
+    else if (answer === '') emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : 'The agent returned an empty answer.' })
   }
 
   /**
@@ -167,8 +194,8 @@ export class Chats extends Service {
     return { error: ownStatus.local ? `${ownStatus.detail} Open Settings at the bottom left, under Models.` : ownStatus.detail }
   }
 
-  private fileOf(botId: string): string {
-    if (!/^[\w-]+$/.test(botId)) throw new Error('Invalid agent id.')
-    return join(this.dir, `${botId}.json`)
+  private fileOf(chatId: string): string {
+    if (!/^[\w-]+$/.test(chatId)) throw new Error('Invalid conversation id.')
+    return join(this.dir, `${chatId}.json`)
   }
 }
