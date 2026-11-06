@@ -1,0 +1,75 @@
+import { useEffect, useRef, useState } from 'react'
+import { ChevronUp, Cpu, Settings, Sparkles, UserRound } from 'lucide-react'
+import type { Profile } from '../../../shared/contract'
+import type { SettingsTab } from './SettingsView'
+
+/** Up to two initials from the person's name. */
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  return ((parts[0]?.[0] ?? '') + (parts.length > 1 ? parts.at(-1)?.[0] ?? '' : '')).toUpperCase() || 'Y'
+}
+
+/** FNV-1a, so the person's colour stays the same for the same name. */
+function hue(name: string): number {
+  let value = 0x811c9dc5
+  for (let i = 0; i < name.length; i += 1) value = Math.imul(value ^ name.charCodeAt(i), 0x01000193)
+  return (value >>> 0) % 360
+}
+
+/**
+ * The person at the bottom of the left column, with the settings menu above it.
+ * The menu opens Settings on a tab, or runs the setup again.
+ */
+export function UserMenu({ profile, active, onSettings, onRunSetup }: {
+  profile: Profile
+  active: boolean
+  onSettings: (tab: SettingsTab) => void
+  onRunSetup: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const close = (event: MouseEvent): void => {
+      if (root.current !== null && !root.current.contains(event.target as Node)) setOpen(false)
+    }
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [open])
+
+  const pick = (action: () => void): void => {
+    setOpen(false)
+    action()
+  }
+  const h = hue(profile.name)
+
+  return (
+    <div className="user-menu" ref={root}>
+      {open && (
+        <div className="user-pop" role="menu" aria-label="Settings menu">
+          <div className="user-pop-title"><Settings aria-hidden="true" />Settings</div>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('profile'))}><UserRound aria-hidden="true" />Profile</button>
+          <div className="user-pop-line" />
+          <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
+        </div>
+      )}
+      <button type="button" className="user-row" aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>
+        <span className="user-face" style={{ background: `radial-gradient(circle at 30% 25%, hsla(${h}, 75%, 66%, 0.9), hsla(${(h + 40) % 360}, 70%, 38%, 0.9))` }} aria-hidden="true">{initials(profile.name)}</span>
+        <span className="user-text">
+          <span className="user-name">{profile.name}</span>
+          <span className="user-meta">Settings</span>
+        </span>
+        <ChevronUp className="user-chevron" aria-hidden="true" />
+      </button>
+    </div>
+  )
+}

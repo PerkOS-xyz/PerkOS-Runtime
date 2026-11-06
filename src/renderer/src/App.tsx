@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Plug } from 'lucide-react'
-import type { Bot, ChatMessage, ConnectionView, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import type { Bot, ChatMessage, ConnectionView, CoreEvent, Profile, RuntimeStatus } from '../../shared/contract'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
-import { ConnectionsView } from './ConnectionsView'
 import { AgentOrb } from './avatars/AgentOrb'
-import { RuntimePanel } from './RuntimePanel'
+import { type SettingsTab, SettingsView } from './settings/SettingsView'
+import { UserMenu } from './settings/UserMenu'
 import logoName from './assets/logo-name.png'
 import { Embers } from './welcome/Embers'
 import { SetupWizard } from './welcome/SetupWizard'
@@ -32,7 +31,9 @@ export function App() {
   const [notice, setNotice] = useState<{ botId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
-  const [view, setView] = useState<'chat' | 'connections'>('chat')
+  const [view, setView] = useState<'chat' | 'settings'>('chat')
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
+  const [profile, setProfile] = useState<Profile>({ name: 'You' })
   // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
   const [screen, setScreen] = useState<'welcome' | 'setup' | 'app'>('welcome')
   const [loaded, setLoaded] = useState(false)
@@ -49,6 +50,7 @@ export function App() {
       }),
       window.perkos.runtimes.list().then(setRuntimes),
       window.perkos.connections.list().then(setConnections),
+      window.perkos.profile.get().then(setProfile),
     ]).finally(() => setLoaded(true))
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
@@ -117,6 +119,10 @@ export function App() {
 
   const bot = bots.find(item => item.id === selectedId)
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
+  const openSettings = (tab: SettingsTab): void => {
+    setSettingsTab(tab)
+    setView('settings')
+  }
 
   if (screen !== 'app') {
     return (
@@ -134,7 +140,7 @@ export function App() {
                 setScreen('app')
               }}
               onOpenConnections={() => {
-                setView('connections')
+                openSettings('models')
                 setScreen('app')
               }}
             />
@@ -166,21 +172,15 @@ export function App() {
             )
           })}
         </ul>
-        <button type="button" className="rail-link" aria-current={view === 'connections'} onClick={() => setView('connections')}>
-          <Plug aria-hidden="true" />
-          <span>Connections</span>
-          {connections.filter(item => item.state === 'on').length > 0 && <span className="count">{connections.filter(item => item.state === 'on').length}</span>}
-        </button>
         <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New agent</button>
+        <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
       </nav>
 
-      {view === 'connections'
-        ? <ConnectionsView connections={connections} />
+      {view === 'settings'
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.botId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ botId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
-
-      <RuntimePanel runtimes={runtimes} />
 
       {dialog !== undefined && (
         <BotDialog
