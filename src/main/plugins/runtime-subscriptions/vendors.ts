@@ -37,7 +37,22 @@ export interface Vendor {
   where: string
   binary: string
   install: { detail: string; url?: string }
+  /** The vendor's own login command. */
   loginArgs: string[]
+  /**
+   * Where the login's sign-in page may live. The app opens a printed link only on these hosts
+   * (or their subdomains), so a CLI's output can never send the person anywhere else.
+   */
+  loginHosts: string[]
+  /**
+   * True when the login opens the browser itself. Otherwise (a device-code login, as `grok login`
+   * runs with no terminal) the app opens the printed sign-in page.
+   */
+  loginOpensBrowser: boolean
+  /** The vendor's own logout command: it signs the person out of that CLI everywhere on this computer. */
+  logoutArgs: string[]
+  /** The vendor's own update command, when it has one. */
+  updateArgs?: string[]
   account(binary: string): Promise<Account>
   /** Arguments for one answer, and the text sent on stdin so a message is never read as a flag. */
   chat(input: ChatInput): { args: string[]; stdin?: string }
@@ -73,13 +88,35 @@ function readMessages(label: string): Vendor['read'] {
     if (kind === 'result' && field(line, 'is_error') === true) {
       const errors = field(line, 'errors')
       const first = Array.isArray(errors) ? text(errors[0]) : undefined
-      throw new Error(first ?? text(field(line, 'result')) ?? `${label} could not answer.`)
+      throw new Error(plainError(first ?? text(field(line, 'result')) ?? `${label} could not answer.`))
     }
     return []
   }
 }
 
 const capitalize = (value: string): string => value.charAt(0).toUpperCase() + value.slice(1)
+
+/**
+ * A vendor error as one sentence: CLIs often wrap the API's answer in JSON after a prefix
+ * such as "Internal error:", and the person only needs its `message`.
+ * @param raw - the error the CLI printed.
+ * @returns the message inside, or the text as it was.
+ */
+export function plainError(raw: string): string {
+  const start = raw.indexOf('{')
+  if (start >= 0) {
+    try {
+      const message = field(JSON.parse(raw.slice(start, raw.lastIndexOf('}') + 1)), 'message')
+      if (typeof message === 'string' && message !== '') return message.replace(/^API error \(status \d+[^)]*\):\s*/, '')
+    } catch {
+      // Not JSON after all: the text is shown as it is.
+    }
+  }
+  return raw.trim()
+}
+
+/** Whether a vendor error says the installed CLI must be updated before it can answer. */
+export const needsUpdate = (message: string): boolean => /outdated|upgrade required|update to version|too old/i.test(message)
 
 export const CLAUDE_CODE: Vendor = {
   id: 'claude-code',
@@ -88,6 +125,10 @@ export const CLAUDE_CODE: Vendor = {
   binary: 'claude',
   install: { detail: 'Install Claude Code, sign in with your Claude plan, and your agents can think with Claude.', url: 'https://docs.claude.com/en/docs/claude-code/setup' },
   loginArgs: ['auth', 'login', '--claudeai'],
+  loginHosts: ['claude.ai', 'claude.com', 'anthropic.com'],
+  loginOpensBrowser: true,
+  logoutArgs: ['auth', 'logout'],
+  updateArgs: ['update'],
   async account(binary) {
     const result = await runCli(binary, ['auth', 'status', '--json'])
     if (result.code !== 0 && /unknown (option|command)/i.test(result.stderr)) {
@@ -130,6 +171,9 @@ export const CODEX: Vendor = {
   binary: 'codex',
   install: { detail: 'Install the Codex CLI, sign in with ChatGPT, and your agents can think with your ChatGPT plan.', url: 'https://developers.openai.com/codex/cli' },
   loginArgs: ['login'],
+  loginHosts: ['openai.com', 'chatgpt.com'],
+  loginOpensBrowser: true,
+  logoutArgs: ['logout'],
   async account(binary) {
     const result = await runCli(binary, ['login', 'status'])
     const output = `${result.stdout}\n${result.stderr}`
@@ -173,7 +217,12 @@ export const GROK: Vendor = {
   where: 'Your SuperGrok or X Premium subscription',
   binary: 'grok',
   install: { detail: 'Install the Grok CLI from xAI and sign in, and your agents can think with Grok.' },
-  loginArgs: ['login'],
+  // With no terminal, `grok login` prints a device code and a link instead of opening the browser.
+  loginArgs: ['login', '--device-auth'],
+  loginHosts: ['x.ai'],
+  loginOpensBrowser: false,
+  logoutArgs: ['logout'],
+  updateArgs: ['update'],
   async account(binary) {
     const result = await runCli(binary, ['models'])
     const output = `${result.stdout}\n${result.stderr}`
@@ -194,3 +243,31 @@ export const GROK: Vendor = {
 }
 
 export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK]
+
+/** What a login printed that the person needs: the sign-in page, and the code to confirm there. */
+export interface LoginPrompt {
+  url?: string
+  code?: string
+}
+
+/**
+ * Read a login's output for the sign-in page and the code to confirm.
+ * @param output - what the login printed so far.
+ * @param hosts - the hosts the sign-in page may be on.
+ * @returns the page when it is https on one of those hosts, and the code when one is shown.
+ */
+export function readLogin(output: string, hosts: readonly string[]): LoginPrompt {
+  // Terminal colours would otherwise split the link and the code.
+  const plain = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  const url = [...plain.matchAll(/https:\/\/[^\s"'<>]+/g)].map(match => match[0]).find(candidate => {
+    try {
+      const { hostname } = new URL(candidate)
+      return hosts.some(host => hostname === host || hostname.endsWith(`.${host}`))
+    } catch {
+      return false
+    }
+  })
+  const fromUrl = url === undefined ? undefined : new URL(url).searchParams.get('user_code') ?? undefined
+  const code = fromUrl ?? /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/.exec(plain)?.[1]
+  return { ...(url === undefined ? {} : { url }), ...(code === undefined ? {} : { code }) }
+}

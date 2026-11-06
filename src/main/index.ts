@@ -34,7 +34,7 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName() })
+  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
 
   const window = new BrowserWindow({
     width: 1280,

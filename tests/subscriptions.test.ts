@@ -7,7 +7,7 @@ import type { Bot } from '../src/shared/contract'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
-import { CLAUDE_CODE, CODEX, GROK, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { CLAUDE_CODE, CODEX, GROK, readLogin, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dir: string
 let bin: string
@@ -28,16 +28,16 @@ afterEach(() => {
 function fakeCli(name: string, script: string): void {
   const file = join(bin, name)
   mkdirSync(bin, { recursive: true })
-  writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/${name}.args"\n${script}\n`)
+  writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
   chmodSync(file, 0o755)
 }
 
 const as = (vendor: Vendor, binary: string): Vendor => ({ ...vendor, binary })
 
-async function core(vendors: Vendor[]): Promise<Context> {
+async function core(vendors: Vendor[], openUrl?: (url: string) => void): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(subscriptions, { dataDir: dir, vendors })
+  await ctx.plugin(subscriptions, { dataDir: dir, vendors, ...(openUrl === undefined ? {} : { openUrl }) })
   return ctx
 }
 
@@ -122,6 +122,76 @@ echo '{"type":"result","subtype":"error_during_execution","is_error":true,"error
     const old = await ctx.runtimes.get('claude-old')?.status()
     expect(old?.detail).toContain('Run `claude update`')
     expect(old?.actions.map(action => action.id)).toEqual(['check'])
+    await ctx.fiber.dispose()
+  })
+
+  it('shows the code a device login prints and opens its page, only on the vendor\'s own host', async () => {
+    fakeCli('fake-grok', `
+if [ "$1" = "models" ]; then echo "You are not authenticated."; exit 0; fi
+printf 'To sign in, open this URL in your browser:\\n\\n  \\033[1mhttps://accounts.x.ai/oauth2/device?user_code=8CVS-H686\\033[0m\\n\\nWaiting for authorization...\\n'
+sleep 30`)
+    const opened: string[] = []
+    const ctx = await core([as(GROK, 'fake-grok')], url => opened.push(url))
+    await ctx.runtimes.act('grok', 'login')
+    for (let i = 0; i < 100 && opened.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect(opened).toEqual(['https://accounts.x.ai/oauth2/device?user_code=8CVS-H686'])
+    expect(readFileSync(join(dir, 'fake-grok.args'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['login', '--device-auth']))
+    const waiting = await ctx.runtimes.get('grok')?.status()
+    expect(waiting?.state).toBe('busy')
+    expect(waiting?.detail).toContain('Confirm the code 8CVS-H686 on accounts.x.ai')
+    expect(waiting?.actions[0]).toMatchObject({ id: 'open', href: 'https://accounts.x.ai/oauth2/device?user_code=8CVS-H686' })
+    await ctx.runtimes.act('grok', 'cancel')
+    for (let i = 0; i < 100 && (await ctx.runtimes.get('grok')?.status())?.state === 'busy'; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect((await ctx.runtimes.get('grok')?.status())?.state).toBe('needs-setup')
+
+    expect(readLogin('Open https://evil.example/x.ai?user_code=AAAA-BBBB now', ['x.ai'])).toEqual({ code: 'AAAA-BBBB' })
+    expect(readLogin('Visit https://auth.openai.com/codex/device and enter ABCD-12345', ['openai.com'])).toEqual({ url: 'https://auth.openai.com/codex/device', code: 'ABCD-12345' })
+    await ctx.fiber.dispose()
+  })
+
+  it('disconnects a subscription from this app, keeps that across starts, and signs out only on request', async () => {
+    fakeCli('fake-claude', `
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -f "${dir}/signed-out" ]; then echo '{"loggedIn":false}'; else echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; fi
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "logout" ]; then touch "${dir}/signed-out"; exit 0; fi
+echo '{"type":"result","is_error":false,"result":"hi"}'`)
+    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')])
+    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['disconnect', 'check'])
+    await ctx.runtimes.act('claude-code', 'disconnect')
+    const off = await ctx.runtimes.get('claude-code')?.status()
+    expect(off).toMatchObject({ state: 'needs-setup' })
+    expect(off?.detail).toContain('You are still signed in to Claude Code')
+    expect(off?.actions.map(action => action.id)).toEqual(['reconnect', 'logout'])
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow('Claude Code is disconnected.')
+    await ctx.fiber.dispose()
+
+    const again = await core([as(CLAUDE_CODE, 'fake-claude')])
+    expect((await again.runtimes.get('claude-code')?.status())?.actions[0]?.id).toBe('reconnect')
+    await again.runtimes.act('claude-code', 'reconnect')
+    expect((await again.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    await again.runtimes.act('claude-code', 'disconnect')
+    await again.runtimes.act('claude-code', 'logout')
+    expect(readFileSync(join(dir, 'fake-claude.args'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['auth', 'logout']))
+    expect((await again.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['login', 'check'])
+    await again.fiber.dispose()
+  })
+
+  it('shows the vendor\'s reason for refusing an old CLI, and offers the vendor\'s update', async () => {
+    fakeCli('fake-grok', `
+if [ "$1" = "models" ]; then echo "Default model: grok-4.7"; echo "  * grok-4.7 (default)"; exit 0; fi
+if [ "$1" = "update" ]; then exit 0; fi
+cat <<'JSON'
+{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Internal error: {\\n  \\"message\\": \\"API error (status 426 Upgrade Required): Your Grok CLI version (1.0.4) is outdated. Please update.\\",\\n  \\"http_status\\": 426\\n}"]}
+JSON`)
+    const ctx = await core([as(GROK, 'fake-grok')])
+    await expect(answer(ctx, 'grok')).rejects.toThrow(/^Your Grok CLI version \(1\.0\.4\) is outdated\. Please update\.$/)
+    const stale = await ctx.runtimes.get('grok')?.status()
+    expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
+    expect(stale?.detail).toContain('is outdated')
+    await ctx.runtimes.act('grok', 'update')
+    expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['disconnect', 'check'])
     await ctx.fiber.dispose()
   })
 })
