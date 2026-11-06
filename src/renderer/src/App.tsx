@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plug } from 'lucide-react'
 import type { Bot, ChatMessage, ConnectionView, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { ConnectionsView } from './ConnectionsView'
 import { AgentOrb } from './avatars/AgentOrb'
 import { RuntimePanel } from './RuntimePanel'
 import logoName from './assets/logo-name.png'
+import { Embers } from './welcome/Embers'
+import { SetupWizard } from './welcome/SetupWizard'
+import { Welcome } from './welcome/Welcome'
 
 interface LiveTurn {
   turnId: string
@@ -15,6 +19,9 @@ interface LiveTurn {
 }
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+/** How long the welcome stays up while the check runs, so it reads as a screen and not a flash. */
+const WELCOME_MS = 1200
 
 export function App() {
   const [bots, setBots] = useState<Bot[]>([])
@@ -26,16 +33,23 @@ export function App() {
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<'chat' | 'connections'>('chat')
+  // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
+  const [screen, setScreen] = useState<'welcome' | 'setup' | 'app'>('welcome')
+  const [loaded, setLoaded] = useState(false)
+  const [welcomed, setWelcomed] = useState(false)
   const selectedRef = useRef<string | undefined>(undefined)
   selectedRef.current = selectedId
 
   useEffect(() => {
-    void window.perkos.bots.list().then(list => {
-      setBots(list)
-      setSelectedId(current => current ?? list[0]?.id)
-    })
-    void window.perkos.runtimes.list().then(setRuntimes)
-    void window.perkos.connections.list().then(setConnections)
+    const shown = setTimeout(() => setWelcomed(true), WELCOME_MS)
+    void Promise.all([
+      window.perkos.bots.list().then(list => {
+        setBots(list)
+        setSelectedId(current => current ?? list[0]?.id)
+      }),
+      window.perkos.runtimes.list().then(setRuntimes),
+      window.perkos.connections.list().then(setConnections),
+    ]).finally(() => setLoaded(true))
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
@@ -81,10 +95,16 @@ export function App() {
       }
     })
     return () => {
+      clearTimeout(shown)
       off()
       window.removeEventListener('focus', refresh)
     }
   }, [])
+
+  const configured = hasModel(runtimes)
+  useEffect(() => {
+    if (screen === 'welcome' && loaded && welcomed && configured) setScreen('app')
+  }, [screen, loaded, welcomed, configured])
 
   useEffect(() => {
     setNotice(undefined)
@@ -97,6 +117,31 @@ export function App() {
 
   const bot = bots.find(item => item.id === selectedId)
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
+
+  if (screen !== 'app') {
+    return (
+      <div className="first-run">
+        <Embers />
+        {screen === 'welcome'
+          ? <Welcome phase={!loaded ? 'checking' : configured ? 'ready' : 'setup'} onStart={() => setScreen('setup')} />
+          : (
+            <SetupWizard
+              runtimes={runtimes}
+              connections={connections}
+              sparky={sparkyOf(bots)}
+              onDone={() => {
+                setSelectedId(sparkyOf(bots)?.id ?? selectedId)
+                setScreen('app')
+              }}
+              onOpenConnections={() => {
+                setView('connections')
+                setScreen('app')
+              }}
+            />
+          )}
+      </div>
+    )
+  }
 
   return (
     <div className="app">

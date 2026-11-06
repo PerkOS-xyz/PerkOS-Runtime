@@ -30,9 +30,20 @@ const SPARKY: BotDraft = {
   runtime: 'builtin',
   model: '',
   instructions:
-    'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '
-    + 'Help the person set up their agents and connect the agents they already use. Keep answers short: numbered steps, plain words.',
+    'You are Sparky, the PerkOS helper. Help the person set up their agents, pick the models they think with and connect the agents they already use. '
+    + 'Keep answers short: numbered steps, plain words. Answer in the language the person writes in.',
 }
+
+/**
+ * Sparky's instructions from earlier versions, which said it always runs on a local model.
+ * Sparky can now run on a free model online too, so an unedited copy of one of these is replaced.
+ */
+const EARLIER_SPARKY_INSTRUCTIONS = new Set([
+  'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '
+    + 'Help the person set up their bots and connect the agents they already use. Keep answers short: numbered steps, plain words.',
+  'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. '
+    + 'Help the person set up their agents and connect the agents they already use. Keep answers short: numbered steps, plain words.',
+])
 
 /**
  * Read one stored bot. Bots saved before roles existed carried a colour
@@ -47,7 +58,8 @@ function readBot(value: unknown): Bot | undefined {
     || typeof instructions !== 'string' || typeof createdAt !== 'number') return undefined
   const role = typeof bot['role'] === 'string' ? bot['role'] : (name === 'Sparky' ? 'assistant' : '')
   const avatar = isAgentAvatar(bot['avatar']) ? bot['avatar'] : defaultAvatar(role, name)
-  return { id, name, role, avatar, runtime, model, instructions, createdAt }
+  const current = EARLIER_SPARKY_INSTRUCTIONS.has(instructions) ? SPARKY.instructions : instructions
+  return { id, name, role, avatar, runtime, model, instructions: current, createdAt }
 }
 
 export class Bots extends Service {
@@ -62,8 +74,12 @@ export class Bots extends Service {
     if (stored === null) {
       this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now() }]
       writeJson(this.file, this.items)
-    } else if (Array.isArray(stored) && stored.some(bot => !isAgentAvatar((bot as Record<string, unknown> | null)?.['avatar']))) {
-      // Agents saved before avatars existed keep the look they get now, even if their role changes later.
+    } else if (Array.isArray(stored) && stored.some(bot => {
+      const fields = bot as Record<string, unknown> | null
+      return !isAgentAvatar(fields?.['avatar']) || EARLIER_SPARKY_INSTRUCTIONS.has(String(fields?.['instructions']))
+    })) {
+      // Agents saved before avatars existed keep the look they get now, even if their role changes later,
+      // and Sparky's unedited instructions from earlier versions are stored in their current form.
       writeJson(this.file, this.items)
     }
   }

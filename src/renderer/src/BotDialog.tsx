@@ -43,7 +43,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   const [draft, setDraft] = useState<BotDraft>(() => bot ?? {
     name: '',
     role: 'researcher',
-    runtime: runtimes[0]?.id ?? 'ollama',
+    runtime: runtimes.find(item => item.state === 'ready')?.id ?? runtimes[0]?.id ?? 'builtin',
     model: '',
     instructions: '',
   })

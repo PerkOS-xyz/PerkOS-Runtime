@@ -57,14 +57,16 @@ describe('agent avatars', () => {
     await ctx.fiber.dispose()
   })
 
-  it('gives agents saved before avatars a face once, and stores it', async () => {
+  it('gives agents saved before avatars a face once, refreshes Sparky\'s unedited instructions, and stores both', async () => {
     writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
-      { id: 'a', name: 'Sparky', role: 'assistant', runtime: 'ollama', model: '', instructions: '', createdAt: 1 },
+      { id: 'a', name: 'Sparky', role: 'assistant', runtime: 'ollama', model: '', instructions: 'You are Sparky, the PerkOS helper. You run on a local model on this computer, with no account and no key. Help the person set up their bots and connect the agents they already use. Keep answers short: numbered steps, plain words.', createdAt: 1 },
       { id: 'b', name: 'Copy', role: 'Copywriter', runtime: 'ollama', model: '', instructions: '', createdAt: 2 },
     ]))
     const ctx = await bots()
     const [sparky, copy] = ctx.bots.list()
     expect(sparky?.avatar).toBe(SPARKY_AVATAR)
+    expect(sparky?.instructions).not.toContain('local model')
+    expect(JSON.parse(readFileSync(join(dataDir, 'bots.json'), 'utf8'))[0].instructions).toBe(sparky?.instructions)
     expect(AVATAR_ARCHETYPES.find(item => item.id === copy?.avatar)?.roles).toContain('builder')
     expect(JSON.parse(readFileSync(join(dataDir, 'bots.json'), 'utf8'))[1].avatar).toBe(copy?.avatar)
     expect(defaultAvatar('Copywriter', 'Copy')).toBe(copy?.avatar)
