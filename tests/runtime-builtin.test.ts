@@ -8,6 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CoreEvent, RuntimeStatus } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
+import { Orgs } from '../src/main/core/orgs'
 import { Chats } from '../src/main/core/chats'
 import { downloadVerified } from '../src/main/core/download'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -126,6 +127,7 @@ describe('local fallback', () => {
   it('answers a built-in bot with Ollama when only Ollama is ready, and says so', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir: dir })
     await ctx.plugin(Bots, { dataDir: dir })
     await ctx.plugin(Chats, { dataDir: dir })
     const status = (id: string, state: RuntimeStatus['state'], models: string[]): RuntimeStatus => ({

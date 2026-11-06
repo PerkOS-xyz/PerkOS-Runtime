@@ -6,7 +6,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type BrowserWindow, ipcMain, shell } from 'electron'
 import { isAgentAvatar } from '../shared/avatars'
 import { field } from './core/json'
-import type { BotDraft, CoreEvent } from '../shared/contract'
+import type { BotDraft, CoreEvent, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -21,11 +22,34 @@ function draft(value: unknown): BotDraft {
   return {
     name: text(fields['name'], 'name'),
     role: typeof fields['role'] === 'string' ? fields['role'] : '',
+    ...(typeof fields['orgId'] === 'string' ? { orgId: fields['orgId'] } : {}),
     // Anything but a catalog id or a small JPEG is dropped, and the agent gets its role's default.
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
+  }
+}
+
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal'>> {
+  const name = field(value, 'name')
+  const goal = field(value, 'goal')
+  return { ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+}
+
+/** The task fields a window may set; anything else is dropped. */
+function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
+  const name = field(value, 'name')
+  const prompt = field(value, 'prompt')
+  const status = field(value, 'status')
+  const priority = field(value, 'priority')
+  const agentId = field(value, 'agentId')
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof prompt === 'string' ? { prompt } : {}),
+    ...(TASK_STATUSES.includes(status as TaskStatus) ? { status: status as TaskStatus } : {}),
+    ...(TASK_PRIORITIES.includes(priority as TaskPriority) ? { priority: priority as TaskPriority } : {}),
+    ...(typeof agentId === 'string' ? { agentId } : {}),
   }
 }
 
@@ -44,6 +68,22 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'runtimes.list': () => ctx.runtimes.statuses(),
     'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
     'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
+    'orgs.create': name => ctx.orgs.create(text(name, 'name')),
+    'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
+    'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
+    'projects.list': () => ctx.projects.list(),
+    'projects.create': value => ctx.projects.create({
+      orgId: text(field(value, 'orgId'), 'business'),
+      name: text(field(value, 'name'), 'name'),
+      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+    }),
+    'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
+    'projects.remove': id => ctx.projects.remove(text(id, 'project')),
+    'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
+    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
+    'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),
+    'tasks.remove': id => ctx.projects.removeTask(text(id, 'task')),
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
@@ -70,6 +110,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('runtimes/changed', runtimes => send({ type: 'runtimes', runtimes })),
     ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
+    ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),
+    ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
+    ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
     ctx.on('turn/event', event => send(event)),
   ]
   return () => {

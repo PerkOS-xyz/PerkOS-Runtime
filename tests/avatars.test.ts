@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Orgs } from '../src/main/core/orgs'
 import { AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, MAX_AVATAR_PHOTO_LENGTH, SPARKY_AVATAR } from '../src/shared/avatars'
 
 let dataDir: string
@@ -19,6 +20,7 @@ afterEach(() => {
 
 async function bots(): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   return ctx
 }

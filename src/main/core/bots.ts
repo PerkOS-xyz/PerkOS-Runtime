@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { defaultAvatar, isAgentAvatar } from '../../shared/avatars'
+import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft } from '../../shared/contract'
 import { readJson, writeJson } from './store'
 
@@ -59,10 +59,16 @@ function readBot(value: unknown): Bot | undefined {
   const role = typeof bot['role'] === 'string' ? bot['role'] : (name === 'Sparky' ? 'assistant' : '')
   const avatar = isAgentAvatar(bot['avatar']) ? bot['avatar'] : defaultAvatar(role, name)
   const current = EARLIER_SPARKY_INSTRUCTIONS.has(instructions) ? SPARKY.instructions : instructions
-  return { id, name, role, avatar, runtime, model, instructions: current, createdAt }
+  const orgId = typeof bot['orgId'] === 'string' ? bot['orgId'] : undefined
+  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, instructions: current, createdAt }
 }
 
+/** Sparky coordinates every business, so it belongs to none. */
+const worksEverywhere = (bot: Bot): boolean => bot.avatar === SPARKY_AVATAR
+
 export class Bots extends Service {
+  static readonly inject = ['orgs']
+
   private readonly file: string
   private items: Bot[]
 
@@ -80,6 +86,12 @@ export class Bots extends Service {
     })) {
       // Agents saved before avatars existed keep the look they get now, even if their role changes later,
       // and Sparky's unedited instructions from earlier versions are stored in their current form.
+      writeJson(this.file, this.items)
+    }
+    // Agents saved before businesses existed join the first business.
+    if (this.items.some(bot => bot.orgId === undefined && !worksEverywhere(bot))) {
+      const orgId = ctx.orgs.defaultOrg().id
+      this.items = this.items.map(bot => (bot.orgId === undefined && !worksEverywhere(bot) ? { ...bot, orgId } : bot))
       writeJson(this.file, this.items)
     }
   }
@@ -102,7 +114,9 @@ export class Bots extends Service {
    * @returns the stored bot.
    */
   create(draft: BotDraft): Bot {
-    const bot: Bot = { ...clean(draft), id: randomUUID(), createdAt: Date.now() }
+    const orgId = draft.orgId ?? this.ctx.orgs.active()
+    if (!this.ctx.orgs.has(orgId)) throw new Error('That business no longer exists.')
+    const bot: Bot = { ...clean({ ...draft, orgId }), id: randomUUID(), createdAt: Date.now() }
     this.items.push(bot)
     this.save()
     return bot
@@ -143,6 +157,7 @@ function clean(draft: BotDraft): BotDraft {
     name,
     role,
     avatar: isAgentAvatar(draft.avatar) ? draft.avatar : defaultAvatar(role, name),
+    ...(draft.orgId === undefined ? {} : { orgId: draft.orgId }),
     runtime: draft.runtime,
     model: draft.model.trim(),
     instructions: draft.instructions.trim().slice(0, 8000),
