@@ -116,7 +116,7 @@ describe('runtime-builtin', () => {
       const after = await runtime?.status()
       expect(after?.state).toBe('ready')
       expect(after?.defaultModel).toBe(BUILTIN_MODEL.id)
-      expect(after?.detail).toMatch(/starts when a bot talks/)
+      expect(after?.detail).toMatch(/starts when an agent talks/)
     }
     await ctx.fiber.dispose()
   })

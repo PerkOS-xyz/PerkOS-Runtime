@@ -73,7 +73,7 @@ class OllamaRuntime implements BotRuntime {
         return {
           ...base,
           state: 'unavailable',
-          detail: 'Optional. If you use Ollama, your bots can run its models too. The built-in model works without it.',
+          detail: 'Optional. If you use Ollama, your agents can run its models too. The built-in model works without it.',
           actions: [{ id: 'install', label: 'Get Ollama', href: 'https://ollama.com/download' }],
         }
       }

@@ -3,7 +3,7 @@ import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
 import { AgentOrb } from './avatars/AgentOrb'
 import { agentVisual, ROLE_CHOICES } from './avatars/agentVisuals'
 
-/** Create or edit a bot: name, role (its avatar), where it runs, model and instructions. */
+/** Create or edit an agent: name, role (its avatar), where it runs, model and instructions. */
 export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   bot?: Bot
   runtimes: RuntimeStatus[]
@@ -30,7 +30,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New bot' : draft.name} role={draft.role} size={44} />{bot === undefined ? 'New bot' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} size={44} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
@@ -69,11 +69,11 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
         </div>
         <div className="field">
           <label htmlFor="bot-instructions">Instructions</label>
-          <textarea id="bot-instructions" value={draft.instructions} placeholder="What this bot does and how it should answer." onChange={event => set({ instructions: event.target.value })} />
+          <textarea id="bot-instructions" value={draft.instructions} placeholder="What this agent does and how it should answer." onChange={event => set({ instructions: event.target.value })} />
         </div>
         <div className="dialog-actions">
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          <button type="button" className="primary" onClick={save} disabled={draft.name.trim() === ''}>{bot === undefined ? 'Create bot' : 'Save'}</button>
+          <button type="button" className="primary" onClick={save} disabled={draft.name.trim() === ''}>{bot === undefined ? 'Create agent' : 'Save'}</button>
         </div>
       </div>
     </div>

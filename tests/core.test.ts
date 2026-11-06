@@ -84,7 +84,7 @@ describe('bots', () => {
   })
 
   it('refuses a bot without a name', () => {
-    expect(() => ctx.bots.create({ name: ' ', role: '', runtime: 'echo', model: '', instructions: '' })).toThrow('A bot needs a name.')
+    expect(() => ctx.bots.create({ name: ' ', role: '', runtime: 'echo', model: '', instructions: '' })).toThrow('An agent needs a name.')
   })
 })
 

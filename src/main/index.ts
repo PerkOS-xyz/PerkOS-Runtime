@@ -5,11 +5,14 @@
  */
 import { join } from 'node:path'
 import { app, BrowserWindow, shell } from 'electron'
+import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { startCore } from './core/app'
 
 async function main(): Promise<void> {
   await app.whenReady()
+  // Without this, macOS shows Electron's dock icon while the app runs from source.
+  if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data') })
 
   const window = new BrowserWindow({
@@ -17,7 +20,8 @@ async function main(): Promise<void> {
     height: 820,
     minWidth: 960,
     minHeight: 620,
-    title: 'PerkOS Bot',
+    title: 'PerkOS Agent',
+    icon,
     backgroundColor: '#0d0a09',
     show: false,
     webPreferences: {

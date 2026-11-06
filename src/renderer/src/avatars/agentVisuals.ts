@@ -43,7 +43,7 @@ export const ROLE_CHOICES: ReadonlyArray<{ id: string; label: string }> = [
   { id: "researcher", label: "Researcher" },
   { id: "builder", label: "Builder" },
   { id: "reviewer", label: "Reviewer" },
-  { id: "marketing", label: "Marketing" },
+  { id: "marketing", label: "Distribution" },
   { id: "sales", label: "Sales" },
   { id: "support", label: "Support" },
   { id: "analyst", label: "Analyst" },

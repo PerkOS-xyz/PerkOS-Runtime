@@ -21,7 +21,7 @@ export function RuntimePanel({ runtimes }: { runtimes: RuntimeStatus[] }) {
   return (
     <aside className="panel" aria-label="Runtimes">
       <h3>This computer</h3>
-      <p className="lead">Where your bots run. Everything here works with no account.</p>
+      <p className="lead">Where your agents run. Everything here works with no account.</p>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       {runtimes.map(runtime => (
         <section className="card" key={runtime.id}>

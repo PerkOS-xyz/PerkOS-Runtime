@@ -54,7 +54,7 @@ class BuiltinRuntime implements BotRuntime {
       models: [BUILTIN_MODEL.id],
       defaultModel: BUILTIN_MODEL.id,
       state: 'ready',
-      detail: running === undefined ? `${BUILTIN_MODEL.label} is ready. It starts when a bot talks.` : `${BUILTIN_MODEL.label} is running with a ${running.context.toLocaleString('en-US')}-token context.`,
+      detail: running === undefined ? `${BUILTIN_MODEL.label} is ready. It starts when an agent talks.` : `${BUILTIN_MODEL.label} is running with a ${running.context.toLocaleString('en-US')}-token context.`,
       actions: running === undefined ? [] : [{ id: 'stop', label: 'Stop' }],
     }
   }
