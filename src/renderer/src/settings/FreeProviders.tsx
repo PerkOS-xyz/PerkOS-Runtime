@@ -1,39 +1,22 @@
 import { useState } from 'react'
-import { Check, CircleAlert, ExternalLink, KeyRound, LockOpen, Plug } from 'lucide-react'
-import type { ConnectionView } from '../../shared/contract'
+import { Check, CircleAlert, ExternalLink, KeyRound, LockOpen } from 'lucide-react'
+import type { ConnectionView } from '../../../shared/contract'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
-/** The Connections screen: every provider an agent can run on, grouped. Free providers today. */
-export function ConnectionsView({ connections }: { connections: ConnectionView[] }) {
+/** Settings, Models: free providers online, one card each. Keys stay in the core, encrypted by the system keychain. */
+export function FreeProviders({ connections }: { connections: ConnectionView[] }) {
   const free = connections.filter(item => item.section === 'free')
-  const on = connections.filter(item => item.state === 'on').length
   return (
-    <main className="stage connections">
-      <header className="stage-head">
-        <span className="head-tile"><Plug aria-hidden="true" /></span>
-        <div>
-          <h1>Connections</h1>
-          <div className="source">{on === 0 ? 'Nothing connected yet' : `${on} connected`} · keys stay on this computer, encrypted by your system keychain</div>
-        </div>
-      </header>
-      <div className="connections-body">
-        <div className="conn-hero">
-          <div className="conn-kicker">Your tools, all at the same table</div>
-          <h2>Connect your agents.</h2>
-          <p>Bring the intelligence you already use. Keep control of where it runs.</p>
-        </div>
-        <section aria-labelledby="free-title">
-          <div className="conn-section-head">
-            <h3 id="free-title">Free to start</h3>
-            <p>Online models that cost nothing. Answers come from the provider, not this computer.</p>
-          </div>
-          <div className="conn-grid">
-            {free.map((item, index) => <ProviderCard key={item.providerId} item={item} index={index} />)}
-          </div>
-        </section>
+    <section className="settings-section" aria-labelledby="free-title">
+      <div className="conn-section-head">
+        <h3 id="free-title">Free online</h3>
+        <p>Models that cost nothing. Answers come from the provider, not this computer. Keys stay here, encrypted by your system keychain.</p>
       </div>
-    </main>
+      <div className="conn-grid">
+        {free.map((item, index) => <ProviderCard key={item.providerId} item={item} index={index} />)}
+      </div>
+    </section>
   )
 }
 

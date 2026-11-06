@@ -28,6 +28,11 @@ export interface Bot {
   createdAt: number
 }
 
+/** The person using the app. There is no account; the name only labels them. */
+export interface Profile {
+  name: string
+}
+
 /** Fields a person sets when creating or editing a bot. */
 export type BotDraft = Omit<Bot, 'id' | 'createdAt'>
 
@@ -120,6 +125,10 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+  }
+  profile: {
+    get(): Promise<Profile>
+    update(patch: Partial<Profile>): Promise<Profile>
   }
   connections: {
     list(): Promise<ConnectionView[]>

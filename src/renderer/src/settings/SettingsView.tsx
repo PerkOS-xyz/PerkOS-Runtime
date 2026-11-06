@@ -1,0 +1,94 @@
+import { useState } from 'react'
+import { Cpu, Settings, UserRound } from 'lucide-react'
+import type { ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { FreeProviders } from './FreeProviders'
+import { LocalModels } from './LocalModels'
+
+export type SettingsTab = 'models' | 'profile'
+
+const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
+  { id: 'models', label: 'Models', Icon: Cpu },
+  { id: 'profile', label: 'Profile', Icon: UserRound },
+]
+
+/** Settings: the models agents think with (on this computer and free online) and the person's profile. */
+export function SettingsView({ tab, onTab, runtimes, connections, profile, onProfile, onRunSetup }: {
+  tab: SettingsTab
+  onTab: (tab: SettingsTab) => void
+  runtimes: RuntimeStatus[]
+  connections: ConnectionView[]
+  profile: Profile
+  onProfile: (profile: Profile) => void
+  onRunSetup: () => void
+}) {
+  const ready = runtimes.filter(runtime => runtime.state === 'ready').length
+  return (
+    <main className="stage settings">
+      <header className="stage-head">
+        <span className="head-tile"><Settings aria-hidden="true" /></span>
+        <div>
+          <h1>Settings</h1>
+          <div className="source">{ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`} · everything stays on this computer</div>
+        </div>
+      </header>
+      <nav className="settings-tabs" aria-label="Settings">
+        {TABS.map(({ id, label, Icon }) => (
+          <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>
+            <Icon aria-hidden="true" />{label}
+          </button>
+        ))}
+      </nav>
+      <div className="settings-body">
+        {tab === 'models'
+          ? (
+            <>
+              <LocalModels runtimes={runtimes} />
+              <FreeProviders connections={connections} />
+            </>
+          )
+          : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+      </div>
+    </main>
+  )
+}
+
+function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onProfile: (profile: Profile) => void; onRunSetup: () => void }) {
+  const [name, setName] = useState(profile.name)
+  const [error, setError] = useState<string | undefined>()
+  const [saved, setSaved] = useState(false)
+  const save = (): void => {
+    setError(undefined)
+    setSaved(false)
+    window.perkos.profile.update({ name }).then(
+      next => {
+        onProfile(next)
+        setSaved(true)
+      },
+      (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)),
+    )
+  }
+  return (
+    <section className="settings-section" aria-labelledby="profile-title">
+      <div className="conn-section-head">
+        <h3 id="profile-title">You</h3>
+        <p>There is no account. Your name only shows in this app.</p>
+      </div>
+      <form className="profile-form" onSubmit={event => { event.preventDefault(); save() }}>
+        <div className="field">
+          <label htmlFor="profile-name">Your name</label>
+          <input id="profile-name" value={name} maxLength={60} onChange={event => { setName(event.target.value); setSaved(false) }} />
+        </div>
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+        <div className="profile-actions">
+          <button type="submit" className="primary" disabled={name.trim() === '' || name.trim() === profile.name}>Save</button>
+          {saved && <span className="hint" role="status">Saved.</span>}
+        </div>
+      </form>
+      <div className="conn-section-head profile-setup">
+        <h3>Setup</h3>
+        <p>Walk through choosing Sparky&apos;s model again.</p>
+      </div>
+      <button type="button" className="ghost" onClick={onRunSetup}>Run setup again</button>
+    </section>
+  )
+}

@@ -5,6 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { type BrowserWindow, ipcMain, shell } from 'electron'
 import { isAgentAvatar } from '../shared/avatars'
+import { field } from './core/json'
 import type { BotDraft, CoreEvent } from '../shared/contract'
 
 export const EVENT_CHANNEL = 'perkos:event'
@@ -43,6 +44,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'runtimes.list': () => ctx.runtimes.statuses(),
     'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
     'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'profile.get': () => ctx.profile.get(),
+    'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
     'connections.connect': (providerId, key) => ctx.connections.connect(text(providerId, 'provider'), key === undefined ? undefined : text(key, 'key')),
     'connections.disconnect': providerId => ctx.connections.disconnect(text(providerId, 'provider')),

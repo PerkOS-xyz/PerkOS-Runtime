@@ -10,6 +10,7 @@ import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Connections } from './connections'
+import { ProfileService } from './profile'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
 
@@ -18,6 +19,8 @@ export interface CoreOptions {
   dataDir: string
   /** Encrypts keys with the system keychain. */
   box: SecretBox
+  /** The person's name until they set one, such as the computer account's name. */
+  defaultName: string
 }
 
 /**
@@ -28,11 +31,12 @@ export interface CoreOptions {
 export async function startCore(options: CoreOptions): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
+  await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
   await ctx.plugin(Chats, { dataDir: options.dataDir })
-  // Built-in plugins, in this order: the built-in model first, so it heads "This computer".
+  // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
