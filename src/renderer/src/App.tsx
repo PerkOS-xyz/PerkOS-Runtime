@@ -1,0 +1,227 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import { BotDialog } from './BotDialog'
+import { Orb } from './Orb'
+import { RuntimePanel } from './RuntimePanel'
+
+interface LiveTurn {
+  turnId: string
+  source: string
+  text: string
+  status?: string
+}
+
+const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+export function App() {
+  const [bots, setBots] = useState<Bot[]>([])
+  const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
+  const [selectedId, setSelectedId] = useState<string | undefined>()
+  const [history, setHistory] = useState<ChatMessage[]>([])
+  const [live, setLive] = useState<Record<string, LiveTurn>>({})
+  const [notice, setNotice] = useState<{ botId: string; text: string } | undefined>()
+  const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
+  const selectedRef = useRef<string | undefined>(undefined)
+  selectedRef.current = selectedId
+
+  useEffect(() => {
+    void window.perkos.bots.list().then(list => {
+      setBots(list)
+      setSelectedId(current => current ?? list[0]?.id)
+    })
+    void window.perkos.runtimes.list().then(setRuntimes)
+    const refresh = (): void => void window.perkos.runtimes.refresh()
+    window.addEventListener('focus', refresh)
+    const off = window.perkos.onEvent((event: CoreEvent) => {
+      switch (event.type) {
+        case 'bots':
+          setBots(event.bots)
+          return
+        case 'runtimes':
+          setRuntimes(event.runtimes)
+          return
+        case 'turn/start':
+          setLive(turns => ({ ...turns, [event.botId]: { turnId: event.turnId, source: event.source, text: '' } }))
+          return
+        case 'turn/text':
+          setLive(turns => {
+            const turn = turns[event.botId]
+            return turn === undefined ? turns : { ...turns, [event.botId]: { ...turn, text: turn.text + event.delta } }
+          })
+          return
+        case 'turn/status':
+          setLive(turns => {
+            const turn = turns[event.botId]
+            return turn === undefined ? turns : { ...turns, [event.botId]: { ...turn, status: event.text } }
+          })
+          return
+        case 'turn/done':
+          if (event.botId === selectedRef.current) setHistory(messages => [...messages, event.message])
+          setLive(turns => {
+            const { [event.botId]: _finished, ...rest } = turns
+            return rest
+          })
+          return
+        case 'turn/error':
+          setNotice({ botId: event.botId, text: event.error })
+          setLive(turns => {
+            const { [event.botId]: _failed, ...rest } = turns
+            return rest
+          })
+          return
+      }
+    })
+    return () => {
+      off()
+      window.removeEventListener('focus', refresh)
+    }
+  }, [])
+
+  useEffect(() => {
+    setNotice(undefined)
+    if (selectedId === undefined) {
+      setHistory([])
+      return
+    }
+    void window.perkos.chats.history(selectedId).then(setHistory)
+  }, [selectedId])
+
+  const bot = bots.find(item => item.id === selectedId)
+  const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
+
+  return (
+    <div className="app">
+      <nav className="rail" aria-label="Your bots">
+        <div className="wordmark"><strong>PerkOS Bot</strong><span>local</span></div>
+        <div className="eyebrow">Your bots</div>
+        <ul className="bot-list">
+          {bots.map((item, index) => {
+            const runtime = runtimeOf(item)
+            return (
+              <li key={item.id}>
+                <button type="button" className="bot-item" style={{ animationDelay: `${index * 40}ms` }} aria-current={item.id === selectedId} onClick={() => setSelectedId(item.id)}>
+                  <Orb hue={item.hue} size={34} thinking={live[item.id] !== undefined} />
+                  <span>
+                    <span className="name">{item.name}</span>
+                    <br />
+                    <span className="meta">{runtime?.label ?? item.runtime}{item.model !== '' ? ` · ${item.model}` : ''}</span>
+                  </span>
+                  <span className="dot" data-state={runtime?.state ?? 'unavailable'} />
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+        <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New bot</button>
+      </nav>
+
+      {bot === undefined
+        ? <main className="stage"><div className="transcript"><div className="empty"><h2>No bot selected</h2><p>Create a bot to start.</p></div></div></main>
+        : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.botId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ botId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
+
+      <RuntimePanel runtimes={runtimes} />
+
+      {dialog !== undefined && (
+        <BotDialog
+          {...(dialog.bot === undefined ? {} : { bot: dialog.bot })}
+          runtimes={runtimes}
+          onClose={() => setDialog(undefined)}
+          onSaved={saved => {
+            setDialog(undefined)
+            setSelectedId(saved.id)
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotice, onSent }: {
+  bot: Bot
+  runtime: RuntimeStatus | undefined
+  history: ChatMessage[]
+  live: LiveTurn | undefined
+  notice: string | undefined
+  onEdit: () => void
+  onCleared: () => void
+  onNotice: (text: string) => void
+  onSent: (message: ChatMessage) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const end = useRef<HTMLDivElement>(null)
+  const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' })
+  }, [history.length, live?.text])
+
+  const send = (): void => {
+    const text = draft.trim()
+    if (text === '' || live !== undefined) return
+    setDraft('')
+    onSent({ role: 'user', content: text, at: Date.now() })
+    window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))
+  }
+
+  return (
+    <main className="stage">
+      <header className="stage-head">
+        <Orb hue={bot.hue} size={44} thinking={live !== undefined} />
+        <div>
+          <h1>{bot.name}</h1>
+          <div className="source">
+            <b>{runtime?.label ?? bot.runtime}</b>{model !== '' ? ` · ${model}` : ''} · {runtime?.where ?? 'Not available'}
+          </div>
+        </div>
+        <div className="head-actions">
+          <button type="button" className="ghost" onClick={onEdit}>Edit</button>
+          {history.length > 0 && <button type="button" className="ghost" onClick={() => void window.perkos.chats.clear(bot.id).then(onCleared)}>Clear chat</button>}
+        </div>
+      </header>
+
+      <div className="transcript" aria-live="polite">
+        {history.length === 0 && live === undefined && (
+          <div className="empty">
+            <Orb hue={bot.hue} size={72} />
+            <h2>Say hello to {bot.name}</h2>
+            <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This bot\'s runtime is not available.'}</p>
+          </div>
+        )}
+        {history.map(message => (
+          <div key={`${message.at}-${message.role}`} className={`msg ${message.role}`}>
+            {message.content}
+            {message.role === 'assistant' && message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
+          </div>
+        ))}
+        {live !== undefined && (
+          <div className="msg assistant">
+            {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
+          </div>
+        )}
+        {notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
+        <div ref={end} />
+      </div>
+
+      <div className="composer">
+        <div className="composer-box">
+          <textarea
+            rows={1}
+            value={draft}
+            placeholder={`Message ${bot.name}`}
+            aria-label={`Message ${bot.name}`}
+            onChange={event => setDraft(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault()
+                send()
+              }
+            }}
+          />
+          {live !== undefined
+            ? <button type="button" className="ghost" onClick={() => void window.perkos.chats.stop(bot.id)}>Stop</button>
+            : <button type="button" className="primary" onClick={send} disabled={draft.trim() === ''}>Send</button>}
+        </div>
+      </div>
+    </main>
+  )
+}
