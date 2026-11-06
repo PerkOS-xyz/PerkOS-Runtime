@@ -23,7 +23,7 @@ async function boot(): Promise<Context> {
 function echoRuntime(delayMs = 0): BotRuntime {
   return {
     id: 'echo',
-    status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', state: 'ready', detail: 'Ready.', models: ['echo-1'], defaultModel: 'echo-1', actions: [] }),
+    status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['echo-1'], defaultModel: 'echo-1', actions: [] }),
     async *chat(request) {
       const last = request.messages.at(-1)?.content ?? ''
       for (const word of `you said ${last}`.split(' ')) {

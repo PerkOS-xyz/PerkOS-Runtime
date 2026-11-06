@@ -1,0 +1,220 @@
+/**
+ * Free models online: offers each free provider on the Connections screen and
+ * answers agents through the connected ones. A model id is
+ * `<provider>/<model>`. When a provider is busy or refuses before any text
+ * arrives, the turn moves to the next connected provider and says so.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { RuntimeStatus } from '../../../shared/contract'
+import type { ActiveConnection } from '../../core/connections'
+import { field } from '../../core/json'
+import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
+import { sse } from '../../core/sse'
+import { FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault } from './catalog'
+
+export const name = 'runtime-free'
+export const inject = ['runtimes', 'connections']
+
+export interface Config {
+  /** The providers to offer; the built-in catalog when absent. */
+  providers?: FreeProvider[]
+}
+
+/** A provider's refusal, with the HTTP status when there was one. */
+class ProviderError extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message)
+  }
+}
+
+const refused = (status: number): boolean => status === 401 || status === 403
+
+/** The provider's own error text from a JSON error body, kept short. */
+async function errorText(response: Response): Promise<string> {
+  const body = await response.text().catch(() => '')
+  try {
+    const parsed: unknown = JSON.parse(body)
+    const error = field(parsed, 'error')
+    const message = typeof error === 'string' ? error : field(error, 'message') ?? field(parsed, 'message') ?? field(parsed, 'detail')
+    if (typeof message === 'string' && message !== '') return message.slice(0, 160)
+  } catch {
+    // Not JSON: the status line says enough.
+  }
+  return `HTTP ${response.status}`
+}
+
+async function get(url: string, provider: FreeProvider, key: string | undefined, signal: AbortSignal): Promise<Response> {
+  try {
+    return await fetch(url, { headers: { ...provider.headers, ...(key === undefined ? {} : { authorization: `Bearer ${key}` }) }, signal })
+  } catch {
+    throw new ProviderError(`Could not reach ${provider.label}. Check the internet connection and try again.`)
+  }
+}
+
+/**
+ * Check a key (or a keyless service) and list the free chat models.
+ * @param provider - the provider.
+ * @param key - the pasted key, if the provider needs one.
+ * @param signal - aborts the check.
+ * @returns model ids, as chat requests name them.
+ */
+export async function listModels(provider: FreeProvider, key: string | undefined, signal: AbortSignal): Promise<string[]> {
+  const keyRefused = `${provider.label} did not accept that key. Copy it again from ${provider.label} and paste it here.`
+  if (provider.keyCheckUrl !== undefined && key !== undefined) {
+    const check = await get(provider.keyCheckUrl, provider, key, signal)
+    if (refused(check.status)) throw new ProviderError(keyRefused, check.status)
+    if (!check.ok) throw new ProviderError(`${provider.label} answered ${await errorText(check)}. Try again in a minute.`, check.status)
+  }
+  const response = await get(provider.modelsUrl ?? `${provider.baseUrl}/models`, provider, key, signal)
+  if (refused(response.status)) throw new ProviderError(keyRefused, response.status)
+  if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response)}. Try again in a minute.`, response.status)
+  const data = field(await response.json().catch(() => undefined), 'data')
+  const ids = (Array.isArray(data) ? data : [])
+    .map(entry => field(entry, 'id'))
+    .filter((id): id is string => typeof id === 'string')
+    .map(id => (provider.stripPrefix !== undefined && id.startsWith(provider.stripPrefix) ? id.slice(provider.stripPrefix.length) : id))
+    .filter(id => (provider.freeOnly?.(id) ?? true) && !NOT_CHAT.test(id))
+  const models = [...new Set(ids)]
+  if (models.length === 0) throw new ProviderError(`${provider.label} lists no free chat models right now. Try again later.`)
+  return models
+}
+
+interface Attempt {
+  connection: ActiveConnection
+  free: FreeProvider
+  model: string
+}
+
+class FreeRuntime implements BotRuntime {
+  readonly id = 'free'
+
+  constructor(private readonly ctx: Context, private readonly providers: FreeProvider[]) {}
+
+  /** Connected providers, keyed ones first: keyless ones are rate limited per computer. */
+  private async connected(): Promise<Attempt[]> {
+    const active = await this.ctx.connections.active(this.providers.map(provider => provider.id))
+    const attempts = active.flatMap(connection => {
+      const free = this.providers.find(provider => provider.id === connection.provider.id)
+      return free === undefined ? [] : [{ connection, free, model: pickDefault(connection.models, free.prefer) }]
+    })
+    return [...attempts.filter(attempt => attempt.connection.key !== undefined), ...attempts.filter(attempt => attempt.connection.key === undefined)]
+  }
+
+  async status(): Promise<RuntimeStatus> {
+    const attempts = await this.connected()
+    const base = { id: this.id, label: 'Free models', where: 'Online', local: false, actions: [] }
+    const [first] = attempts
+    if (first === undefined) {
+      return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Connections. Most take a minute and no card.', models: [], defaultModel: '' }
+    }
+    const names = attempts.map(attempt => attempt.free.label).join(', ')
+    return {
+      ...base,
+      state: 'ready',
+      detail: `Answers come from ${names}, not this computer.`,
+      models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
+      defaultModel: `${first.free.id}/${first.model}`,
+    }
+  }
+
+  async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
+    const connected = await this.connected()
+    if (connected.length === 0) throw new Error('Connect a free provider in Connections first.')
+    const slash = request.model.indexOf('/')
+    const providerId = slash < 0 ? '' : request.model.slice(0, slash)
+    const own = connected.find(attempt => attempt.free.id === providerId)
+    const attempts = own === undefined
+      ? connected
+      : [{ ...own, model: request.model.slice(slash + 1) }, ...connected.filter(attempt => attempt !== own)]
+    if (own === undefined && request.model !== '') yield { type: 'status', text: `That model's provider is not connected. Using ${connected[0]?.free.label}.` }
+
+    const failures: string[] = []
+    for (const [index, attempt] of attempts.entries()) {
+      if (index > 0) yield { type: 'status', text: `${failures.at(-1)} Trying ${attempt.free.label}…` }
+      let started = false
+      try {
+        for await (const chunk of this.stream(attempt, request)) {
+          if (chunk.type === 'text') started = true
+          yield chunk
+        }
+        return
+      } catch (error) {
+        if (request.signal.aborted || started) throw error
+        const status = error instanceof ProviderError ? error.status : undefined
+        if (status !== undefined && refused(status)) {
+          this.ctx.connections.fail(attempt.free.id, `${attempt.free.label} stopped accepting the key. Connect it again with a new key.`)
+        }
+        const reason = status === 429 ? 'is busy right now' : status !== undefined && refused(status) ? 'refused the key' : 'could not answer'
+        failures.push(`${attempt.free.label} ${reason}.`)
+      }
+    }
+    throw new Error(`No free provider could answer. ${failures.join(' ')}`)
+  }
+
+  private async *stream({ connection, free, model }: Attempt, request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
+    const messages = [
+      ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
+      ...request.messages.map(message => ({ role: message.role, content: message.content })),
+    ]
+    let response: Response
+    try {
+      response = await fetch(`${free.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          ...free.headers,
+          'content-type': 'application/json',
+          ...(connection.key === undefined ? {} : { authorization: `Bearer ${connection.key}` }),
+        },
+        body: JSON.stringify({ model, messages, stream: true }),
+        signal: request.signal,
+      })
+    } catch (error) {
+      if (request.signal.aborted) throw error
+      throw new ProviderError(`Could not reach ${free.label}.`)
+    }
+    if (!response.ok || response.body === null) throw new ProviderError(await errorText(response), response.status)
+    let thinking = false
+    for await (const event of sse(response.body)) {
+      const error = field(event, 'error')
+      if (error !== undefined) throw new ProviderError(String(field(error, 'message') ?? 'The provider stopped the answer.'))
+      const choices = field(event, 'choices')
+      const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
+      const content = field(delta, 'content')
+      if (typeof content === 'string' && content !== '') {
+        yield { type: 'text', delta: content }
+      } else if (!thinking) {
+        const reasoning = field(delta, 'reasoning') ?? field(delta, 'reasoning_content')
+        if (typeof reasoning === 'string' && reasoning !== '') {
+          thinking = true
+          yield { type: 'status', text: 'Thinking…' }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Offer every free provider on the Connections screen and register the `free` runtime.
+ * @param ctx - plugin context.
+ * @param config - plugin config.
+ */
+export function apply(ctx: Context, config: Config): void {
+  const providers = config.providers ?? FREE_PROVIDERS
+  for (const provider of providers) {
+    ctx.effect(() => ctx.connections.register({
+      id: provider.id,
+      label: provider.label,
+      section: 'free',
+      method: provider.keyUrl === undefined ? 'none' : 'key',
+      summary: provider.summary,
+      ...(provider.keyUrl === undefined ? {} : { keyUrl: provider.keyUrl }),
+      ...(provider.keyPlaceholder === undefined ? {} : { keyPlaceholder: provider.keyPlaceholder }),
+      ...(provider.caveat === undefined ? {} : { caveat: provider.caveat }),
+      check: async (key, signal) => listModels(provider, key, signal),
+    }))
+  }
+  ctx.effect(() => ctx.runtimes.add(new FreeRuntime(ctx, providers)))
+  ctx.on('connections/changed', () => {
+    void ctx.runtimes.refresh()
+  })
+}

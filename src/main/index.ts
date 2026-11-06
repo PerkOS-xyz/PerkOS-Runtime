@@ -4,16 +4,25 @@
  * through the preload bridge.
  */
 import { join } from 'node:path'
-import { app, BrowserWindow, shell } from 'electron'
+import { app, BrowserWindow, safeStorage, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { startCore } from './core/app'
+import type { SecretBox } from './core/secrets'
+
+/** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
+const keychain: SecretBox = {
+  available: async () => (await safeStorage.isAsyncEncryptionAvailable())
+    && !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text'),
+  encrypt: async plain => safeStorage.encryptStringAsync(plain),
+  decrypt: async data => (await safeStorage.decryptStringAsync(data)).result,
+}
 
 async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data') })
+  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain })
 
   const window = new BrowserWindow({
     width: 1280,

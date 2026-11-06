@@ -16,10 +16,10 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 |---|---|
 | `bots` | Bot definitions: name, colour, runtime, model, instructions. Stored locally. |
 | `runtimes` | Registry of bot runtimes. A runtime plugin registers `detect()`, `models()`, and `chat()` that yields the shared events. |
-| `integrations` | How a person connects a runtime: `none`, `key`, `command` (run the vendor's login), `external` (the vendor CLI holds the login), `pairing` (OpenClaw device pairing), `account` (PerkOS). Kept apart from runtimes, as in OpenCode. |
+| `connections` | The providers a person can connect, offered by plugins, and the ones they connected (`connections.json`, no keys). Each provider checks itself before it is kept. Methods today: `none` and `key`; next `command` (run the vendor's login), `external` (the vendor CLI holds the login), `pairing` (OpenClaw device pairing), `account` (PerkOS). Kept apart from runtimes, as in OpenCode. |
 | `chats` | Per-bot conversation history, local. |
 | `tasks` | The local task board: tasks with one owner bot, status, dependencies, a claim with heartbeat, result and proof. Works with no account. |
-| `secrets` | `safeStorage`-backed key store. |
+| `secrets` | Keys encrypted with the system keychain through Electron `safeStorage` (`secrets.json`). Refuses to store a key when there is no keychain, such as Linux with the `basic_text` backend. Only the core reads keys. |
 | `bridge` | The IPC contract and event stream the window uses. |
 
 ## Runtime plugins (planned order)
@@ -33,7 +33,7 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 | `runtime-muse` | Meta Muse subscription | to be researched |
 | `runtime-hermes` | Local: `hermes gateway attach` ticket + `hermes-gateway-v1` WebSocket. Remote: `hermes serve` with a session token over Tailscale or an SSH tunnel | key / account |
 | `runtime-openclaw` | Gateway WebSocket RPC (`@openclaw/gateway-client`), local or `wss://` remote with device pairing | key + pairing |
-| `runtime-free` | Free cloud models with no Docker: FreeLLMAPI's provider catalog (key pages, keyless providers such as Kilo Gateway and OVHcloud) and its fallback routing, ported from FreeLLMAPI (MIT); also connects to a FreeLLMAPI the person already runs | key / none |
+| `runtime-free` | Free cloud models with no Docker, from FreeLLMAPI's catalog (MIT): Kilo Gateway with no key, and Groq, Cerebras, Google AI Studio, Mistral and OpenRouter (free models only) with a free key. A key is checked with `GET /models` before it is kept. A turn moves to the next connected provider when one is busy or refuses before any text. Built. Next: connect to a FreeLLMAPI the person already runs | key / none |
 | `cloud-perkos` | PerkOS Cloud agents, PerkOS LLM and task sync with the PerkOS board (`mcp.perkos.xyz`), for subscribers | account |
 
 ## Other planned plugins

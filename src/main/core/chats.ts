@@ -161,7 +161,7 @@ export class Chats extends Service {
       }
     }
     if (ownStatus === undefined) return { error: 'This agent\'s runtime is not available. Check "This computer" on the right.' }
-    return { error: `${ownStatus.detail} See "This computer" on the right.` }
+    return { error: ownStatus.local ? `${ownStatus.detail} See "This computer" on the right.` : ownStatus.detail }
   }
 
   private fileOf(botId: string): string {
