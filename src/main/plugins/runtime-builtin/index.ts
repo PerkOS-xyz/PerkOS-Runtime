@@ -97,7 +97,7 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    if (!this.engine.installed()) throw new Error(`Download ${BUILTIN_MODEL.label} from "This computer" first.`)
+    if (!this.engine.installed()) throw new Error(`Download ${BUILTIN_MODEL.label} in Settings, under Models, first.`)
     if (this.engine.running() === undefined) yield { type: 'status', text: `Starting ${BUILTIN_MODEL.label} on this computer…` }
     const server = await this.engine.start()
     this.onChange()

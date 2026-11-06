@@ -28,6 +28,10 @@ const api: PerkosApi = {
     act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
     refresh: () => call('runtimes.refresh'),
   },
+  profile: {
+    get: () => call('profile.get'),
+    update: patch => call('profile.update', patch),
+  },
   connections: {
     list: () => call('connections.list'),
     connect: (providerId, key) => call('connections.connect', providerId, key),

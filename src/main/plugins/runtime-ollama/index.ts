@@ -148,7 +148,7 @@ class OllamaRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    if (request.model === '') throw new Error('Ollama has no model yet. Download one from "This computer".')
+    if (request.model === '') throw new Error('Ollama has no model yet. Download one in Settings, under Models.')
     const messages = [
       ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
       ...request.messages.map(message => ({ role: message.role, content: message.content })),
@@ -160,7 +160,7 @@ class OllamaRuntime implements BotRuntime {
       signal: request.signal,
     }).catch((error: unknown) => {
       if (request.signal.aborted) throw error
-      throw new Error('Ollama is not answering. Start it from "This computer".')
+      throw new Error('Ollama is not answering. Start it in Settings, under Models.')
     })
     if (!response.ok || response.body === null) {
       const detail = await response.text().catch(() => '')

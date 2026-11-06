@@ -3,6 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
+import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { app, BrowserWindow, safeStorage, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
@@ -18,11 +19,22 @@ const keychain: SecretBox = {
   decrypt: async data => (await safeStorage.decryptStringAsync(data)).result,
 }
 
+/** The computer account's name, capitalized, as the person's name until they set one. */
+function accountName(): string {
+  try {
+    const name = userInfo().username
+    return name.charAt(0).toUpperCase() + name.slice(1)
+  } catch {
+    // Some sandboxes hide the account: the profile then starts as "You".
+    return ''
+  }
+}
+
 async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain })
+  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName() })
 
   const window = new BrowserWindow({
     width: 1280,

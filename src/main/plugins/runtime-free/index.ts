@@ -105,7 +105,7 @@ class FreeRuntime implements BotRuntime {
     const base = { id: this.id, label: 'Free models', where: 'Online', local: false, actions: [] }
     const [first] = attempts
     if (first === undefined) {
-      return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Connections. Most take a minute and no card.', models: [], defaultModel: '' }
+      return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Settings, under Models. Most take a minute and no card.', models: [], defaultModel: '' }
     }
     const names = attempts.map(attempt => attempt.free.label).join(', ')
     return {
@@ -119,7 +119,7 @@ class FreeRuntime implements BotRuntime {
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     const connected = await this.connected()
-    if (connected.length === 0) throw new Error('Connect a free provider in Connections first.')
+    if (connected.length === 0) throw new Error('Connect a free provider in Settings, under Models, first.')
     const slash = request.model.indexOf('/')
     const providerId = slash < 0 ? '' : request.model.slice(0, slash)
     const own = connected.find(attempt => attempt.free.id === providerId)
