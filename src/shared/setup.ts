@@ -5,8 +5,8 @@
 import { SPARKY_AVATAR } from './avatars'
 import type { Bot, RuntimeStatus } from './contract'
 
-/** The runtimes Sparky prefers, this computer first. */
-const SPARKY_PREFERENCE = ['builtin', 'ollama', 'free']
+/** The runtimes Sparky prefers: this computer first, then the person's own subscriptions, then free models online. */
+const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'free']
 
 /**
  * @param runtimes - every runtime's status.
