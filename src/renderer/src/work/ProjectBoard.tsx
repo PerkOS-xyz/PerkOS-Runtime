@@ -1,18 +1,40 @@
-import { useState } from 'react'
-import { Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
+import { type ReactNode, useState } from 'react'
+import { MessageSquare, Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
 import type { Bot, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { PlanDialog } from './PlanDialog'
 
+/** Whether the project chat is hidden, remembered on this computer. */
+const CHAT_HIDDEN = 'perkos.projectChat.hidden'
+
+function chatHidden(): boolean {
+  try {
+    return window.localStorage.getItem(CHAT_HIDDEN) === 'true'
+  } catch {
+    return false
+  }
+}
+
 /**
  * A project's board: one column per status, as in PerkOS Cloud. Drag a card to
  * move it, or open it to change anything, its column included. Agents work
  * started tasks live on their cards; finished work waits in Review for the
- * person. Sparky proposes tasks for the team.
+ * person. Sparky proposes tasks for the team. The project's chat sits beside
+ * the columns and can be hidden.
  */
-export function ProjectBoard({ project, tasks, agents, work, onEdit }: { project: Project; tasks: Task[]; agents: Bot[]; work: WorkState[]; onEdit: () => void }) {
+export function ProjectBoard({ project, tasks, agents, work, chat, onEdit }: { project: Project; tasks: Task[]; agents: Bot[]; work: WorkState[]; chat?: ReactNode; onEdit: () => void }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
+  const [hidden, setHidden] = useState(chatHidden)
+  const showChat = chat !== undefined && !hidden
+  const toggleChat = (): void => {
+    setHidden(!hidden)
+    try {
+      window.localStorage.setItem(CHAT_HIDDEN, String(!hidden))
+    } catch {
+      // Not remembered; the choice still holds while the app is open.
+    }
+  }
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
@@ -41,74 +63,80 @@ export function ProjectBoard({ project, tasks, agents, work, onEdit }: { project
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
+          {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={toggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
           <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
           {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
           <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>
         </div>
       </header>
-      {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-      <div className="board-columns">
-        {STATUSES.map(status => {
-          const column = tasks.filter(task => task.status === status)
-          return (
-            <section
-              key={status}
-              className="board-col"
-              data-status={status}
-              data-over={over === status}
-              aria-label={`${status}, ${column.length} ${column.length === 1 ? 'task' : 'tasks'}`}
-              onDragOver={event => { event.preventDefault(); setOver(status) }}
-              onDragLeave={() => setOver(current => (current === status ? undefined : current))}
-              onDrop={event => { event.preventDefault(); move(event.dataTransfer.getData('text/plain'), status) }}
-            >
-              <header className="board-col-head">
-                <i aria-hidden="true" />
-                <span>{status}</span>
-                <span className="board-count">{column.length}</span>
-              </header>
-              <ul className="board-cards">
-                {column.map((task, index) => {
-                  const agent = agents.find(item => item.id === task.agentId)
-                  const run = work.find(item => item.taskId === task.id)
-                  return (
-                    <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
-                      <button
-                        type="button"
-                        className="board-card"
-                        data-working={run?.state === 'working'}
-                        draggable
-                        onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
-                        onClick={() => setDialog({ task })}
-                      >
-                        <span className="board-card-name">{task.name}</span>
-                        {run === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
-                        {run !== undefined && (
-                          <span className="board-card-live" role="status">
-                            {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
-                          </span>
-                        )}
-                        {run === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
-                        {run === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
-                        <span className="board-card-foot">
-                          <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                          {agent === undefined
-                            ? <span className="board-card-agent muted">Nobody yet</span>
-                            : (
-                              <span className="board-card-agent">
-                                <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working'} />
-                                {agent.name}
+      <div className="workspace" data-chat={showChat}>
+        {showChat && chat}
+        <div className="board-area">
+          {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
+          <div className="board-columns">
+            {STATUSES.map(status => {
+              const column = tasks.filter(task => task.status === status)
+              return (
+                <section
+                  key={status}
+                  className="board-col"
+                  data-status={status}
+                  data-over={over === status}
+                  aria-label={`${status}, ${column.length} ${column.length === 1 ? 'task' : 'tasks'}`}
+                  onDragOver={event => { event.preventDefault(); setOver(status) }}
+                  onDragLeave={() => setOver(current => (current === status ? undefined : current))}
+                  onDrop={event => { event.preventDefault(); move(event.dataTransfer.getData('text/plain'), status) }}
+                >
+                  <header className="board-col-head">
+                    <i aria-hidden="true" />
+                    <span>{status}</span>
+                    <span className="board-count">{column.length}</span>
+                  </header>
+                  <ul className="board-cards">
+                    {column.map((task, index) => {
+                      const agent = agents.find(item => item.id === task.agentId)
+                      const run = work.find(item => item.taskId === task.id)
+                      return (
+                        <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
+                          <button
+                            type="button"
+                            className="board-card"
+                            data-working={run?.state === 'working'}
+                            draggable
+                            onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
+                            onClick={() => setDialog({ task })}
+                          >
+                            <span className="board-card-name">{task.name}</span>
+                            {run === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                            {run !== undefined && (
+                              <span className="board-card-live" role="status">
+                                {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
                               </span>
                             )}
-                        </span>
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-              <button type="button" className="board-add" onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
-            </section>
-          )
-        })}
+                            {run === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                            {run === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
+                            <span className="board-card-foot">
+                              <span className="priority" data-priority={task.priority}>{task.priority}</span>
+                              {agent === undefined
+                                ? <span className="board-card-agent muted">Nobody yet</span>
+                                : (
+                                  <span className="board-card-agent">
+                                    <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working'} />
+                                    {agent.name}
+                                  </span>
+                                )}
+                            </span>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                  <button type="button" className="board-add" onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
+                </section>
+              )
+            })}
+          </div>
+        </div>
       </div>
       {dialog !== undefined && (
         <TaskDialog

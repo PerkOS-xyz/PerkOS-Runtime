@@ -140,7 +140,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, activeOrgId, hi
           <section>
             <h3><SquareKanban aria-hidden="true" />Projects</h3>
             <ul>
-              {summary.projects.map(item => (
+              {summary.projects.slice(0, 6).map(item => (
                 <li key={item.projectId}>
                   <button type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
                     <span className="resume-project" aria-hidden="true" />
