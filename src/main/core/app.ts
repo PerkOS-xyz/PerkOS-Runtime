@@ -6,6 +6,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeFree from '../plugins/runtime-free'
+import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Bots } from './bots'
 import { Chats } from './chats'
@@ -40,5 +41,6 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
+  await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir })
   return ctx
 }

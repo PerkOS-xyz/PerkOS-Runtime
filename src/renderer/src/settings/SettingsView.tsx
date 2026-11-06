@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Cpu, Settings, UserRound } from 'lucide-react'
 import type { ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { FreeProviders } from './FreeProviders'
-import { LocalModels } from './LocalModels'
+import { RuntimeSection } from './RuntimeSection'
 
 export type SettingsTab = 'models' | 'profile'
 
@@ -42,7 +42,13 @@ export function SettingsView({ tab, onTab, runtimes, connections, profile, onPro
         {tab === 'models'
           ? (
             <>
-              <LocalModels runtimes={runtimes} />
+              <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
+              <RuntimeSection
+                id="subscriptions"
+                title="Your subscriptions"
+                lead="Use the plans you already pay for, through each vendor's own app signed in by you. This app never sees your login."
+                runtimes={runtimes.filter(runtime => runtime.subscription === true)}
+              />
               <FreeProviders connections={connections} />
             </>
           )

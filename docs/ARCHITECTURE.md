@@ -27,9 +27,7 @@ PerkOS Bot is a local-first desktop app where a person creates bots and works wi
 | Plugin | Runtime | Connects through |
 |---|---|---|
 | `runtime-ollama` | Local models through Ollama (`127.0.0.1:11434`), detected and started when present, with a recommended model to pull | none |
-| `runtime-claude-code` | The person's `claude` binary, signed in by them | external |
-| `runtime-codex` | The person's `codex` app server, signed in with ChatGPT | external |
-| `runtime-grok` | `grok agent stdio` (ACP), after `grok login` | command |
+| `runtime-subscriptions` | Built. The person's own CLIs, signed in by them: Claude Code (`claude -p`, stream-json, no tools, no MCP, no saved session), Codex (`codex exec --json`, read-only sandbox) and Grok (`grok --single`, no tools). Sign-in state comes from each vendor's status command (`claude auth status`, `codex login status`, `grok models`); signing in runs the vendor's login. The CLIs run in an empty `workspace` folder and get the conversation as a transcript on stdin. Next: Codex app server and Grok ACP for tools and long sessions | external |
 | `runtime-muse` | Meta Muse subscription | to be researched |
 | `runtime-hermes` | Local: `hermes gateway attach` ticket + `hermes-gateway-v1` WebSocket. Remote: `hermes serve` with a session token over Tailscale or an SSH tunnel | key / account |
 | `runtime-openclaw` | Gateway WebSocket RPC (`@openclaw/gateway-client`), local or `wss://` remote with device pairing | key + pairing |

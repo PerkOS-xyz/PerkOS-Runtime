@@ -56,6 +56,8 @@ export interface RuntimeStatus {
   where: string
   /** True when answers are produced on this computer and never leave it. */
   local: boolean
+  /** True when answers come through the person's own subscription CLI, such as Claude Code. */
+  subscription?: boolean
   state: RuntimeState
   /** One sentence a person can act on. */
   detail: string

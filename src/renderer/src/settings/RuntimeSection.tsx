@@ -8,8 +8,8 @@ const STATE_LABEL: Record<RuntimeStatus['state'], string> = {
   unavailable: 'Not installed',
 }
 
-/** Settings, Models: the runtimes on this computer, what each can do now and the one next step. */
-export function LocalModels({ runtimes }: { runtimes: RuntimeStatus[] }) {
+/** Settings, Models: one group of runtimes, what each can do now and the one next step. */
+export function RuntimeSection({ id, title, lead, runtimes }: { id: string; title: string; lead: string; runtimes: RuntimeStatus[] }) {
   const [error, setError] = useState<string | undefined>()
 
   const run = (runtime: RuntimeStatus, action: RuntimeAction): void => {
@@ -19,14 +19,14 @@ export function LocalModels({ runtimes }: { runtimes: RuntimeStatus[] }) {
   }
 
   return (
-    <section className="settings-section" aria-labelledby="local-title">
+    <section className="settings-section" aria-labelledby={`${id}-title`}>
       <div className="conn-section-head">
-        <h3 id="local-title">On this computer</h3>
-        <p>Answers never leave this computer, and nothing here needs an account.</p>
+        <h3 id={`${id}-title`}>{title}</h3>
+        <p>{lead}</p>
       </div>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       <div className="local-grid">
-        {runtimes.filter(runtime => runtime.local).map(runtime => (
+        {runtimes.map(runtime => (
           <section className="card" key={runtime.id}>
             <div className="card-head">
               <strong>{runtime.label}</strong>
