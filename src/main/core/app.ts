@@ -4,6 +4,7 @@
  * will load after the built-ins so they win.
  */
 import { Context } from '@deepseek-ai/cordis'
+import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Bots } from './bots'
 import { Chats } from './chats'
@@ -13,9 +14,6 @@ export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
 }
-
-/** Built-in plugins, loaded in this order. */
-const BUILT_IN = [runtimeOllama]
 
 /**
  * Start the core.
@@ -27,6 +25,8 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Runtimes)
   await ctx.plugin(Bots, { dataDir: options.dataDir })
   await ctx.plugin(Chats, { dataDir: options.dataDir })
-  for (const plugin of BUILT_IN) await ctx.plugin(plugin)
+  // Built-in plugins, in this order: the built-in model first, so it heads "This computer".
+  await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
+  await ctx.plugin(runtimeOllama)
   return ctx
 }
