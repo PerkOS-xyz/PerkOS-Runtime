@@ -79,6 +79,7 @@ export class Chats extends Service {
 
   private readonly dir: string
   private readonly running = new Map<string, AbortController>()
+  private readonly briefs = new Set<(bot: Bot) => string>()
 
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
@@ -112,7 +113,25 @@ export class Chats extends Service {
    * @returns the turn id.
    */
   send(botId: string, text: string): { turnId: string } {
-    return this.converse({ id: botId, botId }, text)
+    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId) }, text)
+  }
+
+  /**
+   * Add context to every turn of agents' own chats, such as what Sparky knows
+   * about the person's businesses.
+   * @param provider - context for an agent, empty for none.
+   * @returns a disposer that removes it.
+   */
+  brief(provider: (bot: Bot) => string): () => void {
+    this.briefs.add(provider)
+    return () => {
+      this.briefs.delete(provider)
+    }
+  }
+
+  private ownBrief(botId: string): string {
+    const bot = this.ctx.bots.get(botId)
+    return bot === undefined ? '' : [...this.briefs].map(provider => provider(bot)).filter(part => part !== '').join('\n\n')
   }
 
   /**
