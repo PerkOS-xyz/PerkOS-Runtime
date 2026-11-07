@@ -16,10 +16,13 @@ const COLOR: Record<GraphNode['type'], string> = {
   project: '#ff6a2b',
   task: '#a8978b',
   model: '#7fd6a3',
+  chat: '#c9a7ff',
 }
+/** Finished work the system keeps: warm gold, as a page. */
+const LEARNED = '#ffd27a'
 const TASK_COLOR: Record<string, string> = { Backlog: '#8a7c73', 'In progress': '#38bdf8', Review: '#f2c063', Done: '#7fd6a3' }
 
-const SIZE: Record<GraphNode['type'], number> = { sparky: 30, business: 11, agent: 12, project: 8, task: 3.4, model: 6 }
+const SIZE: Record<GraphNode['type'], number> = { sparky: 30, business: 11, agent: 12, project: 8, task: 3.4, model: 6, chat: 4.6 }
 
 const idOf = (end: string | number | Node | undefined): string => (typeof end === 'object' && end !== null ? String(end.id) : String(end))
 
@@ -113,9 +116,10 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       const charge = methods.d3Force('charge') as { strength?: (value: number) => unknown } | undefined
       charge?.strength?.(-260)
       const link = methods.d3Force('link') as { distance?: (value: (link: Link) => number) => unknown } | undefined
-      link?.distance?.(item => (item.kind === 'coordinates' ? 120 : item.kind === 'on' ? 34 : item.kind === 'thinks with' ? 90 : 64))
+      link?.distance?.(item => (item.kind === 'coordinates' ? 120 : item.kind === 'on' ? 34 : item.kind === 'thinks with' ? 90 : item.kind === 'talked with' || item.kind === 'about' ? 42 : 64))
       methods.d3ReheatSimulation()
-      window.setTimeout(() => methods.zoomToFit(600, 60), 1600)
+      // Room at the edges for labels, and under the heading on top.
+      window.setTimeout(() => methods.zoomToFit(600, 90), 1600)
     }, 60)
     return () => window.clearTimeout(timer)
   }, [data])
@@ -124,8 +128,8 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
     const x = node.x ?? 0
     const y = node.y ?? 0
     const on = lit(String(node.id))
-    const r = SIZE[node.type] * (node.type === 'agent' || node.type === 'business' ? 1 + Math.min(0.5, node.degree * 0.04) : 1)
-    const color = node.type === 'task' ? TASK_COLOR[node.state ?? ''] ?? COLOR.task : COLOR[node.type]
+    const r = SIZE[node.type] * (node.type === 'agent' || node.type === 'business' ? 1 + Math.min(0.5, node.degree * 0.04) : node.learned === true ? 1.45 : 1)
+    const color = node.learned === true ? LEARNED : node.type === 'task' ? TASK_COLOR[node.state ?? ''] ?? COLOR.task : COLOR[node.type]
     ctx.save()
     ctx.globalAlpha = on ? 1 : 0.16
     const face = faceOf(node)
@@ -175,6 +179,33 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.closePath()
       ctx.fillStyle = color
       ctx.fill()
+    } else if (node.learned === true) {
+      // Finished work: a small page with a folded corner and a warm glow.
+      const w = r * 1.5
+      const h = r * 1.9
+      ctx.shadowColor = color
+      ctx.shadowBlur = hover === node.id ? 16 : 8
+      ctx.beginPath()
+      ctx.moveTo(x - w / 2, y - h / 2)
+      ctx.lineTo(x + w / 2 - w * 0.32, y - h / 2)
+      ctx.lineTo(x + w / 2, y - h / 2 + w * 0.32)
+      ctx.lineTo(x + w / 2, y + h / 2)
+      ctx.lineTo(x - w / 2, y + h / 2)
+      ctx.closePath()
+      ctx.fillStyle = color
+      ctx.fill()
+      ctx.shadowBlur = 0
+      ctx.fillStyle = 'rgba(40, 24, 8, 0.55)'
+      for (let line = 0; line < 3; line += 1) ctx.fillRect(x - w * 0.3, y - h * 0.12 + line * h * 0.2, w * (line === 2 ? 0.36 : 0.6), Math.max(0.35, h * 0.06))
+    } else if (node.type === 'chat') {
+      // A conversation: a speech bubble.
+      ctx.beginPath()
+      ctx.roundRect(x - r, y - r * 0.8, r * 2, r * 1.5, r * 0.55)
+      ctx.moveTo(x - r * 0.35, y + r * 0.65)
+      ctx.lineTo(x - r * 0.7, y + r * 1.15)
+      ctx.lineTo(x + r * 0.1, y + r * 0.68)
+      ctx.fillStyle = `${color}cc`
+      ctx.fill()
     } else if (node.type === 'model') {
       ctx.beginPath()
       ctx.arc(x, y, r, 0, Math.PI * 2)
@@ -191,10 +222,10 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.fillStyle = color
       ctx.fill()
     }
-    const label = node.type !== 'task' || hover === node.id || scale > 2.4
+    const label = (node.type !== 'task' && node.type !== 'chat') || hover === node.id || scale > 2.4
     if (label && node.type !== 'sparky') {
       ctx.globalAlpha = on ? 0.95 : 0.25
-      ctx.font = `${node.type === 'business' ? 600 : 500} ${Math.max(3, (node.type === 'task' ? 9 : 11) / scale)}px 'IBM Plex Mono', monospace`
+      ctx.font = `${node.type === 'business' ? 600 : 500} ${Math.max(3, (node.type === 'task' || node.type === 'chat' ? 9 : 11) / scale)}px 'IBM Plex Mono', monospace`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
       ctx.fillStyle = node.type === 'business' ? '#ffd2b4' : '#e9dcd2'
@@ -212,7 +243,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
         graphData={data}
         backgroundColor="rgba(0,0,0,0)"
         nodeId="id"
-        nodeLabel={node => `${node.label}${node.state === undefined ? '' : ` · ${node.state}`}`}
+        nodeLabel={node => [`${node.label}${node.state === undefined ? '' : ` · ${node.state}`}`, node.detail ?? ''].filter(Boolean).join('\n')}
         nodeCanvasObject={draw}
         nodePointerAreaPaint={(node, color, ctx) => {
           ctx.beginPath()
@@ -222,7 +253,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
         }}
         linkColor={link => (hover === undefined || hover === idOf(link.source) || hover === idOf(link.target) ? 'rgba(255, 196, 160, 0.28)' : 'rgba(255, 196, 160, 0.05)')}
         linkWidth={link => (hover !== undefined && (hover === idOf(link.source) || hover === idOf(link.target)) ? 1.6 : 0.7)}
-        linkLineDash={link => (link.kind === 'thinks with' ? [2, 3] : null)}
+        linkLineDash={link => (link.kind === 'thinks with' ? [2, 3] : link.kind === 'talked with' || link.kind === 'about' ? [1, 2] : null)}
         onNodeHover={node => setHover(node === null ? undefined : String(node.id))}
         onNodeClick={node => onPick(node)}
         cooldownTicks={140}

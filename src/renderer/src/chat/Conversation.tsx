@@ -13,11 +13,30 @@ export interface LiveTurn {
 }
 
 /**
+ * An answer's text with the little Markdown models still write: **bold** shows
+ * as bold, and the marks of headings, quotes and bullets go. Nothing else is
+ * interpreted, so a reply can never add markup to the page.
+ */
+export function AnswerText({ text }: { text: string }) {
+  const lines = text.split('\n').map(line => line.replace(/^\s{0,3}(#{1,6}\s+|>\s?)/, '').replace(/^(\s*)[*-]\s+/, '$1• '))
+  return (
+    <>
+      {lines.map((line, index) => (
+        <span key={index}>
+          {line.split(/\*\*(.+?)\*\*/g).map((part, piece) => (piece % 2 === 1 ? <strong key={piece}>{part}</strong> : part))}
+          {index < lines.length - 1 ? '\n' : ''}
+        </span>
+      ))}
+    </>
+  )
+}
+
+/**
  * A conversation: the messages, the answer as it streams, and the box to write
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, compact = false, onSend, onStop }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, compact = false, onSend, onStop }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -28,6 +47,10 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   placeholder: string
   /** What shows before the first message. */
   empty: ReactNode
+  /** What always opens the conversation, above its messages. */
+  lead?: ReactNode
+  /** What sits just above the box to write in, such as quick starts. */
+  above?: ReactNode
   compact?: boolean
   onSend: (text: string) => void
   onStop: () => void
@@ -53,6 +76,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   return (
     <>
       <div className="transcript" data-compact={compact} aria-live="polite">
+        {lead}
         {history.length === 0 && live === undefined && empty}
         {history.map(message => {
           if (message.role === 'user') return <div key={`${message.at}-${message.role}`} className="msg user">{message.content}</div>
@@ -62,7 +86,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
               <div className="msg assistant">
                 {named && <span className="msg-author">{author.name}</span>}
-                {message.content}
+                <AnswerText text={message.content} />
                 {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
               </div>
             </div>
@@ -73,7 +97,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
             <div className="msg assistant">
               {named && <span className="msg-author">{liveAuthor.name}</span>}
-              {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : live.text}
+              {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}
             </div>
           </div>
         )}
@@ -82,6 +106,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       </div>
 
       <div className="composer" data-compact={compact}>
+        {above}
         <div className="composer-box">
           <textarea
             rows={1}
