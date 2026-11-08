@@ -111,6 +111,14 @@ export function App() {
       window.perkos.projects.list().then(setProjects),
       window.perkos.tasks.work().then(setWork),
       window.perkos.checks.list().then(setChecks),
+      // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
+      window.perkos.chats.live().then(turns => setLive(current => {
+        const seeded: Record<string, LiveAnswer> = {}
+        for (const turn of turns) {
+          seeded[turn.chatId] = { botId: turn.botId, turnId: turn.turnId, source: turn.source, text: turn.text, tools: turn.tools, approvals: turn.approvals, ...(turn.status === undefined ? {} : { status: turn.status }) }
+        }
+        return { ...seeded, ...current }
+      })).catch(() => undefined),
     ]).finally(() => setLoaded(true))
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
@@ -142,6 +150,8 @@ export function App() {
           setChecks(event.checks)
           return
         case 'turn/start':
+          // A new answer replaces an earlier turn's error in that conversation.
+          setNotice(current => (current?.chatId === event.chatId ? undefined : current))
           setLive(turns => ({ ...turns, [event.chatId]: { botId: event.botId, turnId: event.turnId, source: event.source, text: '' } }))
           return
         case 'turn/text':

@@ -302,6 +302,18 @@ export interface RemoteStatus {
   problem?: string
 }
 
+/** A turn running now, as far as it got: what a window that reloads or a device that reconnects draws. */
+export interface LiveTurnView {
+  chatId: string
+  botId: string
+  turnId: string
+  source: string
+  text: string
+  status?: string
+  tools: ToolView[]
+  approvals: ApprovalView[]
+}
+
 /** A tool an agent used in a turn, as the chat shows it. */
 export interface ToolView {
   /** The call's id, unique in its turn. */
@@ -447,6 +459,8 @@ export interface PerkosApi {
     pickFolder(botId: string): Promise<string | undefined>
     /** Stop working in a folder; the agent only chats again. */
     clearFolder(botId: string): Promise<void>
+    /** The turns running now, to draw after a reload or a reconnect. */
+    live(): Promise<LiveTurnView[]>
     /** Answer an approval the agent engine asked for. */
     answer(approvalId: string, allow: boolean): Promise<void>
     /** How far the agent may reach on this computer. */

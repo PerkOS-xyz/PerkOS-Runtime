@@ -1,6 +1,6 @@
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
 import logoName from '../assets/logo-name.png'
-import { ConnectError, connect, forgetToken, pair, savedToken } from './client'
+import { ConnectError, connect, forgetToken, type LinkState, pair, savedToken } from './client'
 
 /** What another device calls itself until the person renames it. */
 function guessName(): string {
@@ -13,7 +13,7 @@ function guessName(): string {
   return 'Browser'
 }
 
-type Phase = 'connecting' | 'pair' | 'ready' | 'lost' | 'unreachable'
+type Phase = 'connecting' | 'pair' | 'ready' | 'unreachable'
 
 /**
  * Another device's way in: connect to the computer that serves this page,
@@ -25,10 +25,14 @@ export function RemoteGate({ children }: { children: ReactNode }) {
   const [name, setName] = useState(guessName)
   const [error, setError] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
+  const [link, setLink] = useState<LinkState>('open')
 
   const open = async (token: string): Promise<void> => {
     try {
-      const api = await connect(token, () => setPhase('lost'))
+      const api = await connect(token, setLink, () => {
+        forgetToken()
+        location.reload()
+      })
       window.perkos = api
       setPhase('ready')
     } catch (failure) {
@@ -47,9 +51,9 @@ export function RemoteGate({ children }: { children: ReactNode }) {
     else void open(token)
   }, [])
 
-  // A dropped connection comes back by itself; the page reloads to catch up.
+  // The computer could not be reached at first: try again now and then.
   useEffect(() => {
-    if (phase !== 'lost' && phase !== 'unreachable') return
+    if (phase !== 'unreachable') return
     const timer = setInterval(() => {
       void fetch('/auth?token=' + encodeURIComponent(savedToken() ?? ''), { cache: 'no-store' }).then(response => {
         if (response.status === 204) location.reload()
@@ -58,7 +62,7 @@ export function RemoteGate({ children }: { children: ReactNode }) {
           location.reload()
         }
       }).catch(() => undefined)
-    }, 2500)
+    }, 3000)
     return () => clearInterval(timer)
   }, [phase])
 
@@ -72,7 +76,14 @@ export function RemoteGate({ children }: { children: ReactNode }) {
     }, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure))).finally(() => setBusy(false))
   }
 
-  if (phase === 'ready') return <>{children}</>
+  if (phase === 'ready') {
+    return (
+      <>
+        {children}
+        {link === 'reconnecting' && <div className="link-banner" role="status"><span className="gate-dot" aria-hidden="true" />Reconnecting to your computer… Your place is kept.</div>}
+      </>
+    )
+  }
   return (
     <main className="gate">
       <img className="gate-logo" src={logoName} alt="PerkOS" />
@@ -96,7 +107,7 @@ export function RemoteGate({ children }: { children: ReactNode }) {
         : (
           <div className="gate-card gate-wait" role="status">
             <span className="gate-dot" aria-hidden="true" />
-            {phase === 'connecting' ? 'Connecting to your computer…' : phase === 'lost' ? 'Lost the connection. Reconnecting…' : 'Cannot reach your computer. Check that it is on, with Devices turned on in Settings, and on the same network.'}
+            {phase === 'connecting' ? 'Connecting to your computer…' : 'Cannot reach your computer. Check that it is on, with Devices turned on in Settings, and on the same network.'}
           </div>
         )}
     </main>

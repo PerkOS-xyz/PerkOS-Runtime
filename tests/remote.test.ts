@@ -86,8 +86,11 @@ describe('remote access', () => {
     expect((await fetch(`${base}/auth?token=wrong`)).status).toBe(401)
 
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
+    const reply = new Promise<{ id: number; result?: unknown; error?: string }>(resolve => socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; result?: unknown }
+      if (message.id === 1) resolve(message as { id: number })
+    }))
     await new Promise(resolve => socket.once('open', resolve))
-    const reply = new Promise<{ id: number; result?: unknown; error?: string }>(resolve => socket.on('message', raw => resolve(JSON.parse(String(raw)) as { id: number })))
     socket.send(JSON.stringify({ id: 1, method: 'bots.list', args: [] }))
     expect(Array.isArray((await reply).result)).toBe(true)
     expect(remote.status().devices).toMatchObject([{ name: 'Test phone', online: true }])
@@ -111,5 +114,66 @@ describe('remote access', () => {
     const wrong = code === '999999' ? '888888' : '999999'
     for (let i = 0; i < 5; i++) await pairWith(wrong)
     expect((await pairWith(code)).status).toBe(410)
+  })
+
+  it('gives a reconnecting device the events it missed, or tells it to start over when they are gone', async () => {
+    await remote.enable()
+    const code = remote.pair().pairing?.code ?? ''
+    const { token } = await (await pairWith(code)).json() as { token: string }
+    const open = async (since?: number): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}`)
+      const messages: Array<Record<string, unknown>> = []
+      socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
+      await new Promise(resolve => socket.once('open', resolve))
+      return { socket, messages }
+    }
+    const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+
+    const first = await open()
+    await settle()
+    const start = (first.messages[0]?.['hello'] as { seq: number }).seq
+    first.socket.close()
+    await settle()
+    ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
+    ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
+
+    const back = await open(start)
+    await settle()
+    const missed = back.messages.filter(message => typeof message['seq'] === 'number')
+    expect(missed.length).toBeGreaterThanOrEqual(2)
+    expect(missed.map(message => (message['event'] as { type: string }).type)).toContain('bots')
+    const lastBots = missed.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event.type === 'bots').at(-1)
+    expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
+    back.socket.close()
+    await settle()
+
+    await remote.dispose()
+    const small = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, recentEvents: 1 })
+    remote = small
+    await small.enable()
+    for (const name of ['A', 'B', 'C']) ctx.bots.create({ name, role: 'builder', runtime: 'free', model: '', instructions: '' })
+    const late = await open(1)
+    await settle()
+    expect(late.messages[0]).toEqual({ reset: true })
+    late.socket.close()
+  })
+})
+
+describe('live turns', () => {
+  it('keeps each running turn as far as it got, and drops it when it ends', async () => {
+    const { LiveTurns } = await import('../src/main/core/live')
+    const live = new Context()
+    await live.plugin(LiveTurns)
+    const base = { botId: 'b1', chatId: 'c1', turnId: 't1' }
+    live.emit('turn/event', { type: 'turn/start', ...base, source: 'Free models' })
+    live.emit('turn/event', { type: 'turn/text', ...base, delta: 'Hello ' })
+    live.emit('turn/event', { type: 'turn/text', ...base, delta: 'there' })
+    live.emit('turn/event', { type: 'turn/tool', ...base, tool: { id: 'x', name: 'bash', title: '$ ls', state: 'running' } })
+    live.emit('turn/event', { type: 'turn/tool', ...base, tool: { id: 'x', name: 'bash', title: '$ ls', state: 'done', output: 'a' } })
+    live.emit('turn/event', { type: 'turn/approval', ...base, approval: { id: 'q', tool: 'bash', reason: 'outside', state: 'asking' } })
+    expect(live.live.list()).toEqual([{ ...base, source: 'Free models', text: 'Hello there', tools: [{ id: 'x', name: 'bash', title: '$ ls', state: 'done', output: 'a' }], approvals: [{ id: 'q', tool: 'bash', reason: 'outside', state: 'asking' }] }])
+    live.emit('turn/event', { type: 'turn/done', ...base, message: { role: 'assistant', content: 'Hello there', at: 1 } })
+    expect(live.live.list()).toEqual([])
+    await live.fiber.dispose()
   })
 })
