@@ -6,7 +6,7 @@
  * vendor's tokens.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
@@ -47,6 +47,14 @@ export function promptOf(request: Pick<RuntimeChatRequest, 'bot' | 'messages'>):
 }
 
 const isText = (value: unknown): value is string => typeof value === 'string'
+
+function realFolder(folder: string): string {
+  try {
+    return realpathSync(folder)
+  } catch {
+    return folder
+  }
+}
 
 /**
  * How to install a vendor's CLI on this computer, then sign in from its card.
@@ -120,6 +128,7 @@ const TEST_TIMEOUT_MS = 90_000
 
 class SubscriptionRuntime implements BotRuntime {
   readonly id: string
+  readonly worksInFolders: boolean
   private cached: { at: number; account: Account } | undefined
   private login: ChildProcess | undefined
   private prompt: LoginPrompt = {}
@@ -140,6 +149,7 @@ class SubscriptionRuntime implements BotRuntime {
     private readonly connected: Connected,
   ) {
     this.id = vendor.id
+    this.worksInFolders = vendor.agent !== undefined
   }
 
   private async account(binary: string): Promise<Account> {
@@ -338,10 +348,16 @@ class SubscriptionRuntime implements BotRuntime {
     const binary = findCli(this.vendor.binary)
     if (binary === undefined) throw new Error(`${this.vendor.label} is not installed. ${this.vendor.install.detail}`)
     const system = request.bot.instructions === '' ? `You are ${request.bot.name}, an agent in PerkOS. Answer the person directly.` : request.bot.instructions
-    const { args, stdin } = this.vendor.chat({ system, prompt: promptOf(request), model: request.model, cwd: this.workspace })
-    const state: ReadState = { streamed: false }
+    // In a folder, the vendor's own agent works there with its tools; otherwise it only talks, from an empty workspace.
+    const working = request.workspace !== undefined && this.vendor.agent !== undefined ? request.workspace : undefined
+    const cwd = working?.folder ?? this.workspace
+    const { args, stdin } = working !== undefined && this.vendor.agent !== undefined
+      ? this.vendor.agent({ system, prompt: promptOf(request), model: request.model, cwd, access: working.access })
+      : this.vendor.chat({ system, prompt: promptOf(request), model: request.model, cwd })
+    // The folder as the agent reports paths in it: the real path (on macOS /var is /private/var).
+    const state: ReadState = { streamed: false, ...(working === undefined ? {} : { folder: realFolder(working.folder) }) }
     try {
-      for await (const line of cliLines(binary, args, { cwd: this.workspace, signal: request.signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
+      for await (const line of cliLines(binary, args, { cwd, signal: request.signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
         yield* this.vendor.read(line, state)
       }
       if (this.lapsed) {

@@ -51,6 +51,13 @@ export interface Project {
   name: string
   /** What the project is for, in one or two sentences. */
   goal: string
+  /**
+   * The folder on this computer its agents work in: their chats in the project
+   * and its tasks read and change files there and run commands. None means they only talk.
+   */
+  folder?: string
+  /** How far its agents may reach in that folder; `ask` when absent. */
+  access?: AccessMode
   createdAt: number
   updatedAt: number
 }
@@ -88,6 +95,8 @@ export interface WorkState {
   state: 'queued' | 'working'
   /** The answer so far. */
   text: string
+  /** In a project folder: the tool the agent used last, such as "$ npm test". */
+  activity?: string
 }
 
 /**
@@ -487,6 +496,11 @@ export interface PerkosApi {
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
     plan(id: string): Promise<PlannedTask[]>
+    /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
+    pickFolder(id: string): Promise<string | undefined>
+    /** Stop working in a folder: the project's agents only talk again. */
+    clearFolder(id: string): Promise<void>
+    setAccess(id: string, access: AccessMode): Promise<void>
     /**
      * The project chat, coordinated by Sparky, where teammates answer when Sparky
      * or the person brings them in with @Name; or, with `botId`, that agent's own

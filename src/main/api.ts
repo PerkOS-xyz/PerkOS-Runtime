@@ -127,6 +127,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
+    'projects.pickFolder': async id => {
+      const projectId = text(id, 'project')
+      const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
+      if (folder === undefined) return undefined
+      ctx.projects.setFolder(projectId, folder)
+      return folder
+    },
+    'projects.clearFolder': id => {
+      ctx.projects.setFolder(text(id, 'project'), undefined)
+    },
+    'projects.setAccess': (id, access) => {
+      ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
+    },
     'projects.chat.history': (id, botId) => ctx.projectChat.history(text(id, 'project'), optionalText(botId, 'agent')),
     'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
     'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),

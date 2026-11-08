@@ -42,6 +42,10 @@ export interface ChatThread {
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
   next?: (turn: { message: string; answer: string }) => string[]
+  /** Where the agent works when the conversation has no folder of its own, such as its project's folder. */
+  folder?: () => string | undefined
+  /** How far it may reach there, read with the folder. */
+  access?: () => AccessMode
 }
 
 /** The most teammates who answer after the first speaker, per message. */
@@ -305,7 +309,8 @@ export class Chats extends Service {
     emit({ type: 'turn/start', botId, chatId, turnId, source })
     if (limit.warn !== undefined) emit({ type: 'turn/status', botId, chatId, turnId, text: limit.warn })
 
-    const folder = shared ? undefined : this.folder(chatId)
+    const folder = shared ? undefined : (this.folder(chatId) ?? thread.folder?.())
+    const access = this.folder(chatId) === undefined && thread.access !== undefined ? thread.access() : this.access(chatId)
     const engine = this.ctx.get('engine')
     if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(`The folder ${folder.split(/[\\/]/).pop() ?? folder} is gone (it was moved or deleted). Choose it again with Change, above the chat.`) })
@@ -313,10 +318,14 @@ export class Chats extends Service {
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
       const brief = thread.brief?.(botId) ?? ''
-      return this.runOnEngine(engine, { chatId, bot, turnId, folder, model, source, runtime, brief, controller, emit })
+      return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit })
     }
+    // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself.
+    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access } : undefined
 
     let answer = ''
+    let afterTool = false
+    let tools: ToolView[] = []
     let failure: string | undefined
     try {
       // The conversation's context goes after the agent's own instructions.
@@ -326,11 +335,21 @@ export class Chats extends Service {
       const messages = shared
         ? [{ role: 'user' as const, content: transcript(history, id => this.ctx.bots.get(id ?? '')?.name ?? 'An agent', bot.name), at: Date.now() }]
         : history.slice(-HISTORY_WINDOW)
-      const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal })
+      const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       for await (const chunk of chunks) {
         if (chunk.type === 'text') {
-          answer += chunk.delta
-          emit({ type: 'turn/text', botId, chatId, turnId, delta: chunk.delta })
+          // Text after a tool call starts a new paragraph.
+          const fresh = afterTool && answer !== ''
+          const delta = fresh ? `\n\n${chunk.delta.trimStart()}` : chunk.delta
+          if (fresh) answer = answer.trimEnd()
+          afterTool = false
+          answer += delta
+          emit({ type: 'turn/text', botId, chatId, turnId, delta })
+        } else if (chunk.type === 'tool') {
+          afterTool = true
+          const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
+          tools = tools.some(each => each.id === tool.id) ? tools.map(each => (each.id === tool.id ? tool : each)) : [...tools, tool]
+          emit({ type: 'turn/tool', botId, chatId, turnId, tool: chunk.tool })
         } else if (chunk.type === 'usage') {
           this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: runtime.id, route: chunk.route ?? runtime.id, model, prompt: chunk.prompt, output: chunk.output })
         } else {
@@ -342,13 +361,14 @@ export class Chats extends Service {
     }
 
     const partial = controller.signal.aborted || failure !== undefined
-    if (answer !== '') {
-      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source, ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
+    if (answer !== '' || tools.length > 0) {
+      const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
+      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
       writeJson(this.fileOf(chatId), [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
-    else if (answer === '') emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
+    else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
     return answer
   }
 
@@ -358,6 +378,7 @@ export class Chats extends Service {
     bot: Bot
     turnId: string
     folder: string
+    access: AccessMode
     model: string
     source: string
     runtime: BotRuntime
@@ -376,7 +397,7 @@ export class Chats extends Service {
       '',
       'The person\'s new message:',
     ].join('\n')
-    const access = this.access(chatId)
+    const access = turn.access
     const persona = [
       `You are ${bot.name}, an agent in PerkOS Agent. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
       access === 'full'
