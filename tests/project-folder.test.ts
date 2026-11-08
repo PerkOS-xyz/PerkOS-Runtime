@@ -1,0 +1,160 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { CoreEvent } from '../src/shared/contract'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
+import { Projects } from '../src/main/core/projects'
+import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
+
+let dataDir: string
+let repo: string
+let ctx: Context
+const requests: RuntimeChatRequest[] = []
+
+/** A runtime with its own coding agent, as Claude Code is: it reports a tool, then answers. */
+const coder: BotRuntime = {
+  id: 'coder',
+  worksInFolders: true,
+  status: async () => ({ id: 'coder', label: 'Coder', where: 'In the test', local: false, subscription: true, state: 'ready', detail: 'Ready.', models: ['c-1'], defaultModel: 'c-1', actions: [] }),
+  async *chat(request): AsyncGenerator<RuntimeChunk> {
+    requests.push(request)
+    if (request.workspace !== undefined) {
+      yield { type: 'tool', tool: { id: 't1', name: 'bash', title: '$ npm test', state: 'running' } }
+      yield { type: 'tool', tool: { id: 't1', name: 'bash', title: '$ npm test', state: 'done', output: '12 passed' } }
+    }
+    yield { type: 'text', delta: request.workspace === undefined ? 'Just talking.' : 'Changed the menu page; the tests pass.' }
+  },
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 300 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10))
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-folder-'))
+  repo = join(dataDir, 'cafe-site')
+  mkdirSync(repo)
+  requests.length = 0
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(ProjectChat)
+  ctx.effect(() => ctx.runtimes.add(coder))
+})
+
+afterEach(async () => {
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+describe('a project in a folder', () => {
+  it('keeps the folder and the reach, and refuses a folder that does not exist', () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    expect(() => ctx.projects.setFolder(project.id, join(dataDir, 'missing'))).toThrow('That folder does not exist.')
+    expect(() => ctx.projects.setFolder(project.id, 'relative/path')).toThrow('That folder does not exist.')
+    expect(ctx.projects.setFolder(project.id, repo)).toMatchObject({ folder: repo })
+    expect(ctx.projects.setAccess(project.id, 'full').access).toBe('full')
+    expect(ctx.projects.setAccess(project.id, 'ask').access).toBeUndefined()
+    expect(ctx.projects.setFolder(project.id, undefined).folder).toBeUndefined()
+  })
+
+  it('has an agent\'s chat in the project work in its folder, with the tools it used kept on the answer', async () => {
+    const coderBot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const events: CoreEvent[] = []
+    ctx.on('turn/event', event => {
+      events.push(event)
+    })
+
+    ctx.projectChat.send(project.id, 'Hi', coderBot.id)
+    await until(() => events.some(event => event.type === 'turn/done'))
+    expect(requests.at(-1)?.workspace).toBeUndefined()
+
+    ctx.projects.setFolder(project.id, repo)
+    events.length = 0
+    ctx.projectChat.send(project.id, 'Add a menu page.', coderBot.id)
+    await until(() => events.some(event => event.type === 'turn/done'))
+    expect(requests.at(-1)?.workspace).toEqual({ folder: repo, access: 'ask' })
+    expect(events.filter(event => event.type === 'turn/tool')).toHaveLength(2)
+    const answer = ctx.chats.history(projectChatId(project.id, coderBot.id)).at(-1)
+    expect(answer?.tools).toEqual([{ id: 't1', name: 'bash', title: '$ npm test', state: 'done', output: '12 passed' }])
+    expect(answer?.source).toContain('cafe-site')
+  })
+
+  it('has a board task worked in the folder, showing what the agent runs', async () => {
+    const coderBot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, repo)
+    ctx.projects.setAccess(project.id, 'full')
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu page', prompt: 'Add /menu with five dishes.', agentId: coderBot.id })
+    const activity: string[] = []
+    ctx.on('work/changed', work => {
+      for (const state of work) if (state.activity !== undefined) activity.push(state.activity)
+    })
+    ctx.work.start(task.id)
+    await until(() => ctx.projects.task(task.id)?.status === 'Review')
+    const request = requests.at(-1)
+    expect(request?.workspace).toEqual({ folder: repo, access: 'full' })
+    expect(request?.messages[0]?.content).toContain(`You work in the project's folder ${repo}.`)
+    expect(activity).toContain('Running $ npm test')
+    expect(ctx.projects.task(task.id)?.result).toBe('Changed the menu page; the tests pass.')
+
+    // A folder that is gone stops the task with a sentence, instead of working somewhere else.
+    rmSync(repo, { recursive: true })
+    const again = ctx.projects.createTask({ projectId: project.id, name: 'About page', agentId: coderBot.id })
+    ctx.work.start(again.id)
+    await until(() => ctx.projects.task(again.id)?.error !== undefined)
+    expect(ctx.projects.task(again.id)?.error).toMatch(/folder cafe-site is gone/)
+  })
+})
+
+describe('Claude Code and Codex as coding agents', () => {
+  const input = { system: 'You are Builder.', prompt: 'Add a menu page.', model: '', cwd: '/work/cafe-site' }
+
+  it('runs Claude Code with its own tools: edits and development commands in Ask first, anything in Full access', () => {
+    const ask = CLAUDE_CODE.agent?.({ ...input, access: 'ask' })
+    expect(ask?.args).toEqual(expect.arrayContaining(['-p', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--append-system-prompt=You are Builder.']))
+    expect(ask?.args).not.toContain('--tools')
+    expect(ask?.args.slice(ask.args.indexOf('--allowedTools') + 1)).toEqual(CLAUDE_ASK_TOOLS)
+    expect(CLAUDE_ASK_TOOLS).toContain('Bash(npm test:*)')
+    expect(CLAUDE_ASK_TOOLS.some(tool => tool.startsWith('Bash(git push') || tool.startsWith('Bash(rm'))).toBe(false)
+    expect(ask?.stdin).toBe('Add a menu page.')
+    expect(CLAUDE_CODE.agent?.({ ...input, access: 'full' }).args).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']))
+  })
+
+  it('runs Codex in a sandbox that writes only inside the folder, or with no sandbox in Full access', () => {
+    const ask = CODEX.agent?.({ ...input, access: 'ask' })
+    expect(ask?.args).toEqual(expect.arrayContaining(['exec', '--json', '-C', '/work/cafe-site', '--sandbox', 'workspace-write', '-c', 'approval_policy="never"']))
+    expect(CODEX.agent?.({ ...input, access: 'full' }).args).toContain('--dangerously-bypass-approvals-and-sandbox')
+  })
+
+  it('reads the tools each agent used from its stream', () => {
+    const claude: ReadState = { streamed: false, folder: '/work/cafe-site' }
+    const started = CLAUDE_CODE.read({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'npm test' } }] } }, claude)
+    expect(started).toEqual([{ type: 'tool', tool: { id: 'tu1', name: 'bash', title: '$ npm test', state: 'running' } }])
+    const ended = CLAUDE_CODE.read({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', is_error: true, content: [{ type: 'text', text: '1 failed' }] }] } }, claude)
+    expect(ended).toEqual([{ type: 'tool', tool: { id: 'tu1', name: 'bash', title: '$ npm test', state: 'failed', output: '1 failed' } }])
+    const edit = CLAUDE_CODE.read({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu2', name: 'Edit', input: { file_path: '/work/cafe-site/src/menu.tsx' } }] } }, claude)
+    expect(edit[0]).toMatchObject({ tool: { name: 'edit', title: 'src/menu.tsx' } })
+
+    expect(unwrapShell(`/bin/zsh -lc 'printf hi > hello.txt && npm test'`)).toBe('printf hi > hello.txt && npm test')
+    expect(unwrapShell('npm test')).toBe('npm test')
+    const codex: ReadState = { streamed: false, folder: '/work/cafe-site' }
+    expect(CODEX.read({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm run build' } }, codex)).toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'running' } }])
+    expect(CODEX.read({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm run build', exit_code: 0, aggregated_output: 'built in 2s' } }, codex))
+      .toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'done', output: 'built in 2s' } }])
+    expect(CODEX.read({ type: 'item.completed', item: { id: 'i2', type: 'file_change', changes: [{ path: '/work/cafe-site/src/menu.tsx', kind: 'add' }] } }, codex)[0]).toMatchObject({ tool: { name: 'edit', title: 'src/menu.tsx', state: 'done' } })
+  })
+})

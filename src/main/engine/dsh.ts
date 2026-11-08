@@ -37,11 +37,13 @@ export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 
 
 /**
  * How far an agent may reach: `ask` works freely in its folder and asks before
- * anything outside it; `full` runs any command on this computer without asking.
+ * anything outside it; `confined` works in its folder and is refused outside it
+ * without asking (work with nobody watching, such as a board task); `full` runs
+ * any command on this computer without asking.
  */
-export type Access = 'ask' | 'full'
+export type Access = 'ask' | 'confined' | 'full'
 
-const PRESET: Record<Access, string> = { ask: 'workspace-write', full: 'danger-full-access' }
+const PRESET: Record<Access, string> = { ask: 'workspace-write', confined: 'workspace-only', full: 'danger-full-access' }
 
 /** Answers an approval: the tool asking and the model's own reason. */
 export type ApprovalAsker = (request: { tool: string; reason: string; signal: AbortSignal | undefined }) => Promise<boolean>
@@ -83,6 +85,7 @@ function composition(home: string): Array<[string, Record<string, unknown>]> {
     ['@deepseek-ai/dsh-user-approval', { policy: 'ask' }],
     ['@deepseek-ai/dsh-permission-presets', { defaultPreset: 'workspace-write', presets: {
       'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      'workspace-only': { sandbox: 'workspace-write', approval: 'never' },
       'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
     } }],
     ['@deepseek-ai/dsh-shell-env', { dshHome: home }],

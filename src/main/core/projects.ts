@@ -5,9 +5,10 @@
  * for every business.
  */
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { statSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Project, Task, TaskDraft, TaskPriority, TaskStatus } from '../../shared/contract'
+import type { AccessMode, Project, Task, TaskDraft, TaskPriority, TaskStatus } from '../../shared/contract'
 import { field } from './json'
 import { readJson, writeJson } from './store'
 
@@ -37,7 +38,17 @@ function readProject(value: unknown): Project | undefined {
   const createdAt = field(value, 'createdAt')
   const updatedAt = field(value, 'updatedAt')
   if (id === undefined || orgId === undefined || name === undefined || typeof createdAt !== 'number') return undefined
-  return { id, orgId, name, goal: goal ?? '', createdAt, updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt }
+  const folder = text(field(value, 'folder'))
+  return {
+    id,
+    orgId,
+    name,
+    goal: goal ?? '',
+    ...(folder === undefined || folder === '' ? {} : { folder }),
+    ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
+    createdAt,
+    updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
+  }
 }
 
 function readTask(value: unknown): Task | undefined {
@@ -123,6 +134,42 @@ export class Projects extends Service {
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
       updatedAt: Date.now(),
     }
+    this.items[index] = next
+    this.saveProjects()
+    return { ...next }
+  }
+
+  /**
+   * Let the project's agents work in a folder, or only talk again.
+   * @param id - the project.
+   * @param folder - an absolute path to an existing folder, or undefined.
+   * @returns the updated project.
+   */
+  setFolder(id: string, folder: string | undefined): Project {
+    if (folder !== undefined && (!isAbsolute(folder) || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true)) throw new Error('That folder does not exist.')
+    return this.change(id, current => {
+      const { folder: _old, ...rest } = current
+      return folder === undefined ? rest : { ...rest, folder }
+    })
+  }
+
+  /**
+   * @param id - the project.
+   * @param access - how far its agents may reach in its folder.
+   * @returns the updated project.
+   */
+  setAccess(id: string, access: AccessMode): Project {
+    return this.change(id, current => {
+      const { access: _old, ...rest } = current
+      return access === 'full' ? { ...rest, access: 'full' } : rest
+    })
+  }
+
+  private change(id: string, edit: (current: Project) => Project): Project {
+    const index = this.items.findIndex(project => project.id === id)
+    const current = this.items[index]
+    if (current === undefined) throw new Error('That project no longer exists.')
+    const next = { ...edit(current), updatedAt: Date.now() }
     this.items[index] = next
     this.saveProjects()
     return { ...next }

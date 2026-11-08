@@ -6,10 +6,11 @@
  * person's OK. Sparky's plan is only a proposal; the window adds the tasks the
  * person accepts.
  */
-import { join } from 'node:path'
+import { statSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { Bot, PlannedTask, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
@@ -42,7 +43,7 @@ const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot
  * @param input - the project, its business's name, the task, and the agent.
  * @returns the prompt.
  */
-export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string }): string {
+export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string }): string {
   const { project, business, task } = input
   return [
     `You are working on a task in the project "${project.name}" for ${business}.`,
@@ -52,7 +53,9 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     task.feedback === undefined ? '' : `The person sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.knowledge ?? '',
-    'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.',
+    input.folder === undefined
+      ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
+      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].filter(line => line !== '').join('\n\n')
 }
 
@@ -241,9 +244,18 @@ export class Work extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
       const knowledge = this.ctx.get('knowledge')?.brief(`project:${project.id}`, 'What the team already knows in this project (its knowledge notes):') ?? ''
-      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge }), run.controller.signal, delta => {
+      const folder = project.folder
+      if (folder !== undefined && statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        throw new Error(`The project's folder ${basename(folder)} is gone (it was moved or deleted). Choose it again on the project.`)
+      }
+      const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId }
+      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
         run.state.text += delta
         this.push(false)
+      }, workspace, activity => {
+        // A tool starting or ending is news, not streamed text: the board hears it at once.
+        run.state.activity = activity
+        this.push(true)
       })
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null })
@@ -255,8 +267,13 @@ export class Work extends Service {
     }
   }
 
-  /** Run one prompt on the agent's runtime and collect the whole answer. */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void): Promise<string> {
+  /**
+   * Run one prompt on the agent's runtime and collect the whole answer. In a
+   * project folder the agent works there with tools: on the agent engine
+   * (confined to the folder, since nobody watches a task to approve), or with
+   * its own coding agent (Claude Code, Codex).
+   */
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string }, onActivity?: (text: string) => void): Promise<string> {
     const picked = await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
     const limit = this.ctx.get('usage')?.check(agent)
@@ -264,15 +281,55 @@ export class Work extends Service {
     // Stopped while the runtime was being chosen: do not start the request at all.
     if (signal.aborted) throw new Error('Stopped.')
     let answer = ''
-    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal })
+    let afterTool = false
+    const showTool = (tool: ToolView): void => {
+      afterTool = true
+      onActivity?.(`${tool.state === 'running' ? 'Running' : tool.state === 'failed' ? 'Failed' : 'Ran'} ${tool.title}`)
+    }
+    // Text after a tool call starts a new paragraph, as in a chat.
+    const add = (delta: string): void => {
+      const fresh = afterTool && answer.trim() !== ''
+      const piece = fresh ? `\n\n${delta.trimStart()}` : delta
+      if (fresh) answer = answer.trimEnd()
+      afterTool = false
+      answer += piece
+      onText?.(piece)
+    }
+    const engine = this.ctx.get('engine')
+    if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
+      const result = await engine.turn({
+        chatId: `task-${workspace.taskId}`,
+        folder: workspace.folder,
+        runtime: picked.runtime,
+        model: picked.model,
+        persona: [`You are ${agent.name}, an agent in PerkOS Agent, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n'),
+        access: workspace.access === 'full' ? 'full' : 'confined',
+        text: prompt,
+        earlier: '',
+        signal,
+        onStatus: text => onActivity?.(text),
+        onText: add,
+        onTool: showTool,
+        onApproval: () => undefined,
+        onUsage: (route, promptTokens, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: route.id, model: route.model, prompt: promptTokens, output }),
+      })
+      if (result.outcome.kind === 'error') throw new Error(result.outcome.message)
+      if (signal.aborted) throw new Error('Stopped.')
+      return answer
+    }
+    const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access } : undefined
+    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
+      if (chunk.type === 'tool') {
+        showTool(chunk.tool)
+        continue
+      }
       if (chunk.type === 'usage') {
         this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: chunk.route ?? picked.runtime.id, model: picked.model, prompt: chunk.prompt, output: chunk.output })
         continue
       }
       if (chunk.type !== 'text') continue
-      answer += chunk.delta
-      onText?.(chunk.delta)
+      add(chunk.delta)
     }
     if (signal.aborted) throw new Error('Stopped.')
     return answer
