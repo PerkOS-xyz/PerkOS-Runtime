@@ -1,21 +1,24 @@
 import { useState } from 'react'
-import { Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
-import type { ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
+import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection } from './RuntimeSection'
+import { UsageSection } from './UsageSection'
 
-export type SettingsTab = 'models' | 'devices' | 'profile'
+export type SettingsTab = 'models' | 'usage' | 'devices' | 'profile'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
+  { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
 
 /** Settings: the models agents think with (on this computer and free online) and the person's profile. */
-export function SettingsView({ tab, onTab, runtimes, connections, profile, onProfile, onRunSetup }: {
+export function SettingsView({ tab, onTab, runtimes, connections, bots, profile, onProfile, onRunSetup }: {
   tab: SettingsTab
+  bots: Bot[]
   onTab: (tab: SettingsTab) => void
   runtimes: RuntimeStatus[]
   connections: ConnectionView[]
@@ -54,7 +57,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, profile, onPro
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )
