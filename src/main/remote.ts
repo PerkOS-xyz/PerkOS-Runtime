@@ -42,6 +42,16 @@ interface Device {
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
 
 /**
+ * A call's arguments as the IPC would deliver them: JSON has no `undefined`,
+ * so an absent argument arrives as `null` and handlers expect `undefined`.
+ * @param args - the arguments from the message.
+ * @returns them, with `null` read as absent.
+ */
+export function fromJson(args: unknown): unknown[] {
+  return Array.isArray(args) ? args.map(arg => (arg === null ? undefined : arg)) : []
+}
+
+/**
  * @param address - a peer's IP address.
  * @returns whether it is this computer, a private network, link-local, or Tailscale (100.64.0.0/10, fd7a::/16).
  */
@@ -266,7 +276,7 @@ export class RemoteAccess {
         return
       }
       Promise.resolve()
-        .then(async () => handler(...(Array.isArray(args) ? args : [])))
+        .then(async () => handler(...fromJson(args)))
         .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
     })
     client.on('close', () => {
