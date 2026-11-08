@@ -82,6 +82,14 @@ const api: PerkosApi = {
     pickFolder: botId => call('chats.pickFolder', botId),
     clearFolder: botId => call('chats.clearFolder', botId),
     answer: (approvalId, allow) => call('chats.answer', approvalId, allow),
+    access: botId => call('chats.access', botId),
+    setAccess: (botId, access) => call('chats.setAccess', botId, access),
+  },
+  terminal: {
+    open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
+    write: (terminalId, data) => call('terminal.write', terminalId, data),
+    resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
+    close: terminalId => call('terminal.close', terminalId),
   },
   openExternal: url => call('openExternal', url),
   onEvent: listener => {
