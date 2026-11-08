@@ -154,9 +154,31 @@ echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to a
     const ctx = await core([as(CLAUDE_CODE, 'fake-old-claude'), { ...as(CLAUDE_CODE, 'fake-claude'), id: 'claude-old' }])
     expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('unavailable')
     const old = await ctx.runtimes.get('claude-old')?.status()
-    expect(old?.detail).toContain('Run `claude update`')
-    expect(old?.actions.map(action => action.id)).toEqual(['check'])
+    expect(old?.detail).toContain('too old to check its sign-in')
+    expect(old?.detail).toContain('Update it here')
+    // The update comes first: a sign-in it cannot do would do nothing.
+    expect(old?.actions.map(action => action.id)).toEqual(['update', 'check'])
     await ctx.fiber.dispose()
+  })
+
+  it('offers the update before connecting too, and says why a sign-in did not finish', async () => {
+    fakeCli('fake-claude', `echo "error: unknown option '--json'" >&2; exit 1`)
+    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')], undefined, [])
+    const old = await ctx.runtimes.get('claude-code')?.status()
+    expect(old?.state).toBe('needs-setup')
+    expect(old?.actions[0]).toMatchObject({ id: 'update', primary: true })
+    await ctx.fiber.dispose()
+
+    rmSync(join(dir, 'subscriptions.json'), { force: true })
+    fakeCli('fake-claude', `
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":false}'; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then echo "Could not open a browser" >&2; exit 1; fi`)
+    const fresh = await core([as(CLAUDE_CODE, 'fake-claude')], undefined, [])
+    await fresh.runtimes.act('claude-code', 'login')
+    for (let i = 0; i < 100 && (await fresh.runtimes.get('claude-code')?.status())?.state === 'busy'; i++) await new Promise(resolve => setTimeout(resolve, 20))
+    const after = await fresh.runtimes.get('claude-code')?.status()
+    expect(after?.detail).toContain('Signing in did not finish')
+    await fresh.fiber.dispose()
   })
 
   it('shows the code a device login prints and opens its page, only on the vendor\'s own host', async () => {

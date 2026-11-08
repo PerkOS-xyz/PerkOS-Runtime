@@ -185,13 +185,21 @@ class SubscriptionRuntime implements BotRuntime {
     if (this.updating) return { ...base, state: 'busy', detail: `Updating ${vendor.label}…`, actions: [] }
     if (this.testing) return { ...base, state: 'busy', detail: `Testing ${vendor.label}: asking it for a one-word answer…`, actions: [] }
     const account = await this.account(binary)
+    // A CLI too old to say whether it is signed in cannot sign in either: the vendor's update comes first.
+    const updateFirst: RuntimeAction[] = [
+      ...(vendor.updateArgs === undefined ? [] : [{ id: 'update', label: `Update ${vendor.label}`, primary: true }]),
+      { id: 'check', label: 'Check again' },
+    ]
+    if (account.fix !== undefined) {
+      return { ...base, state: 'needs-setup', detail: vendor.updateArgs === undefined ? account.fix : `${account.fix.replace(/ Run `[^`]+`, then press Check again\.$/, '')} Update it here, or run \`${vendor.binary} ${vendor.updateArgs.join(' ')}\` in a terminal.`, actions: updateFirst }
+    }
     if (!this.connected.has(vendor.id)) {
       return {
         ...base,
         state: 'needs-setup',
         detail: account.signedIn
           ? `${account.detail} Connect it so your agents on this computer can use your plan.`
-          : `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`,
+          : this.loginError ?? `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`,
         actions: account.signedIn
           ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }]
           : [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }],
@@ -201,8 +209,8 @@ class SubscriptionRuntime implements BotRuntime {
       return {
         ...base,
         state: 'needs-setup',
-        detail: account.fix ?? this.loginError ?? `Sign in to ${vendor.label} to use your plan here. You can also run \`${vendor.binary} ${vendor.loginArgs.join(' ')}\` in a terminal.`,
-        actions: account.fix === undefined ? [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }] : [{ id: 'check', label: 'Check again' }],
+        detail: this.loginError ?? `Sign in to ${vendor.label} to use your plan here. You can also run \`${vendor.binary} ${vendor.loginArgs.join(' ')}\` in a terminal.`,
+        actions: [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }],
       }
     }
     if (this.lapsed) {
