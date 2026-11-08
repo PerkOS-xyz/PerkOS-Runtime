@@ -3,7 +3,7 @@
  * the window lands here; core events go back on one channel.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { type BrowserWindow, ipcMain, shell } from 'electron'
+import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { isAgentAvatar } from '../shared/avatars'
 import { field } from './core/json'
 import type { BotDraft, CoreEvent, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -116,6 +116,23 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
+    'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
+    'chats.pickFolder': async botId => {
+      const chatId = text(botId, 'agent')
+      const current = ctx.chats.folder(chatId)
+      const picked = await dialog.showOpenDialog(window, {
+        title: 'Choose the folder this agent works in',
+        buttonLabel: 'Work here',
+        properties: ['openDirectory', 'createDirectory'],
+        ...(current === undefined ? {} : { defaultPath: current }),
+      })
+      const folder = picked.canceled ? undefined : picked.filePaths[0]
+      if (folder === undefined) return undefined
+      await ctx.chats.setFolder(chatId, folder)
+      return folder
+    },
+    'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
+    'chats.answer': (approvalId, allow) => ctx.engine.answer(text(approvalId, 'approval'), allow === true),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')

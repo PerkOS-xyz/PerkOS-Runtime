@@ -7,10 +7,11 @@
  * agents speak: the first one answers, then the ones it hands over to.
  */
 import { randomUUID } from 'node:crypto'
-import { readdirSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { readdirSync, rmSync, statSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, ChatMessage, CoreEvent, RuntimeStatus } from '../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { Engine } from './engine'
 import type { BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
 
@@ -72,18 +73,51 @@ function isMessage(value: unknown): value is ChatMessage {
   const message = value as Record<string, unknown>
   return (message['role'] === 'user' || message['role'] === 'assistant')
     && typeof message['content'] === 'string' && typeof message['at'] === 'number'
+    && (message['tools'] === undefined || Array.isArray(message['tools']))
 }
 
 export class Chats extends Service {
   static readonly inject = ['bots', 'runtimes']
 
   private readonly dir: string
+  private readonly foldersFile: string
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
 
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
     this.dir = join(config.dataDir, 'chats')
+    this.foldersFile = join(config.dataDir, 'folders.json')
+  }
+
+  private folders(): Record<string, string> {
+    const value = readJson(this.foldersFile, {})
+    return typeof value === 'object' && value !== null ? value as Record<string, string> : {}
+  }
+
+  /**
+   * @param chatId - a conversation.
+   * @returns the folder its agent works in, or undefined when it only chats.
+   */
+  folder(chatId: string): string | undefined {
+    const folder = this.folders()[chatId]
+    return typeof folder === 'string' ? folder : undefined
+  }
+
+  /**
+   * Let the conversation's agent work in a folder, or only chat again. The
+   * next turn starts a new working session in the new folder.
+   * @param chatId - a conversation.
+   * @param folder - an absolute path to an existing folder, or undefined.
+   */
+  async setFolder(chatId: string, folder: string | undefined): Promise<void> {
+    this.fileOf(chatId)
+    if (folder !== undefined && (!isAbsolute(folder) || !statSync(folder, { throwIfNoEntry: false })?.isDirectory())) {
+      throw new Error('That folder does not exist.')
+    }
+    const { [chatId]: _previous, ...rest } = this.folders()
+    writeJson(this.foldersFile, folder === undefined ? rest : { ...rest, [chatId]: folder })
+    await this.ctx.get('engine')?.forget(chatId)
   }
 
   /**
@@ -99,6 +133,7 @@ export class Chats extends Service {
   clear(chatId: string): void {
     this.stop(chatId)
     rmSync(this.fileOf(chatId), { force: true })
+    void this.ctx.get('engine')?.forget(chatId)
   }
 
   /** @param chatId - conversation whose running turn is stopped. */
@@ -190,6 +225,13 @@ export class Chats extends Service {
     const source = model === '' ? status.label : `${status.label} · ${model}`
     emit({ type: 'turn/start', botId, chatId, turnId, source })
 
+    const folder = shared ? undefined : this.folder(chatId)
+    const engine = this.ctx.get('engine')
+    if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
+      const brief = thread.brief?.(botId) ?? ''
+      return this.runOnEngine(engine, { chatId, bot, turnId, folder, model, source, runtime, brief, controller, emit })
+    }
+
     let answer = ''
     let failure: string | undefined
     try {
@@ -221,6 +263,88 @@ export class Chats extends Service {
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
     else if (answer === '') emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
+    return answer
+  }
+
+  /** A turn on the agent engine: the agent works in the conversation's folder with tools. */
+  private async runOnEngine(engine: Engine, turn: {
+    chatId: string
+    bot: Bot
+    turnId: string
+    folder: string
+    model: string
+    source: string
+    runtime: BotRuntime
+    brief: string
+    controller: AbortController
+    emit: (event: CoreEvent) => void
+  }): Promise<string> {
+    const { chatId, bot, turnId, emit } = turn
+    const botId = bot.id
+    const history = this.history(chatId)
+    const latest = history.at(-1)
+    const before = history.slice(-13, -1)
+    const earlier = before.length === 0 ? '' : [
+      'Earlier in this conversation, before you had the folder:',
+      ...before.map(message => `${message.role === 'user' ? 'The person' : bot.name}: ${message.content}`),
+      '',
+      'The person\'s new message:',
+    ].join('\n')
+    const persona = [
+      `You are ${bot.name}, an agent in PerkOS Agent. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
+      bot.instructions,
+      turn.brief,
+    ].filter(part => part.trim() !== '').join('\n\n')
+
+    let answer = ''
+    let afterTool = false
+    let tools: ToolView[] = []
+    let failure: string | undefined
+    let stopped = false
+    try {
+      const result = await engine.turn({
+        chatId,
+        folder: turn.folder,
+        runtime: turn.runtime,
+        model: turn.model,
+        persona,
+        text: latest?.role === 'user' ? latest.content : '',
+        earlier,
+        signal: turn.controller.signal,
+        onStatus: text => emit({ type: 'turn/status', botId, chatId, turnId, text }),
+        onText: delta => {
+          // Text after a tool call starts a new paragraph.
+          const fresh = afterTool && answer !== ''
+          const trimmed = fresh ? delta.trimStart() : delta
+          if (trimmed === '') return
+          const text = fresh ? `\n\n${trimmed}` : trimmed
+          afterTool = false
+          if (fresh) answer = answer.trimEnd()
+          answer += text
+          emit({ type: 'turn/text', botId, chatId, turnId, delta: text })
+        },
+        onTool: tool => {
+          afterTool = true
+          emit({ type: 'turn/tool', botId, chatId, turnId, tool })
+        },
+        onApproval: approval => emit({ type: 'turn/approval', botId, chatId, turnId, approval }),
+      })
+      tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
+      if (result.outcome.kind === 'error') failure = result.outcome.message
+      stopped = result.outcome.kind === 'stopped'
+    } catch (error) {
+      failure = turn.controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
+      stopped = turn.controller.signal.aborted
+    }
+
+    const partial = stopped || failure !== undefined
+    if (answer !== '' || tools.length > 0) {
+      const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
+      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      emit({ type: 'turn/done', botId, chatId, turnId, message })
+    }
+    if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
+    else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: stopped ? 'Stopped.' : 'The agent returned an empty answer.' })
     return answer
   }
 

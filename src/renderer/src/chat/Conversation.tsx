@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react'
-import type { Bot, ChatMessage } from '../../../shared/contract'
+import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 /** An answer while it streams in. */
@@ -10,11 +10,64 @@ export interface LiveTurn {
   status?: string
   /** The agent answering. */
   botId?: string
+  /** Tools used so far, in order, when the agent works in a folder. */
+  tools?: ToolView[]
+  /** Approvals asked in this turn. */
+  approvals?: ApprovalView[]
+}
+
+const TOOL_STATE = { running: 'Running', done: 'Done', failed: 'Failed' } as const
+
+/** The tools an agent used, one line each, with what each returned behind a click. */
+export function ToolTrail({ tools }: { tools: ToolView[] }) {
+  if (tools.length === 0) return null
+  return (
+    <ol className="tool-trail" aria-label="Tools used">
+      {tools.map(tool => (
+        <li key={tool.id} data-state={tool.state}>
+          <span className="tool-dot" aria-label={TOOL_STATE[tool.state]} />
+          {tool.output === undefined || tool.output === ''
+            ? <span className="tool-line"><b>{tool.name}</b> <code>{tool.title}</code></span>
+            : (
+              <details>
+                <summary className="tool-line"><b>{tool.name}</b> <code>{tool.title}</code></summary>
+                <pre>{tool.output}</pre>
+              </details>
+            )}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+const SETTLED = { allowed: 'Allowed once', refused: 'Refused', withdrawn: 'No longer needed', asking: '' } as const
+
+/** A question the agent puts to the person before it may go further. */
+export function ApprovalCard({ approval, name }: { approval: ApprovalView; name: string }) {
+  const [sent, setSent] = useState(false)
+  const answer = (allow: boolean): void => {
+    setSent(true)
+    void window.perkos.chats.answer(approval.id, allow)
+  }
+  return (
+    <div className="approval" data-state={approval.state} role={approval.state === 'asking' ? 'alertdialog' : undefined} aria-label={`${name} asks to go further`}>
+      <div className="approval-head"><span>{name} asks to go further</span><code>{approval.tool}</code></div>
+      {approval.reason !== '' && <p>{approval.reason}</p>}
+      {approval.state === 'asking'
+        ? (
+          <div className="approval-actions">
+            <button type="button" className="primary" disabled={sent} onClick={() => answer(true)}>Allow once</button>
+            <button type="button" className="ghost" disabled={sent} onClick={() => answer(false)}>Refuse</button>
+          </div>
+        )
+        : <span className="approval-settled">{SETTLED[approval.state]}</span>}
+    </div>
+  )
 }
 
 /**
  * An answer's text with the little Markdown models still write: **bold** shows
- * as bold, and the marks of headings, quotes and bullets go. Nothing else is
+ * as bold, `code` as code, and the marks of headings, quotes and bullets go. Nothing else is
  * interpreted, so a reply can never add markup to the page.
  */
 export function AnswerText({ text }: { text: string }) {
@@ -23,7 +76,9 @@ export function AnswerText({ text }: { text: string }) {
     <>
       {lines.map((line, index) => (
         <span key={index}>
-          {line.split(/\*\*(.+?)\*\*/g).map((part, piece) => (piece % 2 === 1 ? <strong key={piece}>{part}</strong> : part))}
+          {line.split(/\*\*(.+?)\*\*/g).map((part, piece) => (piece % 2 === 1
+            ? <strong key={piece}>{part}</strong>
+            : part.split(/`([^`]+)`/g).map((bit, index) => (index % 2 === 1 ? <code key={`${piece}-${index}`} className="inline-code">{bit}</code> : bit))))}
           {index < lines.length - 1 ? '\n' : ''}
         </span>
       ))}
@@ -128,7 +183,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
               <div className="msg assistant">
                 {named && <span className="msg-author">{author.name}</span>}
-                <AnswerText text={message.content} />
+                {message.tools !== undefined && <ToolTrail tools={message.tools} />}
+                {message.content !== '' && <AnswerText text={message.content} />}
                 {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
               </div>
             </div>
@@ -139,6 +195,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
             <div className="msg assistant">
               {named && <span className="msg-author">{liveAuthor.name}</span>}
+              {live.tools !== undefined && <ToolTrail tools={live.tools} />}
+              {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} />)}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}
             </div>
           </div>

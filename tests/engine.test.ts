@@ -1,0 +1,140 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { type Context as CordisContext, Context, Service } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { CoreEvent, ToolView } from '../src/shared/contract'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import type { EngineTurn } from '../src/main/core/engine'
+import { Orgs } from '../src/main/core/orgs'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { describeTool, shortOutput } from '../src/main/engine/tools'
+
+describe('describeTool', () => {
+  it('shows the command, the file inside the folder, or the pattern', () => {
+    expect(describeTool('bash', JSON.stringify({ command: 'npm test\nnpm run build' }), '/work')).toBe('$ npm test')
+    expect(describeTool('edit', JSON.stringify({ file_path: '/work/src/math.js' }), '/work')).toBe('src/math.js')
+    expect(describeTool('read', JSON.stringify({ file_path: '/elsewhere/notes.md' }), '/work')).toBe('/elsewhere/notes.md')
+    expect(describeTool('grep', JSON.stringify({ pattern: 'TODO', path: '/work/src' }), '/work')).toBe('TODO in src')
+    expect(describeTool('todo_write', '{}', '/work')).toBe('Updated the to-do list')
+    expect(describeTool('mystery', 'not json', '/work')).toBe('mystery')
+  })
+
+  it('keeps the end of a long output', () => {
+    expect(shortOutput('  short  ')).toBe('short')
+    expect(shortOutput('a'.repeat(50) + 'END', 10)).toBe('…aaaaaaaEND')
+  })
+})
+
+const calls: EngineTurn[] = []
+const forgotten: string[] = []
+
+/** Stands in for the agent engine: one tool, one approval, then an answer. */
+class FakeEngine extends Service {
+  constructor(ctx: CordisContext) {
+    super(ctx, 'engine')
+  }
+
+  serves(runtime: BotRuntime): boolean {
+    return runtime.route !== undefined
+  }
+
+  async turn(turn: EngineTurn): Promise<{ outcome: { kind: 'completed' }; tools: ToolView[] }> {
+    calls.push(turn)
+    const tool: ToolView = { id: 'call-1', name: 'bash', title: '$ node test.js', state: 'running' }
+    turn.onTool(tool)
+    turn.onApproval({ id: 'ask-1', tool: 'bash', reason: 'Needs the network.', state: 'asking' })
+    const done: ToolView = { ...tool, state: 'done', output: 'PASS' }
+    turn.onTool(done)
+    turn.onText('Fixed it.')
+    return { outcome: { kind: 'completed' }, tools: [done] }
+  }
+
+  answer(): void {}
+
+  async forget(chatId: string): Promise<void> {
+    forgotten.push(chatId)
+  }
+}
+
+const toolRuntime: BotRuntime = {
+  id: 'echo',
+  status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['echo-1'], defaultModel: 'echo-1', actions: [] }),
+  async *chat(request) {
+    yield { type: 'text', delta: `plain ${request.messages.at(-1)?.content ?? ''}` }
+  },
+  route: async model => ({ id: 'echo', label: 'Echo', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model, contextWindow: 32768, maxTokens: 4096 }),
+}
+
+let dataDir: string
+let ctx: Context
+
+beforeEach(async () => {
+  calls.length = 0
+  forgotten.length = 0
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-engine-'))
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(FakeEngine)
+  await ctx.plugin(Chats, { dataDir })
+  ctx.runtimes.add(toolRuntime)
+})
+
+afterEach(async () => {
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+async function turnEvents(botId: string, text: string): Promise<CoreEvent[]> {
+  const events: CoreEvent[] = []
+  ctx.on('turn/event', event => {
+    events.push(event)
+  })
+  ctx.chats.send(botId, text)
+  for (let i = 0; i < 200 && !events.some(event => event.type === 'turn/done' || event.type === 'turn/error'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  return events
+}
+
+describe('chats on the agent engine', () => {
+  it('runs a chat with a folder on the engine and keeps the tools it used', async () => {
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: 'Be brief.' })
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    await ctx.chats.setFolder(bot.id, folder)
+    expect(ctx.chats.folder(bot.id)).toBe(folder)
+    expect(forgotten).toEqual([bot.id])
+
+    const events = await turnEvents(bot.id, 'Fix the test')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.folder).toBe(folder)
+    expect(calls[0]?.text).toBe('Fix the test')
+    expect(calls[0]?.persona).toContain('You are Scout')
+    expect(calls[0]?.persona).toContain('Be brief.')
+    expect(events.filter(event => event.type === 'turn/tool').map(event => event.type === 'turn/tool' ? event.tool.state : '')).toEqual(['running', 'done'])
+    expect(events.some(event => event.type === 'turn/approval')).toBe(true)
+    const saved = ctx.chats.history(bot.id).at(-1)
+    expect(saved?.content).toBe('Fixed it.')
+    expect(saved?.tools?.[0]).toMatchObject({ name: 'bash', state: 'done', output: 'PASS' })
+  })
+
+  it('only chats when no folder is set', async () => {
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    await turnEvents(bot.id, 'hello')
+    expect(calls).toHaveLength(0)
+    expect(ctx.chats.history(bot.id).at(-1)?.content).toBe('plain hello')
+  })
+
+  it('refuses a folder that does not exist, and forgets the session when the chat is cleared', async () => {
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    await expect(ctx.chats.setFolder(bot.id, join(dataDir, 'missing'))).rejects.toThrow('That folder does not exist.')
+    await expect(ctx.chats.setFolder(bot.id, 'relative/path')).rejects.toThrow('That folder does not exist.')
+    ctx.chats.clear(bot.id)
+    expect(forgotten).toContain(bot.id)
+  })
+})

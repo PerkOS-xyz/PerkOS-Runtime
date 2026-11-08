@@ -103,7 +103,7 @@ Result (2026-11-08): all six gates pass on the built-in model and on a free prov
 ## Build order (one pull request each)
 
 1. **Spike** (above), with a short written result.
-2. **Engine contract and events.** The `engine` service, the new turn events, tool cards and approval prompts in the chat, and a folder a conversation can work in.
+2. **Engine contract and events.** The `engine` service, the new turn events, tool cards and approval prompts in the chat, and a folder a conversation can work in. Built (2026-11-08) for an agent's own chat; project chats and task work move in later steps.
 3. **Coding tools, permissions and sandbox.** read, write, edit, apply_patch, shell, glob, grep; rules with allow-always; workspace-write sandbox by default.
 4. **Sessions and undo.** The session log replaces `chats/*.json` for engine turns; resume, fork, and undo per step.
 5. **Context and compaction.** AGENTS.md and CLAUDE.md, skills, spill, compaction with limits per model, prompts per model family.

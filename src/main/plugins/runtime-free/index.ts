@@ -8,7 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
 import type { ActiveConnection } from '../../core/connections'
 import { field } from '../../core/json'
-import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
+import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { sse } from '../../core/sse'
 import { FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault } from './catalog'
 
@@ -114,6 +114,31 @@ class FreeRuntime implements BotRuntime {
       detail: `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
       defaultModel: `${first.free.id}/${first.model}`,
+    }
+  }
+
+  /**
+   * The agent engine runs on the model's own provider, or on the first
+   * connected one. Moving to the next provider mid-turn is not done yet.
+   */
+  async route(model: string): Promise<EngineRoute> {
+    const connected = await this.connected()
+    const slash = model.indexOf('/')
+    const own = connected.find(attempt => attempt.free.id === model.slice(0, Math.max(slash, 0)))
+    const attempt = own === undefined ? connected[0] : { ...own, model: model.slice(slash + 1) }
+    if (attempt === undefined) throw new Error('Connect a free provider in Settings, under Models, first.')
+    const key = attempt.connection.key ?? attempt.free.anonymousKey
+    if (key === undefined) throw new Error(`${attempt.free.label} cannot run an agent with tools yet. Connect a provider with a key, such as Groq.`)
+    return {
+      id: `free-${attempt.free.id}`,
+      label: attempt.free.label,
+      baseURL: attempt.free.baseUrl,
+      apiKey: key,
+      model: attempt.model,
+      // Free models list no window here; this is a floor the providers above all exceed.
+      contextWindow: 131072,
+      maxTokens: 8192,
+      ...(attempt.free.headers === undefined ? {} : { headers: attempt.free.headers }),
     }
   }
 

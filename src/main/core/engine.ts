@@ -1,0 +1,185 @@
+/**
+ * The `engine` service: agents that work in a folder with tools. A turn runs
+ * on DeepSeek Harness's agent kernel (`../engine/dsh`) when the agent's
+ * runtime can serve it; every conversation with a folder is one kernel
+ * session, kept across restarts in `<dataDir>/engine/conversations.json`.
+ * Approvals go to the window and wait for the person.
+ */
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ApprovalView, ToolView } from '../../shared/contract'
+import { DshKernel, type TurnOutcome } from '../engine/dsh'
+import { describeTool, shortOutput } from '../engine/tools'
+import type { BotRuntime } from './runtime'
+import { readJson, writeJson } from './store'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    engine: Engine
+  }
+}
+
+export interface EngineConfig {
+  dataDir: string
+}
+
+/** One turn on the engine. */
+export interface EngineTurn {
+  chatId: string
+  /** The folder the agent works in. */
+  folder: string
+  runtime: BotRuntime
+  model: string
+  /** Who the agent is and how it works, as the start of its system prompt. */
+  persona: string
+  text: string
+  /** The conversation before the folder was set, for a session that starts now. */
+  earlier: string
+  signal: AbortSignal
+  onStatus(text: string): void
+  onText(delta: string): void
+  onTool(tool: ToolView): void
+  onApproval(approval: ApprovalView): void
+}
+
+interface Stored {
+  sessionId: string
+  folder: string
+}
+
+export class Engine extends Service {
+  private kernel: Promise<DshKernel> | undefined
+  private readonly file: string
+  private readonly live = new Map<string, { agent: Agent; folder: string }>()
+  private readonly waiting = new Map<string, (allow: boolean) => void>()
+
+  constructor(ctx: Context, private readonly config: EngineConfig) {
+    super(ctx, 'engine')
+    this.file = join(config.dataDir, 'engine', 'conversations.json')
+    ctx.effect(() => () => {
+      void this.kernel?.then(async kernel => kernel.dispose()).catch(() => undefined)
+    })
+  }
+
+  /**
+   * @param runtime - an agent's runtime.
+   * @returns whether it can run agents with tools.
+   */
+  serves(runtime: BotRuntime): boolean {
+    return runtime.route !== undefined
+  }
+
+  private stored(): Record<string, Stored> {
+    const value = readJson(this.file, {})
+    return typeof value === 'object' && value !== null ? value as Record<string, Stored> : {}
+  }
+
+  private async start(onStatus: (text: string) => void): Promise<DshKernel> {
+    if (this.kernel === undefined) {
+      onStatus('Starting the agent engine…')
+      this.kernel = DshKernel.start(this.config.dataDir)
+      this.kernel.catch(() => {
+        this.kernel = undefined
+      })
+    }
+    return this.kernel
+  }
+
+  /**
+   * Run one turn and wait for it to end.
+   * @param turn - the conversation, its folder, the model and where events go.
+   * @returns how it ended and the tools it used.
+   */
+  async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
+    if (turn.runtime.route === undefined) throw new Error('This agent\'s model cannot work in a folder yet.')
+    const route = await turn.runtime.route(turn.model)
+    const kernel = await this.start(turn.onStatus)
+
+    const stored = this.stored()[turn.chatId]
+    let current = this.live.get(turn.chatId)
+    if (current !== undefined && current.folder !== turn.folder) {
+      await kernel.close(current.agent)
+      current = undefined
+    }
+    const known = stored?.folder === turn.folder ? stored.sessionId : undefined
+    const agent = current?.agent ?? await kernel.open(known, turn.folder, route)
+    this.live.set(turn.chatId, { agent, folder: turn.folder })
+    const sessionId = String(agent.session.id)
+    const fresh = sessionId !== known
+    if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, folder: turn.folder } })
+    const text = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n${turn.text}` : turn.text
+
+    const tools = new Map<string, ToolView>()
+    let thinking = false
+    const outcome = await kernel.turn(agent, {
+      route,
+      persona: turn.persona,
+      text,
+      signal: turn.signal,
+      onEvent: event => {
+        switch (event.type) {
+          case 'text':
+            turn.onText(event.delta)
+            return
+          case 'thinking':
+            if (!thinking) turn.onStatus('Thinking…')
+            thinking = true
+            return
+          case 'tool-start': {
+            const tool: ToolView = { id: event.id, name: event.name, title: describeTool(event.name, event.args, turn.folder), state: 'running' }
+            tools.set(event.id, tool)
+            turn.onTool(tool)
+            return
+          }
+          case 'tool-end': {
+            const started = tools.get(event.id)
+            const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: event.ok ? 'done' : 'failed', output: shortOutput(event.output) }
+            tools.set(event.id, tool)
+            turn.onTool(tool)
+            return
+          }
+          case 'usage':
+            return
+        }
+      },
+      ask: async request => this.ask(request, turn),
+    })
+    return { outcome, tools: [...tools.values()] }
+  }
+
+  private async ask(request: { tool: string; reason: string; signal: AbortSignal | undefined }, turn: EngineTurn): Promise<boolean> {
+    const approval: ApprovalView = { id: randomUUID(), tool: request.tool, reason: request.reason, state: 'asking' }
+    turn.onApproval(approval)
+    const signals = [turn.signal, ...(request.signal === undefined ? [] : [request.signal])]
+    const allow = await new Promise<boolean | undefined>(resolve => {
+      const withdraw = (): void => resolve(undefined)
+      for (const signal of signals) signal.addEventListener('abort', withdraw, { once: true })
+      this.waiting.set(approval.id, resolve)
+    }).finally(() => this.waiting.delete(approval.id))
+    turn.onApproval({ ...approval, state: allow === undefined ? 'withdrawn' : allow ? 'allowed' : 'refused' })
+    return allow === true
+  }
+
+  /**
+   * Answer an approval the window showed.
+   * @param approvalId - from the approval event.
+   * @param allow - true lets the tool go further once.
+   */
+  answer(approvalId: string, allow: boolean): void {
+    this.waiting.get(approvalId)?.(allow)
+  }
+
+  /**
+   * Start the conversation's next turn in a new session, such as after the chat is cleared or its folder changes.
+   * @param chatId - the conversation.
+   */
+  async forget(chatId: string): Promise<void> {
+    const current = this.live.get(chatId)
+    this.live.delete(chatId)
+    const { [chatId]: _dropped, ...rest } = this.stored()
+    writeJson(this.file, rest)
+    if (current !== undefined) await (await this.kernel)?.close(current.agent)
+  }
+}
