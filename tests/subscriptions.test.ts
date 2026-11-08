@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -7,6 +7,7 @@ import type { Bot } from '../src/shared/contract'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
+import { installSteps } from '../src/main/plugins/runtime-subscriptions'
 import { CLAUDE_CODE, CODEX, GROK, readLogin, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dir: string
@@ -34,7 +35,12 @@ function fakeCli(name: string, script: string): void {
 
 const as = (vendor: Vendor, binary: string): Vendor => ({ ...vendor, binary })
 
-async function core(vendors: Vendor[], openUrl?: (url: string) => void): Promise<Context> {
+/**
+ * The core with these subscriptions. Unless `connected` says otherwise, the person already connected all of them,
+ * as on a computer where they chose Connect.
+ */
+async function core(vendors: Vendor[], openUrl?: (url: string) => void, connected: string[] | null = vendors.map(vendor => vendor.id)): Promise<Context> {
+  if (connected !== null && !existsSync(join(dir, 'subscriptions.json'))) writeFileSync(join(dir, 'subscriptions.json'), JSON.stringify({ connected }))
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(subscriptions, { dataDir: dir, vendors, ...(openUrl === undefined ? {} : { openUrl }) })
@@ -106,7 +112,8 @@ echo '{"type":"result","subtype":"error_during_execution","is_error":true,"error
 
     const missing = await ctx.runtimes.get('claude-code')?.status()
     expect(missing?.state).toBe('unavailable')
-    expect(missing?.actions[0]?.href).toBe('https://docs.claude.com/en/docs/claude-code/setup')
+    expect(missing?.actions.find(action => action.id === 'get')?.href).toBe('https://docs.claude.com/en/docs/claude-code/setup')
+    expect(missing?.steps?.[0]?.command).toBe(process.platform === 'win32' ? 'irm https://claude.ai/install.ps1 | iex' : 'curl -fsSL https://claude.ai/install.sh | bash')
     await ctx.fiber.dispose()
   })
 
@@ -149,33 +156,60 @@ sleep 30`)
     await ctx.fiber.dispose()
   })
 
-  it('disconnects a subscription from this app, keeps that across starts, and signs out only on request', async () => {
+  it('uses a subscription only once the person connects it on this computer, keeps that across starts, and signs out only on request', async () => {
     fakeCli('fake-claude', `
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   if [ -f "${dir}/signed-out" ]; then echo '{"loggedIn":false}'; else echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; fi
   exit 0
 fi
 if [ "$1" = "auth" ] && [ "$2" = "logout" ]; then touch "${dir}/signed-out"; exit 0; fi
-echo '{"type":"result","is_error":false,"result":"hi"}'`)
-    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')])
-    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['disconnect', 'check'])
-    await ctx.runtimes.act('claude-code', 'disconnect')
-    const off = await ctx.runtimes.get('claude-code')?.status()
-    expect(off).toMatchObject({ state: 'needs-setup' })
-    expect(off?.detail).toContain('You are still signed in to Claude Code')
-    expect(off?.actions.map(action => action.id)).toEqual(['reconnect', 'logout'])
-    await expect(answer(ctx, 'claude-code')).rejects.toThrow('Claude Code is disconnected.')
+cat > /dev/null
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')], undefined, null)
+    const fresh = await ctx.runtimes.get('claude-code')?.status()
+    expect(fresh).toMatchObject({ state: 'needs-setup' })
+    expect(fresh?.detail).toContain('Signed in with Claude Max. Connect it so your agents on this computer can use your plan.')
+    expect(fresh?.actions.map(action => action.id)).toEqual(['connect', 'logout'])
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow('Claude Code is not connected.')
+
+    await ctx.runtimes.act('claude-code', 'connect')
+    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['test', 'disconnect'])
+    await ctx.runtimes.act('claude-code', 'test')
+    expect((await ctx.runtimes.get('claude-code')?.status())?.detail).toMatch(/Tested just now: it answered in \d+\.\d s\./)
     await ctx.fiber.dispose()
 
-    const again = await core([as(CLAUDE_CODE, 'fake-claude')])
-    expect((await again.runtimes.get('claude-code')?.status())?.actions[0]?.id).toBe('reconnect')
-    await again.runtimes.act('claude-code', 'reconnect')
+    const again = await core([as(CLAUDE_CODE, 'fake-claude')], undefined, null)
     expect((await again.runtimes.get('claude-code')?.status())?.state).toBe('ready')
     await again.runtimes.act('claude-code', 'disconnect')
+    expect((await again.runtimes.get('claude-code')?.status())?.actions[0]?.id).toBe('connect')
     await again.runtimes.act('claude-code', 'logout')
     expect(readFileSync(join(dir, 'fake-claude.args'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['auth', 'logout']))
     expect((await again.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['login', 'check'])
     await again.fiber.dispose()
+  })
+
+  it('keeps the subscriptions agents already used when updating from the time they connected by themselves', async () => {
+    fakeCli('fake-claude', `if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}'; exit 0; fi`)
+    fakeCli('fake-codex', `if [ "$1" = "login" ]; then echo 'Logged in using ChatGPT'; exit 0; fi`)
+    writeFileSync(join(dir, 'bots.json'), JSON.stringify([{ id: 'b1', name: 'Scout', runtime: 'claude-code' }]))
+    const ctx = await core([as(CLAUDE_CODE, 'fake-claude'), as(CODEX, 'fake-codex')], undefined, null)
+    expect(JSON.parse(readFileSync(join(dir, 'subscriptions.json'), 'utf8'))).toEqual({ connected: ['claude-code'] })
+    expect((await ctx.runtimes.get('codex')?.status())?.state).toBe('needs-setup')
+    await ctx.fiber.dispose()
+
+    rmSync(join(dir, 'subscriptions.json'))
+    writeFileSync(join(dir, 'subscriptions.json'), JSON.stringify({ disconnected: ['codex'] }))
+    const earlier = await core([as(CLAUDE_CODE, 'fake-claude'), as(CODEX, 'fake-codex')], undefined, null)
+    expect(JSON.parse(readFileSync(join(dir, 'subscriptions.json'), 'utf8'))).toEqual({ connected: ['claude-code'] })
+    await earlier.fiber.dispose()
+  })
+
+  it('shows how to install each CLI, with the vendor\'s own command where it publishes one', () => {
+    expect(installSteps(GROK, 'darwin')[0]).toMatchObject({ command: 'curl -fsSL https://x.ai/cli/install.sh | bash' })
+    expect(installSteps(GROK, 'win32')[0]?.command).toBeUndefined()
+    expect(installSteps(CODEX, 'linux')[0]?.command).toBe('npm install -g @openai/codex')
+    expect(installSteps(GROK, 'darwin')[1]?.text).toContain('SuperGrok or X Premium')
   })
 
   it('shows the vendor\'s reason for refusing an old CLI, and offers the vendor\'s update', async () => {
@@ -191,7 +225,7 @@ JSON`)
     expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
     expect(stale?.detail).toContain('is outdated')
     await ctx.runtimes.act('grok', 'update')
-    expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['disconnect', 'check'])
+    expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['test', 'disconnect'])
     await ctx.fiber.dispose()
   })
 })

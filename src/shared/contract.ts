@@ -201,6 +201,8 @@ export interface RuntimeAction {
 export interface RuntimeStatus {
   /** Agents on this runtime can work in a folder with tools. */
   tools?: boolean
+  /** How to set it up, in order, while it is not installed. */
+  steps?: Array<{ text: string; command?: string }>
   /** Providers of this runtime resting after they failed, and why. */
   cooling?: Array<{ label: string; until: number; reason: string }>
   id: string

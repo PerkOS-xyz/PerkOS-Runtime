@@ -37,6 +37,8 @@ export interface Vendor {
   where: string
   binary: string
   install: { detail: string; url?: string }
+  /** How to install it: the vendor's own install command per system, and the account to sign in with. */
+  setup: { text: string; unix?: string; windows?: string; account: string }
   /** The vendor's own login command. */
   loginArgs: string[]
   /**
@@ -124,6 +126,7 @@ export const CLAUDE_CODE: Vendor = {
   where: 'Your Claude subscription',
   binary: 'claude',
   install: { detail: 'Install Claude Code, sign in with your Claude plan, and your agents can think with Claude.', url: 'https://docs.claude.com/en/docs/claude-code/setup' },
+  setup: { text: 'Install Claude Code with its official installer.', unix: 'curl -fsSL https://claude.ai/install.sh | bash', windows: 'irm https://claude.ai/install.ps1 | iex', account: 'your Claude plan' },
   loginArgs: ['auth', 'login', '--claudeai'],
   loginHosts: ['claude.ai', 'claude.com', 'anthropic.com'],
   loginOpensBrowser: true,
@@ -170,6 +173,7 @@ export const CODEX: Vendor = {
   where: 'Your ChatGPT subscription',
   binary: 'codex',
   install: { detail: 'Install the Codex CLI, sign in with ChatGPT, and your agents can think with your ChatGPT plan.', url: 'https://developers.openai.com/codex/cli' },
+  setup: { text: 'Install the Codex CLI. On a Mac it also comes with the ChatGPT app.', unix: 'npm install -g @openai/codex', windows: 'npm install -g @openai/codex', account: 'your ChatGPT account' },
   loginArgs: ['login'],
   loginHosts: ['openai.com', 'chatgpt.com'],
   loginOpensBrowser: true,
@@ -217,6 +221,7 @@ export const GROK: Vendor = {
   where: 'Your SuperGrok or X Premium subscription',
   binary: 'grok',
   install: { detail: 'Install the Grok CLI from xAI and sign in, and your agents can think with Grok.' },
+  setup: { text: 'Install the Grok CLI with xAI\'s official installer.', unix: 'curl -fsSL https://x.ai/cli/install.sh | bash', account: 'your SuperGrok or X Premium account (a code appears here to confirm on x.ai)' },
   // With no terminal, `grok login` prints a device code and a link instead of opening the browser.
   loginArgs: ['login', '--device-auth'],
   loginHosts: ['x.ai'],
