@@ -73,7 +73,7 @@ async function main(): Promise<void> {
 
   app.on('window-all-closed', () => {
     disconnect()
-    void remote.stop()
+    void remote.dispose()
     void ctx.fiber.dispose()
     app.quit()
   })

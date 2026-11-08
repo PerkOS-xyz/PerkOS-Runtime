@@ -30,6 +30,12 @@ export const REMOTE_PORT = 3170
 const PAIR_TTL_MS = 10 * 60_000
 const PAIR_TRIES = 5
 const MAX_BODY = 4096
+/** Events kept so a device that drops can catch up when it reconnects. */
+const RECENT_EVENTS = 4000
+/** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
+const TICK_MS = 10_000
+/** How long a device's terminals and session outlive its last connection. */
+const SESSION_GRACE_MS = 5 * 60_000
 
 interface Device {
   id: string
@@ -89,6 +95,8 @@ export interface RemoteOptions {
   port?: number
   /** Turn it on at start even when the saved setting is off, as `perkos serve` does. */
   forceOn?: boolean
+  /** How many recent events a reconnecting device can catch up on. */
+  recentEvents?: number
 }
 
 export class RemoteAccess {
@@ -100,11 +108,62 @@ export class RemoteAccess {
   private readonly settingsFile: string
   private readonly devicesFile: string
   readonly port: number
+  /** Every core event gets the next number; devices name the last one they saw when they reconnect. */
+  private seq = 0
+  private readonly recent: Array<{ seq: number; event: CoreEvent }> = []
+  private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
+  /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
+  private readonly sessions = new Map<string, { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout }>()
+  private ticker: NodeJS.Timeout | undefined
+  private readonly stopEvents: () => void
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
     this.port = options.port ?? REMOTE_PORT
+    this.stopEvents = forwardEvents(ctx, event => this.publish(event))
+  }
+
+  private publish(event: CoreEvent): void {
+    const seq = ++this.seq
+    this.recent.push({ seq, event })
+    const keep = this.options.recentEvents ?? RECENT_EVENTS
+    if (this.recent.length > keep) this.recent.splice(0, this.recent.length - keep)
+    for (const listener of this.listeners) listener(seq, event)
+  }
+
+  private session(deviceId: string): { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout } {
+    let session = this.sessions.get(deviceId)
+    if (session === undefined) {
+      const host: ApiHost = {
+        local: false,
+        pickFolder: async () => {
+          throw new Error('Choose a folder on the computer itself.')
+        },
+        openExternal: async () => {
+          throw new Error('Open links on this device.')
+        },
+      }
+      session = { api: createApi(this.ctx, host), connections: 0 }
+      this.sessions.set(deviceId, session)
+    }
+    if (session.idle !== undefined) clearTimeout(session.idle)
+    delete session.idle
+    session.connections += 1
+    return session
+  }
+
+  private release(deviceId: string, now = false): void {
+    const session = this.sessions.get(deviceId)
+    if (session === undefined) return
+    session.connections = Math.max(session.connections - 1, 0)
+    if (session.connections > 0) return
+    const end = (): void => {
+      session.api.dispose()
+      this.sessions.delete(deviceId)
+    }
+    if (now) end()
+    else session.idle = setTimeout(end, SESSION_GRACE_MS).unref()
   }
 
   private devices(): Device[] {
@@ -185,6 +244,12 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.close(4401, 'Unpaired')
     }
+    const session = this.sessions.get(deviceId)
+    if (session !== undefined) {
+      if (session.idle !== undefined) clearTimeout(session.idle)
+      session.api.dispose()
+      this.sessions.delete(deviceId)
+    }
     this.changed()
     return this.status()
   }
@@ -198,7 +263,8 @@ export class RemoteAccess {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
         return
       }
-      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId))
+      const since = Number(new URL(request.url ?? '/', 'http://local').searchParams.get('since'))
+      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined))
     })
     await new Promise<void>((done, fail) => {
       server.once('error', fail)
@@ -209,6 +275,8 @@ export class RemoteAccess {
     }).then(() => {
       this.server = server
       this.problem = undefined
+      this.ticker = setInterval(() => this.tick(), TICK_MS)
+      this.ticker.unref()
     }, (error: unknown) => {
       this.problem = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
         ? `Port ${this.port} is already in use on this computer.`
@@ -217,9 +285,36 @@ export class RemoteAccess {
     this.changed()
   }
 
+  /** Stop serving and stop numbering core events: the app is closing. */
+  async dispose(): Promise<void> {
+    this.stopEvents()
+    await this.stop()
+  }
+
+  /** Tell every device the stream is alive, and end sockets that stopped answering pings. */
+  private tick(): void {
+    for (const client of this.sockets.clients) {
+      const watched = client as WebSocket & { alive?: boolean }
+      if (watched.alive === false) {
+        watched.terminate()
+        continue
+      }
+      watched.alive = false
+      watched.ping()
+      if (client.readyState === client.OPEN) client.send(JSON.stringify({ tick: this.seq }))
+    }
+  }
+
   /** Close the server and every connection. */
   async stop(): Promise<void> {
+    if (this.ticker !== undefined) clearInterval(this.ticker)
+    this.ticker = undefined
     for (const client of this.sockets.clients) client.close(1001, 'Closed on the computer')
+    for (const [deviceId, session] of this.sessions) {
+      if (session.idle !== undefined) clearTimeout(session.idle)
+      session.api.dispose()
+      this.sessions.delete(deviceId)
+    }
     const server = this.server
     this.server = undefined
     if (server === undefined) return
@@ -241,25 +336,29 @@ export class RemoteAccess {
     })?.id
   }
 
-  private connect(client: WebSocket, deviceId: string): void {
-    (client as WebSocket & { deviceId?: string }).deviceId = deviceId
+  private connect(client: WebSocket, deviceId: string, since: number | undefined): void {
+    const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
+    watched.deviceId = deviceId
+    watched.alive = true
+    client.on('pong', () => {
+      watched.alive = true
+    })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
     writeJson(this.devicesFile, this.devices().map(device => (device.id === deviceId ? { ...device, lastSeenAt: Date.now() } : device)))
     this.changed()
-    const host: ApiHost = {
-      local: false,
-      pickFolder: async () => {
-        throw new Error('Choose a folder on the computer itself.')
-      },
-      openExternal: async () => {
-        throw new Error('Open links on this device.')
-      },
-    }
-    const api = createApi(this.ctx, host)
+    const { api } = this.session(deviceId)
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    const stop = forwardEvents(this.ctx, (event: CoreEvent) => send({ event }))
+    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone.
+    const oldest = this.recent[0]?.seq ?? this.seq + 1
+    if (since === undefined) send({ hello: { seq: this.seq } })
+    else if (since >= this.seq) send({ hello: { seq: this.seq } })
+    else if (since + 1 >= oldest) {
+      for (const item of this.recent) if (item.seq > since) send(item)
+    } else send({ reset: true })
+    const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
+    this.listeners.add(listener)
     client.on('message', raw => {
       let message: { id?: unknown; method?: unknown; args?: unknown }
       try {
@@ -280,8 +379,8 @@ export class RemoteAccess {
         .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
     })
     client.on('close', () => {
-      stop()
-      api.dispose()
+      this.listeners.delete(listener)
+      this.release(deviceId)
       this.online.set(deviceId, Math.max((this.online.get(deviceId) ?? 1) - 1, 0))
       this.changed()
     })

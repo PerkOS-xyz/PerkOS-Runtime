@@ -51,7 +51,7 @@ showCode()
 createInterface({ input: process.stdin }).on('line', showCode)
 
 const stop = async (): Promise<void> => {
-  await remote.stop()
+  await remote.dispose()
   await ctx.fiber.dispose()
   process.exit(0)
 }

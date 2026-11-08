@@ -79,6 +79,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       folder: botId => call('chats.folder', botId),
       pickFolder: botId => call('chats.pickFolder', botId),
       clearFolder: botId => call('chats.clearFolder', botId),
+      live: () => call('chats.live'),
       answer: (approvalId, allow) => call('chats.answer', approvalId, allow),
       access: botId => call('chats.access', botId),
       setAccess: (botId, access) => call('chats.setAccess', botId, access),
