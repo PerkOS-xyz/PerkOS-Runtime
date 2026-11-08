@@ -428,6 +428,31 @@ export class Knowledge extends Service {
   }
 
   /**
+   * The whole scope as one Markdown document an agent elsewhere can take in:
+   * the overview, then every note grouped by category, largest category first.
+   * @param scopeId - the scope.
+   * @returns the document.
+   */
+  export(scopeId: string): string {
+    const { label } = this.plan(scopeId)
+    const overview = this.locate(scopeId) === undefined ? '' : this.overview(scopeId).trim()
+    const notes = this.all(scopeId)
+    const groups = new Map<string, KnowledgeNote[]>()
+    for (const note of notes) groups.set(note.category, [...(groups.get(note.category) ?? []), note])
+    const parts = [
+      `# ${scopeId === GLOBAL_SCOPE ? 'What I know across every business' : `What the team knows about ${label}`}`,
+      '',
+      overview.replace(/^#\s+.*\n+/, ''),
+      '',
+    ]
+    for (const [category, items] of [...groups].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))) {
+      parts.push(`## ${category}`, '')
+      for (const note of items.sort((a, b) => a.title.localeCompare(b.title))) parts.push(`### ${note.title}`, '', note.body.trim(), '')
+    }
+    return `${parts.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`
+  }
+
+  /**
    * A scope's notes as a short list an agent reads with its instructions.
    * @param scopeId - the scope.
    * @param heading - the line that introduces it.

@@ -132,6 +132,13 @@ describe('knowledge scopes', () => {
     ctx.knowledge.learn(task)
     expect(ctx.knowledge.notes(scope)).toHaveLength(2)
 
+    ctx.knowledge.write(scope, { title: 'Corner Bistro', category: 'Competitors', body: 'Cheaper lunch, slower service.' })
+    const brain = ctx.knowledge.export(scope)
+    expect(brain.startsWith('# What the team knows about Launch day\n')).toBe(true)
+    expect(brain).toContain('## Learned\n\n### Pick the opening hours\n\n8:00 to 15:00.')
+    expect(brain.indexOf('## Learned')).toBeLessThan(brain.indexOf('## Competitors'))
+    expect(brain).not.toContain('perkos-id')
+
     const brief = ctx.knowledge.brief(scope, 'What this project knows:')
     expect(brief).toContain('What this project knows:')
     expect(brief).toContain('Learned · Write the menu: Tomato soup, Lemon chicken')

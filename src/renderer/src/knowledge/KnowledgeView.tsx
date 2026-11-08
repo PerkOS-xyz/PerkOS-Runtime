@@ -1,7 +1,11 @@
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, FolderOpen, PencilLine, Plus, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, FolderOpen, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
 import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
 import { AnswerText } from '../chat/Conversation'
+import { BrainGraph, type BrainScope } from './BrainGraph'
+import { categoryHue } from './categories'
+
+export { categoryHue }
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -20,13 +24,6 @@ const EXAMPLE: Record<KnowledgeScope['kind'], { title: string; category: string 
 /** A note's text as it reads: links to other notes (`[[Menu]]`, `[[Menu|the menu]]`) show as their words. */
 const readable = (body: string): string => body.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1')
 
-/** FNV-1a, so a category keeps its colour in every scope. */
-export function categoryHue(category: string): number {
-  let value = 0x811c9dc5
-  for (const char of category.toLowerCase()) value = Math.imul(value ^ char.charCodeAt(0), 0x01000193)
-  return (value >>> 0) % 360
-}
-
 function ago(at: number): string {
   const minutes = Math.round((Date.now() - at) / 60000)
   if (minutes < 1) return 'just now'
@@ -43,16 +40,26 @@ function sourceLabel(source: string | undefined): string {
 }
 
 /**
- * A knowledge scope as a list: the categories as chips with their counts, the
- * notes newest first, and a note to read or edit. Notes are Markdown files in
- * this computer's knowledge folder.
+ * A knowledge scope, as a brain or as a list. The brain is a star: the scope
+ * at the center, its categories as spokes and its notes as leaves (on Home,
+ * every project around the global center), beside a card with the categories
+ * as chips, the notes as facts, and the whole brain to copy for an agent. The
+ * list shows the notes newest first. A note opens to read or edit; notes are
+ * Markdown files in this computer's knowledge folder.
  */
-export function KnowledgeView({ scope, lead, compact = false }: {
+export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
   scope: Pick<KnowledgeScope, 'id' | 'kind' | 'label'>
-  /** What sits above the notes, such as the projects on Home. */
+  /** What sits above the notes in the list, such as the projects on Home. */
   lead?: ReactNode
   compact?: boolean
+  /** On Home: open a project's knowledge from its hub in the brain. */
+  onOpenProject?: (projectId: string, orgId: string) => void
 }) {
+  const [mode, setMode] = useState<'brain' | 'list'>('brain')
+  const [satellites, setSatellites] = useState<BrainScope[]>([])
+  const [overview, setOverview] = useState('')
+  const [copied, setCopied] = useState(false)
+  const [exported, setExported] = useState<string | undefined>()
   const [notes, setNotes] = useState<KnowledgeNoteView[] | undefined>()
   const [filter, setFilter] = useState<string | undefined>()
   const [open, setOpen] = useState<KnowledgeNote | undefined>()
@@ -68,11 +75,48 @@ export function KnowledgeView({ scope, lead, compact = false }: {
     setOpen(undefined)
     setDraft(undefined)
     setFilter(undefined)
+    setExported(undefined)
     load()
+    window.perkos.knowledge.overview(scope.id).then(text => setOverview(text.replace(/^#[^\n]*\n+/, '').split(/\n\s*\n/)[0]?.trim() ?? ''), () => setOverview(''))
     return window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'knowledge' && (event.scopeId === scope.id || event.scopeId === '*')) load()
     })
   }, [scope.id, load])
+
+  // On Home the brain shows every project around the global center.
+  useEffect(() => {
+    if (scope.kind !== 'global') return
+    const gather = (): void => {
+      void window.perkos.knowledge.scopes().then(async all => {
+        const projects = all.filter(item => item.kind === 'project')
+        const loaded = await Promise.all(projects.map(async item => ({ scope: item, notes: await window.perkos.knowledge.notes(item.id).catch(() => []) })))
+        setSatellites(loaded)
+      }).catch(() => undefined)
+    }
+    gather()
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if ((event.type === 'knowledge' && event.scopeId !== scope.id) || event.type === 'projects') gather()
+    })
+  }, [scope.id, scope.kind])
+
+  const copy = async (): Promise<void> => {
+    setError(undefined)
+    let text: string
+    try {
+      text = await window.perkos.knowledge.export(scope.id)
+    } catch (failure) {
+      setError(reason(failure))
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2400)
+    } catch {
+      // No clipboard here (a page served over plain http): the text shows to copy by hand.
+      setExported(text)
+    }
+  }
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>()
@@ -128,6 +172,10 @@ export function KnowledgeView({ scope, lead, compact = false }: {
             : 'What the team knows and decided here. Approved work lands in Learned, and the project\'s agents read it.'}</p>
         </div>
         <div className="kn-actions">
+          <div className="kn-mode" role="group" aria-label="Show as">
+            <button type="button" aria-pressed={mode === 'brain'} onClick={() => setMode('brain')}><Network aria-hidden="true" />Brain</button>
+            <button type="button" aria-pressed={mode === 'list'} onClick={() => setMode('list')}><List aria-hidden="true" />List</button>
+          </div>
           <button type="button" className="ghost icon-label" onClick={() => void window.perkos.knowledge.open(scope.id).catch((failure: unknown) => setError(reason(failure)))} title="Show the Markdown files in the file manager">
             <FolderOpen aria-hidden="true" />Show folder
           </button>
@@ -183,6 +231,74 @@ export function KnowledgeView({ scope, lead, compact = false }: {
                 : <button type="button" className="ghost icon-label" onClick={() => setConfirmDelete(true)}><Trash2 aria-hidden="true" />Delete</button>}
             </footer>
           </article>
+        )
+        : mode === 'brain' && notes !== undefined && (notes.length > 0 || satellites.length > 0)
+        ? (
+          <div className="kn-brain">
+            <BrainGraph
+              center={{ scope, notes }}
+              satellites={satellites}
+              {...(filter === undefined ? {} : { focus: filter })}
+              onCategory={(scopeId, category) => {
+                if (scopeId === scope.id) setFilter(current => (current === category ? undefined : category))
+                else {
+                  const hub = satellites.find(item => item.scope.id === scopeId)?.scope
+                  if (hub?.projectId !== undefined && hub.orgId !== undefined) onOpenProject?.(hub.projectId, hub.orgId)
+                }
+              }}
+              onNote={(scopeId, noteId) => {
+                if (scopeId === scope.id) {
+                  const note = notes.find(item => item.id === noteId)
+                  if (note !== undefined) read(note)
+                } else {
+                  const hub = satellites.find(item => item.scope.id === scopeId)?.scope
+                  if (hub?.projectId !== undefined && hub.orgId !== undefined) onOpenProject?.(hub.projectId, hub.orgId)
+                }
+              }}
+              onScope={hub => {
+                if (hub.projectId !== undefined && hub.orgId !== undefined) onOpenProject?.(hub.projectId, hub.orgId)
+              }}
+            />
+            <aside className="kn-card" aria-label={`${scope.label} brain`}>
+              <div className="kn-card-head">
+                <span className="kn-card-mark" data-kind={scope.kind} aria-hidden="true" />
+                <div>
+                  <h3>{scope.kind === 'global' ? 'Global' : scope.label}</h3>
+                  <p>{scope.kind === 'global' ? `${notes.length} ${notes.length === 1 ? 'note' : 'notes'} here, and ${satellites.length} ${satellites.length === 1 ? 'project' : 'projects'} around` : `${notes.length} ${notes.length === 1 ? 'note' : 'notes'}`}</p>
+                </div>
+              </div>
+              {overview !== '' && <p className="kn-card-overview">{overview}</p>}
+              {categories.length > 0 && (
+                <div className="kn-chips" role="group" aria-label="Categories">
+                  {categories.map(([category, count]) => chip(category, count))}
+                </div>
+              )}
+              <ol className="kn-facts">
+                {shown.slice(0, 40).map(note => (
+                  <li key={note.id} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
+                    <button type="button" onClick={() => read(note)}>
+                      <span className="kn-fact">{note.excerpt === '' ? note.title : note.excerpt}</span>
+                      <span className="kn-fact-kind"><i aria-hidden="true" />{note.category} · {note.title}</span>
+                    </button>
+                  </li>
+                ))}
+                {notes.length === 0 && <li className="kn-facts-empty">No notes in this scope yet. The projects around keep their own.</li>}
+              </ol>
+              {exported !== undefined
+                ? (
+                  <div className="kn-export">
+                    <span>Copy it from here:</span>
+                    <textarea readOnly value={exported} onFocus={event => event.currentTarget.select()} />
+                    <button type="button" className="ghost" onClick={() => setExported(undefined)}>Done</button>
+                  </div>
+                )
+                : (
+                  <button type="button" className="primary kn-copy" onClick={() => void copy()} disabled={notes.length === 0} title="The whole brain as one Markdown text, for an agent anywhere">
+                    {copied ? <><Check aria-hidden="true" />Copied</> : <><Copy aria-hidden="true" />Copy brain for your agent</>}
+                  </button>
+                )}
+            </aside>
+          </div>
         )
         : (
           <div className="kn-scroll">

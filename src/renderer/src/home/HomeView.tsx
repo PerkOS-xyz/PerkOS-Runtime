@@ -164,7 +164,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
           <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
         </div>
         {side === 'notes'
-          ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} />
+          ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} onOpenProject={onOpenProjectKnowledge} />
           : (
             <>
         <header className="home-map-head">
