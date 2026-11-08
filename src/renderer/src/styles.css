@@ -1533,3 +1533,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .kn-scopes button { grid-template-columns: 1fr 16px; }
   .kn-scope-cats { grid-column: 1; justify-content: flex-start; }
 }
+
+/* A project's folder and reach, under its goal. */
+.project-folder { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+.project-folder .folder-chip, .project-folder .access-switch { margin-top: 0; }
+.board-card-activity { display: block; margin-top: 4px; font-family: var(--font-mono); font-size: 10.5px; color: var(--ember-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

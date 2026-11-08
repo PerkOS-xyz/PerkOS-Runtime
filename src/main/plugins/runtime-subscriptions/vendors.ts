@@ -57,6 +57,12 @@ export const CLAUDE_ASK_TOOLS = [
   'Bash(ls:*)', 'Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(wc:*)', 'Bash(pwd)',
 ]
 
+/** A command as the person wrote it, without the shell Codex wraps it in (`/bin/zsh -lc '…'`). */
+export function unwrapShell(command: string): string {
+  const match = /^\/bin\/(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(command.trim())
+  return match?.[2] ?? command
+}
+
 /** A tool's input as one line, the way the chat shows tools from the agent engine. */
 function toolTitle(name: string, input: unknown, folder: string | undefined): string {
   return describeTool(name.toLowerCase(), JSON.stringify(input ?? {}), folder ?? '/')
@@ -306,7 +312,7 @@ export const CODEX: Vendor = {
       const paths = Array.isArray(changes) ? changes.map(change => text(field(change, 'path'))).filter((path): path is string => path !== undefined) : []
       const name = itemType === 'command_execution' ? 'bash' : itemType === 'file_change' ? 'edit' : itemType === 'web_search' ? 'search' : 'tool'
       const title = itemType === 'command_execution'
-        ? toolTitle('bash', { command: text(field(item, 'command')) ?? '' }, state.folder)
+        ? toolTitle('bash', { command: unwrapShell(text(field(item, 'command')) ?? '') }, state.folder)
         : itemType === 'file_change' ? paths.map(path => toolTitle('edit', { path }, state.folder)).join(', ') || 'Changed files'
         : text(field(item, 'query')) ?? text(field(item, 'tool')) ?? name
       state.tools ??= new Map()

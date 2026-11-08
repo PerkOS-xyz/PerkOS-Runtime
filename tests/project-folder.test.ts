@@ -12,7 +12,7 @@ import { Projects } from '../src/main/core/projects'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dataDir: string
 let repo: string
@@ -149,6 +149,8 @@ describe('Claude Code and Codex as coding agents', () => {
     const edit = CLAUDE_CODE.read({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu2', name: 'Edit', input: { file_path: '/work/cafe-site/src/menu.tsx' } }] } }, claude)
     expect(edit[0]).toMatchObject({ tool: { name: 'edit', title: 'src/menu.tsx' } })
 
+    expect(unwrapShell(`/bin/zsh -lc 'printf hi > hello.txt && npm test'`)).toBe('printf hi > hello.txt && npm test')
+    expect(unwrapShell('npm test')).toBe('npm test')
     const codex: ReadState = { streamed: false, folder: '/work/cafe-site' }
     expect(CODEX.read({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm run build' } }, codex)).toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'running' } }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm run build', exit_code: 0, aggregated_output: 'built in 2s' } }, codex))

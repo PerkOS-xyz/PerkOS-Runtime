@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from 'react'
-import { BookOpen, MessageSquare, Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
+import { BookOpen, FolderOpen, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, X } from 'lucide-react'
 import type { Bot, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
@@ -80,6 +80,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
             </span>
           </h1>
           <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>
+          <ProjectFolder project={project} onError={setError} />
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
@@ -134,7 +135,8 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
                             {run === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {run !== undefined && (
                               <span className="board-card-live" role="status">
-                                {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
+                                {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
+                                {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
                             {run === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
@@ -175,5 +177,44 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
       )}
       {planning && <PlanDialog project={project} agents={agents} onClose={() => setPlanning(false)} />}
     </main>
+  )
+}
+
+/**
+ * Where the project's agents work: a folder on this computer, and how far they
+ * may reach there. Without one, they only talk.
+ */
+function ProjectFolder({ project, onError }: { project: Project; onError: (text: string) => void }) {
+  const name = project.folder?.split(/[\\/]/).filter(part => part !== '').pop()
+  const access = project.access ?? 'ask'
+  const fail = (failure: unknown): void => onError(failure instanceof Error ? failure.message : String(failure))
+  const pick = (): void => void window.perkos.projects.pickFolder(project.id).catch(fail)
+  return (
+    <div className="project-folder">
+      <div className="folder-chip" data-set={project.folder !== undefined} title={project.folder ?? 'The project\'s agents only talk until it has a folder'}>
+        <FolderOpen size={14} aria-hidden="true" />
+        {project.folder === undefined
+          ? <button type="button" className="folder-link" onClick={pick}>Work in a folder</button>
+          : (
+            <>
+              <code>{name}</code>
+              <button type="button" className="folder-link" onClick={pick}>Change</button>
+              <button type="button" className="folder-clear" aria-label="Stop working in this folder" title="Stop working in this folder" onClick={() => void window.perkos.projects.clearFolder(project.id).catch(fail)}>
+                <X size={13} aria-hidden="true" />
+              </button>
+            </>
+          )}
+      </div>
+      {project.folder !== undefined && (
+        <div className="access-switch" role="group" aria-label="How far the project's agents may reach" data-access={access}>
+          <button type="button" aria-pressed={access === 'ask'} onClick={() => void window.perkos.projects.setAccess(project.id, 'ask').catch(fail)} title={`Agents edit files in ${name ?? 'the folder'} and run build and test commands; anything else is refused`}>
+            <ShieldCheck size={13} aria-hidden="true" /> Ask first
+          </button>
+          <button type="button" aria-pressed={access === 'full'} onClick={() => void window.perkos.projects.setAccess(project.id, 'full').catch(fail)} title="Agents may run any command on this computer without asking">
+            <ShieldAlert size={13} aria-hidden="true" /> Full access
+          </button>
+        </div>
+      )}
+    </div>
   )
 }

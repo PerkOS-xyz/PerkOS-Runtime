@@ -281,7 +281,20 @@ export class Work extends Service {
     // Stopped while the runtime was being chosen: do not start the request at all.
     if (signal.aborted) throw new Error('Stopped.')
     let answer = ''
-    const showTool = (tool: ToolView): void => onActivity?.(`${tool.state === 'running' ? 'Running' : tool.state === 'failed' ? 'Failed' : 'Ran'} ${tool.title}`)
+    let afterTool = false
+    const showTool = (tool: ToolView): void => {
+      afterTool = true
+      onActivity?.(`${tool.state === 'running' ? 'Running' : tool.state === 'failed' ? 'Failed' : 'Ran'} ${tool.title}`)
+    }
+    // Text after a tool call starts a new paragraph, as in a chat.
+    const add = (delta: string): void => {
+      const fresh = afterTool && answer.trim() !== ''
+      const piece = fresh ? `\n\n${delta.trimStart()}` : delta
+      if (fresh) answer = answer.trimEnd()
+      afterTool = false
+      answer += piece
+      onText?.(piece)
+    }
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
       const result = await engine.turn({
@@ -295,10 +308,7 @@ export class Work extends Service {
         earlier: '',
         signal,
         onStatus: text => onActivity?.(text),
-        onText: delta => {
-          answer += delta
-          onText?.(delta)
-        },
+        onText: add,
         onTool: showTool,
         onApproval: () => undefined,
         onUsage: (route, promptTokens, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: route.id, model: route.model, prompt: promptTokens, output }),
@@ -319,8 +329,7 @@ export class Work extends Service {
         continue
       }
       if (chunk.type !== 'text') continue
-      answer += chunk.delta
-      onText?.(chunk.delta)
+      add(chunk.delta)
     }
     if (signal.aborted) throw new Error('Stopped.')
     return answer
