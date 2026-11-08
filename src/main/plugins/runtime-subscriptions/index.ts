@@ -30,6 +30,8 @@ export interface Config {
 
 /** How long a sign-in check is reused, since each one starts the vendor's CLI. */
 const ACCOUNT_TTL_MS = 30_000
+/** How long a signed-out check stands before it is read again. */
+const SIGNED_OUT_TTL_MS = 5_000
 /** How long the vendor's login may wait for the browser before it is stopped. */
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 
@@ -153,7 +155,8 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   private async account(binary: string): Promise<Account> {
-    if (this.cached !== undefined && Date.now() - this.cached.at < ACCOUNT_TTL_MS) return this.cached.account
+    // A sign-out is read again sooner: the person may be signing in in a terminal or the browser right now.
+    if (this.cached !== undefined && Date.now() - this.cached.at < (this.cached.account.signedIn ? ACCOUNT_TTL_MS : SIGNED_OUT_TTL_MS)) return this.cached.account
     const account = await this.vendor.account(binary).catch(() => ({ signedIn: false, detail: '', models: [], defaultModel: '' }))
     this.cached = { at: Date.now(), account }
     return account

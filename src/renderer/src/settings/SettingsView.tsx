@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { DevicesSection } from './DevicesSection'
@@ -27,6 +27,13 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
   onRunSetup: () => void
 }) {
   const ready = runtimes.filter(runtime => runtime.state === 'ready').length
+  // While the models show, a sign-in finished in a terminal or the browser reaches its card by itself.
+  const waiting = runtimes.some(runtime => runtime.subscription === true && runtime.state !== 'ready' && runtime.state !== 'unavailable')
+  useEffect(() => {
+    if (tab !== 'models' || !waiting) return
+    const timer = window.setInterval(() => void window.perkos.runtimes.refresh(), 6000)
+    return () => window.clearInterval(timer)
+  }, [tab, waiting])
   return (
     <main className="stage settings">
       <header className="stage-head">
