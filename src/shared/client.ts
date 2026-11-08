@@ -94,6 +94,15 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
     },
+    nodes: {
+      self: () => call('nodes.self'),
+      list: () => call('nodes.list'),
+      link: (address, code) => call('nodes.link', address, code),
+      unlink: nodeId => call('nodes.unlink', nodeId),
+      call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
+      send: (nodeId, botId, text) => call('nodes.send', nodeId, botId, text),
+      cancel: (nodeId, messageId) => call('nodes.cancel', nodeId, messageId),
+    },
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),

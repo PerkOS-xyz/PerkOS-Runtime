@@ -287,6 +287,36 @@ export interface DeviceView {
   lastSeenAt?: number
   /** Connected right now. */
   online: boolean
+  /** Another computer with PerkOS Agent, linked to use this computer's agents. */
+  computer?: boolean
+}
+
+/** A message written for an agent on a linked computer, kept on this computer until that one has it. */
+export interface QueuedMessage {
+  id: string
+  botId: string
+  text: string
+  at: number
+  /** `waiting`: it goes once the computer is reachable and the agent is free. `failed`: the computer refused it, and `error` says why. */
+  state: 'waiting' | 'failed'
+  error?: string
+}
+
+/** Another computer with PerkOS Agent, linked from this one so its agents can be used here. */
+export interface NodeView {
+  id: string
+  name: string
+  /** Its address, such as http://100.64.0.2:3170. */
+  url: string
+  /** `online`: connected now. `offline`: unreachable; it reconnects by itself, and reads show what was saved. */
+  state: 'online' | 'offline'
+  linkedAt: number
+  /** The last time it was connected. */
+  lastSeenAt?: number
+  /** Why it cannot be used now, such as when it no longer knows this computer. */
+  problem?: string
+  /** Messages written for its agents that it does not have yet, oldest first. */
+  queued: QueuedMessage[]
 }
 
 /** Whether other devices can reach this computer, and how. */
@@ -376,6 +406,11 @@ export type CoreEvent =
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
+  | { type: 'nodes'; nodes: NodeView[] }
+  // An event from a linked computer, as that computer sent it.
+  | { type: 'node/event'; nodeId: string; event: CoreEvent }
+  // A linked computer came back after more happened than it keeps: reload what shows from it.
+  | { type: 'node/reset'; nodeId: string }
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
@@ -484,6 +519,21 @@ export interface PerkosApi {
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
     revoke(deviceId: string): Promise<RemoteStatus>
+  }
+  /** Other computers with PerkOS Agent, linked from this one to use their agents. Only this computer can link or unlink them. */
+  nodes: {
+    /** This computer, as linked computers know it. */
+    self(): Promise<{ id: string; name: string }>
+    list(): Promise<NodeView[]>
+    /** Link a computer with the one-time code it shows in Settings, under Devices. */
+    link(address: string, code: string): Promise<NodeView>
+    unlink(nodeId: string): Promise<void>
+    /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
+    call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
+    /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */
+    send(nodeId: string, botId: string, text: string): Promise<QueuedMessage>
+    /** Drop a message that has not gone yet, or one the computer refused. */
+    cancel(nodeId: string, messageId: string): Promise<void>
   }
   /** A real terminal on this computer, for the person, in the agent's folder (or the home folder). */
   terminal: {

@@ -16,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { CoreEvent, DeviceView, RemoteStatus } from '../shared/contract'
 import { type ApiHost, createApi } from './api'
+import type {} from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { forwardEvents } from './events'
 
@@ -43,6 +44,8 @@ interface Device {
   tokenHash: string
   pairedAt: number
   lastSeenAt?: number
+  /** Set for another computer with PerkOS Agent: its node id, so linking it again replaces the old link. */
+  nodeId?: string
 }
 
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
@@ -193,6 +196,7 @@ export class RemoteAccess {
         pairedAt: device.pairedAt,
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
+        ...(device.nodeId === undefined ? {} : { computer: true }),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -429,10 +433,14 @@ export class RemoteAccess {
     }
     let code = ''
     let name = ''
+    let node: { id: string; name: string } | undefined
     try {
-      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown }
+      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown }
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
+      // Another computer with PerkOS Agent says which node it is.
+      const nodeId = typeof parsed.node === 'object' && parsed.node !== null ? (parsed.node as Record<string, unknown>)['id'] : undefined
+      if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) node = { id: nodeId, name: name === '' ? 'A computer' : name }
     } catch {
       json(400, { error: 'Send the code as JSON.' })
       return
@@ -451,10 +459,18 @@ export class RemoteAccess {
     }
     this.pairing = undefined
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: name === '' ? 'A device' : name, tokenHash: hash(token), pairedAt: Date.now() }
-    writeJson(this.devicesFile, [...this.devices(), device])
+    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }) }
+    // A computer that links again replaces its old link.
+    const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
+    writeJson(this.devicesFile, [...this.devices().filter(each => !replaced.includes(each)), device])
+    for (const old of replaced) {
+      for (const client of this.sockets.clients) {
+        if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')
+      }
+    }
     this.changed()
-    json(200, { token, deviceId: device.id })
+    // A computer that links learns which node this is.
+    json(200, { token, deviceId: device.id, ...(this.ctx.get('nodes') === undefined ? {} : { node: this.ctx.nodes.self() }) })
   }
 
   private serveFile(pathname: string, response: ServerResponse): void {
