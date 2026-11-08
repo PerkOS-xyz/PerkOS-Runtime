@@ -38,10 +38,11 @@ export function DevicesSection() {
     void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: '#0d0a09', light: '#f4ebe4' } }).then(setQr)
   }, [link])
   useEffect(() => {
-    if (pairing === undefined) return
+    if (status?.pairing === undefined) return
+    setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
-  }, [pairing])
+  }, [status?.pairing])
 
   const run = (action: () => Promise<RemoteStatus>): void => {
     setError(undefined)

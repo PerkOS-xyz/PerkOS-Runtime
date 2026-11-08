@@ -172,4 +172,16 @@ describe('chats on the agent engine', () => {
     await ctx.chats.setAccess(bot.id, 'ask')
     expect(ctx.chats.access(bot.id)).toBe('ask')
   })
+
+  it('says when the folder of a chat is gone, instead of running', async () => {
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    const folder = join(dataDir, 'moved-away')
+    mkdirSync(folder)
+    await ctx.chats.setFolder(bot.id, folder)
+    rmSync(folder, { recursive: true })
+    const events = await turnEvents(bot.id, 'Go')
+    const error = events.find(event => event.type === 'turn/error')
+    expect(error?.type === 'turn/error' ? error.error : '').toContain('The folder moved-away is gone')
+    expect(calls).toHaveLength(0)
+  })
 })

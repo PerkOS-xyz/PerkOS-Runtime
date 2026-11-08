@@ -258,6 +258,10 @@ export class Chats extends Service {
 
     const folder = shared ? undefined : this.folder(chatId)
     const engine = this.ctx.get('engine')
+    if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+      emit({ type: 'turn/error', botId, chatId, turnId, error: whose(`The folder ${folder.split(/[\\/]/).pop() ?? folder} is gone (it was moved or deleted). Choose it again with Change, above the chat.`) })
+      return ''
+    }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
       const brief = thread.brief?.(botId) ?? ''
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, model, source, runtime, brief, controller, emit })

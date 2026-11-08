@@ -50,44 +50,60 @@ export class ConnectError extends Error {
   }
 }
 
+/** Whether the link to the computer is up. */
+export type LinkState = 'open' | 'reconnecting'
+
+/** A socket that hears nothing for this long is treated as dead: the computer ticks every 10 s. */
+const SILENCE_MS = 25_000
+const RETRY_MIN_MS = 800
+const RETRY_MAX_MS = 15_000
+
+function socketUrl(token: string, since: number): string {
+  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`
+  return since > 0 ? `${base}&since=${since}` : base
+}
+
 /**
- * Connect to the computer.
+ * Connect to the computer, and stay connected: when the network drops, it
+ * reconnects with growing pauses and gets the events it missed, so the page
+ * keeps its place, a running answer goes on, and an approval still waits.
  * @param token - this device's token.
- * @param onLost - called when an open connection drops.
- * @returns the API, once connected.
+ * @param onState - told when the link goes down and comes back.
+ * @param onUnpaired - told when the computer no longer knows this device.
+ * @returns the API, once the first connection opens.
  */
-export async function connect(token: string, onLost: () => void): Promise<PerkosApi> {
-  const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`
+export async function connect(token: string, onState: (state: LinkState) => void, onUnpaired: () => void): Promise<PerkosApi> {
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
   const listeners = new Set<(event: CoreEvent) => void>()
   let next = 1
-  const socket = new WebSocket(url)
-  await new Promise<void>((resolve, reject) => {
-    let opened = false
-    socket.onopen = () => {
-      opened = true
-      resolve()
-    }
-    socket.onclose = () => {
-      for (const waiting of pending.values()) waiting.reject(new Error('Lost the connection to the computer.'))
-      pending.clear()
-      if (opened) {
-        onLost()
-        return
-      }
-      void fetch(`/auth?token=${encodeURIComponent(token)}`, { cache: 'no-store' })
-        .then(response => reject(new ConnectError(response.status === 401 ? 'unpaired' : 'unreachable')))
-        .catch(() => reject(new ConnectError('unreachable')))
-    }
-  })
-  socket.onmessage = message => {
-    let data: { event?: CoreEvent; id?: number; result?: unknown; error?: string }
+  let lastSeq = 0
+  let heard = Date.now()
+  let socket: WebSocket | undefined
+  let attempt = 0
+  let retry: ReturnType<typeof setTimeout> | undefined
+
+  const receive = (message: MessageEvent): void => {
+    heard = Date.now()
+    let data: { seq?: number; event?: CoreEvent; hello?: { seq: number }; tick?: number; reset?: boolean; id?: number; result?: unknown; error?: string }
     try {
       data = JSON.parse(String(message.data)) as typeof data
     } catch {
       return
     }
+    if (data.reset === true) {
+      // Too much happened while away: start the page over.
+      location.reload()
+      return
+    }
+    if (data.hello !== undefined) {
+      lastSeq = Math.max(lastSeq, data.hello.seq)
+      return
+    }
     if (data.event !== undefined) {
+      if (data.seq !== undefined) {
+        if (data.seq <= lastSeq) return
+        lastSeq = data.seq
+      }
       for (const listener of listeners) listener(data.event)
       return
     }
@@ -98,9 +114,72 @@ export async function connect(token: string, onLost: () => void): Promise<Perkos
     if (data.error !== undefined) waiting.reject(new Error(data.error))
     else waiting.resolve(data.result === null ? undefined : data.result)
   }
+
+  const open = async (): Promise<boolean> => new Promise(resolve => {
+    const next = new WebSocket(socketUrl(token, lastSeq))
+    let opened = false
+    next.onopen = () => {
+      opened = true
+      socket = next
+      heard = Date.now()
+      attempt = 0
+      onState('open')
+      resolve(true)
+    }
+    next.onmessage = receive
+    next.onclose = () => {
+      if (socket === next) socket = undefined
+      for (const waiting of pending.values()) waiting.reject(new Error('Lost the connection to the computer. Try again in a moment.'))
+      pending.clear()
+      if (!opened) {
+        resolve(false)
+        return
+      }
+      onState('reconnecting')
+      schedule()
+    }
+  })
+
+  const schedule = (): void => {
+    if (retry !== undefined) return
+    const pause = Math.min(RETRY_MIN_MS * 2 ** attempt, RETRY_MAX_MS) * (0.6 + Math.random() * 0.8)
+    attempt += 1
+    retry = setTimeout(() => {
+      retry = undefined
+      void open().then(async ok => {
+        if (ok) return
+        const answer = await fetch(`/auth?token=${encodeURIComponent(token)}`, { cache: 'no-store' }).catch(() => undefined)
+        if (answer?.status === 401) onUnpaired()
+        else schedule()
+      })
+    }, pause)
+  }
+
+  // Come back at once when the device wakes or its network returns.
+  const wake = (): void => {
+    if (socket !== undefined || retry === undefined) return
+    clearTimeout(retry)
+    retry = undefined
+    attempt = 0
+    schedule()
+  }
+  window.addEventListener('online', wake)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') wake()
+  })
+  // A socket can die without a close event (sleep, a lost route): silence gives it away.
+  setInterval(() => {
+    if (socket !== undefined && Date.now() - heard > SILENCE_MS) socket.close()
+  }, 5_000)
+
+  if (!await open()) {
+    const answer = await fetch(`/auth?token=${encodeURIComponent(token)}`, { cache: 'no-store' }).catch(() => undefined)
+    throw new ConnectError(answer?.status === 401 ? 'unpaired' : 'unreachable')
+  }
+
   const call = async <T,>(name: string, ...args: unknown[]): Promise<T> => new Promise<T>((resolve, reject) => {
-    if (socket.readyState !== WebSocket.OPEN) {
-      reject(new Error('Not connected to the computer.'))
+    if (socket === undefined || socket.readyState !== WebSocket.OPEN) {
+      reject(new Error('Not connected to the computer right now. It reconnects by itself.'))
       return
     }
     const id = next++
