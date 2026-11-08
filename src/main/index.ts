@@ -35,6 +35,12 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
+  // Spike: dsh's agent kernel beside the core, only when asked for.
+  if (process.env['PERKOS_ENGINE_SPIKE'] === '1') {
+    void import('./engine/spike-in-app').then(async spike => spike.runEngineSpike(join(app.getPath('userData'), 'data'))).catch((error: unknown) => {
+      console.error('[engine-spike] failed:', error)
+    })
+  }
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize
