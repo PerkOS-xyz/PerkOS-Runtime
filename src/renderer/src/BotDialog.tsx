@@ -33,7 +33,17 @@ async function readPhoto(file: File): Promise<string> {
   }
 }
 
-/** Create or edit an agent: name, role, avatar, where it runs, model and instructions. */
+/** Daily token limits to choose from; zero means none. */
+const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [
+  [0, 'No limit'],
+  [50_000, '50K tokens a day'],
+  [200_000, '200K tokens a day'],
+  [500_000, '500K tokens a day'],
+  [1_000_000, '1M tokens a day'],
+  [2_000_000, '2M tokens a day'],
+]
+
+/** Create or edit an agent: name, role, avatar, where it runs, model, daily limit and instructions. */
 export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   bot?: Bot
   runtimes: RuntimeStatus[]
@@ -140,6 +150,16 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
             <option value="">Default{runtime?.defaultModel ? ` (${runtime.defaultModel})` : ''}</option>
             {runtime?.models.map(model => <option key={model} value={model}>{model}</option>)}
           </select>
+        </div>
+        <div className="field">
+          <label htmlFor="bot-limit">Daily limit</label>
+          <select id="bot-limit" value={String(draft.dailyTokens ?? 0)} onChange={event => set({ dailyTokens: Number(event.target.value) })}>
+            {DAILY_LIMITS.map(([value, label]) => <option key={value} value={String(value)}>{label}</option>)}
+            {draft.dailyTokens !== undefined && draft.dailyTokens > 0 && !DAILY_LIMITS.some(([value]) => value === draft.dailyTokens) && (
+              <option value={String(draft.dailyTokens)}>{draft.dailyTokens.toLocaleString('en-US')} tokens a day</option>
+            )}
+          </select>
+          <span className="field-hint">The agent stops for the day when it reaches it, and you hear about it at 80%.</span>
         </div>
         <div className="field">
           <label htmlFor="bot-instructions">Instructions</label>

@@ -6,7 +6,7 @@
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
-import { field } from '../../core/json'
+import { field, usageOf } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { BUILTIN_MODEL, BuiltinEngine, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
@@ -115,16 +115,19 @@ class BuiltinRuntime implements BotRuntime {
     const response = await fetch(`${server.baseURL}/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${server.apiKey}` },
-      body: JSON.stringify({ model: BUILTIN_MODEL.id, messages, stream: true, chat_template_kwargs: { enable_thinking: false } }),
+      body: JSON.stringify({ model: BUILTIN_MODEL.id, messages, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: false } }),
       signal: request.signal,
     })
     if (!response.ok || response.body === null) throw new Error(`The built-in model could not answer (HTTP ${response.status}).`)
+    let tokens: { prompt: number; output: number } | undefined
     for await (const event of sse(response.body)) {
+      tokens = usageOf(event) ?? tokens
       const choices = field(event, 'choices')
       const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
       const content = field(delta, 'content')
       if (typeof content === 'string' && content !== '') yield { type: 'text', delta: content }
     }
+    if (tokens !== undefined) yield { type: 'usage', ...tokens, route: 'builtin' }
   }
 }
 

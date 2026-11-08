@@ -478,7 +478,7 @@ export function App() {
           />
         )
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.chatId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}

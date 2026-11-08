@@ -7,3 +7,15 @@
 export function field(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined
 }
+
+/**
+ * Token counts from an OpenAI-compatible stream event, where the provider sent them.
+ * @param event - one parsed event.
+ * @returns prompt and output tokens, or undefined.
+ */
+export function usageOf(event: unknown): { prompt: number; output: number } | undefined {
+  const usage = field(event, 'usage') ?? field(field(event, 'x_groq'), 'usage')
+  const prompt = field(usage, 'prompt_tokens')
+  const output = field(usage, 'completion_tokens')
+  return typeof prompt === 'number' && typeof output === 'number' ? { prompt, output } : undefined
+}

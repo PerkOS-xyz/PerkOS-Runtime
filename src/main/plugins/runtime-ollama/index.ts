@@ -171,6 +171,9 @@ class OllamaRuntime implements BotRuntime {
       if (typeof error === 'string') throw new Error(error)
       const content = field(field(line, 'message'), 'content')
       if (typeof content === 'string' && content !== '') yield { type: 'text', delta: content }
+      const prompt = field(line, 'prompt_eval_count')
+      const output = field(line, 'eval_count')
+      if (field(line, 'done') === true && typeof prompt === 'number' && typeof output === 'number') yield { type: 'usage', prompt, output, route: 'ollama' }
     }
   }
 }

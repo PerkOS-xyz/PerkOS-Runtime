@@ -83,6 +83,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       access: botId => call('chats.access', botId),
       setAccess: (botId, access) => call('chats.setAccess', botId, access),
     },
+    usage: {
+      report: () => call('usage.report'),
+    },
     remote: {
       status: () => call('remote.status'),
       enable: () => call('remote.enable'),
