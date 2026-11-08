@@ -11,6 +11,7 @@ import { readdirSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import { computerName } from './computer'
 import type { Engine } from './engine'
 import type { BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
@@ -73,6 +74,7 @@ function isMessage(value: unknown): value is ChatMessage {
   const message = value as Record<string, unknown>
   return (message['role'] === 'user' || message['role'] === 'assistant')
     && typeof message['content'] === 'string' && typeof message['at'] === 'number'
+    && (message['id'] === undefined || typeof message['id'] === 'string')
     && (message['tools'] === undefined || Array.isArray(message['tools']))
 }
 
@@ -82,6 +84,8 @@ export class Chats extends Service {
   private readonly dir: string
   private readonly foldersFile: string
   private readonly accessFile: string
+  /** The turns running now, noted so a turn the app closed on can be told apart at the next start. */
+  private readonly runningFile: string
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
 
@@ -90,6 +94,42 @@ export class Chats extends Service {
     this.dir = join(config.dataDir, 'chats')
     this.foldersFile = join(config.dataDir, 'folders.json')
     this.accessFile = join(config.dataDir, 'access.json')
+    this.runningFile = join(config.dataDir, 'running.json')
+    this.recover()
+  }
+
+  /**
+   * Close the turns that were running when the app last closed: each conversation
+   * gets a short answer saying it stopped, so nobody waits for a reply that will
+   * never come (also when the turn was waiting for an approval).
+   * @returns how many conversations were closed.
+   */
+  recover(): number {
+    const noted = readJson(this.runningFile, {})
+    const entries = typeof noted === 'object' && noted !== null ? Object.entries(noted as Record<string, unknown>) : []
+    let closed = 0
+    for (const [chatId, entry] of entries) {
+      if (!/^[\w-]+$/.test(chatId) || this.running.has(chatId)) continue
+      const botId = typeof entry === 'object' && entry !== null ? (entry as Record<string, unknown>)['botId'] : undefined
+      const shared = typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>)['shared'] === true
+      const message: ChatMessage = {
+        role: 'assistant',
+        content: `Stopped before the answer finished: PerkOS Agent closed on ${computerName()}. Send your message again to continue.`,
+        at: Date.now(),
+        partial: true,
+        ...(shared && typeof botId === 'string' ? { botId } : {}),
+      }
+      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      closed += 1
+    }
+    if (entries.length > 0) writeJson(this.runningFile, {})
+    return closed
+  }
+
+  private note(chatId: string, entry: { botId: string; shared: boolean } | undefined): void {
+    const value = readJson(this.runningFile, {})
+    const { [chatId]: _previous, ...rest } = typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
+    writeJson(this.runningFile, entry === undefined ? rest : { ...rest, [chatId]: { ...entry, at: Date.now() } })
   }
 
   private folders(): Record<string, string> {
@@ -170,10 +210,11 @@ export class Chats extends Service {
    * Start a turn in an agent's own chat. The answer arrives as `turn/*` events.
    * @param botId - bot to talk to.
    * @param text - the person's message.
-   * @returns the turn id.
+   * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
+   * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string): { turnId: string } {
-    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId) }, text)
+  send(botId: string, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
+    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId) }, text, messageId)
   }
 
   /**
@@ -199,20 +240,28 @@ export class Chats extends Service {
    * that carry the conversation's id.
    * @param thread - the conversation and who answers in it.
    * @param text - the person's message.
-   * @returns the turn id.
+   * @param messageId - the sender's id for the message; one the conversation already has is not sent again.
+   * @returns the turn id, or `duplicate` when the conversation already has the message.
    */
-  converse(thread: ChatThread, text: string): { turnId: string } {
+  converse(thread: ChatThread, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
     const bot = this.ctx.bots.get(thread.botId)
     if (bot === undefined) throw new Error('That agent no longer exists.')
+    if (messageId !== undefined && !/^[\w-]{1,64}$/.test(messageId)) throw new Error('Invalid message id.')
+    // A message sent again after a dropped link is already here: it is not a new turn.
+    if (messageId !== undefined && this.history(thread.id).some(message => message.id === messageId)) return { turnId: '', duplicate: true }
     if (this.running.has(thread.id)) throw new Error(`${bot.name} is still answering. Stop it first or wait.`)
     const content = text.trim()
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    writeJson(this.fileOf(thread.id), [...this.history(thread.id), { role: 'user' as const, content, at: Date.now() }])
+    writeJson(this.fileOf(thread.id), [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
     const controller = new AbortController()
     this.running.set(thread.id, controller)
-    void this.runAll(thread, content, turnId, controller).finally(() => this.running.delete(thread.id))
+    this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
+    void this.runAll(thread, content, turnId, controller).finally(() => {
+      this.running.delete(thread.id)
+      this.note(thread.id, undefined)
+    })
     return { turnId }
   }
 

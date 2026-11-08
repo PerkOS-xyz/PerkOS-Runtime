@@ -93,6 +93,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Agent on the computer itself.')
   }
+  // Which computers this one is linked to is decided at the computer itself, like who can reach it.
+  const linksHere = (): void => {
+    if (!host.local) throw new Error('Link and unlink computers in PerkOS Agent on the computer itself.')
+  }
   const handlers: Record<string, Handler> = {
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
@@ -151,7 +155,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.connections.disconnect(text(providerId, 'provider'))
     },
     'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
-    'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
+    'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
     'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
@@ -180,6 +184,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
+    'nodes.self': () => ctx.nodes.self(),
+    'nodes.list': () => ctx.nodes.list(),
+    'nodes.link': (address, code) => {
+      linksHere()
+      return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
+    },
+    'nodes.unlink': nodeId => {
+      linksHere()
+      ctx.nodes.unlink(text(nodeId, 'computer'))
+    },
+    'nodes.call': (nodeId, method, args) => ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : []),
+    'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message')),
+    'nodes.cancel': (nodeId, messageId) => ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message')),
     'remote.status': () => remoteOf(host).status(),
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),

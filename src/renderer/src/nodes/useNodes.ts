@@ -1,0 +1,64 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Bot, CoreEvent, NodeView, RuntimeStatus } from '../../../shared/contract'
+
+/** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
+export interface NodeTeam {
+  bots: Bot[]
+  runtimes: RuntimeStatus[]
+}
+
+/**
+ * The linked computers, each with its agents and models, kept current from
+ * their events and reloaded whenever one comes back online.
+ * @returns the computers and each one's team, by computer id.
+ */
+export function useNodes(): { nodes: NodeView[]; teams: Record<string, NodeTeam> } {
+  const [nodes, setNodes] = useState<NodeView[]>([])
+  const [teams, setTeams] = useState<Record<string, NodeTeam>>({})
+  const online = useRef(new Map<string, boolean>())
+
+  const loadTeam = useCallback((nodeId: string): void => {
+    void Promise.all([
+      window.perkos.nodes.call<Bot[]>(nodeId, 'bots.list').catch(() => [] as Bot[]),
+      window.perkos.nodes.call<RuntimeStatus[]>(nodeId, 'runtimes.list').catch(() => [] as RuntimeStatus[]),
+    ]).then(([bots, runtimes]) => setTeams(current => ({ ...current, [nodeId]: { bots, runtimes } })))
+  }, [])
+
+  useEffect(() => {
+    const take = (list: NodeView[]): void => {
+      setNodes(list)
+      for (const node of list) {
+        const was = online.current.get(node.id)
+        const now = node.state === 'online'
+        online.current.set(node.id, now)
+        // New here, or just back online: read its team again.
+        if (was === undefined || (now && !was)) loadTeam(node.id)
+      }
+    }
+    void window.perkos.nodes.list().then(take).catch(() => undefined)
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'nodes') take(event.nodes)
+      else if (event.type === 'node/reset') loadTeam(event.nodeId)
+      else if (event.type === 'node/event') {
+        const inner = event.event
+        if (inner.type === 'bots') setTeams(current => ({ ...current, [event.nodeId]: { bots: inner.bots, runtimes: current[event.nodeId]?.runtimes ?? [] } }))
+        else if (inner.type === 'runtimes') setTeams(current => ({ ...current, [event.nodeId]: { bots: current[event.nodeId]?.bots ?? [], runtimes: inner.runtimes } }))
+      }
+    })
+  }, [loadTeam])
+
+  return { nodes, teams }
+}
+
+/**
+ * @param at - when something last happened.
+ * @returns how long ago, in a few words.
+ */
+export function ago(at: number | undefined): string {
+  if (at === undefined) return 'not yet'
+  const minutes = Math.round((Date.now() - at) / 60000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes} min ago`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
+}

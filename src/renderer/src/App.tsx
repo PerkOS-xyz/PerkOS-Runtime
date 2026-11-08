@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderOpen, House, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
+import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -20,18 +20,24 @@ import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
+import { NodesView } from './nodes/NodesView'
+import { NodeChat } from './nodes/NodeChat'
+import { useNodes } from './nodes/useNodes'
 
 /** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
 
-type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings'
+type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat'
 
 /** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 const TABS = [
   { id: 'home', label: 'Home', Icon: House, key: '1' },
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
   { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
+  { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
 ] as const
+/** Sections that span every business, above the open business's sections. */
+const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -68,6 +74,9 @@ export function App() {
   const [profile, setProfile] = useState<Profile>({ name: 'You' })
   // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
   const [screen, setScreen] = useState<'welcome' | 'setup' | 'app'>('welcome')
+  const { nodes, teams } = useNodes()
+  /** The other computer's agent whose chat is open. */
+  const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
   const [showing, setShowing] = useState(false)
@@ -323,7 +332,9 @@ export function App() {
 
   const bot = agents.find(item => item.id === selectedId)
   const activeOrg = orgs.find(item => item.id === activeOrgId)
-  const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view
+  const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view
+  const chatNode = nodes.find(item => item.id === nodeChat?.nodeId)
+  const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
   const answering = (botId: string): boolean => Object.values(live).some(turn => turn.botId === botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
@@ -354,6 +365,7 @@ export function App() {
       <span>{label}</span>
       {id === 'agents' && <span className="rail-count">{agents.length}</span>}
       {id === 'projects' && <span className="rail-count">{orgProjects.length}</span>}
+      {id === 'nodes' && nodes.length > 0 && <span className="rail-count" title={`${nodes.filter(item => item.state === 'online').length} of ${nodes.length} online`}>{nodes.filter(item => item.state === 'online').length}/{nodes.length}</span>}
     </button>
   )
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
@@ -392,10 +404,10 @@ export function App() {
       <nav className="rail" aria-label="PerkOS Agent">
         <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Agent</span></button>
         {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
-        <div className="rail-tabs rail-tabs-home">{TABS.filter(item => item.id === 'home').map(railTab)}</div>
+        <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
           <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span>{activeOrg?.name ?? 'This business'}</span></div>
-          <div className="rail-tabs">{TABS.filter(item => item.id !== 'home').map(railTab)}</div>
+          <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         </div>
         <div className="rail-fill" />
         <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
@@ -404,6 +416,7 @@ export function App() {
       <div className="frame">
         <TopBar
           place={view}
+          {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
           orgs={orgs}
           activeOrg={activeOrg}
           projects={orgProjects}
@@ -487,6 +500,15 @@ export function App() {
             )}
           />
         )
+        : view === 'nodes'
+        ? <NodesView nodes={nodes} teams={teams} onChat={(nodeId, botId) => {
+          setNodeChat({ nodeId, botId })
+          setView('node-chat')
+        }} />
+        : view === 'node-chat'
+        ? (chatNode !== undefined && chatNodeBot !== undefined
+          ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />
+          : <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not here</h2><p>The computer was unlinked, or the agent was removed there.</p></div></div></main>)
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
         : bot === undefined

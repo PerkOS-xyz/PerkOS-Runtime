@@ -120,8 +120,8 @@ describe('remote access', () => {
     await remote.enable()
     const code = remote.pair().pairing?.code ?? ''
     const { token } = await (await pairWith(code)).json() as { token: string }
-    const open = async (since?: number): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}`)
+    const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
       const messages: Array<Record<string, unknown>> = []
       socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
       await new Promise(resolve => socket.once('open', resolve))
@@ -131,13 +131,13 @@ describe('remote access', () => {
 
     const first = await open()
     await settle()
-    const start = (first.messages[0]?.['hello'] as { seq: number }).seq
+    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
     first.socket.close()
     await settle()
     ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
 
-    const back = await open(start)
+    const back = await open(start, boot)
     await settle()
     const missed = back.messages.filter(message => typeof message['seq'] === 'number')
     expect(missed.length).toBeGreaterThanOrEqual(2)
@@ -152,9 +152,16 @@ describe('remote access', () => {
     remote = small
     await small.enable()
     for (const name of ['A', 'B', 'C']) ctx.bots.create({ name, role: 'builder', runtime: 'free', model: '', instructions: '' })
-    const late = await open(1)
+    const restarted = await open(1, boot)
     await settle()
-    expect(late.messages[0]).toEqual({ reset: true })
+    // The app restarted since: the device's numbers belong to the earlier run, so it starts over.
+    expect(restarted.messages[0]).toMatchObject({ reset: true })
+    const { boot: now } = restarted.messages[0] as { boot: string }
+    expect(now).not.toBe(boot)
+    restarted.socket.close()
+    const late = await open(1, now)
+    await settle()
+    expect(late.messages[0]).toMatchObject({ reset: true })
     late.socket.close()
   })
 })

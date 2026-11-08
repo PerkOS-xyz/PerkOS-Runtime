@@ -16,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { CoreEvent, DeviceView, RemoteStatus } from '../shared/contract'
 import { type ApiHost, createApi } from './api'
+import type {} from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { forwardEvents } from './events'
 
@@ -43,6 +44,8 @@ interface Device {
   tokenHash: string
   pairedAt: number
   lastSeenAt?: number
+  /** Set for another computer with PerkOS Agent: its node id, so linking it again replaces the old link. */
+  nodeId?: string
 }
 
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
@@ -110,6 +113,8 @@ export class RemoteAccess {
   readonly port: number
   /** Every core event gets the next number; devices name the last one they saw when they reconnect. */
   private seq = 0
+  /** This run of the app: numbers from another run mean nothing here, so a device that brings one starts over. */
+  private readonly boot = randomUUID()
   private readonly recent: Array<{ seq: number; event: CoreEvent }> = []
   private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
@@ -191,6 +196,7 @@ export class RemoteAccess {
         pairedAt: device.pairedAt,
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
+        ...(device.nodeId === undefined ? {} : { computer: true }),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -263,8 +269,10 @@ export class RemoteAccess {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
         return
       }
-      const since = Number(new URL(request.url ?? '/', 'http://local').searchParams.get('since'))
-      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined))
+      const params = new URL(request.url ?? '/', 'http://local').searchParams
+      const since = Number(params.get('since'))
+      const boot = params.get('boot') ?? undefined
+      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
     })
     await new Promise<void>((done, fail) => {
       server.once('error', fail)
@@ -336,7 +344,7 @@ export class RemoteAccess {
     })?.id
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined): void {
+  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -350,13 +358,16 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone.
+    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
+    // or when the app restarted since (its numbers then belong to another run).
     const oldest = this.recent[0]?.seq ?? this.seq + 1
-    if (since === undefined) send({ hello: { seq: this.seq } })
-    else if (since >= this.seq) send({ hello: { seq: this.seq } })
+    const hello = { seq: this.seq, boot: this.boot }
+    if (since === undefined) send({ hello })
+    else if (boot !== this.boot) send({ reset: true, ...hello })
+    else if (since >= this.seq) send({ hello })
     else if (since + 1 >= oldest) {
       for (const item of this.recent) if (item.seq > since) send(item)
-    } else send({ reset: true })
+    } else send({ reset: true, ...hello })
     const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
     this.listeners.add(listener)
     client.on('message', raw => {
@@ -422,10 +433,14 @@ export class RemoteAccess {
     }
     let code = ''
     let name = ''
+    let node: { id: string; name: string } | undefined
     try {
-      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown }
+      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown }
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
+      // Another computer with PerkOS Agent says which node it is.
+      const nodeId = typeof parsed.node === 'object' && parsed.node !== null ? (parsed.node as Record<string, unknown>)['id'] : undefined
+      if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) node = { id: nodeId, name: name === '' ? 'A computer' : name }
     } catch {
       json(400, { error: 'Send the code as JSON.' })
       return
@@ -444,10 +459,18 @@ export class RemoteAccess {
     }
     this.pairing = undefined
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: name === '' ? 'A device' : name, tokenHash: hash(token), pairedAt: Date.now() }
-    writeJson(this.devicesFile, [...this.devices(), device])
+    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }) }
+    // A computer that links again replaces its old link.
+    const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
+    writeJson(this.devicesFile, [...this.devices().filter(each => !replaced.includes(each)), device])
+    for (const old of replaced) {
+      for (const client of this.sockets.clients) {
+        if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')
+      }
+    }
     this.changed()
-    json(200, { token, deviceId: device.id })
+    // A computer that links learns which node this is.
+    json(200, { token, deviceId: device.id, ...(this.ctx.get('nodes') === undefined ? {} : { node: this.ctx.nodes.self() }) })
   }
 
   private serveFile(pathname: string, response: ServerResponse): void {

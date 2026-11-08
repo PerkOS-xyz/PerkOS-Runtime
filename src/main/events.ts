@@ -3,6 +3,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { CoreEvent } from '../shared/contract'
+import type {} from './core/nodes'
 import type {} from './remote'
 
 /**
@@ -25,6 +26,9 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('remote/changed', remote => send({ type: 'remote', remote })),
     ctx.on('terminal/data', (terminalId, data) => send({ type: 'terminal/data', terminalId, data })),
     ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
+    ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
+    ctx.on('nodes/event', (nodeId, event) => send({ type: 'node/event', nodeId, event })),
+    ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),
   ]
   return () => {
     for (const dispose of disposers) dispose()

@@ -1,0 +1,155 @@
+import { useState } from 'react'
+import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
+import type { Bot, NodeView } from '../../../shared/contract'
+import { AgentOrb } from '../avatars/AgentOrb'
+import { ago, type NodeTeam } from './useNodes'
+
+const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+/** What a linked computer is doing, in one line. */
+export function nodeLine(node: NodeView): string {
+  const waiting = node.queued.filter(item => item.state === 'waiting').length
+  const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
+  if (node.problem !== undefined) return node.problem
+  return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
+}
+
+/**
+ * Nodes: the person's other computers with PerkOS Agent, linked from this one. Each runs its
+ * own agents with its own subscriptions and folders; they are used from here,
+ * and keep working there while this computer is offline.
+ */
+export function NodesView({ nodes, teams, onChat }: {
+  nodes: NodeView[]
+  teams: Record<string, NodeTeam>
+  onChat: (nodeId: string, botId: string) => void
+}) {
+  const [adding, setAdding] = useState(false)
+  const online = nodes.filter(node => node.state === 'online').length
+  return (
+    <main className="stage overview nodes">
+      <header className="stage-head">
+        <span className="head-tile"><MonitorSmartphone aria-hidden="true" /></span>
+        <div>
+          <h1>Nodes</h1>
+          <div className="source">{nodes.length === 0 ? 'Only this computer so far' : `${nodes.length} linked · ${online} online now`} · each node answers with its own subscriptions</div>
+        </div>
+        {nodes.length > 0 && (
+          <div className="head-actions">
+            <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding}>
+              <Link2 size={14} aria-hidden="true" /> {adding ? 'Close' : 'Link a node'}
+            </button>
+          </div>
+        )}
+      </header>
+      <div className="overview-scroll">
+        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+        {nodes.map((node, index) => (
+          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name}>
+            <header className="computer-head">
+              <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
+              <div>
+                <h2>{node.name}</h2>
+                <span>{nodeLine(node)}</span>
+              </div>
+              <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
+              <UnlinkButton node={node} />
+            </header>
+            <AgentList node={node} bots={teams[node.id]?.bots ?? []} team={teams[node.id]} onChat={onChat} />
+          </section>
+        ))}
+      </div>
+    </main>
+  )
+}
+
+function AgentList({ node, bots, team, onChat }: { node: NodeView; bots: Bot[]; team: NodeTeam | undefined; onChat: (nodeId: string, botId: string) => void }) {
+  if (team === undefined) return <p className="computer-empty">Loading its agents…</p>
+  if (bots.length === 0) {
+    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Create them there, in PerkOS Agent.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
+  }
+  return (
+    <ul className="overview-grid computer-agents">
+      {bots.map(bot => {
+        const runtime = team.runtimes.find(item => item.id === bot.runtime)
+        const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+        const waiting = node.queued.filter(item => item.botId === bot.id).length
+        return (
+          <li key={bot.id}>
+            <article className="agent-card computer-agent">
+              <button type="button" className="agent-card-main" onClick={() => onChat(node.id, bot.id)} aria-label={`Chat with ${bot.name} on ${node.name}`}>
+                <AgentOrb name={bot.name} role={bot.role} {...(bot.avatar === undefined ? {} : { avatar: bot.avatar })} size={52} status={node.state === 'online' && runtime?.state === 'ready' ? 'available' : null} />
+                <span className="agent-card-text">
+                  <span className="agent-card-name">{bot.name}</span>
+                  <span className="agent-card-role">{bot.role === '' ? 'Generalist' : bot.role}</span>
+                  <span className="agent-card-model" title={`${runtime?.label ?? bot.runtime}${model === '' ? '' : ` · ${model}`}`}>
+                    <i className="dot" data-state={node.state === 'online' ? runtime?.state ?? 'unavailable' : 'unavailable'} />
+                    <span>{runtime?.label ?? bot.runtime}{model === '' ? '' : ` · ${model}`}</span>
+                  </span>
+                </span>
+              </button>
+              <footer className="agent-card-foot">
+                {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}
+                <button type="button" className="ghost icon-label" onClick={() => onChat(node.id, bot.id)}><MessageSquare aria-hidden="true" />Chat</button>
+              </footer>
+            </article>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function UnlinkButton({ node }: { node: NodeView }) {
+  const [asking, setAsking] = useState(false)
+  const waiting = node.queued.length
+  if (!asking) return <button type="button" className="ghost computer-unlink" onClick={() => setAsking(true)} title={`Stop using ${node.name} from here`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
+  return (
+    <span className="computer-confirm" role="group" aria-label={`Unlink ${node.name}`}>
+      <span>{waiting === 0 ? 'Unlink?' : `Unlink and drop ${waiting} waiting ${waiting === 1 ? 'message' : 'messages'}?`}</span>
+      <button type="button" className="ghost danger" onClick={() => void window.perkos.nodes.unlink(node.id)}>Unlink</button>
+      <button type="button" className="ghost" onClick={() => setAsking(false)}>Keep</button>
+    </span>
+  )
+}
+
+function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void }) {
+  const [address, setAddress] = useState('')
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | undefined>()
+  const submit = (): void => {
+    setBusy(true)
+    setError(undefined)
+    window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(() => {
+      setAddress('')
+      setCode('')
+      onLinked()
+    }, (failure: unknown) => setError(reason(failure))).finally(() => setBusy(false))
+  }
+  return (
+    <section className="computer-link" aria-labelledby="link-title">
+      <div className="computer-link-text">
+        <h2 id="link-title">{first ? 'Use your other computers from here' : 'Link a node'}</h2>
+        <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
+        <ol>
+          <li>On the other computer, open PerkOS Agent, then Settings, Devices.</li>
+          <li>Choose <b>Turn on</b>, then <b>Pair a device</b>.</li>
+          <li>Type the address and the code it shows here.</li>
+        </ol>
+      </div>
+      <form className="computer-link-form" onSubmit={event => { event.preventDefault(); submit() }}>
+        <div className="field">
+          <label htmlFor="link-address">Address or name</label>
+          <input id="link-address" value={address} placeholder="http://100.64.0.2:3170" autoComplete="off" spellCheck={false} onChange={event => setAddress(event.target.value)} />
+        </div>
+        <div className="field">
+          <label htmlFor="link-code">Code</label>
+          <input id="link-code" value={code} placeholder="123 456" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
+        </div>
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+        <button type="submit" className="primary" disabled={busy || address.trim() === '' || code.replace(/\D/g, '').length !== 6}>{busy ? 'Linking…' : 'Link'}</button>
+      </form>
+    </section>
+  )
+}

@@ -5,7 +5,7 @@
  */
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
-import { app, BrowserWindow, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { startCore } from './core/app'
@@ -40,6 +40,8 @@ async function main(): Promise<void> {
   // Other devices get the same window, built next to this file.
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
   void remote.start()
+  // Back from sleep: reach the linked computers now instead of after the current pause.
+  powerMonitor.on('resume', () => ctx.nodes.wake())
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize

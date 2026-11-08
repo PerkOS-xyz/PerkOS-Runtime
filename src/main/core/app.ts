@@ -24,6 +24,7 @@ import { type SecretBox, Secrets } from './secrets'
 import { Terminals } from './terminals'
 import { Usage } from './usage'
 import { LiveTurns } from './live'
+import { Nodes } from './nodes'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
@@ -46,6 +47,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
+  await ctx.plugin(Nodes, { dataDir: options.dataDir })
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
