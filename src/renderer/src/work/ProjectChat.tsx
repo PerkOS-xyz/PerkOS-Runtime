@@ -63,7 +63,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
           <h2>{agent === undefined ? 'Project chat' : agent.name}</h2>
           <p>
             {agent === undefined
-              ? `${sparky?.name ?? 'Sparky'} coordinates · @ to bring one in`
+              ? `${sparky?.name ?? 'Sparky'} coordinates the team`
               : `${agent.role === '' ? 'Generalist' : agent.role} · ${own.length === 0 ? 'no tasks here yet' : `${own.length} ${own.length === 1 ? 'task' : 'tasks'} here`}`}
           </p>
         </div>
@@ -83,7 +83,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
             history={history}
             live={live}
             notice={notice}
-            placeholder={agent === undefined ? `Message the team, @Name to bring one in` : `Ask ${agent.name} about ${project.name}`}
+            placeholder={agent === undefined ? 'Message the team or @Name' : `Ask ${agent.name} about this project`}
             onSend={onSend}
             onStop={() => void window.perkos.projects.chat.stop(project.id, speaker)}
             empty={(

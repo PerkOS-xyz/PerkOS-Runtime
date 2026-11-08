@@ -67,9 +67,15 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
     <main className="stage board">
       <header className="stage-head">
         <span className="head-tile"><SquareKanban aria-hidden="true" /></span>
-        <div>
-          <h1>{project.name}</h1>
-          <div className="source">{project.goal === '' ? 'No goal yet' : project.goal} · {tasks.length === 0 ? 'no tasks' : `${done} of ${tasks.length} done`}</div>
+        <div className="board-title">
+          <h1>
+            <span className="board-name">{project.name}</span>
+            <span className="board-progress">
+              {tasks.length > 0 && <span className="board-progress-bar" aria-hidden="true"><i style={{ width: `${Math.round((done / tasks.length) * 100)}%` }} /></span>}
+              {tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done`}
+            </span>
+          </h1>
+          <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
