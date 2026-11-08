@@ -1,8 +1,9 @@
-import { type ReactNode, useState } from 'react'
-import { BookOpen, FolderOpen, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, X } from 'lucide-react'
-import type { Bot, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import { type ReactNode, useCallback, useEffect, useState } from 'react'
+import { BookOpen, FolderOpen, GitBranch, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, X } from 'lucide-react'
+import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
+import { GitPanel } from './GitPanel'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { PlanDialog } from './PlanDialog'
 
@@ -52,6 +53,25 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [gitOpen, setGitOpen] = useState(false)
+  const [git, setGit] = useState<GitStatus | undefined>()
+  // The repository's branch and changes, for the Git button; read again when the window comes back.
+  const readGit = useCallback((): void => {
+    if (project.folder === undefined) {
+      setGit(undefined)
+      return
+    }
+    window.perkos.projects.git.status(project.id).then(setGit, () => setGit(undefined))
+  }, [project.id, project.folder])
+  useEffect(() => {
+    readGit()
+    window.addEventListener('focus', readGit)
+    return () => window.removeEventListener('focus', readGit)
+  }, [readGit])
+  // Work finished on a task changes files: the count follows.
+  useEffect(() => {
+    if (work.length === 0) readGit()
+  }, [work.length, readGit])
   const done = tasks.filter(task => task.status === 'Done').length
   const ready = tasks.filter(task => task.status === 'Backlog' && task.agentId !== undefined && !work.some(item => item.taskId === task.id))
   const startReady = (): void => {
@@ -84,7 +104,12 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
-          {onToggleKnowledge !== undefined && <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={onToggleKnowledge} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>}
+          {git?.repo === true && (
+            <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}>
+              <GitBranch aria-hidden="true" />{gitOpen ? 'Board' : (git.branch ?? 'Git')}{!gitOpen && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}
+            </button>
+          )}
+          {onToggleKnowledge !== undefined && <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { setGitOpen(false); onToggleKnowledge() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>}
           {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
           <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
           {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
@@ -95,7 +120,9 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
         {showChat && chat}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-          {knowledge
+          {gitOpen && project.folder !== undefined
+            ? <GitPanel project={project} onChanged={setGit} />
+            : knowledge
             ? <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
             : (
           <div className="board-columns">
