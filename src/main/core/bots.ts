@@ -60,7 +60,9 @@ function readBot(value: unknown): Bot | undefined {
   const avatar = isAgentAvatar(bot['avatar']) ? bot['avatar'] : defaultAvatar(role, name)
   const current = EARLIER_SPARKY_INSTRUCTIONS.has(instructions) ? SPARKY.instructions : instructions
   const orgId = typeof bot['orgId'] === 'string' ? bot['orgId'] : undefined
-  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, instructions: current, createdAt }
+  const daily = bot['dailyTokens']
+  const dailyTokens = typeof daily === 'number' && Number.isFinite(daily) && daily > 0 ? Math.floor(daily) : undefined
+  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -131,7 +133,7 @@ export class Bots extends Service {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const next: Bot = { ...current, ...clean({ ...current, ...patch }) }
+    const next: Bot = { ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     this.items[index] = next
     this.save()
     return next
@@ -161,5 +163,7 @@ function clean(draft: BotDraft): BotDraft {
     runtime: draft.runtime,
     model: draft.model.trim(),
     instructions: draft.instructions.trim().slice(0, 8000),
+    // A daily limit of zero or none removes it.
+    ...(typeof draft.dailyTokens === 'number' && Number.isFinite(draft.dailyTokens) && draft.dailyTokens > 0 ? { dailyTokens: Math.floor(draft.dailyTokens) } : {}),
   }
 }

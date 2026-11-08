@@ -247,8 +247,14 @@ export class Chats extends Service {
       return ''
     }
     const { runtime, status, model } = picked
+    const limit = this.ctx.get('usage')?.check(bot) ?? {}
+    if (limit.stop !== undefined) {
+      emit({ type: 'turn/error', botId, chatId, turnId, error: whose(limit.stop) })
+      return ''
+    }
     const source = model === '' ? status.label : `${status.label} · ${model}`
     emit({ type: 'turn/start', botId, chatId, turnId, source })
+    if (limit.warn !== undefined) emit({ type: 'turn/status', botId, chatId, turnId, text: limit.warn })
 
     const folder = shared ? undefined : this.folder(chatId)
     const engine = this.ctx.get('engine')
@@ -272,6 +278,8 @@ export class Chats extends Service {
         if (chunk.type === 'text') {
           answer += chunk.delta
           emit({ type: 'turn/text', botId, chatId, turnId, delta: chunk.delta })
+        } else if (chunk.type === 'usage') {
+          this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: runtime.id, route: chunk.route ?? runtime.id, model, prompt: chunk.prompt, output: chunk.output })
         } else {
           emit({ type: 'turn/status', botId, chatId, turnId, text: chunk.text })
         }
@@ -359,6 +367,7 @@ export class Chats extends Service {
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
         onApproval: approval => emit({ type: 'turn/approval', botId, chatId, turnId, approval }),
+        onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
       if (result.outcome.kind === 'error') failure = result.outcome.message

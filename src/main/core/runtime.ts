@@ -9,6 +9,8 @@ import type { Bot, ChatMessage, RuntimeStatus } from '../../shared/contract'
 export type RuntimeChunk =
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
+  /** Tokens the answer took, when the runtime knows them. */
+  | { type: 'usage'; prompt: number; output: number; route?: string }
 
 export interface RuntimeChatRequest {
   bot: Bot
@@ -49,7 +51,15 @@ export interface BotRuntime {
    * Where the agent engine can run this model with tools. Runtimes without it
    * (the person's own CLIs) answer through `chat` only.
    * @param model - the model to use, already resolved.
+   * @param avoid - route ids not to use this time, such as one that just failed.
    * @returns the endpoint, or throws with a sentence the person can act on.
    */
-  route?(model: string): Promise<EngineRoute>
+  route?(model: string, avoid?: string[]): Promise<EngineRoute>
+  /**
+   * Rest a route that failed, so the next turns use another one.
+   * @param routeId - from `route`.
+   * @param reason - a few words, such as "busy (rate limited)".
+   * @param seconds - how long; the runtime's default when absent.
+   */
+  cool?(routeId: string, reason: string, seconds?: number): void
 }

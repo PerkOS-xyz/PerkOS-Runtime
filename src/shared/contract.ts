@@ -30,6 +30,8 @@ export interface Bot {
   model: string
   /** Standing instructions sent as the system prompt. */
   instructions: string
+  /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
+  dailyTokens?: number
   createdAt: number
 }
 
@@ -199,6 +201,8 @@ export interface RuntimeAction {
 export interface RuntimeStatus {
   /** Agents on this runtime can work in a folder with tools. */
   tools?: boolean
+  /** Providers of this runtime resting after they failed, and why. */
+  cooling?: Array<{ label: string; until: number; reason: string }>
   id: string
   label: string
   /** Where answers come from, for example "On this computer". */
@@ -249,6 +253,29 @@ export interface ConnectionView {
  * this computer without asking.
  */
 export type AccessMode = 'ask' | 'full'
+
+/** Tokens over a period, for one agent or one model. */
+export interface UsageRow {
+  key: string
+  label: string
+  prompt: number
+  output: number
+  /** Model calls; a turn that uses tools makes several. */
+  turns: number
+}
+
+/** What agents used: today against each one's daily limit, and the last seven days. */
+export interface UsageReport {
+  today: Array<{ botId: string; tokens: number; turns: number; limit?: number }>
+  week: {
+    agents: UsageRow[]
+    models: UsageRow[]
+    /** Oldest first, one entry per day, today last. */
+    days: Array<{ day: string; tokens: number }>
+  }
+  /** Providers resting after they failed, and why. */
+  cooling: Array<{ label: string; until: number; reason: string }>
+}
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
@@ -423,6 +450,9 @@ export interface PerkosApi {
     /** How far the agent may reach on this computer. */
     access(botId: string): Promise<AccessMode>
     setAccess(botId: string, access: AccessMode): Promise<void>
+  }
+  usage: {
+    report(): Promise<UsageReport>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {

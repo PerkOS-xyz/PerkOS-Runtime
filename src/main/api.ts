@@ -50,6 +50,7 @@ function draft(value: unknown): BotDraft {
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
+    ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }
 }
 
@@ -163,6 +164,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       opened.delete(text(id, 'terminal'))
       ctx.terminals.close(text(id, 'terminal'))
     },
+    // The last known statuses: asking the person's CLIs again takes seconds.
+    'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
     'remote.status': () => remoteOf(host).status(),
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),

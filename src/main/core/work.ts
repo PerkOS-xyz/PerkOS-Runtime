@@ -253,11 +253,17 @@ export class Work extends Service {
   private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void): Promise<string> {
     const picked = await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
+    const limit = this.ctx.get('usage')?.check(agent)
+    if (limit?.stop !== undefined) throw new Error(limit.stop)
     // Stopped while the runtime was being chosen: do not start the request at all.
     if (signal.aborted) throw new Error('Stopped.')
     let answer = ''
     const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal })
     for await (const chunk of chunks) {
+      if (chunk.type === 'usage') {
+        this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: chunk.route ?? picked.runtime.id, model: picked.model, prompt: chunk.prompt, output: chunk.output })
+        continue
+      }
       if (chunk.type !== 'text') continue
       answer += chunk.delta
       onText?.(chunk.delta)
