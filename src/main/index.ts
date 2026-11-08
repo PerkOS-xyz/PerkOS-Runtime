@@ -9,6 +9,7 @@ import { app, BrowserWindow, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { startCore } from './core/app'
+import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -34,7 +35,11 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir: join(app.getPath('userData'), 'data'), box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
+  const dataDir = join(app.getPath('userData'), 'data')
+  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
+  // Other devices get the same window, built next to this file.
+  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
+  void remote.start()
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize
@@ -61,13 +66,14 @@ async function main(): Promise<void> {
   })
   window.webContents.on('will-navigate', event => event.preventDefault())
 
-  const disconnect = connectBridge(ctx, window)
+  const disconnect = connectBridge(ctx, window, remote)
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
   app.on('window-all-closed', () => {
     disconnect()
+    void remote.stop()
     void ctx.fiber.dispose()
     app.quit()
   })
