@@ -7,7 +7,7 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
-import { nearby, RemoteAccess } from '../src/main/remote'
+import { fromJson, nearby, RemoteAccess } from '../src/main/remote'
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -17,6 +17,14 @@ describe('nearby', () => {
     for (const address of ['8.8.8.8', '172.32.0.1', '100.128.0.1', '2001:db8::1', undefined]) {
       expect(nearby(address), String(address)).toBe(false)
     }
+  })
+})
+
+describe('fromJson', () => {
+  it('reads null arguments as absent, as the window\'s IPC delivers them', () => {
+    expect(fromJson(['kilo', null])).toEqual(['kilo', undefined])
+    expect(fromJson(['a', 0, false, ''])).toEqual(['a', 0, false, ''])
+    expect(fromJson(undefined)).toEqual([])
   })
 })
 

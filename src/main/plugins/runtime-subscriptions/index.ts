@@ -45,26 +45,77 @@ export function promptOf(request: Pick<RuntimeChatRequest, 'bot' | 'messages'>):
   return `The conversation so far:\n\n${lines.join('\n\n')}\n\nThe person now says:\n\n${last}`
 }
 
-/** Which subscriptions the person disconnected from this app, kept in `<dataDir>/subscriptions.json`. */
-class Disconnected {
+const isText = (value: unknown): value is string => typeof value === 'string'
+
+/**
+ * How to install a vendor's CLI on this computer, then sign in from its card.
+ * @param vendor - the subscription.
+ * @param platform - the operating system.
+ * @returns the steps, with the command to paste where the vendor publishes one.
+ */
+export function installSteps(vendor: Vendor, platform: NodeJS.Platform = process.platform): Array<{ text: string; command?: string }> {
+  const command = platform === 'win32' ? vendor.setup.windows : vendor.setup.unix
+  return [
+    command === undefined
+      ? { text: vendor.setup.text }
+      : { text: `${vendor.setup.text} Paste this in a terminal (the Terminal button in any agent's chat opens one):`, command },
+    { text: `Come back and choose Check again, then Sign in with ${vendor.setup.account}.` },
+  ]
+}
+
+/**
+ * Which subscriptions the person connected on this computer, kept in
+ * `<dataDir>/subscriptions.json`. A CLI signed in on this computer is not used
+ * until the person connects it here; another device cannot connect it.
+ */
+class Connected {
   private readonly ids: Set<string>
 
-  constructor(private readonly file: string) {
-    const stored = readJson(file, {})
-    const list = typeof stored === 'object' && stored !== null ? (stored as Record<string, unknown>)['disconnected'] : undefined
-    this.ids = new Set(Array.isArray(list) ? list.filter((id): id is string => typeof id === 'string') : [])
+  /**
+   * @param file - where the choice is kept.
+   * @param vendors - the subscriptions offered.
+   * @param inUse - runtimes the person's agents already run on, for installs from before connecting by hand.
+   */
+  constructor(private readonly file: string, vendors: readonly Vendor[], inUse: () => Set<string>) {
+    const stored = readJson(file, undefined)
+    const record = typeof stored === 'object' && stored !== null ? stored as Record<string, unknown> : undefined
+    const list = record?.['connected']
+    if (Array.isArray(list)) {
+      this.ids = new Set(list.filter(isText))
+      return
+    }
+    // Earlier, every signed-in CLI was used unless disconnected: keep the ones in use, so no agent stops working.
+    const off = record?.['disconnected']
+    const disconnected = new Set(Array.isArray(off) ? off.filter(isText) : [])
+    const used = record === undefined ? inUse() : new Set(vendors.map(vendor => vendor.id))
+    this.ids = new Set(vendors.map(vendor => vendor.id).filter(id => used.has(id) && !disconnected.has(id)))
+    this.save()
   }
 
   has(id: string): boolean {
     return this.ids.has(id)
   }
 
-  set(id: string, disconnected: boolean): void {
-    if (disconnected) this.ids.add(id)
+  set(id: string, connected: boolean): void {
+    if (connected) this.ids.add(id)
     else this.ids.delete(id)
-    writeJson(this.file, { disconnected: [...this.ids] })
+    this.save()
+  }
+
+  private save(): void {
+    writeJson(this.file, { connected: [...this.ids] })
   }
 }
+
+/** What the last connection test found. */
+interface TestResult {
+  ok: boolean
+  text: string
+}
+
+/** The prompt a connection test sends: short, and easy to check. */
+const TEST_PROMPT = 'Reply with the single word OK.'
+const TEST_TIMEOUT_MS = 90_000
 
 class SubscriptionRuntime implements BotRuntime {
   readonly id: string
@@ -75,13 +126,15 @@ class SubscriptionRuntime implements BotRuntime {
   /** The vendor's last word that its CLI must be updated, until an update runs. */
   private outdated: string | undefined
   private updating = false
+  private testing = false
+  private tested: TestResult | undefined
 
   constructor(
     private readonly vendor: Vendor,
     private readonly workspace: string,
     private readonly onChange: () => void,
     private readonly openUrl: ((url: string) => void) | undefined,
-    private readonly disconnected: Disconnected,
+    private readonly connected: Connected,
   ) {
     this.id = vendor.id
   }
@@ -98,8 +151,11 @@ class SubscriptionRuntime implements BotRuntime {
     const base = { id: vendor.id, label: vendor.label, where: vendor.where, local: false, subscription: true, models: [] as string[], defaultModel: '' }
     const binary = findCli(vendor.binary)
     if (binary === undefined) {
-      const actions: RuntimeAction[] = vendor.install.url === undefined ? [] : [{ id: 'get', label: `Get ${vendor.label}`, href: vendor.install.url }]
-      return { ...base, state: 'unavailable', detail: vendor.install.detail, actions }
+      const actions: RuntimeAction[] = [
+        { id: 'check', label: 'Check again' },
+        ...(vendor.install.url === undefined ? [] : [{ id: 'get', label: 'Instructions', href: vendor.install.url }]),
+      ]
+      return { ...base, state: 'unavailable', detail: vendor.install.detail, steps: installSteps(vendor), actions }
     }
     if (this.login !== undefined) {
       const { url, code } = this.prompt
@@ -114,16 +170,18 @@ class SubscriptionRuntime implements BotRuntime {
       return { ...base, state: 'busy', detail, actions }
     }
     if (this.updating) return { ...base, state: 'busy', detail: `Updating ${vendor.label}…`, actions: [] }
+    if (this.testing) return { ...base, state: 'busy', detail: `Testing ${vendor.label}: asking it for a one-word answer…`, actions: [] }
     const account = await this.account(binary)
-    if (this.disconnected.has(vendor.id)) {
+    if (!this.connected.has(vendor.id)) {
       return {
         ...base,
         state: 'needs-setup',
-        detail: `Disconnected. Your agents do not use ${vendor.label} until you reconnect it.${account.signedIn ? ` You are still signed in to ${vendor.label} on this computer.` : ''}`,
-        actions: [
-          { id: 'reconnect', label: 'Reconnect', primary: true },
-          ...(account.signedIn ? [{ id: 'logout', label: `Sign out of ${vendor.label}` }] : []),
-        ],
+        detail: account.signedIn
+          ? `${account.detail} Connect it so your agents on this computer can use your plan.`
+          : `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`,
+        actions: account.signedIn
+          ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }]
+          : [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }],
       }
     }
     if (!account.signedIn) {
@@ -135,18 +193,19 @@ class SubscriptionRuntime implements BotRuntime {
       }
     }
     const update = this.outdated !== undefined && vendor.updateArgs !== undefined
+    const tested = this.tested === undefined ? '' : this.tested.ok ? ` ${this.tested.text}` : ` Test failed: ${this.tested.text}`
     return {
       ...base,
       state: 'ready',
       detail: this.outdated === undefined
-        ? `${account.detail} Answers come from your own ${vendor.label}, not this app.`
+        ? `${account.detail} Answers come from your own ${vendor.label}, not this app.${tested}`
         : `${account.detail} ${this.outdated}`,
       models: account.models,
       defaultModel: account.defaultModel,
       actions: [
         ...(update ? [{ id: 'update', label: `Update ${vendor.label}`, primary: true }] : []),
+        { id: 'test', label: 'Test connection' },
         { id: 'disconnect', label: 'Disconnect' },
-        { id: 'check', label: 'Check again' },
       ],
     }
   }
@@ -156,9 +215,14 @@ class SubscriptionRuntime implements BotRuntime {
       this.cached = undefined
       return
     }
-    if (actionId === 'disconnect' || actionId === 'reconnect') {
-      this.disconnected.set(this.vendor.id, actionId === 'disconnect')
+    if (actionId === 'connect' || actionId === 'reconnect' || actionId === 'disconnect') {
+      this.connected.set(this.vendor.id, actionId !== 'disconnect')
+      this.tested = undefined
       this.cached = undefined
+      return
+    }
+    if (actionId === 'test') {
+      await this.test()
       return
     }
     if (actionId === 'logout' || actionId === 'update') {
@@ -175,7 +239,7 @@ class SubscriptionRuntime implements BotRuntime {
         if (actionId === 'update' && result.code !== 0) this.outdated = `Updating did not finish. Run \`${this.vendor.binary} ${args.join(' ')}\` in a terminal.`
       } finally {
         this.updating = false
-        if (actionId === 'logout') this.disconnected.set(this.vendor.id, false)
+        if (actionId === 'logout') this.connected.set(this.vendor.id, false)
         this.cached = undefined
       }
       return
@@ -225,13 +289,40 @@ class SubscriptionRuntime implements BotRuntime {
     this.onChange()
   }
 
+  /** Ask the CLI for a one-word answer, so the person sees the connection works end to end. */
+  private async test(): Promise<void> {
+    if (this.testing) return
+    this.testing = true
+    this.tested = undefined
+    this.onChange()
+    const started = Date.now()
+    try {
+      let answer = ''
+      const bot = { id: 'connection-test', name: 'PerkOS', role: '', runtime: this.id, model: '', instructions: TEST_PROMPT, createdAt: 0 }
+      const messages = [{ role: 'user' as const, content: TEST_PROMPT, at: started }]
+      for await (const chunk of this.chat({ bot, model: '', messages, signal: AbortSignal.timeout(TEST_TIMEOUT_MS) })) {
+        if (chunk.type === 'text') answer += chunk.delta
+      }
+      const seconds = ((Date.now() - started) / 1000).toFixed(1)
+      this.tested = answer.trim() === ''
+        ? { ok: false, text: `${this.vendor.label} answered with nothing.` }
+        : { ok: true, text: `Tested just now: it answered in ${seconds} s.` }
+    } catch (error) {
+      this.tested = { ok: false, text: error instanceof Error ? error.message.slice(0, 240) : String(error) }
+    } finally {
+      this.testing = false
+      this.cached = undefined
+      this.onChange()
+    }
+  }
+
   /** Stop a sign-in that is still waiting, when the plugin unloads. */
   stop(): void {
     this.login?.kill()
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    if (this.disconnected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is disconnected. Reconnect it in Settings, under Models.`)
+    if (!this.connected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is not connected. Connect it in Settings, under Models, on the computer it runs on.`)
     const binary = findCli(this.vendor.binary)
     if (binary === undefined) throw new Error(`${this.vendor.label} is not installed. ${this.vendor.install.detail}`)
     const system = request.bot.instructions === '' ? `You are ${request.bot.name}, an agent in PerkOS. Answer the person directly.` : request.bot.instructions
@@ -261,11 +352,15 @@ class SubscriptionRuntime implements BotRuntime {
 export function apply(ctx: Context, config: Config): void {
   const workspace = join(config.dataDir, 'workspace')
   mkdirSync(workspace, { recursive: true })
-  const disconnected = new Disconnected(join(config.dataDir, 'subscriptions.json'))
-  for (const vendor of config.vendors ?? VENDORS) {
+  const vendors = config.vendors ?? VENDORS
+  const connected = new Connected(join(config.dataDir, 'subscriptions.json'), vendors, () => {
+    const bots = readJson(join(config.dataDir, 'bots.json'), [])
+    return new Set(Array.isArray(bots) ? bots.map(bot => (typeof bot === 'object' && bot !== null ? (bot as Record<string, unknown>)['runtime'] : undefined)).filter(isText) : [])
+  })
+  for (const vendor of vendors) {
     const runtime = new SubscriptionRuntime(vendor, workspace, () => {
       void ctx.runtimes.refresh()
-    }, config.openUrl, disconnected)
+    }, config.openUrl, connected)
     ctx.effect(() => ctx.runtimes.add(runtime))
     ctx.effect(() => () => runtime.stop())
   }
