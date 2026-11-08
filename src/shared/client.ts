@@ -101,6 +101,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       read: (scopeId, noteId) => call('knowledge.read', scopeId, noteId),
       overview: scopeId => call('knowledge.overview', scopeId),
       write: (scopeId, draft) => call('knowledge.write', scopeId, draft),
+      export: scopeId => call('knowledge.export', scopeId),
       remove: (scopeId, noteId) => call('knowledge.remove', scopeId, noteId),
       open: scopeId => call('knowledge.open', scopeId),
     },

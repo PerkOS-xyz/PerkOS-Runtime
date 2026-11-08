@@ -595,6 +595,8 @@ export interface PerkosApi {
     /** The scope's overview: its `_index.md` text. */
     overview(scopeId: string): Promise<string>
     write(scopeId: string, draft: KnowledgeDraft): Promise<KnowledgeNoteView>
+    /** The whole scope as one Markdown document, to give to an agent anywhere. */
+    export(scopeId: string): Promise<string>
     /** Move a note to the folder's trash. */
     remove(scopeId: string, noteId: string): Promise<void>
     /** Show the scope's folder in the file manager. Only on the computer itself. */

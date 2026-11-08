@@ -197,6 +197,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
       body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
     }),
+    'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope')),
     'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
     'knowledge.open': async scopeId => {
       if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
