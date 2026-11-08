@@ -90,6 +90,51 @@ export interface WorkState {
   text: string
 }
 
+/**
+ * Where knowledge lives: `global` is what Sparky and every agent know across the
+ * businesses; a project's scope is what its team knows and decided.
+ */
+export interface KnowledgeScope {
+  /** `global`, or `project:<projectId>`. */
+  id: string
+  kind: 'global' | 'project'
+  label: string
+  orgId?: string
+  projectId?: string
+  /** Its folder inside the knowledge folder, such as `My business/Launch day`. */
+  folder: string
+  notes: number
+  /** How many notes each category has, most first. */
+  categories: Array<{ category: string; count: number }>
+}
+
+/** One note, as a list shows it. */
+export interface KnowledgeNoteView {
+  id: string
+  scopeId: string
+  title: string
+  category: string
+  /** Its file inside the knowledge folder. */
+  path: string
+  updatedAt: number
+  /** Where it came from: `person`, `task:<id>`, `agent:<id>`… */
+  source?: string
+  excerpt: string
+}
+
+/** One note with its text. */
+export interface KnowledgeNote extends KnowledgeNoteView {
+  body: string
+}
+
+/** A note to write: a new one, or the one with this id. */
+export interface KnowledgeDraft {
+  id?: string
+  title: string
+  category?: string
+  body: string
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -407,6 +452,8 @@ export type CoreEvent =
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
   | { type: 'nodes'; nodes: NodeView[] }
+  // Notes in a knowledge scope changed, here or in the folder.
+  | { type: 'knowledge'; scopeId: string }
   // An event from a linked computer, as that computer sent it.
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
@@ -534,6 +581,24 @@ export interface PerkosApi {
     send(nodeId: string, botId: string, text: string): Promise<QueuedMessage>
     /** Drop a message that has not gone yet, or one the computer refused. */
     cancel(nodeId: string, messageId: string): Promise<void>
+  }
+  /**
+   * What the system knows, as Markdown notes in this node's knowledge folder: a
+   * global scope, and one per project. The files are the truth; this reads and writes them.
+   */
+  knowledge: {
+    /** The knowledge folder on this computer. */
+    folder(): Promise<string>
+    scopes(): Promise<KnowledgeScope[]>
+    notes(scopeId: string): Promise<KnowledgeNoteView[]>
+    read(scopeId: string, noteId: string): Promise<KnowledgeNote>
+    /** The scope's overview: its `_index.md` text. */
+    overview(scopeId: string): Promise<string>
+    write(scopeId: string, draft: KnowledgeDraft): Promise<KnowledgeNoteView>
+    /** Move a note to the folder's trash. */
+    remove(scopeId: string, noteId: string): Promise<void>
+    /** Show the scope's folder in the file manager. Only on the computer itself. */
+    open(scopeId: string): Promise<void>
   }
   /** A real terminal on this computer, for the person, in the agent's folder (or the home folder). */
   terminal: {

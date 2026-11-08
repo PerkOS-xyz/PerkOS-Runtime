@@ -77,6 +77,8 @@ export function App() {
   const { nodes, teams } = useNodes()
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
+  /** The open project shows its knowledge instead of its board. */
+  const [projectKnowledge, setProjectKnowledge] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
   const [showing, setShowing] = useState(false)
@@ -301,10 +303,11 @@ export function App() {
     setSelectedId(botId)
     setView('chat')
   }
-  /** Open a project's board, switching to its business first. */
-  const openProject = (id: string, orgId: string): void => {
+  /** Open a project's board (or its knowledge), switching to its business first. */
+  const openProject = (id: string, orgId: string, knowledge = false): void => {
     if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
     setProjectId(id)
+    setProjectKnowledge(knowledge)
     setView('project')
   }
   const pickNode = (node: GraphNode): void => {
@@ -453,6 +456,7 @@ export function App() {
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
+            onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return
@@ -477,6 +481,8 @@ export function App() {
             work={work.filter(run => run.projectId === project.id)}
             onEdit={() => setProjectDialog({ project })}
             chatHidden={chatHidden}
+            knowledge={projectKnowledge}
+            onToggleKnowledge={() => setProjectKnowledge(open => !open)}
             onToggleChat={() => {
               setChatHidden(!chatHidden)
               saveChatHidden(!chatHidden)

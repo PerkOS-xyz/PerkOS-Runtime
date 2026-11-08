@@ -94,6 +94,16 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
     },
+    knowledge: {
+      folder: () => call('knowledge.folder'),
+      scopes: () => call('knowledge.scopes'),
+      notes: scopeId => call('knowledge.notes', scopeId),
+      read: (scopeId, noteId) => call('knowledge.read', scopeId, noteId),
+      overview: scopeId => call('knowledge.overview', scopeId),
+      write: (scopeId, draft) => call('knowledge.write', scopeId, draft),
+      remove: (scopeId, noteId) => call('knowledge.remove', scopeId, noteId),
+      open: scopeId => call('knowledge.open', scopeId),
+    },
     nodes: {
       self: () => call('nodes.self'),
       list: () => call('nodes.list'),

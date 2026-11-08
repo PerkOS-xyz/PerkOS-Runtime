@@ -32,6 +32,11 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return picked.canceled ? undefined : picked.filePaths[0]
     },
     openExternal: async url => shell.openExternal(url),
+    // The file manager only: an editor that syncs the folder by itself would fight the app's own sync.
+    openFolder: async path => {
+      const problem = await shell.openPath(path)
+      if (problem !== '') throw new Error(problem)
+    },
   })
   for (const [name, handler] of Object.entries(api.handlers)) {
     ipcMain.handle(`perkos:${name}`, async (_event, ...args: unknown[]) => handler(...args))
