@@ -7,7 +7,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
 import type { ActiveConnection } from '../../core/connections'
-import { field } from '../../core/json'
+import { field, usageOf } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { sse } from '../../core/sse'
 import { FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault } from './catalog'
@@ -22,10 +22,24 @@ export interface Config {
 
 /** A provider's refusal, with the HTTP status when there was one. */
 class ProviderError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly retryAfter?: number) {
     super(message)
   }
 }
+
+/** Seconds a provider asked us to wait, from its Retry-After header. */
+function retryAfter(response: Response): number | undefined {
+  const value = response.headers.get('retry-after')
+  if (value === null) return undefined
+  const seconds = Number(value)
+  if (Number.isFinite(seconds)) return Math.min(Math.max(seconds, 1), 3600)
+  const at = Date.parse(value)
+  return Number.isNaN(at) ? undefined : Math.min(Math.max(Math.ceil((at - Date.now()) / 1000), 1), 3600)
+}
+
+/** How long a provider rests after it failed, when it does not say. */
+const COOL_BUSY_S = 60
+const COOL_DOWN_S = 30
 
 const refused = (status: number): boolean => status === 401 || status === 403
 
@@ -87,6 +101,8 @@ interface Attempt {
 
 class FreeRuntime implements BotRuntime {
   readonly id = 'free'
+  /** Providers resting after they failed: until when, and why. */
+  private readonly cooling = new Map<string, { until: number; reason: string }>()
 
   constructor(private readonly ctx: Context, private readonly providers: FreeProvider[]) {}
 
@@ -97,7 +113,23 @@ class FreeRuntime implements BotRuntime {
       const free = this.providers.find(provider => provider.id === connection.provider.id)
       return free === undefined ? [] : [{ connection, free, model: pickDefault(connection.models, free.prefer) }]
     })
-    return [...attempts.filter(attempt => attempt.connection.key !== undefined), ...attempts.filter(attempt => attempt.connection.key === undefined)]
+    const ordered = [...attempts.filter(attempt => attempt.connection.key !== undefined), ...attempts.filter(attempt => attempt.connection.key === undefined)]
+    // Resting providers go last: still tried when nothing else can answer.
+    return [...ordered.filter(attempt => !this.resting(attempt.free.id)), ...ordered.filter(attempt => this.resting(attempt.free.id))]
+  }
+
+  private resting(providerId: string): boolean {
+    const cool = this.cooling.get(providerId)
+    if (cool === undefined) return false
+    if (cool.until > Date.now()) return true
+    this.cooling.delete(providerId)
+    return false
+  }
+
+  cool(routeId: string, reason: string, seconds = COOL_BUSY_S): void {
+    const providerId = routeId.replace(/^free-/, '')
+    this.cooling.set(providerId, { until: Date.now() + seconds * 1000, reason })
+    void this.ctx.runtimes.refresh()
   }
 
   async status(): Promise<RuntimeStatus> {
@@ -108,8 +140,14 @@ class FreeRuntime implements BotRuntime {
       return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Settings, under Models. Most take a minute and no card.', models: [], defaultModel: '' }
     }
     const names = attempts.map(attempt => attempt.free.label).join(', ')
+    const cooling = attempts.filter(attempt => this.resting(attempt.free.id)).map(attempt => ({
+      label: attempt.free.label,
+      until: this.cooling.get(attempt.free.id)?.until ?? 0,
+      reason: this.cooling.get(attempt.free.id)?.reason ?? '',
+    }))
     return {
       ...base,
+      ...(cooling.length === 0 ? {} : { cooling }),
       state: 'ready',
       detail: `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
@@ -119,13 +157,16 @@ class FreeRuntime implements BotRuntime {
 
   /**
    * The agent engine runs on the model's own provider, or on the first
-   * connected one. Moving to the next provider mid-turn is not done yet.
+   * connected one that is not resting; the engine moves to the next one when
+   * a provider fails before answering.
    */
-  async route(model: string): Promise<EngineRoute> {
-    const connected = await this.connected()
+  async route(model: string, avoid: string[] = []): Promise<EngineRoute> {
+    const connected = (await this.connected()).filter(attempt => !avoid.includes(`free-${attempt.free.id}`))
     const slash = model.indexOf('/')
     const own = connected.find(attempt => attempt.free.id === model.slice(0, Math.max(slash, 0)))
-    const attempt = own === undefined ? connected[0] : { ...own, model: model.slice(slash + 1) }
+    // The agent's own provider, unless it is resting and another one is not.
+    const usable = own !== undefined && (!this.resting(own.free.id) || connected.every(attempt => this.resting(attempt.free.id)))
+    const attempt = usable ? { ...own, model: model.slice(slash + 1) } : connected[0]
     if (attempt === undefined) throw new Error('Connect a free provider in Settings, under Models, first.')
     const key = attempt.connection.key ?? attempt.free.anonymousKey
     if (key === undefined) throw new Error(`${attempt.free.label} cannot run an agent with tools yet. Connect a provider with a key, such as Groq.`)
@@ -166,6 +207,8 @@ class FreeRuntime implements BotRuntime {
       } catch (error) {
         if (request.signal.aborted || started) throw error
         const status = error instanceof ProviderError ? error.status : undefined
+        if (status === 429) this.cool(attempt.free.id, 'busy (rate limited)', error instanceof ProviderError ? error.retryAfter : undefined)
+        else if (status === undefined || status >= 500) this.cool(attempt.free.id, 'not answering', COOL_DOWN_S)
         if (status !== undefined && refused(status)) {
           this.ctx.connections.fail(attempt.free.id, `${attempt.free.label} stopped accepting the key. Connect it again with a new key.`)
         }
@@ -190,16 +233,18 @@ class FreeRuntime implements BotRuntime {
           'content-type': 'application/json',
           ...(connection.key === undefined ? {} : { authorization: `Bearer ${connection.key}` }),
         },
-        body: JSON.stringify({ model, messages, stream: true }),
+        body: JSON.stringify({ model, messages, stream: true, ...(free.streamUsage === true ? { stream_options: { include_usage: true } } : {}) }),
         signal: request.signal,
       })
     } catch (error) {
       if (request.signal.aborted) throw error
       throw new ProviderError(`Could not reach ${free.label}.`)
     }
-    if (!response.ok || response.body === null) throw new ProviderError(await errorText(response), response.status)
+    if (!response.ok || response.body === null) throw new ProviderError(await errorText(response), response.status, retryAfter(response))
     let thinking = false
+    let tokens: { prompt: number; output: number } | undefined
     for await (const event of sse(response.body)) {
+      tokens = usageOf(event) ?? tokens
       const error = field(event, 'error')
       if (error !== undefined) throw new ProviderError(String(field(error, 'message') ?? 'The provider stopped the answer.'))
       const choices = field(event, 'choices')
@@ -215,6 +260,7 @@ class FreeRuntime implements BotRuntime {
         }
       }
     }
+    if (tokens !== undefined) yield { type: 'usage', ...tokens, route: `free-${free.id}` }
   }
 }
 

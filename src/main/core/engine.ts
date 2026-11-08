@@ -12,7 +12,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ApprovalView, ToolView } from '../../shared/contract'
 import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
-import type { BotRuntime } from './runtime'
+import type { BotRuntime, EngineRoute } from './runtime'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -44,6 +44,17 @@ export interface EngineTurn {
   onText(delta: string): void
   onTool(tool: ToolView): void
   onApproval(approval: ApprovalView): void
+  /** Tokens one model call took, on the route that answered. */
+  onUsage(route: EngineRoute, prompt: number, output: number): void
+}
+
+/** A provider error that another provider may not have. */
+export function retryable(outcome: { message: string; code?: string }): boolean {
+  return isBusy(outcome) || /unavailable|overload|timed? ?out|5\d\d|fetch failed|ECONN|network|could not reach/i.test(`${outcome.code ?? ''} ${outcome.message}`)
+}
+
+export function isBusy(outcome: { message: string; code?: string }): boolean {
+  return outcome.code === 'RATE_LIMIT' || outcome.code === 'QUOTA' || /429|rate.?limit|too many requests|quota/i.test(outcome.message)
 }
 
 interface Stored {
@@ -95,8 +106,9 @@ export class Engine extends Service {
    * @returns how it ended and the tools it used.
    */
   async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
-    if (turn.runtime.route === undefined) throw new Error('This agent\'s model cannot work in a folder yet.')
-    const route = await turn.runtime.route(turn.model)
+    const runtime = turn.runtime
+    if (runtime.route === undefined) throw new Error('This agent\'s model cannot work in a folder yet.')
+    let route = await runtime.route(turn.model)
     const kernel = await this.start(turn.onStatus)
 
     const stored = this.stored()[turn.chatId]
@@ -111,44 +123,70 @@ export class Engine extends Service {
     const sessionId = String(agent.session.id)
     const fresh = sessionId !== known
     if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, folder: turn.folder } })
-    const text = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n${turn.text}` : turn.text
+    let text = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n${turn.text}` : turn.text
 
     const tools = new Map<string, ToolView>()
     let thinking = false
-    const outcome = await kernel.turn(agent, {
-      route,
-      access: turn.access,
-      persona: turn.persona,
-      text,
-      signal: turn.signal,
-      onEvent: event => {
-        switch (event.type) {
-          case 'text':
-            turn.onText(event.delta)
-            return
-          case 'thinking':
-            if (!thinking) turn.onStatus('Thinking…')
-            thinking = true
-            return
-          case 'tool-start': {
-            const tool: ToolView = { id: event.id, name: event.name, title: describeTool(event.name, event.args, turn.folder), state: 'running' }
-            tools.set(event.id, tool)
-            turn.onTool(tool)
-            return
+    let outcome: TurnOutcome = { kind: 'completed' }
+    const avoid: string[] = []
+    for (let attempt = 0; ; attempt++) {
+      let produced = false
+      const answering = route
+      outcome = await kernel.turn(agent, {
+        route: answering,
+        access: turn.access,
+        persona: turn.persona,
+        text,
+        signal: turn.signal,
+        onEvent: event => {
+          switch (event.type) {
+            case 'text':
+              produced = true
+              turn.onText(event.delta)
+              return
+            case 'thinking':
+              if (!thinking) turn.onStatus('Thinking…')
+              thinking = true
+              return
+            case 'tool-start': {
+              produced = true
+              const tool: ToolView = { id: event.id, name: event.name, title: describeTool(event.name, event.args, turn.folder), state: 'running' }
+              tools.set(event.id, tool)
+              turn.onTool(tool)
+              return
+            }
+            case 'tool-end': {
+              const started = tools.get(event.id)
+              const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: toolFailed(event.ok, event.output) ? 'failed' : 'done', output: shortOutput(event.output) }
+              tools.set(event.id, tool)
+              turn.onTool(tool)
+              return
+            }
+            case 'usage':
+              turn.onUsage(answering, event.prompt, event.output)
+              return
           }
-          case 'tool-end': {
-            const started = tools.get(event.id)
-            const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: toolFailed(event.ok, event.output) ? 'failed' : 'done', output: shortOutput(event.output) }
-            tools.set(event.id, tool)
-            turn.onTool(tool)
-            return
-          }
-          case 'usage':
-            return
-        }
-      },
-      ask: async request => this.ask(request, turn),
-    })
+        },
+        ask: async request => this.ask(request, turn),
+      })
+      // A provider that failed before answering rests, and the turn moves to the next one.
+      if (outcome.kind !== 'error' || produced || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
+      const busy = isBusy(outcome)
+      runtime.cool(answering.id, busy ? 'busy (rate limited)' : 'not answering')
+      avoid.push(answering.id)
+      let next: EngineRoute
+      try {
+        next = await runtime.route(turn.model, avoid)
+      } catch {
+        // No other provider is connected: the error stands.
+        break
+      }
+      if (next.id === answering.id) break
+      turn.onStatus(`${answering.label} ${busy ? 'is busy' : 'did not answer'}. Trying ${next.label}…`)
+      route = next
+      // The person's message is already in the conversation.
+      text = 'Please answer my last message.'
+    }
     return { outcome, tools: [...tools.values()] }
   }
 

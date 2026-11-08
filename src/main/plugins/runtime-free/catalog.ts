@@ -27,6 +27,8 @@ export interface FreeProvider {
   headers?: Record<string, string>
   /** The bearer token a keyless provider accepts, for clients that always send one. */
   anonymousKey?: string
+  /** Token counts arrive only when a stream asks for them (`stream_options.include_usage`). */
+  streamUsage?: boolean
 }
 
 /** Ids of speech, embedding, image, safety and other models that cannot hold a chat. */
@@ -48,6 +50,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
   },
   {
     id: 'groq',
+    streamUsage: true,
     label: 'Groq',
     summary: 'Very fast open models such as Llama, Qwen and GPT-OSS. Free key, no card.',
     keyUrl: 'https://console.groq.com/keys',
@@ -57,6 +60,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
   },
   {
     id: 'cerebras',
+    streamUsage: true,
     label: 'Cerebras',
     summary: 'Fast open models with a daily free allowance. Free key, no card.',
     keyUrl: 'https://cloud.cerebras.ai',
@@ -66,6 +70,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
   },
   {
     id: 'google',
+    streamUsage: true,
     label: 'Google AI Studio',
     summary: 'Gemini and Gemma models on the free tier. Sign in with a Google account.',
     caveat: 'On the free tier Google may use your messages to improve its products.',

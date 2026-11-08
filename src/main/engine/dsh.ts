@@ -33,7 +33,7 @@ export type KernelEvent =
   | { type: 'usage'; prompt: number; output: number }
 
 /** How a turn ended. */
-export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 'error'; message: string }
+export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 'error'; message: string; code?: string }
 
 /**
  * How far an agent may reach: `ask` works freely in its folder and asks before
@@ -257,7 +257,7 @@ export class DshKernel {
         const reason = event.data.reason
         outcome = reason.kind === 'completed' ? { kind: 'completed' }
           : reason.kind === 'aborted' ? { kind: 'stopped' }
-          : reason.kind === 'error' ? { kind: 'error', message: reason.error.message }
+          : reason.kind === 'error' ? { kind: 'error', message: reason.error.message, ...(typeof reason.error.code === 'string' ? { code: reason.error.code } : {}) }
           : { kind: 'error', message: `The turn ended: ${reason.kind}.` }
       }
     })

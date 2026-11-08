@@ -19,6 +19,7 @@ declare module '@deepseek-ai/cordis' {
 export class Runtimes extends Service {
   private readonly entries = new Map<string, BotRuntime>()
   private last = ''
+  private latest: RuntimeStatus[] = []
 
   constructor(ctx: Context) {
     super(ctx, 'runtimes')
@@ -52,9 +53,15 @@ export class Runtimes extends Service {
     return Promise.all([...this.entries.values()].map(async runtime => ({ ...await runtime.status(), ...(runtime.route === undefined ? {} : { tools: true }) })))
   }
 
+  /** @returns the statuses from the last refresh, without asking the runtimes again. */
+  known(): RuntimeStatus[] {
+    return this.latest
+  }
+
   /** Re-read every status and announce it when anything changed. */
   async refresh(): Promise<void> {
     const statuses = await this.statuses()
+    this.latest = statuses
     const snapshot = JSON.stringify(statuses)
     if (snapshot === this.last) return
     this.last = snapshot
