@@ -1,0 +1,116 @@
+import { useEffect, useState } from 'react'
+import QRCode from 'qrcode'
+import type { CoreEvent, RemoteStatus } from '../../../shared/contract'
+
+function ago(at: number | undefined): string {
+  if (at === undefined) return 'never connected'
+  const minutes = Math.round((Date.now() - at) / 60000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes} min ago`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
+}
+
+/**
+ * Settings, Devices: let the person's phone or another computer reach the
+ * agents on this one, pair it with a one-time code, and unpair it.
+ */
+export function DevicesSection() {
+  const [status, setStatus] = useState<RemoteStatus | undefined>()
+  const [error, setError] = useState<string | undefined>()
+  const [qr, setQr] = useState<string | undefined>()
+  const [now, setNow] = useState(Date.now())
+
+  useEffect(() => {
+    window.perkos.remote.status().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'remote') setStatus(event.remote)
+    })
+  }, [])
+
+  const pairing = status?.pairing !== undefined && status.pairing.expiresAt > now ? status.pairing : undefined
+  const link = pairing === undefined || status?.urls[0] === undefined ? undefined : `${status.urls[0]}/?pair=${pairing.code}`
+  useEffect(() => {
+    if (link === undefined) {
+      setQr(undefined)
+      return
+    }
+    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: '#0d0a09', light: '#f4ebe4' } }).then(setQr)
+  }, [link])
+  useEffect(() => {
+    if (pairing === undefined) return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [pairing])
+
+  const run = (action: () => Promise<RemoteStatus>): void => {
+    setError(undefined)
+    action().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+
+  if (status === undefined) {
+    return (
+      <section className="settings-section">
+        <div className="conn-section-head"><h3>Your devices</h3><p>{error ?? 'Loading…'}</p></div>
+      </section>
+    )
+  }
+  const left = pairing === undefined ? 0 : Math.max(0, Math.ceil((pairing.expiresAt - now) / 1000))
+  return (
+    <section className="settings-section devices" aria-labelledby="devices-title">
+      <div className="conn-section-head">
+        <h3 id="devices-title">Your devices</h3>
+        <p>Open your agents from your phone or another computer on this network, or on your Tailscale network. Your agents, chats and keys stay on this computer; the other device shows them.</p>
+      </div>
+
+      <div className="devices-switch">
+        <div>
+          <b>{status.enabled ? 'Other devices can reach this computer' : 'Only this computer'}</b>
+          <span>{status.enabled ? `Listening on port ${status.port}.` : 'Turn it on to pair your phone.'}</span>
+        </div>
+        <button type="button" className={status.enabled ? 'ghost' : 'primary'} onClick={() => run(status.enabled ? window.perkos.remote.disable : window.perkos.remote.enable)}>
+          {status.enabled ? 'Turn off' : 'Turn on'}
+        </button>
+      </div>
+      {status.problem !== undefined && <div className="notice error" role="alert">{status.problem}</div>}
+      {error !== undefined && <div className="notice error" role="alert">{error}</div>}
+
+      {status.enabled && (
+        <>
+          <div className="devices-urls">
+            <span>Open on the other device</span>
+            {status.urls.length === 0 ? <code>No network found. Connect this computer to Wi-Fi or Tailscale.</code> : status.urls.map(url => <code key={url}>{url}</code>)}
+          </div>
+          {pairing === undefined
+            ? <button type="button" className="primary devices-pair" onClick={() => run(window.perkos.remote.pair)} disabled={status.urls.length === 0}>Pair a device</button>
+            : (
+              <div className="devices-code">
+                {qr !== undefined && <img src={qr} alt="Scan to open PerkOS Agent with this code" width={180} height={180} />}
+                <div>
+                  <span>Scan it with your phone, or open the address and type this code</span>
+                  <strong>{pairing.code.slice(0, 3)} {pairing.code.slice(3)}</strong>
+                  <small>Works once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')} more.</small>
+                </div>
+              </div>
+            )}
+          <p className="devices-warning">Anyone with a paired device can use your agents and a terminal on this computer. Pair only your own devices.</p>
+        </>
+      )}
+
+      {status.devices.length > 0 && (
+        <ul className="devices-list" aria-label="Paired devices">
+          {status.devices.map(device => (
+            <li key={device.id}>
+              <span className="devices-dot" data-online={device.online} aria-label={device.online ? 'Connected' : 'Not connected'} />
+              <div>
+                <b>{device.name}</b>
+                <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
+              </div>
+              <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  )
+}

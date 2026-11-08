@@ -1,13 +1,15 @@
 import { useState } from 'react'
-import { Cpu, Settings, UserRound } from 'lucide-react'
+import { Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection } from './RuntimeSection'
 
-export type SettingsTab = 'models' | 'profile'
+export type SettingsTab = 'models' | 'devices' | 'profile'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
+  { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
 
@@ -52,7 +54,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, profile, onPro
               <FreeProviders connections={connections} />
             </>
           )
-          : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )
