@@ -123,13 +123,18 @@ describe('a project in a folder', () => {
 describe('Claude Code and Codex as coding agents', () => {
   const input = { system: 'You are Builder.', prompt: 'Add a menu page.', model: '', cwd: '/work/cafe-site' }
 
-  it('runs Claude Code with its own tools: edits and development commands in Ask first, anything in Full access', () => {
+  it('runs Claude Code with its own tools: edits in the folder and development commands in Ask first, anything in Full access', () => {
     const ask = CLAUDE_CODE.agent?.({ ...input, access: 'ask' })
-    expect(ask?.args).toEqual(expect.arrayContaining(['-p', '--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--append-system-prompt=You are Builder.']))
+    // dontAsk refuses whatever is not allowed beforehand; the rules travel as settings JSON, whole.
+    expect(ask?.args).toEqual(expect.arrayContaining(['-p', '--permission-mode', 'dontAsk', '--append-system-prompt=You are Builder.']))
     expect(ask?.args).not.toContain('--tools')
-    expect(ask?.args.slice(ask.args.indexOf('--allowedTools') + 1)).toEqual(CLAUDE_ASK_TOOLS)
-    expect(CLAUDE_ASK_TOOLS).toContain('Bash(npm test:*)')
-    expect(CLAUDE_ASK_TOOLS.some(tool => tool.startsWith('Bash(git push') || tool.startsWith('Bash(rm'))).toBe(false)
+    expect(ask?.args).not.toContain('--allowedTools')
+    expect(ask?.args).not.toContain('--permission-prompts')
+    const settings = JSON.parse(ask?.args[(ask.args.indexOf('--settings')) + 1] ?? '{}') as { permissions: { allow: string[] } }
+    expect(settings.permissions.allow).toEqual(CLAUDE_ASK_TOOLS)
+    expect(CLAUDE_ASK_TOOLS).toEqual(expect.arrayContaining(['Bash(npm test:*)', 'Edit(./**)', 'Write(./**)']))
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Write')
+    expect(CLAUDE_ASK_TOOLS.some(tool => tool.startsWith('Bash(git push') || tool.startsWith('Bash(rm') || tool.startsWith('Bash(curl'))).toBe(false)
     expect(ask?.stdin).toBe('Add a menu page.')
     expect(CLAUDE_CODE.agent?.({ ...input, access: 'full' }).args).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']))
   })

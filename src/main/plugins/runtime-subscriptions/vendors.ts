@@ -49,7 +49,8 @@ export interface ReadState {
  * a background run, it is refused.
  */
 export const CLAUDE_ASK_TOOLS = [
-  'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS', 'TodoWrite',
+  // Files: only inside the folder (`./**` is the working folder in Claude Code's rules).
+  'Read(./**)', 'Edit(./**)', 'Write(./**)', 'MultiEdit(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite',
   'Bash(npm run:*)', 'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)',
   'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(bun:*)', 'Bash(node:*)', 'Bash(make:*)',
   'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(python -m pytest:*)', 'Bash(pytest:*)',
@@ -252,7 +253,9 @@ export const CLAUDE_CODE: Vendor = {
       ...(model === '' ? [] : ['--model', model]),
       ...(access === 'full'
         ? ['--permission-mode', 'bypassPermissions']
-        : ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', ...CLAUDE_ASK_TOOLS]),
+        // dontAsk refuses every tool not allowed beforehand (print mode would otherwise run any command), and the
+        // rules go as settings JSON: --allowedTools splits on spaces, which breaks a rule like "Bash(npm test:*)".
+        : ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: CLAUDE_ASK_TOOLS } })]),
     ],
     stdin: prompt,
   }),
