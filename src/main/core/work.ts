@@ -11,6 +11,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, PlannedTask, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { field } from './json'
+import type {} from './knowledge'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -41,7 +42,7 @@ const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot
  * @param input - the project, its business's name, the task, and the agent.
  * @returns the prompt.
  */
-export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot }): string {
+export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string }): string {
   const { project, business, task } = input
   return [
     `You are working on a task in the project "${project.name}" for ${business}.`,
@@ -50,6 +51,7 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     task.prompt === '' ? '' : `What to do: ${task.prompt}`,
     task.feedback === undefined ? '' : `The person sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
+    input.knowledge ?? '',
     'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.',
   ].filter(line => line !== '').join('\n\n')
 }
@@ -168,7 +170,10 @@ export class Work extends Service {
    * @returns the task.
    */
   approve(taskId: string): Task {
-    return this.ctx.projects.record(taskId, { status: 'Done', feedback: null })
+    const task = this.ctx.projects.record(taskId, { status: 'Done', feedback: null })
+    // Approved work becomes what the project knows.
+    this.ctx.get('knowledge')?.tryLearn(task)
+    return task
   }
 
   /**
@@ -235,7 +240,8 @@ export class Work extends Service {
     if (task === undefined || project === undefined || agent === undefined) return
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
-      const answer = await this.ask(agent, workPrompt({ project, business, task, agent }), run.controller.signal, delta => {
+      const knowledge = this.ctx.get('knowledge')?.brief(`project:${project.id}`, 'What the team already knows in this project (its knowledge notes):') ?? ''
+      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge }), run.controller.signal, delta => {
         run.state.text += delta
         this.push(false)
       })

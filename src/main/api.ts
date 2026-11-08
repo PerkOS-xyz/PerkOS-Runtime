@@ -25,6 +25,8 @@ export interface ApiHost {
   pickFolder(current: string | undefined): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
+  /** Show a folder of this computer in the file manager; only the computer's own window can. */
+  openFolder?(path: string): Promise<void>
 }
 
 export type Handler = (...args: unknown[]) => unknown
@@ -184,6 +186,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
+    'knowledge.folder': () => ctx.knowledge.folder(),
+    'knowledge.scopes': () => ctx.knowledge.scopes(),
+    'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),
+    'knowledge.read': (scopeId, noteId) => ctx.knowledge.read(text(scopeId, 'scope'), text(noteId, 'note')),
+    'knowledge.overview': scopeId => ctx.knowledge.overview(text(scopeId, 'scope')),
+    'knowledge.write': (scopeId, value) => ctx.knowledge.write(text(scopeId, 'scope'), {
+      ...(typeof field(value, 'id') === 'string' ? { id: field(value, 'id') as string } : {}),
+      title: text(field(value, 'title'), 'title'),
+      ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
+      body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
+    }),
+    'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
+    'knowledge.open': async scopeId => {
+      if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
+      await host.openFolder(ctx.knowledge.path(text(scopeId, 'scope')))
+    },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.list': () => ctx.nodes.list(),
     'nodes.link': (address, code) => {

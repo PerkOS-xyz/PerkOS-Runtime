@@ -12,6 +12,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { projectChatId } from '../../shared/chats'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
+import type {} from './knowledge'
 
 export { projectChatId }
 
@@ -207,7 +208,9 @@ export class ProjectChat extends Service {
       tasks: this.ctx.projects.board(projectId),
       sparky,
     }
-    return where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
+    const known = this.ctx.get('knowledge')?.brief(`project:${projectId}`, 'What this project knows (its knowledge notes):') ?? ''
+    const brief = where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
+    return known === '' ? brief : `${brief}\n\n${known}`
   }
 
   /** The project's team: its business's agents, and Sparky. */

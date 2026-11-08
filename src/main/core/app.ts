@@ -3,6 +3,7 @@
  * built-in plugins in a fixed order. Person-installed plugins and settings
  * will load after the built-ins so they win.
  */
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeFree from '../plugins/runtime-free'
@@ -24,6 +25,7 @@ import { type SecretBox, Secrets } from './secrets'
 import { Terminals } from './terminals'
 import { Usage } from './usage'
 import { LiveTurns } from './live'
+import { Knowledge } from './knowledge'
 import { Nodes } from './nodes'
 
 export interface CoreOptions {
@@ -35,6 +37,8 @@ export interface CoreOptions {
   defaultName: string
   /** Opens a web page in the person's browser. */
   openUrl?: (url: string) => void
+  /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */
+  knowledgeDir?: string
 }
 
 /**
@@ -59,6 +63,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   await ctx.plugin(Work, { dataDir: options.dataDir })
   await ctx.plugin(ProjectChat)
+  await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)

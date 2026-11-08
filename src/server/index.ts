@@ -8,7 +8,8 @@
  *   npm run build && npm run serve
  *
  * Settings: PERKOS_DATA_DIR (default ~/.perkos-agent/data), PERKOS_PORT
- * (default 3170), PERKOS_WEB_ROOT (default the built window in out/renderer).
+ * (default 3170), PERKOS_WEB_ROOT (default the built window in out/renderer),
+ * PERKOS_KNOWLEDGE_DIR (default the data folder's `knowledge`).
  */
 import { createInterface } from 'node:readline'
 import { homedir, userInfo } from 'node:os'
@@ -30,7 +31,8 @@ function personName(): string {
   }
 }
 
-const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: personName(), openUrl: url => console.log(`  Open this link on any device: ${url}`) })
+const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
+const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: personName(), openUrl: url => console.log(`  Open this link on any device: ${url}`), ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }) })
 const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
 await remote.start()
 
