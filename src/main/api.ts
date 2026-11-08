@@ -1,0 +1,184 @@
+/**
+ * The core's API as one table of named handlers, for any transport: the
+ * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
+ * Every argument that arrives is checked here; what only the computer itself
+ * can do (a folder picker, opening a browser) comes from the host.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { isAgentAvatar } from '../shared/avatars'
+import { field } from './core/json'
+import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
+import type { RemoteAccess } from './remote'
+
+/** What a transport can do on the computer it runs on. */
+export interface ApiHost {
+  /** True for this computer's own window; other devices cannot manage remote access. */
+  local: boolean
+  /** Remote access, for the computer's own window. */
+  remote?: RemoteAccess
+  /**
+   * Ask the person for a folder on this computer.
+   * @param current - the folder chosen before, if any.
+   * @returns the chosen folder, or undefined when they cancel.
+   */
+  pickFolder(current: string | undefined): Promise<string | undefined>
+  /** Open a web link in the person's browser. */
+  openExternal(url: string): Promise<void>
+}
+
+export type Handler = (...args: unknown[]) => unknown
+
+function text(value: unknown, label: string): string {
+  if (typeof value !== 'string') throw new Error(`${label} must be text.`)
+  return value
+}
+
+function optionalText(value: unknown, label: string): string | undefined {
+  return value === undefined || value === null ? undefined : text(value, label)
+}
+
+function draft(value: unknown): BotDraft {
+  if (typeof value !== 'object' || value === null) throw new Error('An agent needs its fields.')
+  const fields = value as Record<string, unknown>
+  return {
+    name: text(fields['name'], 'name'),
+    role: typeof fields['role'] === 'string' ? fields['role'] : '',
+    ...(typeof fields['orgId'] === 'string' ? { orgId: fields['orgId'] } : {}),
+    // Anything but a catalog id or a small JPEG is dropped, and the agent gets its role's default.
+    ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
+    runtime: text(fields['runtime'], 'runtime'),
+    model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
+  }
+}
+
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal'>> {
+  const name = field(value, 'name')
+  const goal = field(value, 'goal')
+  return { ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+}
+
+/** The task fields a window may set; anything else is dropped. */
+function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
+  const name = field(value, 'name')
+  const prompt = field(value, 'prompt')
+  const status = field(value, 'status')
+  const priority = field(value, 'priority')
+  const agentId = field(value, 'agentId')
+  return {
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof prompt === 'string' ? { prompt } : {}),
+    ...(TASK_STATUSES.includes(status as TaskStatus) ? { status: status as TaskStatus } : {}),
+    ...(TASK_PRIORITIES.includes(priority as TaskPriority) ? { priority: priority as TaskPriority } : {}),
+    ...(typeof agentId === 'string' ? { agentId } : {}),
+  }
+}
+
+function remoteOf(host: ApiHost): RemoteAccess {
+  if (!host.local || host.remote === undefined) throw new Error('Change who can reach this computer on the computer itself.')
+  return host.remote
+}
+
+/**
+ * The handlers for one client.
+ * @param ctx - the core context.
+ * @param host - what the client's transport can do on this computer.
+ * @returns the handlers by name, and a disposer that ends what the client opened (its terminals).
+ */
+export function createApi(ctx: Context, host: ApiHost): { handlers: Record<string, Handler>; dispose(): void } {
+  const opened = new Set<string>()
+  const handlers: Record<string, Handler> = {
+    'bots.list': () => ctx.bots.list(),
+    'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
+    'bots.remove': id => ctx.bots.remove(text(id, 'id')),
+    'runtimes.list': () => ctx.runtimes.statuses(),
+    'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
+    'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
+    'orgs.create': name => ctx.orgs.create(text(name, 'name')),
+    'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
+    'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
+    'projects.list': () => ctx.projects.list(),
+    'projects.create': value => ctx.projects.create({
+      orgId: text(field(value, 'orgId'), 'business'),
+      name: text(field(value, 'name'), 'name'),
+      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+    }),
+    'projects.update': (id, patch) => ctx.projects.update(text(id, 'project'), projectPatch(patch)),
+    'projects.remove': id => {
+      for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
+      ctx.projectChat.remove(text(id, 'project'))
+      ctx.projects.remove(text(id, 'project'))
+    },
+    'projects.plan': id => ctx.work.plan(text(id, 'project')),
+    'projects.chat.history': (id, botId) => ctx.projectChat.history(text(id, 'project'), optionalText(botId, 'agent')),
+    'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
+    'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),
+    'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
+    'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
+    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
+    'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),
+    'tasks.remove': id => {
+      ctx.work.stop(text(id, 'task'))
+      ctx.projects.removeTask(text(id, 'task'))
+    },
+    'tasks.work': () => ctx.work.states(),
+    'tasks.start': id => ctx.work.start(text(id, 'task')),
+    'tasks.stop': id => ctx.work.stop(text(id, 'task')),
+    'tasks.approve': id => ctx.work.approve(text(id, 'task')),
+    'tasks.sendBack': (id, note) => ctx.work.sendBack(text(id, 'task'), text(note, 'note')),
+    'checks.list': () => ctx.checks.list(),
+    'home.summary': () => ctx.home.summary(),
+    'profile.get': () => ctx.profile.get(),
+    'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
+    'connections.list': () => ctx.connections.views(),
+    'connections.connect': (providerId, key) => ctx.connections.connect(text(providerId, 'provider'), key === undefined ? undefined : text(key, 'key')),
+    'connections.disconnect': providerId => ctx.connections.disconnect(text(providerId, 'provider')),
+    'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
+    'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
+    'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
+    'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
+    'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
+    'chats.pickFolder': async botId => {
+      const chatId = text(botId, 'agent')
+      const folder = await host.pickFolder(ctx.chats.folder(chatId))
+      if (folder === undefined) return undefined
+      await ctx.chats.setFolder(chatId, folder)
+      return folder
+    },
+    'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
+    'chats.answer': (approvalId, allow) => ctx.engine.answer(text(approvalId, 'approval'), allow === true),
+    'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
+    'chats.setAccess': (botId, access) => ctx.chats.setAccess(text(botId, 'agent'), access === 'full' ? 'full' : 'ask'),
+    'terminal.open': (botId, cols, rows) => {
+      const id = ctx.terminals.open(ctx.chats.folder(text(botId, 'agent')), Number(cols), Number(rows))
+      opened.add(id)
+      return id
+    },
+    'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
+    'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
+    'terminal.close': id => {
+      opened.delete(text(id, 'terminal'))
+      ctx.terminals.close(text(id, 'terminal'))
+    },
+    'remote.status': () => remoteOf(host).status(),
+    'remote.enable': () => remoteOf(host).enable(),
+    'remote.disable': () => remoteOf(host).disable(),
+    'remote.pair': () => remoteOf(host).pair(),
+    'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
+    openExternal: url => {
+      const target = new URL(text(url, 'url'))
+      if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')
+      return host.openExternal(target.toString())
+    },
+  }
+  return {
+    handlers,
+    dispose: () => {
+      for (const id of opened) ctx.terminals.close(id)
+      opened.clear()
+    },
+  }
+}

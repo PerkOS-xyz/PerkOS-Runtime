@@ -1,0 +1,32 @@
+/**
+ * Core events as the `CoreEvent`s every client receives.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { CoreEvent } from '../shared/contract'
+import type {} from './remote'
+
+/**
+ * Send every core event to one client.
+ * @param ctx - the core context.
+ * @param send - delivers an event to the client.
+ * @returns a disposer that stops sending.
+ */
+export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): () => void {
+  const disposers = [
+    ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
+    ctx.on('runtimes/changed', runtimes => send({ type: 'runtimes', runtimes })),
+    ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
+    ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),
+    ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
+    ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
+    ctx.on('work/changed', work => send({ type: 'work', work })),
+    ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
+    ctx.on('turn/event', event => send(event)),
+    ctx.on('remote/changed', remote => send({ type: 'remote', remote })),
+    ctx.on('terminal/data', (terminalId, data) => send({ type: 'terminal/data', terminalId, data })),
+    ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
+  ]
+  return () => {
+    for (const dispose of disposers) dispose()
+  }
+}
