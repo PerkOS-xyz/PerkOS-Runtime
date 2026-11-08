@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { House, SquareKanban, Users } from 'lucide-react'
+import { FolderOpen, House, SquareKanban, Users, X } from 'lucide-react'
 import type { Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -153,6 +153,24 @@ export function App() {
           setLive(turns => {
             const turn = turns[event.chatId]
             return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, status: event.text } }
+          })
+          return
+        case 'turn/tool':
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            if (turn === undefined) return turns
+            const tools = turn.tools ?? []
+            const known = tools.some(tool => tool.id === event.tool.id)
+            return { ...turns, [event.chatId]: { ...turn, tools: known ? tools.map(tool => (tool.id === event.tool.id ? event.tool : tool)) : [...tools, event.tool] } }
+          })
+          return
+        case 'turn/approval':
+          setLive(turns => {
+            const turn = turns[event.chatId]
+            if (turn === undefined) return turns
+            const approvals = turn.approvals ?? []
+            const known = approvals.some(approval => approval.id === event.approval.id)
+            return { ...turns, [event.chatId]: { ...turn, approvals: known ? approvals.map(approval => (approval.id === event.approval.id ? event.approval : approval)) : [...approvals, event.approval] } }
           })
           return
         case 'turn/done':
@@ -520,6 +538,18 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
 }) {
   const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
   const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
+  const [folder, setFolder] = useState<string | undefined>()
+  useEffect(() => {
+    setFolder(undefined)
+    void window.perkos.chats.folder(bot.id).then(setFolder)
+  }, [bot.id])
+  const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
+  const working = runtime?.tools === true && folder !== undefined
+  const pickFolder = (): void => {
+    window.perkos.chats.pickFolder(bot.id).then(picked => {
+      if (picked !== undefined) setFolder(picked)
+    }).catch((error: unknown) => onNotice(reason(error)))
+  }
 
   return (
     <main className="stage">
@@ -530,6 +560,29 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           <div className="source">
             <b>{runtime?.label ?? bot.runtime}</b>{model !== '' ? ` · ${model}` : ''} · {runtime?.where ?? 'Not available'}
           </div>
+          {runtime?.tools === true && (
+            <div className="folder-chip" data-set={folder !== undefined}>
+              <FolderOpen size={14} aria-hidden="true" />
+              {folder === undefined
+                ? <button type="button" className="folder-link" onClick={pickFolder}>Work in a folder</button>
+                : (
+                  <>
+                    <code title={folder}>{folderName}</code>
+                    <button type="button" className="folder-link" onClick={pickFolder} disabled={live !== undefined}>Change</button>
+                    <button
+                      type="button"
+                      className="folder-clear"
+                      aria-label="Stop working in this folder"
+                      title="Stop working in this folder"
+                      disabled={live !== undefined}
+                      onClick={() => void window.perkos.chats.clearFolder(bot.id).then(() => setFolder(undefined))}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+            </div>
+          )}
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
@@ -542,7 +595,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
         history={history}
         live={live}
         notice={notice}
-        placeholder={`Message ${bot.name}`}
+        placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
         onSend={text => {
           onSent({ role: 'user', content: text, at: Date.now() })
           window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))
@@ -552,7 +605,9 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           <div className="empty">
             <AgentOrb name={bot.name} role={bot.role} {...face} size={120} />
             <h2>Say hello to {bot.name}</h2>
-            <p>{runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
+            <p>{working
+              ? `${bot.name} works in ${folderName ?? 'your folder'}: it reads and changes files there and runs commands, and asks you before it goes outside the folder.`
+              : runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
           </div>
         )}
       />
