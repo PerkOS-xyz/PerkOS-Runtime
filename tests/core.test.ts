@@ -50,7 +50,7 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-bot-'))
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-runtime-'))
   ctx = await boot()
 })
 

@@ -21,7 +21,7 @@ let dir: string
 let server: Server | undefined
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-bot-builtin-'))
+  dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-builtin-'))
 })
 
 afterEach(async () => {

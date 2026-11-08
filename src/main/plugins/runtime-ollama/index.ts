@@ -1,7 +1,7 @@
 /**
  * Local models through Ollama.
  *
- * PerkOS Bot does not ship a model or a model server. When Ollama is
+ * PerkOS Agent does not ship a model or a model server. When Ollama is
  * installed it uses it: it starts the server if it is not running, offers one
  * recommended model to download, and streams answers from `/api/chat`. When
  * Ollama is not installed it says so and links to the official installer.
