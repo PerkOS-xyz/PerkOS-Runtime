@@ -98,6 +98,8 @@ On a throwaway branch, mount dsh's kernel inside PerkOS Agent and pass all of th
 
 If any of 1 to 3 fails, we build our own kernel instead and keep the plan below.
 
+Result (2026-11-08): all six gates pass on the built-in model and on a free provider; see [ENGINE-SPIKE.md](ENGINE-SPIKE.md).
+
 ## Build order (one pull request each)
 
 1. **Spike** (above), with a short written result.
