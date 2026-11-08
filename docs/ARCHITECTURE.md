@@ -2,6 +2,8 @@
 
 PerkOS Bot is a local-first desktop app where a person creates bots and works with them. A bot runs on a runtime: a local model, the person's own agent CLI signed in with their own subscription, or their own Hermes or OpenClaw agent on this machine or another one. With a PerkOS subscription, bots can also run in PerkOS Cloud.
 
+How PerkOS Agent becomes a full agent harness (the loop, tools, permissions, sandbox, sessions, compaction and the person's own agents as delegates) is in [HARNESS.md](HARNESS.md).
+
 ## Principles
 
 1. **Local first.** Everything works on the person's machine with no account. Bots, chats, tasks and settings live in the app's data folder. PerkOS Cloud is an optional plugin that a subscription turns on.
