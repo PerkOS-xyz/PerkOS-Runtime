@@ -1,4 +1,4 @@
-import { Globe, LayoutGrid, PencilLine, Plus, Settings } from 'lucide-react'
+import { Globe, LayoutGrid, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Crumb } from './Crumb'
@@ -20,7 +20,7 @@ export function BusinessTile({ org, size }: { org: Org | undefined; size: number
   )
 }
 
-export type Place = 'home' | 'projects' | 'project' | 'agents' | 'chat' | 'settings'
+export type Place = 'home' | 'projects' | 'project' | 'agents' | 'chat' | 'settings' | 'nodes' | 'node-chat'
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`
@@ -31,8 +31,10 @@ const plural = (count: number, one: string, many = `${one}s`): string => `${coun
  * opens a menu to go to a sibling or make a new one; switching business keeps
  * the section and leaves the other business's project or agent behind.
  */
-export function TopBar({ place, orgs, activeOrg, projects, project, agents, agent, sparky, summary, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
+export function TopBar({ place, computer, orgs, activeOrg, projects, project, agents, agent, sparky, summary, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
   place: Place
+  /** On another computer's agent: where, such as "Builder on Mac Studio". */
+  computer?: string
   orgs: Org[]
   activeOrg: Org | undefined
   /** The open business's projects and agents. */
@@ -84,6 +86,9 @@ export function TopBar({ place, orgs, activeOrg, projects, project, agents, agen
           <span className="crumb-global"><Globe aria-hidden="true" />All businesses<span className="crumb-global-meta">{plural(orgs.length, 'business', 'businesses')}</span></span>
         )}
         {place === 'settings' && <span className="crumb-global"><Settings aria-hidden="true" />Settings</span>}
+        {(place === 'nodes' || place === 'node-chat') && (
+          <span className="crumb-global"><MonitorSmartphone aria-hidden="true" />Nodes{computer !== undefined && <span className="crumb-global-meta">{computer}</span>}</span>
+        )}
         {(place === 'projects' || place === 'project') && (
           <>
             {business}

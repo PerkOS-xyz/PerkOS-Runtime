@@ -43,20 +43,23 @@ export function ToolTrail({ tools }: { tools: ToolView[] }) {
 const SETTLED = { allowed: 'Allowed once', refused: 'Refused', withdrawn: 'No longer needed', asking: '' } as const
 
 /** A question the agent puts to the person before it may go further. */
-export function ApprovalCard({ approval, name, onAlways }: {
+export function ApprovalCard({ approval, name, onAlways, onAnswer }: {
   approval: ApprovalView
   name: string
   /** Let the agent reach the whole computer for the rest of this chat, then allow this request. */
   onAlways?: () => Promise<void>
+  /** Where the answer goes, when the agent runs on another computer. */
+  onAnswer?: (approvalId: string, allow: boolean) => Promise<void>
 }) {
   const [sent, setSent] = useState(false)
+  const send = async (allow: boolean): Promise<void> => (onAnswer === undefined ? window.perkos.chats.answer(approval.id, allow) : onAnswer(approval.id, allow))
   const answer = (allow: boolean): void => {
     setSent(true)
-    void window.perkos.chats.answer(approval.id, allow)
+    send(allow).catch(() => setSent(false))
   }
   const always = (): void => {
     setSent(true)
-    void onAlways?.().then(() => window.perkos.chats.answer(approval.id, true))
+    void onAlways?.().then(async () => send(true)).catch(() => setSent(false))
   }
   return (
     <div className="approval" data-state={approval.state} role={approval.state === 'asking' ? 'alertdialog' : undefined} aria-label={`${name} asks to go further`}>
@@ -103,7 +106,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, onSend, onStop, onAllowAll }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, onSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -122,6 +125,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   dock?: ReactNode
   /** Offered on approvals: let the agent reach the whole computer for the rest of the chat. */
   onAllowAll?: () => Promise<void>
+  /** Where approvals are answered, when the agent runs on another computer. */
+  onAnswer?: (approvalId: string, allow: boolean) => Promise<void>
   compact?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
@@ -212,7 +217,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
             <div className="msg assistant">
               {named && <span className="msg-author">{liveAuthor.name}</span>}
               {live.tools !== undefined && <ToolTrail tools={live.tools} />}
-              {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} />)}
+              {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} {...(onAnswer === undefined ? {} : { onAnswer })} />)}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}
             </div>
           </div>
