@@ -144,6 +144,40 @@ export interface KnowledgeDraft {
   body: string
 }
 
+/** A file that changed in a project's repository. */
+export interface GitFile {
+  path: string
+  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'
+  /** Already staged for the next commit. */
+  staged: boolean
+}
+
+/** Where a project's folder stands in git. */
+export interface GitStatus {
+  /** False when the folder is not a git repository. */
+  repo: boolean
+  branch?: string
+  /** The branch work starts from and pull requests go to, such as main. */
+  base?: string
+  /** The branch it tracks on origin, once pushed. */
+  upstream?: string
+  /** Commits here that origin does not have, and the other way round. */
+  ahead: number
+  behind: number
+  files: GitFile[]
+  /** `owner/repo` when origin is on GitHub. */
+  github?: string
+}
+
+/** A pull request on GitHub. */
+export interface GitPullRequest {
+  number: number
+  url: string
+  /** `OPEN`, `MERGED` or `CLOSED`. */
+  state: string
+  title: string
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -501,6 +535,25 @@ export interface PerkosApi {
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
+    /**
+     * Git for the project's folder. Each step is the person's: work goes on a
+     * branch, and the base branch (main) is never pushed from here.
+     */
+    git: {
+      status(id: string): Promise<GitStatus>
+      /** The diff against the last commit, new files included; one file, or all. */
+      diff(id: string, path?: string): Promise<string>
+      branch(id: string, name: string): Promise<GitStatus>
+      /** Commit every change with this message. */
+      commit(id: string, message: string): Promise<GitStatus>
+      push(id: string): Promise<GitStatus>
+      /** Bring the branch up to date from origin, when it can move forward without a merge. */
+      pull(id: string): Promise<GitStatus>
+      /** The pull request open for the branch, if any. */
+      pullRequest(id: string): Promise<GitPullRequest | undefined>
+      /** Push if needed and open a pull request to the base branch with the GitHub CLI signed in on this computer. */
+      openPullRequest(id: string, title: string, body: string): Promise<GitPullRequest>
+    }
     /**
      * The project chat, coordinated by Sparky, where teammates answer when Sparky
      * or the person brings them in with @Name; or, with `botId`, that agent's own

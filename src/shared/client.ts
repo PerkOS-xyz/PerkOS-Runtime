@@ -41,6 +41,16 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pickFolder: id => call('projects.pickFolder', id),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
+      git: {
+        status: id => call('projects.git.status', id),
+        diff: (id, path) => call('projects.git.diff', id, path),
+        branch: (id, name) => call('projects.git.branch', id, name),
+        commit: (id, message) => call('projects.git.commit', id, message),
+        push: id => call('projects.git.push', id),
+        pull: id => call('projects.git.pull', id),
+        pullRequest: id => call('projects.git.pullRequest', id),
+        openPullRequest: (id, title, body) => call('projects.git.openPullRequest', id, title, body),
+      },
       chat: {
         history: (id, botId) => call('projects.chat.history', id, botId),
         send: (id, text, botId) => call('projects.chat.send', id, text, botId),
