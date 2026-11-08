@@ -107,13 +107,40 @@ echo '{"type":"result","subtype":"error_during_execution","is_error":true,"error
     const ctx = await core([as(GROK, 'fake-grok'), as(CLAUDE_CODE, 'perkos-missing-claude')])
     const grok = await ctx.runtimes.get('grok')?.status()
     expect(grok).toMatchObject({ state: 'ready', models: ['grok-4.6', 'grok-4.5'], defaultModel: 'grok-4.6' })
-    await expect(answer(ctx, 'grok')).rejects.toThrow('Not signed in. Run grok login.')
+    // The CLI reads signed in, but the vendor refuses: the person reads why, and the card asks to sign in again.
+    await expect(answer(ctx, 'grok')).rejects.toThrow(/Grok on .+ is signed out: its sign-in was revoked or expired/)
     expect(readFileSync(join(dir, 'fake-grok.args'), 'utf8')).toContain('--single=The conversation so far:')
+    const lapsed = await ctx.runtimes.get('grok')?.status()
+    expect(lapsed?.state).toBe('needs-setup')
+    expect(lapsed?.actions.map(action => action.id)).toEqual(['login', 'test'])
 
     const missing = await ctx.runtimes.get('claude-code')?.status()
     expect(missing?.state).toBe('unavailable')
     expect(missing?.actions.find(action => action.id === 'get')?.href).toBe('https://docs.claude.com/en/docs/claude-code/setup')
     expect(missing?.steps?.[0]?.command).toBe(process.platform === 'win32' ? 'irm https://claude.ai/install.ps1 | iex' : 'curl -fsSL https://claude.ai/install.sh | bash')
+    await ctx.fiber.dispose()
+  })
+
+  it('asks to sign in again when Claude Code\'s sign-in was revoked, and goes back to ready once it answers', async () => {
+    fakeCli('fake-claude', `
+if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; exit 0; fi
+if [ -f "${dir}/signed-in-again" ]; then
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+  exit 0
+fi
+echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"authentication_error\\",\\"message\\":\\"OAuth access token has been revoked.\\"}}"}'`)
+    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')])
+    expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow(/Claude Code on .+ is signed out/)
+    const lapsed = await ctx.runtimes.get('claude-code')?.status()
+    expect(lapsed?.state).toBe('needs-setup')
+    expect(lapsed?.detail).toContain('revoked or expired')
+    expect(lapsed?.actions[0]).toMatchObject({ id: 'login', primary: true })
+    expect(lapsed?.detail).not.toContain('{')
+    writeFileSync(join(dir, 'signed-in-again'), '')
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
     await ctx.fiber.dispose()
   })
 

@@ -11,9 +11,10 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
+import { computerName } from '../../core/computer'
 import { readJson, writeJson } from '../../core/store'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
-import { type Account, type LoginPrompt, needsUpdate, type ReadState, readLogin, type Vendor, VENDORS } from './vendors'
+import { type Account, type LoginPrompt, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -128,6 +129,8 @@ class SubscriptionRuntime implements BotRuntime {
   private updating = false
   private testing = false
   private tested: TestResult | undefined
+  /** The vendor refused this computer's sign-in (revoked or expired) though its CLI still reads signed in, until a sign-in or an answer works. */
+  private lapsed = false
 
   constructor(
     private readonly vendor: Vendor,
@@ -190,6 +193,14 @@ class SubscriptionRuntime implements BotRuntime {
         state: 'needs-setup',
         detail: account.fix ?? this.loginError ?? `Sign in to ${vendor.label} to use your plan here. You can also run \`${vendor.binary} ${vendor.loginArgs.join(' ')}\` in a terminal.`,
         actions: account.fix === undefined ? [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }] : [{ id: 'check', label: 'Check again' }],
+      }
+    }
+    if (this.lapsed) {
+      return {
+        ...base,
+        state: 'needs-setup',
+        detail: `${vendor.label} on this computer is signed out: its sign-in was revoked or expired, though it still reads signed in here. Sign in again; your browser opens to finish.`,
+        actions: [{ id: 'login', label: 'Sign in again', primary: true }, { id: 'test', label: 'Test connection' }],
       }
     }
     const update = this.outdated !== undefined && vendor.updateArgs !== undefined
@@ -281,6 +292,7 @@ class SubscriptionRuntime implements BotRuntime {
       this.prompt = {}
       this.cached = undefined
       if (failed) this.loginError = `Signing in did not finish. Run \`${this.vendor.binary} ${this.vendor.loginArgs.join(' ')}\` in a terminal, then press Check again.`
+      else this.lapsed = false
       this.onChange()
     }
     child.on('error', () => done(true))
@@ -332,8 +344,20 @@ class SubscriptionRuntime implements BotRuntime {
       for await (const line of cliLines(binary, args, { cwd: this.workspace, signal: request.signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
         yield* this.vendor.read(line, state)
       }
+      if (this.lapsed) {
+        this.lapsed = false
+        this.onChange()
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      // The vendor no longer accepts this computer's sign-in: say so plainly, and the card asks to sign in again.
+      if (signedOut(message)) {
+        if (!this.lapsed) {
+          this.lapsed = true
+          this.onChange()
+        }
+        throw new Error(`${this.vendor.label} on ${computerName()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
+      }
       // The vendor refuses an old CLI: the card offers the vendor's update until one runs.
       if (needsUpdate(message) && this.outdated === undefined) {
         this.outdated = message
