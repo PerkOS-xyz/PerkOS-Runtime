@@ -5,7 +5,9 @@
  * what the CLI prints.
  */
 import { field } from '../../core/json'
+import type { AccessMode, ToolView } from '../../../shared/contract'
 import type { RuntimeChunk } from '../../core/runtime'
+import { describeTool, shortOutput } from '../../engine/tools'
 import { runCli } from '../../core/cli'
 
 export interface Account {
@@ -25,9 +27,39 @@ export interface ChatInput {
   cwd: string
 }
 
+/** One turn of the vendor's own agent, working in a folder with its tools. */
+export interface AgentInput extends ChatInput {
+  /** `ask`: edit files and run common development commands in the folder; `full`: anything. */
+  access: AccessMode
+}
+
 /** What a reader keeps between lines of one answer. */
 export interface ReadState {
   streamed: boolean
+  /** Tools started in this answer, by the vendor's id, until they end. */
+  tools?: Map<string, ToolView>
+  /** The folder the agent works in, for shorter paths. */
+  folder?: string
+}
+
+/**
+ * What Claude Code may do without asking in "Ask first": its file tools (edits
+ * stay inside the folder), and the commands that build, test and inspect a
+ * project. Anything else would need a prompt, and with no one to answer it in
+ * a background run, it is refused.
+ */
+export const CLAUDE_ASK_TOOLS = [
+  'Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS', 'TodoWrite',
+  'Bash(npm run:*)', 'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)',
+  'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(bun:*)', 'Bash(node:*)', 'Bash(make:*)',
+  'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(python -m pytest:*)', 'Bash(pytest:*)',
+  'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git branch:*)',
+  'Bash(ls:*)', 'Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(wc:*)', 'Bash(pwd)',
+]
+
+/** A tool's input as one line, the way the chat shows tools from the agent engine. */
+function toolTitle(name: string, input: unknown, folder: string | undefined): string {
+  return describeTool(name.toLowerCase(), JSON.stringify(input ?? {}), folder ?? '/')
 }
 
 export interface Vendor {
@@ -58,6 +90,8 @@ export interface Vendor {
   account(binary: string): Promise<Account>
   /** Arguments for one answer, and the text sent on stdin so a message is never read as a flag. */
   chat(input: ChatInput): { args: string[]; stdin?: string }
+  /** Arguments for one turn of the vendor's own agent in a folder, when it has one. */
+  agent?(input: AgentInput): { args: string[]; stdin?: string }
   /** Chunks for one printed line. Throws the vendor's own error text when the answer failed. */
   read(line: unknown, state: ReadState): RuntimeChunk[]
 }
@@ -80,12 +114,43 @@ function readMessages(label: string): Vendor['read'] {
       state.streamed = true
       return [{ type: 'text', delta: piece }]
     }
-    if (kind === 'assistant' && !state.streamed) {
-      // Without partial messages the whole reply arrives once, in the assistant message.
+    if (kind === 'assistant') {
       const content = field(field(line, 'message'), 'content')
-      const pieces = Array.isArray(content) ? content.map(block => (field(block, 'type') === 'text' ? text(field(block, 'text')) : undefined)).filter((piece): piece is string => piece !== undefined) : []
-      if (pieces.length > 0) state.streamed = true
-      return pieces.map(piece => ({ type: 'text', delta: piece }))
+      const blocks = Array.isArray(content) ? content : []
+      const chunks: RuntimeChunk[] = []
+      // Tools the agent calls arrive whole, in its message.
+      for (const block of blocks) {
+        if (field(block, 'type') !== 'tool_use') continue
+        const id = text(field(block, 'id')) ?? `tool-${state.tools?.size ?? 0}`
+        const name = text(field(block, 'name')) ?? 'tool'
+        const tool: ToolView = { id, name: name.toLowerCase(), title: toolTitle(name, field(block, 'input'), state.folder), state: 'running' }
+        state.tools ??= new Map()
+        state.tools.set(id, tool)
+        chunks.push({ type: 'tool', tool })
+      }
+      // Without partial messages the whole reply arrives once, in the assistant message.
+      if (!state.streamed) {
+        const pieces = blocks.map(block => (field(block, 'type') === 'text' ? text(field(block, 'text')) : undefined)).filter((piece): piece is string => piece !== undefined)
+        if (pieces.length > 0) state.streamed = true
+        chunks.push(...pieces.map(piece => ({ type: 'text' as const, delta: piece })))
+      }
+      return chunks
+    }
+    if (kind === 'user') {
+      // What each tool returned, with whether it failed.
+      const content = field(field(line, 'message'), 'content')
+      const chunks: RuntimeChunk[] = []
+      for (const block of Array.isArray(content) ? content : []) {
+        if (field(block, 'type') !== 'tool_result') continue
+        const id = text(field(block, 'tool_use_id')) ?? ''
+        const started = state.tools?.get(id)
+        if (started === undefined) continue
+        const raw = field(block, 'content')
+        const output = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(part => text(field(part, 'text')) ?? '').join('\n') : ''
+        state.tools?.delete(id)
+        chunks.push({ type: 'tool', tool: { ...started, state: field(block, 'is_error') === true ? 'failed' : 'done', output: shortOutput(output) } })
+      }
+      return chunks
     }
     if (kind === 'result' && field(line, 'is_error') === true) {
       const errors = field(line, 'errors')
@@ -172,6 +237,19 @@ export const CLAUDE_CODE: Vendor = {
     ],
     stdin: prompt,
   }),
+  // Claude Code as the coding agent it is, in the folder: its own system prompt with the agent's added.
+  agent: ({ system, prompt, model, access }) => ({
+    args: [
+      '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--strict-mcp-config', '--no-session-persistence',
+      `--append-system-prompt=${system}`,
+      ...(model === '' ? [] : ['--model', model]),
+      ...(access === 'full'
+        ? ['--permission-mode', 'bypassPermissions']
+        : ['--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', ...CLAUDE_ASK_TOOLS]),
+    ],
+    stdin: prompt,
+  }),
   read: readMessages('Claude Code'),
 }
 
@@ -206,9 +284,43 @@ export const CODEX: Vendor = {
     // Codex has no system prompt flag, so the agent's instructions lead the prompt.
     stdin: `${system}\n\n${prompt}`,
   }),
+  // Codex as the coding agent it is: in "Ask first" it writes only inside the folder (with the network, for installs).
+  agent: ({ system, prompt, model, cwd, access }) => ({
+    args: [
+      'exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', cwd,
+      ...(access === 'full'
+        ? ['--dangerously-bypass-approvals-and-sandbox']
+        : ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true', '-c', 'approval_policy="never"']),
+      ...(model === '' ? [] : ['-m', model]),
+      '-',
+    ],
+    stdin: `${system}\n\n${prompt}`,
+  }),
   read(line, state) {
     const kind = field(line, 'type')
     const item = field(line, 'item')
+    const itemType = field(item, 'type')
+    if ((kind === 'item.started' || kind === 'item.completed') && (itemType === 'command_execution' || itemType === 'file_change' || itemType === 'mcp_tool_call' || itemType === 'web_search')) {
+      const id = text(field(item, 'id')) ?? `item-${state.tools?.size ?? 0}`
+      const changes = field(item, 'changes')
+      const paths = Array.isArray(changes) ? changes.map(change => text(field(change, 'path'))).filter((path): path is string => path !== undefined) : []
+      const name = itemType === 'command_execution' ? 'bash' : itemType === 'file_change' ? 'edit' : itemType === 'web_search' ? 'search' : 'tool'
+      const title = itemType === 'command_execution'
+        ? toolTitle('bash', { command: text(field(item, 'command')) ?? '' }, state.folder)
+        : itemType === 'file_change' ? paths.map(path => toolTitle('edit', { path }, state.folder)).join(', ') || 'Changed files'
+        : text(field(item, 'query')) ?? text(field(item, 'tool')) ?? name
+      state.tools ??= new Map()
+      if (kind === 'item.started') {
+        const tool: ToolView = { id, name, title, state: 'running' }
+        state.tools.set(id, tool)
+        return [{ type: 'tool', tool }]
+      }
+      state.tools.delete(id)
+      const exit = field(item, 'exit_code')
+      const failed = field(item, 'status') === 'failed' || (typeof exit === 'number' && exit !== 0)
+      const output = text(field(item, 'aggregated_output')) ?? ''
+      return [{ type: 'tool', tool: { id, name, title, state: failed ? 'failed' : 'done', ...(output === '' ? {} : { output: shortOutput(output) }) } }]
+    }
     if (kind === 'item.completed' && field(item, 'type') === 'agent_message') {
       const piece = text(field(item, 'text'))
       if (piece === undefined) return []

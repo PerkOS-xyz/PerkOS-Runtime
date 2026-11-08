@@ -3,7 +3,7 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { Bot, ChatMessage, RuntimeStatus } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, RuntimeStatus, ToolView } from '../../shared/contract'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
@@ -11,6 +11,8 @@ export type RuntimeChunk =
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */
   | { type: 'usage'; prompt: number; output: number; route?: string }
+  /** A tool the agent used while working in a folder; the same id comes again when it ends. */
+  | { type: 'tool'; tool: ToolView }
 
 export interface RuntimeChatRequest {
   bot: Bot
@@ -19,6 +21,11 @@ export interface RuntimeChatRequest {
   /** Earlier turns plus the new user message, oldest first. */
   messages: ChatMessage[]
   signal: AbortSignal
+  /**
+   * Work in this folder with the agent's own tools, as far as `access` lets it.
+   * Only runtimes with `worksInFolders` read it; others only talk.
+   */
+  workspace?: { folder: string; access: AccessMode }
 }
 
 /**
@@ -47,6 +54,8 @@ export interface BotRuntime {
   act?(actionId: string): Promise<void>
   /** Answer one turn. Throws with a sentence the person can act on. */
   chat(request: RuntimeChatRequest): AsyncIterable<RuntimeChunk>
+  /** True when `chat` can work in a folder with the runtime's own agent (Claude Code, Codex), reading `workspace`. */
+  readonly worksInFolders?: boolean
   /**
    * Where the agent engine can run this model with tools. Runtimes without it
    * (the person's own CLIs) answer through `chat` only.

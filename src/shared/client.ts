@@ -38,6 +38,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       update: (id, patch) => call('projects.update', id, patch),
       remove: id => call('projects.remove', id),
       plan: id => call('projects.plan', id),
+      pickFolder: id => call('projects.pickFolder', id),
+      clearFolder: id => call('projects.clearFolder', id),
+      setAccess: (id, access) => call('projects.setAccess', id, access),
       chat: {
         history: (id, botId) => call('projects.chat.history', id, botId),
         send: (id, text, botId) => call('projects.chat.send', id, text, botId),
