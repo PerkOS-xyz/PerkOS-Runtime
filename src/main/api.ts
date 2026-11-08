@@ -89,13 +89,20 @@ function remoteOf(host: ApiHost): RemoteAccess {
  */
 export function createApi(ctx: Context, host: ApiHost): { handlers: Record<string, Handler>; dispose(): void } {
   const opened = new Set<string>()
+  // Models, subscriptions and keys are set up by the person at the computer itself, never from another device.
+  const onThisComputer = (): void => {
+    if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Agent on the computer itself.')
+  }
   const handlers: Record<string, Handler> = {
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
     'bots.remove': id => ctx.bots.remove(text(id, 'id')),
     'runtimes.list': () => ctx.runtimes.statuses(),
-    'runtimes.act': (runtimeId, actionId) => ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action')),
+    'runtimes.act': (runtimeId, actionId) => {
+      onThisComputer()
+      return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
+    },
     'runtimes.refresh': () => ctx.runtimes.refresh(),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
@@ -135,8 +142,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
-    'connections.connect': (providerId, key) => ctx.connections.connect(text(providerId, 'provider'), key === undefined ? undefined : text(key, 'key')),
-    'connections.disconnect': providerId => ctx.connections.disconnect(text(providerId, 'provider')),
+    'connections.connect': (providerId, key) => {
+      onThisComputer()
+      return ctx.connections.connect(text(providerId, 'provider'), key === undefined ? undefined : text(key, 'key'))
+    },
+    'connections.disconnect': providerId => {
+      onThisComputer()
+      return ctx.connections.disconnect(text(providerId, 'provider'))
+    },
     'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
     'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
