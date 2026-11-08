@@ -1,6 +1,6 @@
-# PerkOS Bot
+# PerkOS Runtime
 
-A local-first desktop home for your bots. Run local models through Ollama, bring the agents you already pay for (Claude Code, Codex, Grok), connect your own Hermes or OpenClaw, and give your bots tasks. With a PerkOS subscription, bots can also run in PerkOS Cloud.
+The PerkOS Agent desktop app: a local-first home for your agents. Run local models through Ollama, bring the agents you already pay for (Claude Code, Codex, Grok), connect your own Hermes or OpenClaw, and give your bots tasks. With a PerkOS subscription, bots can also run in PerkOS Cloud.
 
 Everything is a plugin. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
