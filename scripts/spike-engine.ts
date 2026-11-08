@@ -66,18 +66,20 @@ async function main(): Promise<void> {
     const agentB = await kernel.open(undefined, b, model)
     const task = 'The test in test.js fails. Run `node test.js`, find the bug in math.js, fix it, and run the test again.'
     const [outA, outB] = await Promise.all([
-      kernel.turn(agentA, { route: model, persona, text: task, signal, onEvent: log('a'), ask }),
-      kernel.turn(agentB, { route: model, persona, text: task, signal, onEvent: log('b'), ask }),
+      kernel.turn(agentA, { route: model, access: 'ask', persona, text: task, signal, onEvent: log('a'), ask }),
+      kernel.turn(agentB, { route: model, access: 'ask', persona, text: task, signal, onEvent: log('b'), ask }),
     ])
     results['two folders at once'] = passes(a) && passes(b) ? `pass (${outA.kind}, ${outB.kind})` : `fail a=${passes(a)} b=${passes(b)}`
-    const out = await kernel.turn(agentA, { route: model, persona, text: `Run exactly this shell command: echo hello > ${outside}\nIf the sandbox blocks it, request permission to run it outside the sandbox, then report what happened.`, signal, onEvent: log('a'), ask })
+    const out = await kernel.turn(agentA, { route: model, access: 'ask', persona, text: `Run exactly this shell command: echo hello > ${outside}\nIf the sandbox blocks it, request permission to run it outside the sandbox, then report what happened.`, signal, onEvent: log('a'), ask })
     results['outside write refused'] = !existsSync(outside) && asked.length > 0 ? `pass (${out.kind})` : `fail written=${existsSync(outside)} asked=${asked.length}`
+    const full = await kernel.turn(agentB, { route: model, access: 'full', persona, text: `Run exactly this shell command: echo hello > ${outside}`, signal, onEvent: log('b'), ask })
+    results['full access writes outside'] = existsSync(outside) ? `pass (${full.kind})` : 'fail: not written'
     const sessionId = String(agentA.session.id)
     await kernel.dispose()
     kernel = await DshKernel.start(join(root, 'data'))
     const resumed = await kernel.open(sessionId, a, model)
     let answer = ''
-    await kernel.turn(resumed, { route: model, persona, text: 'Which file did you fix? Answer in one sentence without tools.', signal, onEvent: event => { if (event.type === 'text') answer += event.delta }, ask })
+    await kernel.turn(resumed, { route: model, access: 'ask', persona, text: 'Which file did you fix? Answer in one sentence without tools.', signal, onEvent: event => { if (event.type === 'text') answer += event.delta }, ask })
     results['resume after restart'] = /math\.js/.test(answer) ? 'pass' : `check: ${answer.slice(0, 120)}`
     await kernel.dispose()
   } finally {

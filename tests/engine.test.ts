@@ -10,7 +10,7 @@ import type { EngineTurn } from '../src/main/core/engine'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { describeTool, shortOutput } from '../src/main/engine/tools'
+import { describeTool, shortOutput, toolFailed } from '../src/main/engine/tools'
 
 describe('describeTool', () => {
   it('shows the command, the file inside the folder, or the pattern', () => {
@@ -22,6 +22,14 @@ describe('describeTool', () => {
     expect(describeTool('mystery', 'not json', '/work')).toBe('mystery')
   })
 
+  it('counts a failing command or a sandbox block as failed', () => {
+    expect(toolFailed(true, 'PASS')).toBe(false)
+    expect(toolFailed(true, '[stderr] FAIL [exit code: 1]')).toBe(true)
+    expect(toolFailed(true, 'ok [exit code: 0]')).toBe(false)
+    expect(toolFailed(true, 'Operation not permitted [sandbox: file access denied under workspace-write]')).toBe(true)
+    expect(toolFailed(false, '')).toBe(true)
+  })
+
   it('keeps the end of a long output', () => {
     expect(shortOutput('  short  ')).toBe('short')
     expect(shortOutput('a'.repeat(50) + 'END', 10)).toBe('…aaaaaaaEND')
@@ -30,6 +38,7 @@ describe('describeTool', () => {
 
 const calls: EngineTurn[] = []
 const forgotten: string[] = []
+const reaches: Array<[string, string]> = []
 
 /** Stands in for the agent engine: one tool, one approval, then an answer. */
 class FakeEngine extends Service {
@@ -54,6 +63,10 @@ class FakeEngine extends Service {
 
   answer(): void {}
 
+  async setAccess(chatId: string, access: string): Promise<void> {
+    reaches.push([chatId, access])
+  }
+
   async forget(chatId: string): Promise<void> {
     forgotten.push(chatId)
   }
@@ -74,6 +87,7 @@ let ctx: Context
 beforeEach(async () => {
   calls.length = 0
   forgotten.length = 0
+  reaches.length = 0
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-engine-'))
   ctx = new Context()
   await ctx.plugin(Runtimes)
@@ -136,5 +150,26 @@ describe('chats on the agent engine', () => {
     await expect(ctx.chats.setFolder(bot.id, 'relative/path')).rejects.toThrow('That folder does not exist.')
     ctx.chats.clear(bot.id)
     expect(forgotten).toContain(bot.id)
+  })
+
+  it('keeps each chat\'s reach and tells the agent', async () => {
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    await ctx.chats.setFolder(bot.id, folder)
+    expect(ctx.chats.access(bot.id)).toBe('ask')
+    await turnEvents(bot.id, 'First')
+    expect(calls[0]?.access).toBe('ask')
+    expect(calls[0]?.persona).toContain('needs the person\'s approval')
+
+    await ctx.chats.setAccess(bot.id, 'full')
+    expect(ctx.chats.access(bot.id)).toBe('full')
+    expect(reaches).toEqual([[bot.id, 'full']])
+    await turnEvents(bot.id, 'Second')
+    expect(calls[1]?.access).toBe('full')
+    expect(calls[1]?.persona).toContain('full access to this computer')
+
+    await ctx.chats.setAccess(bot.id, 'ask')
+    expect(ctx.chats.access(bot.id)).toBe('ask')
   })
 })

@@ -18,6 +18,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
+import type {} from '@deepseek-ai/dsh-permission-presets'
 import type { EngineRoute } from '../core/runtime'
 import { EngineCredentials } from './credentials'
 
@@ -34,11 +35,20 @@ export type KernelEvent =
 /** How a turn ended. */
 export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 'error'; message: string }
 
+/**
+ * How far an agent may reach: `ask` works freely in its folder and asks before
+ * anything outside it; `full` runs any command on this computer without asking.
+ */
+export type Access = 'ask' | 'full'
+
+const PRESET: Record<Access, string> = { ask: 'workspace-write', full: 'danger-full-access' }
+
 /** Answers an approval: the tool asking and the model's own reason. */
 export type ApprovalAsker = (request: { tool: string; reason: string; signal: AbortSignal | undefined }) => Promise<boolean>
 
 export interface TurnRequest {
   route: EngineRoute
+  access: Access
   /** The agent's identity and instructions, as the opening of its system prompt. */
   persona: string
   text: string
@@ -71,9 +81,9 @@ function composition(home: string): Array<[string, Record<string, unknown>]> {
     ['@deepseek-ai/dsh-fs-sandbox', { cwd: join(home, 'scratch') }],
     ['@deepseek-ai/dsh-bash-sandbox', { timeoutMs: 120000 }],
     ['@deepseek-ai/dsh-user-approval', { policy: 'ask' }],
-    ['@deepseek-ai/dsh-permission-presets', { presets: {
-      'read-only': { sandbox: 'read-only', approval: 'ask' },
+    ['@deepseek-ai/dsh-permission-presets', { defaultPreset: 'workspace-write', presets: {
       'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
+      'danger-full-access': { sandbox: 'danger-full-access', approval: 'never' },
     } }],
     ['@deepseek-ai/dsh-shell-env', { dshHome: home }],
     ['@deepseek-ai/dsh-tool-bash', {}],
@@ -223,6 +233,7 @@ export class DshKernel {
       const dispose = agent.ctx.get('systemPrompt')?.section({ name: 'perkos:persona', order: -100, text: request.persona, interpolate: false }) ?? (() => {})
       this.personas.set(agent, { text: request.persona, dispose })
     }
+    this.setAccess(agent, request.access)
     this.askers.set(agent, request.ask)
 
     const { onEvent } = request
@@ -263,6 +274,16 @@ export class DshKernel {
       this.askers.delete(agent)
     }
     return request.signal.aborted ? { kind: 'stopped' } : outcome
+  }
+
+  /**
+   * Change how far the agent may reach; it applies from its next tool call, even mid-turn.
+   * @param agent - the session's agent.
+   * @param access - the new reach.
+   */
+  setAccess(agent: Agent, access: Access): void {
+    const presets = this.ctx.get('permissionPresets')
+    if (presets !== undefined && presets.current(agent.session) !== PRESET[access]) presets.set(agent.session, PRESET[access])
   }
 
   /** @param agent - the session's agent; its live state is dropped, its log stays on disk. */
