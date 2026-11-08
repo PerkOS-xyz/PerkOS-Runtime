@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronUp, Cpu, Settings, Sparkles, UserRound } from 'lucide-react'
+import { ChevronUp, Cpu, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
 import type { Profile } from '../../../shared/contract'
 import type { SettingsTab } from './SettingsView'
 
@@ -57,6 +57,7 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
         <div className="user-pop" role="menu" aria-label="Settings menu">
           <div className="user-pop-title"><Settings aria-hidden="true" />Settings</div>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('devices'))}><Smartphone aria-hidden="true" />Devices</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('profile'))}><UserRound aria-hidden="true" />Profile</button>
           <div className="user-pop-line" />
           <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
