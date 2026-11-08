@@ -117,6 +117,14 @@ export function plainError(raw: string): string {
   return raw.trim()
 }
 
+/**
+ * Whether a vendor error says the CLI's sign-in no longer works: revoked, expired or missing.
+ * Its own status check still reads "signed in" then, because that check only looks at the
+ * login kept on this computer; the vendor's answer is what tells.
+ */
+export const signedOut = (message: string): boolean =>
+  /authentication_error|authentication_failed|token has been revoked|token (has )?expired|expired token|invalid_grant|refresh_token_reused|not (logged|signed) in|please run \/login|\b401\b|unauthori[sz]ed/i.test(message)
+
 /** Whether a vendor error says the installed CLI must be updated before it can answer. */
 export const needsUpdate = (message: string): boolean => /outdated|upgrade required|update to version|too old/i.test(message)
 
