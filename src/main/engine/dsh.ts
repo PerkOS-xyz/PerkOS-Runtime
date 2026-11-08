@@ -1,10 +1,11 @@
 /**
- * Spike: DeepSeek Harness's agent kernel running inside PerkOS Agent.
+ * DeepSeek Harness's agent kernel, running inside PerkOS Agent.
  *
  * Mounts dsh's loop, sessions, tools, sandbox, approvals, compaction and
  * model layer in a Cordis context of its own, with no dsh launcher, profile
- * or telemetry. Model routes are passed in; keys reach the model layer through
- * environment references that only this process sets.
+ * or telemetry. One kernel serves every conversation: each one is a dsh
+ * session whose folder is its fixed working directory and writable root.
+ * Model routes are set per turn; keys stay in memory (`EngineCredentials`).
  */
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -14,175 +15,266 @@ import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-user-approval'
-import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-user-approval'
+import type { EngineRoute } from '../core/runtime'
+import { EngineCredentials } from './credentials'
 
-/** A model the engine can use: an OpenAI-compatible endpoint and one model on it. */
-export interface EngineRoute {
-  /** Route id, lowercase with hyphens, such as `local`. */
-  id: string
-  label: string
-  baseURL: string
-  /** Sent as a bearer token; omit for keyless endpoints. */
-  apiKey?: string
-  model: string
-  contextWindow: number
-  maxTokens: number
-}
+export type { EngineRoute }
 
-export interface EngineOptions {
-  /** Where sessions, spilled outputs and engine state live. */
-  dataDir: string
-  /** The folder the agent works in; writes outside it need approval. */
-  workspace: string
-  routes: EngineRoute[]
-  /** Which route new agents use. */
-  defaultRoute: string
-  /** Answers an approval request; anything but `allowed-once` refuses. */
-  approve?: (request: { tool: string; reason: string }) => Promise<'allowed-once' | 'rejected'>
+/** What a turn reports while it runs. */
+export type KernelEvent =
+  | { type: 'text'; delta: string }
+  | { type: 'thinking' }
+  | { type: 'tool-start'; id: string; name: string; args: string }
+  | { type: 'tool-end'; id: string; ok: boolean; output: string }
+  | { type: 'usage'; prompt: number; output: number }
+
+/** How a turn ended. */
+export type TurnOutcome = { kind: 'completed' } | { kind: 'stopped' } | { kind: 'error'; message: string }
+
+/** Answers an approval: the tool asking and the model's own reason. */
+export type ApprovalAsker = (request: { tool: string; reason: string; signal: AbortSignal | undefined }) => Promise<boolean>
+
+export interface TurnRequest {
+  route: EngineRoute
+  /** The agent's identity and instructions, as the opening of its system prompt. */
+  persona: string
+  text: string
+  signal: AbortSignal
+  onEvent: (event: KernelEvent) => void
+  ask: ApprovalAsker
 }
 
 /** The plugins of the kernel, by package, with their configuration. */
-function composition(options: EngineOptions): Array<[string, Record<string, unknown>?]> {
-  const providers: Record<string, unknown> = {}
-  const policies: Array<Record<string, unknown>> = []
-  for (const route of options.routes) {
-    providers[route.id] = {
-      displayName: route.label,
-      api: 'openai-completions',
-      baseURL: route.baseURL,
-      // pi-ai sends a key on every request; keyless endpoints get a placeholder.
-      apiKeyEnv: envOf(route),
-      models: [{ id: route.model, name: route.model, contextWindow: route.contextWindow, maxTokens: route.maxTokens }],
-    }
-    // Small windows need headroom that fits them, or compaction refuses the model.
-    if (route.contextWindow <= 131072) {
-      policies.push({ provider: route.id, model: route.model, headroomTokens: Math.floor(route.contextWindow / 8) })
-    }
-  }
-  const home = join(options.dataDir, 'engine')
-  const defaultRoute = options.routes.find(route => route.id === options.defaultRoute)
-  if (defaultRoute === undefined) throw new Error(`No route "${options.defaultRoute}".`)
+function composition(home: string): Array<[string, Record<string, unknown>]> {
   return [
-    ['@deepseek-ai/dsh-llm'],
-    ['@deepseek-ai/dsh-llm-pi-ai', { providers }],
-    ['@deepseek-ai/dsh-llm-retry'],
-    ['@deepseek-ai/dsh-session'],
+    ['@deepseek-ai/dsh-llm', {}],
+    // Dormant until the first turn sets its route.
+    ['@deepseek-ai/dsh-llm-pi-ai', { providers: {} }],
+    ['@deepseek-ai/dsh-llm-retry', {}],
+    ['@deepseek-ai/dsh-session', {}],
     ['@deepseek-ai/dsh-session-persistence-jsonl', { root: join(home, 'sessions'), compression: 'none' }],
-    ['@deepseek-ai/dsh-session-projection'],
+    ['@deepseek-ai/dsh-session-projection', {}],
     ['@deepseek-ai/dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' }],
-    ['@deepseek-ai/dsh-session-checkpoint-policy'],
-    ['@deepseek-ai/dsh-agent'],
-    ['@deepseek-ai/dsh-agent-default-model', { provider: defaultRoute.id, model: defaultRoute.model }],
-    ['@deepseek-ai/dsh-system-prompt', { personaPrefix: 'You are a coding agent in PerkOS Agent, working in the person\'s folder.' }],
-    ['@deepseek-ai/dsh-tools'],
-    ['@deepseek-ai/dsh-tool-executor-native'],
-    ['@deepseek-ai/dsh-working-directory'],
-    ['@deepseek-ai/dsh-subprocess-local'],
-    ['@deepseek-ai/dsh-sandbox-local'],
-    ['@deepseek-ai/dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: options.workspace }],
-    ['@deepseek-ai/dsh-fs-sandbox', { cwd: options.workspace }],
-    ['@deepseek-ai/dsh-bash-sandbox', { timeoutMs: 60000 }],
+    ['@deepseek-ai/dsh-session-checkpoint-policy', {}],
+    ['@deepseek-ai/dsh-agent', {}],
+    ['@deepseek-ai/dsh-system-prompt', { includeHarnessIdentity: false, personaPrefix: '' }],
+    ['@deepseek-ai/dsh-tools', {}],
+    ['@deepseek-ai/dsh-tool-executor-native', {}],
+    ['@deepseek-ai/dsh-working-directory', {}],
+    ['@deepseek-ai/dsh-subprocess-local', {}],
+    ['@deepseek-ai/dsh-sandbox-local', {}],
+    // Each session's own folder is its writable root; this one covers calls with no session.
+    ['@deepseek-ai/dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: join(home, 'scratch') }],
+    ['@deepseek-ai/dsh-fs-sandbox', { cwd: join(home, 'scratch') }],
+    ['@deepseek-ai/dsh-bash-sandbox', { timeoutMs: 120000 }],
     ['@deepseek-ai/dsh-user-approval', { policy: 'ask' }],
     ['@deepseek-ai/dsh-permission-presets', { presets: {
       'read-only': { sandbox: 'read-only', approval: 'ask' },
       'workspace-write': { sandbox: 'workspace-write', approval: 'ask' },
     } }],
-    ['@deepseek-ai/dsh-shell-env'],
-    ['@deepseek-ai/dsh-tool-bash'],
+    ['@deepseek-ai/dsh-shell-env', { dshHome: home }],
+    ['@deepseek-ai/dsh-tool-bash', {}],
     ['@deepseek-ai/dsh-tool-fs', { applyPatch: false }],
     ['@deepseek-ai/dsh-tool-fs-search', { sampleOverCapGlobResults: false }],
     ['@deepseek-ai/dsh-agent-instructions', { maxBytes: 65536 }],
-    ['@deepseek-ai/dsh-token-meter'],
+    ['@deepseek-ai/dsh-token-meter', {}],
     ['@deepseek-ai/dsh-compaction-tool-result-pruner', { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }],
-    ['@deepseek-ai/dsh-compaction-basic', { modelPolicies: policies }],
+    ['@deepseek-ai/dsh-compaction-basic', { modelPolicies: [] }],
     ['@deepseek-ai/dsh-spill-local', { root: join(home, 'spill') }],
     ['@deepseek-ai/dsh-spill-policy', { maxInlineTokens: 12500 }],
-    ['@deepseek-ai/dsh-tool-call-timeout-policy'],
+    ['@deepseek-ai/dsh-tool-call-timeout-policy', {}],
     ['@deepseek-ai/dsh-repeat-tool-reminder', { thresholds: [3, 5, 8], argumentsPreviewChars: 500 }],
     ['@deepseek-ai/dsh-agent-loop', { agents: [] }],
   ]
 }
 
-function envOf(route: EngineRoute): string {
-  return `PERKOS_ENGINE_KEY_${route.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
+function keyRef(route: EngineRoute): string {
+  return `PERKOS_ROUTE_${route.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
 }
 
-/** A running kernel. */
-export interface Engine {
-  ctx: Context
-  /** Start a new agent session in the workspace. */
-  create(): Promise<Agent>
-  /** Reopen a stored session. */
-  resume(sessionId: string): Promise<Agent>
-  /** Send a message and wait until the agent and its children are idle. */
-  run(agent: Agent, text: string): Promise<void>
-  dispose(): Promise<void>
-}
-
-/**
- * Mount the kernel.
- * @param options - data folder, workspace, model routes and the approval answerer.
- * @returns the running engine.
- */
-export async function startEngine(options: EngineOptions): Promise<Engine> {
-  const home = join(options.dataDir, 'engine')
-  mkdirSync(home, { recursive: true })
-  // Anything dsh defaults to its home folder stays inside ours.
-  process.env['DSH_HOME'] = home
-  process.env['DSH_TELEMETRY_DISABLED'] = '1'
-  for (const route of options.routes) process.env[envOf(route)] = route.apiKey ?? 'keyless'
-
-  const ctx = new Context()
-  const fibers: Array<{ name: string; ready: PromiseLike<unknown> }> = []
-  for (const [name, config] of composition(options)) {
-    const module = await import(name) as { default?: unknown }
-    const plugin = (module.default ?? module) as Parameters<Context['plugin']>[0]
-    fibers.push({ name, ready: ctx.plugin(plugin, config ?? {}) })
-  }
-  const pending = new Set(fibers.map(fiber => fiber.name))
-  const all = Promise.all(fibers.map(async fiber => {
-    await fiber.ready
-    pending.delete(fiber.name)
-  }))
-  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`Engine did not start; waiting on: ${[...pending].join(', ')}`)), 20000).unref())
-  await Promise.race([all, timeout])
-
-  ctx.on('approval/request', async function (req) {
-    const answer = options.approve === undefined ? 'rejected' : await options.approve({ tool: req.toolName, reason: req.reason ?? '' })
-    return answer
-  })
-
-  const agents = ctx.get('agents')
-  const sessions = ctx.get('sessions')
-  if (agents === undefined || sessions === undefined) throw new Error('Engine started without agents or sessions.')
-  const defaultModel = ctx.get('agentDefaultModel')
-  const agentOptions = (): AgentOptions => ({ ...defaultModel?.currentSelection() })
-  const setup = (agentCtx: Context): void => {
-    installModelSelection(agentCtx)
-  }
-
+/** A route as pi-ai's provider profile. */
+function profileOf(route: EngineRoute): Record<string, unknown> {
   return {
-    ctx,
-    create: async () => {
-      const sessionId = `session-${randomUUID()}` as SessionId
-      const { agent } = await agents.create({ sessionId, meta: { cwd: options.workspace }, agentOptions: agentOptions(), setup })
+    displayName: route.label,
+    api: 'openai-completions',
+    baseURL: route.baseURL,
+    apiKeyEnv: keyRef(route),
+    ...(route.headers === undefined ? {} : { headers: route.headers }),
+    models: [{ id: route.model, name: route.model, contextWindow: route.contextWindow, maxTokens: route.maxTokens }],
+  }
+}
+
+type Fiber = ReturnType<Context['plugin']>
+
+export class DshKernel {
+  private readonly routes = new Map<string, EngineRoute>()
+  private readonly personas = new Map<Agent, { text: string; dispose: () => void }>()
+  private readonly askers = new Map<Agent, ApprovalAsker>()
+  private readonly handles = new Map<Agent, { dispose(): Promise<void> }>()
+
+  private constructor(
+    readonly ctx: Context,
+    private readonly credentials: EngineCredentials,
+    private readonly llm: Fiber,
+    private readonly compaction: Fiber,
+  ) {
+    ctx.on('approval/request', async req => {
+      const ask = this.askers.get(req.agent)
+      if (ask === undefined) return 'unavailable'
+      return (await ask({ tool: req.toolName, reason: req.reason ?? '', signal: req.signal })) ? 'allowed-once' : 'rejected'
+    })
+  }
+
+  /**
+   * Mount the kernel.
+   * @param dataDir - the folder that holds `engine/` (sessions, spilled output).
+   * @returns the running kernel.
+   */
+  static async start(dataDir: string): Promise<DshKernel> {
+    const home = join(dataDir, 'engine')
+    mkdirSync(join(home, 'scratch'), { recursive: true })
+    const ctx = new Context()
+    await ctx.plugin(EngineCredentials)
+    const credentials = ctx.get('credentials') as EngineCredentials
+    const fibers = new Map<string, Fiber>()
+    for (const [name, config] of composition(home)) {
+      const module = await import(name) as { default?: unknown }
+      const plugin = (module.default ?? module) as Parameters<Context['plugin']>[0]
+      fibers.set(name, ctx.plugin(plugin, config))
+    }
+    const timeout = new Promise<never>((_, reject) => setTimeout(() => {
+      reject(new Error('The agent engine did not start in time.'))
+    }, 30000).unref())
+    await Promise.race([Promise.all([...fibers.values()].map(async fiber => fiber.await())), timeout])
+    const llm = fibers.get('@deepseek-ai/dsh-llm-pi-ai')
+    const compaction = fibers.get('@deepseek-ai/dsh-compaction-basic')
+    if (llm === undefined || compaction === undefined) throw new Error('The agent engine is missing its model layer.')
+    return new DshKernel(ctx, credentials, llm, compaction)
+  }
+
+  /** Register or refresh a route before a turn uses it. */
+  private async useRoute(route: EngineRoute): Promise<void> {
+    this.credentials.hold(keyRef(route), route.apiKey)
+    const known = this.routes.get(route.id)
+    const same = known !== undefined && JSON.stringify({ ...known, apiKey: '' }) === JSON.stringify({ ...route, apiKey: '' })
+    if (same) return
+    this.routes.set(route.id, route)
+    const providers = Object.fromEntries([...this.routes.values()].map(each => [each.id, profileOf(each)]))
+    await this.llm.update({ providers })
+    // Small windows need headroom that fits them, or compaction refuses the model.
+    const modelPolicies = [...this.routes.values()]
+      .filter(each => each.contextWindow <= 131072)
+      .map(each => ({ provider: each.id, model: each.model, headroomTokens: Math.floor(each.contextWindow / 8) }))
+    await this.compaction.update({ modelPolicies })
+  }
+
+  private options(): AgentOptions {
+    const first = this.routes.values().next().value
+    return first === undefined ? {} : { provider: first.id, model: first.model }
+  }
+
+  /**
+   * The live agent for a stored session, or a new session in a folder.
+   * @param sessionId - the stored session, if there is one.
+   * @param folder - the folder the session works in.
+   * @param route - the model the session starts on.
+   * @returns the agent, idle.
+   */
+  async open(sessionId: string | undefined, folder: string, route: EngineRoute): Promise<Agent> {
+    await this.useRoute(route)
+    const agents = this.ctx.get('agents')
+    if (agents === undefined) throw new Error('The agent engine is not running.')
+    const setup = (agentCtx: Context): void => {
+      installModelSelection(agentCtx)
+    }
+    if (sessionId !== undefined) {
+      const live = agents.get(sessionId as SessionId)
+      if (live !== undefined) return live
+      try {
+        const handle = await agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions: this.options(), setup })
+        this.handles.set(handle.agent, handle)
+        await handle.agent.whenIdle()
+        return handle.agent
+      } catch {
+        // A session that cannot be reopened (deleted, or from a newer format) starts over below.
+      }
+    }
+    const handle = await agents.create({ sessionId: `session-${randomUUID()}` as SessionId, meta: { cwd: folder }, agentOptions: this.options(), setup })
+    this.handles.set(handle.agent, handle)
+    await handle.agent.whenIdle()
+    return handle.agent
+  }
+
+  /**
+   * Run one turn: the message, every step and tool call it leads to, until the agent is idle.
+   * @param agent - from `open`.
+   * @param request - route, persona, message, and where events and approvals go.
+   * @returns how the turn ended.
+   */
+  async turn(agent: Agent, request: TurnRequest): Promise<TurnOutcome> {
+    await this.useRoute(request.route)
+    agent.model.select({ provider: request.route.id, model: request.route.model })
+    const persona = this.personas.get(agent)
+    if (persona?.text !== request.persona) {
+      persona?.dispose()
+      const dispose = agent.ctx.get('systemPrompt')?.section({ name: 'perkos:persona', order: -100, text: request.persona, interpolate: false }) ?? (() => {})
+      this.personas.set(agent, { text: request.persona, dispose })
+    }
+    this.askers.set(agent, request.ask)
+
+    const { onEvent } = request
+    let outcome: TurnOutcome = { kind: 'completed' }
+    const offStream = this.ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
+      if (subject !== agent || frame.type !== 'chunk') return
+      const chunk = frame.chunk
+      if (chunk.type === 'text-delta' && chunk.text !== '') onEvent({ type: 'text', delta: chunk.text })
+      else if (chunk.type === 'reasoning-delta') onEvent({ type: 'thinking' })
+      else if (chunk.type === 'usage') onEvent({ type: 'usage', prompt: chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0), output: chunk.usage.outputTokens })
+    })
+    const offEvents = this.ctx.on('session/event', (session, event) => {
+      if (session !== agent.session) return
+      if (event.type === 'tool/call') {
+        onEvent({ type: 'tool-start', id: event.data.callId, name: event.data.name, args: event.data.arguments })
+      } else if (event.type === 'tool/result') {
+        const message = event.data.message
+        const output = message.content.map(block => (block.type === 'text' ? block.text : `[${block.type}]`)).join('\n')
+        onEvent({ type: 'tool-end', id: message.toolCallId, ok: message.isError !== true, output })
+      } else if (event.type === 'turn/end') {
+        const reason = event.data.reason
+        outcome = reason.kind === 'completed' ? { kind: 'completed' }
+          : reason.kind === 'aborted' ? { kind: 'stopped' }
+          : reason.kind === 'error' ? { kind: 'error', message: reason.error.message }
+          : { kind: 'error', message: `The turn ended: ${reason.kind}.` }
+      }
+    })
+    const stop = (): void => agent.cancel({ kind: 'user' })
+    request.signal.addEventListener('abort', stop, { once: true })
+    try {
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } }))
       await agent.whenIdle()
-      return agent
-    },
-    resume: async (sessionId: string) => {
-      const { agent } = await agents.resume({ resumeSessionId: sessionId as SessionId, agentOptions: agentOptions(), setup })
-      await agent.whenIdle()
-      return agent
-    },
-    run: async (agent, text) => {
-      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
-      await agent.whenIdle()
-      await sessions.flush(agent.session)
-    },
-    dispose: async () => {
-      await ctx.fiber.dispose()
-    },
+      await this.ctx.get('sessions')?.flush(agent.session)
+    } finally {
+      request.signal.removeEventListener('abort', stop)
+      offStream()
+      offEvents()
+      this.askers.delete(agent)
+    }
+    return request.signal.aborted ? { kind: 'stopped' } : outcome
+  }
+
+  /** @param agent - the session's agent; its live state is dropped, its log stays on disk. */
+  async close(agent: Agent): Promise<void> {
+    this.personas.get(agent)?.dispose()
+    this.personas.delete(agent)
+    const handle = this.handles.get(agent)
+    this.handles.delete(agent)
+    await handle?.dispose()
+  }
+
+  async dispose(): Promise<void> {
+    await this.ctx.fiber.dispose()
   }
 }
