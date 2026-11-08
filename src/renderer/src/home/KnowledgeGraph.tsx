@@ -74,18 +74,56 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
   }, [bots])
   const images = useImages(nodes.map(faceOf).filter((source): source is string => source !== undefined))
 
-  // The graph keeps node objects across updates, so positions survive a refresh.
+  // The summary refreshes whenever work changes. The same graph keeps the same
+  // data, and a changed one keeps every node where it was, so the picture
+  // never starts over from a heap in the middle.
+  const placed = useRef(new Map<string, Node>())
+  const content = JSON.stringify([nodes, links])
   const data = useMemo(() => {
     const degree = new Map<string, number>()
     for (const link of links) {
       degree.set(link.source, (degree.get(link.source) ?? 0) + 1)
       degree.set(link.target, (degree.get(link.target) ?? 0) + 1)
     }
-    return {
-      nodes: nodes.map(node => ({ ...node, degree: degree.get(node.id) ?? 0, ...(node.type === 'sparky' ? { fx: 0, fy: 0 } : {}) })) as Node[],
-      links: links.map(link => ({ ...link })) as Link[],
-    }
-  }, [nodes, links])
+    const next = nodes.map(node => {
+      const before = placed.current.get(node.id)
+      const where = before === undefined ? {} : { x: before.x, y: before.y, vx: 0, vy: 0 }
+      return { ...node, ...where, degree: degree.get(node.id) ?? 0, ...(node.type === 'sparky' ? { fx: 0, fy: 0 } : {}) } as Node
+    })
+    placed.current = new Map(next.map(node => [String(node.id), node]))
+    return { nodes: next, links: links.map(link => ({ ...link })) as Link[] }
+    // The content key stands for nodes and links.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [content])
+  // What the graph is made of: a new node or link fits the picture again.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const shape = useMemo(() => [...nodes.map(node => node.id).sort(), ...links.map(link => `${link.source}>${link.target}`).sort()].join('|'), [content])
+  const fittedShape = useRef<string | undefined>(undefined)
+  // Once the person zooms or pans, the view is theirs until the graph changes shape.
+  const moved = useRef(false)
+  const framing = useRef(0)
+  // The first layout starts as a heap at the center: show the graph once it is framed.
+  const [shown, setShown] = useState(false)
+  const ticks = useRef(0)
+
+  /** Frame the whole graph, below the heading and above the stats, never closer than life size. */
+  const fit = useCallback((duration: number) => {
+    const methods = graph.current
+    if (methods === undefined) return
+    framing.current = Date.now() + duration + 200
+    const box = methods.getGraphBbox()
+    if (box === null || box === undefined) return
+    const top = 118
+    const bottom = 52
+    const side = 70
+    const width = Math.max(1, box.x[1] - box.x[0])
+    const height = Math.max(1, box.y[1] - box.y[0])
+    const zoom = Math.max(0.35, Math.min(1.25, (size.width - side * 2) / width, (size.height - top - bottom) / height))
+    const centerX = (box.x[0] + box.x[1]) / 2
+    const centerY = (box.y[0] + box.y[1]) / 2 - (top - bottom) / 2 / zoom
+    methods.centerAt(centerX, centerY, duration)
+    methods.zoom(zoom, duration)
+  }, [size])
 
   const neighbours = useMemo(() => {
     const map = new Map<string, Set<string>>()
@@ -108,7 +146,8 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
     return () => observer.disconnect()
   }, [])
 
-  // Room to read: more repulsion, longer links near Sparky, then fit the picture once it settles.
+  // Room to read: more repulsion and longer links near Sparky. The picture is
+  // framed once it settles (see onEngineStop), and again when the window resizes.
   useEffect(() => {
     const timer = window.setTimeout(() => {
       const methods = graph.current
@@ -118,11 +157,12 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       const link = methods.d3Force('link') as { distance?: (value: (link: Link) => number) => unknown } | undefined
       link?.distance?.(item => (item.kind === 'coordinates' ? 120 : item.kind === 'on' ? 34 : item.kind === 'thinks with' ? 90 : item.kind === 'talked with' || item.kind === 'about' ? 42 : 64))
       methods.d3ReheatSimulation()
-      // Room at the edges for labels, and under the heading on top.
-      window.setTimeout(() => methods.zoomToFit(600, 90), 1600)
     }, 60)
     return () => window.clearTimeout(timer)
   }, [data])
+  useEffect(() => {
+    if (fittedShape.current !== undefined && !moved.current) fit(300)
+  }, [fit])
 
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const x = node.x ?? 0
@@ -228,14 +268,21 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.font = `${node.type === 'business' ? 600 : 500} ${Math.max(3, (node.type === 'task' || node.type === 'chat' ? 9 : 11) / scale)}px 'IBM Plex Mono', monospace`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
+      const text = node.label.length > 26 ? `${node.label.slice(0, 25)}…` : node.label
+      const top = y + r * (face === undefined ? 1.25 : 1.35) + 2 / scale
+      // A dark edge keeps a label readable where it crosses a face or a line.
+      ctx.lineJoin = 'round'
+      ctx.lineWidth = 3.2 / scale
+      ctx.strokeStyle = 'rgba(13, 10, 9, 0.92)'
+      ctx.strokeText(text, x, top)
       ctx.fillStyle = node.type === 'business' ? '#ffd2b4' : '#e9dcd2'
-      ctx.fillText(node.label.length > 26 ? `${node.label.slice(0, 25)}…` : node.label, x, y + r * (face === undefined ? 1.25 : 1.35) + 2 / scale)
+      ctx.fillText(text, x, top)
     }
     ctx.restore()
   }, [faceOf, hover, images, lit])
 
   return (
-    <div className="kgraph" ref={box}>
+    <div className="kgraph" ref={box} data-shown={shown}>
       <ForceGraph2D<Node, Link>
         ref={graph}
         width={size.width}
@@ -256,6 +303,24 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
         linkLineDash={link => (link.kind === 'thinks with' ? [2, 3] : link.kind === 'talked with' || link.kind === 'about' ? [1, 2] : null)}
         onNodeHover={node => setHover(node === null ? undefined : String(node.id))}
         onNodeClick={node => onPick(node)}
+        onEngineTick={() => {
+          if (shown) return
+          ticks.current += 1
+          if (ticks.current < 50) return
+          fit(0)
+          setShown(true)
+        }}
+        onEngineStop={() => {
+          if (fittedShape.current !== shape) moved.current = false
+          fittedShape.current = shape
+          if (!moved.current) fit(600)
+          setShown(true)
+        }}
+        onZoom={() => {
+          if (fittedShape.current !== undefined && Date.now() > framing.current) moved.current = true
+        }}
+        minZoom={0.3}
+        maxZoom={5}
         cooldownTicks={140}
         d3VelocityDecay={0.32}
         enableNodeDrag

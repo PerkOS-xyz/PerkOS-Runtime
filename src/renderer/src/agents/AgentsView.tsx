@@ -61,7 +61,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
                     <span className="agent-card-text">
                       <span className="agent-card-name">{agent.name}</span>
                       <span className="agent-card-role">{agent.avatar === SPARKY_AVATAR ? 'Coordinator' : agent.role === '' ? 'Generalist' : agent.role}</span>
-                      <span className="agent-card-model"><i className="dot" data-state={runtime?.state ?? 'unavailable'} />{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span>
+                      <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
                     </span>
                   </button>
                   <p className="agent-card-doing" data-busy={busy}>{doing}</p>

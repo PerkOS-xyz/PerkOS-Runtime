@@ -138,6 +138,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               notice={notice}
               placeholder="Ask Sparky anything, about any project or none"
               lead={pickUp}
+              startAtTop
               empty={null}
               onSend={onSend}
               onStop={() => void window.perkos.chats.stop(sparky.id)}

@@ -36,7 +36,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, compact = false, onSend, onStop }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, compact = false, startAtTop = false, onSend, onStop }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -52,30 +52,72 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   /** What sits just above the box to write in, such as quick starts. */
   above?: ReactNode
   compact?: boolean
+  /** Open at the top, where the lead is, until the person writes or scrolls down. */
+  startAtTop?: boolean
   onSend: (text: string) => void
   onStop: () => void
 }) {
   const [draft, setDraft] = useState('')
-  const end = useRef<HTMLDivElement>(null)
+  const scroller = useRef<HTMLDivElement>(null)
+  // Follow the latest message while the person is at the bottom. Anything that
+  // grows later, such as the lead filling in, keeps the end in view.
+  const follow = useRef(!startAtTop)
   const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
   const named = team !== undefined
   const liveAuthor = authorOf(live?.botId)
 
   useEffect(() => {
-    end.current?.scrollIntoView({ block: 'end' })
-  }, [history.length, live?.text])
+    const element = scroller.current
+    if (element === null) return
+    const toEnd = (): void => {
+      if (follow.current) element.scrollTop = element.scrollHeight
+    }
+    const sizes = new ResizeObserver(toEnd)
+    const watch = (): void => {
+      sizes.disconnect()
+      for (const child of Array.from(element.children)) sizes.observe(child)
+      toEnd()
+    }
+    const children = new MutationObserver(watch)
+    children.observe(element, { childList: true })
+    watch()
+    return () => {
+      sizes.disconnect()
+      children.disconnect()
+    }
+  }, [])
+
+  // An answer on its way: follow it, even when it started from a quick start.
+  useEffect(() => {
+    if (live === undefined) return
+    follow.current = true
+    const element = scroller.current
+    if (element !== null) element.scrollTop = element.scrollHeight
+  }, [live?.turnId])
 
   const send = (): void => {
     const text = draft.trim()
     if (text === '' || live !== undefined) return
     setDraft('')
+    follow.current = true
     onSend(text)
   }
 
   return (
     <>
-      <div className="transcript" data-compact={compact} aria-live="polite">
+      <div
+        ref={scroller}
+        className="transcript"
+        data-compact={compact}
+        aria-live="polite"
+        onScroll={event => {
+          const element = event.currentTarget
+          // Only a transcript taller than its box has a bottom to follow.
+          if (element.scrollHeight <= element.clientHeight + 1) return
+          follow.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
+        }}
+      >
         {lead}
         {history.length === 0 && live === undefined && empty}
         {history.map(message => {
@@ -102,7 +144,6 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           </div>
         )}
         {notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
-        <div ref={end} />
       </div>
 
       <div className="composer" data-compact={compact}>
