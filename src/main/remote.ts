@@ -110,6 +110,8 @@ export class RemoteAccess {
   readonly port: number
   /** Every core event gets the next number; devices name the last one they saw when they reconnect. */
   private seq = 0
+  /** This run of the app: numbers from another run mean nothing here, so a device that brings one starts over. */
+  private readonly boot = randomUUID()
   private readonly recent: Array<{ seq: number; event: CoreEvent }> = []
   private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
@@ -263,8 +265,10 @@ export class RemoteAccess {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
         return
       }
-      const since = Number(new URL(request.url ?? '/', 'http://local').searchParams.get('since'))
-      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined))
+      const params = new URL(request.url ?? '/', 'http://local').searchParams
+      const since = Number(params.get('since'))
+      const boot = params.get('boot') ?? undefined
+      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
     })
     await new Promise<void>((done, fail) => {
       server.once('error', fail)
@@ -336,7 +340,7 @@ export class RemoteAccess {
     })?.id
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined): void {
+  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -350,13 +354,16 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone.
+    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
+    // or when the app restarted since (its numbers then belong to another run).
     const oldest = this.recent[0]?.seq ?? this.seq + 1
-    if (since === undefined) send({ hello: { seq: this.seq } })
-    else if (since >= this.seq) send({ hello: { seq: this.seq } })
+    const hello = { seq: this.seq, boot: this.boot }
+    if (since === undefined) send({ hello })
+    else if (boot !== this.boot) send({ reset: true, ...hello })
+    else if (since >= this.seq) send({ hello })
     else if (since + 1 >= oldest) {
       for (const item of this.recent) if (item.seq > since) send(item)
-    } else send({ reset: true })
+    } else send({ reset: true, ...hello })
     const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
     this.listeners.add(listener)
     client.on('message', raw => {

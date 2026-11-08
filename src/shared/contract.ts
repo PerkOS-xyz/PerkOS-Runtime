@@ -337,6 +337,8 @@ export interface ApprovalView {
 }
 
 export interface ChatMessage {
+  /** For the person's messages sent from another computer: its id there, so a message that arrives twice (a retry after a dropped link) is kept once. */
+  id?: string
   role: 'user' | 'assistant'
   content: string
   at: number
@@ -450,7 +452,11 @@ export interface PerkosApi {
   }
   chats: {
     history(botId: string): Promise<ChatMessage[]>
-    send(botId: string, text: string): Promise<{ turnId: string }>
+    /**
+     * @param messageId - the sender's id for the message; a message whose id the chat already has is not sent again.
+     * @returns the turn id, or `duplicate` when the chat already had the message.
+     */
+    send(botId: string, text: string, messageId?: string): Promise<{ turnId: string; duplicate?: boolean }>
     stop(botId: string): Promise<void>
     clear(botId: string): Promise<void>
     /** The folder an agent works in, or undefined when it only chats. */

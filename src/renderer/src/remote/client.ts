@@ -58,9 +58,9 @@ const SILENCE_MS = 25_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 
-function socketUrl(token: string, since: number): string {
+function socketUrl(token: string, since: number, boot: string | undefined): string {
   const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`
-  return since > 0 ? `${base}&since=${since}` : base
+  return since > 0 ? `${base}&since=${since}${boot === undefined ? '' : `&boot=${encodeURIComponent(boot)}`}` : base
 }
 
 /**
@@ -77,6 +77,8 @@ export async function connect(token: string, onState: (state: LinkState) => void
   const listeners = new Set<(event: CoreEvent) => void>()
   let next = 1
   let lastSeq = 0
+  /** The computer's run of the app that numbered the events; a restart there numbers them anew. */
+  let boot: string | undefined
   let heard = Date.now()
   let socket: WebSocket | undefined
   let attempt = 0
@@ -84,7 +86,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
 
   const receive = (message: MessageEvent): void => {
     heard = Date.now()
-    let data: { seq?: number; event?: CoreEvent; hello?: { seq: number }; tick?: number; reset?: boolean; id?: number; result?: unknown; error?: string }
+    let data: { seq?: number; event?: CoreEvent; hello?: { seq: number; boot?: string }; tick?: number; reset?: boolean; id?: number; result?: unknown; error?: string }
     try {
       data = JSON.parse(String(message.data)) as typeof data
     } catch {
@@ -96,7 +98,8 @@ export async function connect(token: string, onState: (state: LinkState) => void
       return
     }
     if (data.hello !== undefined) {
-      lastSeq = Math.max(lastSeq, data.hello.seq)
+      lastSeq = data.hello.seq
+      boot = data.hello.boot
       return
     }
     if (data.event !== undefined) {
@@ -116,7 +119,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
   }
 
   const open = async (): Promise<boolean> => new Promise(resolve => {
-    const next = new WebSocket(socketUrl(token, lastSeq))
+    const next = new WebSocket(socketUrl(token, lastSeq, boot))
     let opened = false
     next.onopen = () => {
       opened = true

@@ -73,7 +73,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     chats: {
       history: botId => call('chats.history', botId),
-      send: (botId, text) => call('chats.send', botId, text),
+      send: (botId, text, messageId) => call('chats.send', botId, text, messageId),
       stop: botId => call('chats.stop', botId),
       clear: botId => call('chats.clear', botId),
       folder: botId => call('chats.folder', botId),

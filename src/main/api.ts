@@ -151,7 +151,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.connections.disconnect(text(providerId, 'provider'))
     },
     'chats.history': botId => ctx.chats.history(text(botId, 'agent')),
-    'chats.send': (botId, message) => ctx.chats.send(text(botId, 'agent'), text(message, 'message')),
+    'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
     'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
