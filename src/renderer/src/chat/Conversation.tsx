@@ -43,11 +43,20 @@ export function ToolTrail({ tools }: { tools: ToolView[] }) {
 const SETTLED = { allowed: 'Allowed once', refused: 'Refused', withdrawn: 'No longer needed', asking: '' } as const
 
 /** A question the agent puts to the person before it may go further. */
-export function ApprovalCard({ approval, name }: { approval: ApprovalView; name: string }) {
+export function ApprovalCard({ approval, name, onAlways }: {
+  approval: ApprovalView
+  name: string
+  /** Let the agent reach the whole computer for the rest of this chat, then allow this request. */
+  onAlways?: () => Promise<void>
+}) {
   const [sent, setSent] = useState(false)
   const answer = (allow: boolean): void => {
     setSent(true)
     void window.perkos.chats.answer(approval.id, allow)
+  }
+  const always = (): void => {
+    setSent(true)
+    void onAlways?.().then(() => window.perkos.chats.answer(approval.id, true))
   }
   return (
     <div className="approval" data-state={approval.state} role={approval.state === 'asking' ? 'alertdialog' : undefined} aria-label={`${name} asks to go further`}>
@@ -57,6 +66,9 @@ export function ApprovalCard({ approval, name }: { approval: ApprovalView; name:
         ? (
           <div className="approval-actions">
             <button type="button" className="primary" disabled={sent} onClick={() => answer(true)}>Allow once</button>
+            {onAlways !== undefined && (
+              <button type="button" className="ghost" disabled={sent} onClick={always} title={`${name} may then run any command on this computer without asking, in this chat`}>Allow for this chat</button>
+            )}
             <button type="button" className="ghost" disabled={sent} onClick={() => answer(false)}>Refuse</button>
           </div>
         )
@@ -91,7 +103,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, compact = false, startAtTop = false, onSend, onStop }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, onSend, onStop, onAllowAll }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -106,6 +118,10 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   lead?: ReactNode
   /** What sits just above the box to write in, such as quick starts. */
   above?: ReactNode
+  /** A panel between the conversation and the box to write in, such as a terminal. */
+  dock?: ReactNode
+  /** Offered on approvals: let the agent reach the whole computer for the rest of the chat. */
+  onAllowAll?: () => Promise<void>
   compact?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
@@ -196,7 +212,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
             <div className="msg assistant">
               {named && <span className="msg-author">{liveAuthor.name}</span>}
               {live.tools !== undefined && <ToolTrail tools={live.tools} />}
-              {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} />)}
+              {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} />)}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}
             </div>
           </div>
@@ -204,6 +220,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
         {notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
       </div>
 
+      {dock}
       <div className="composer" data-compact={compact}>
         {above}
         <div className="composer-box">

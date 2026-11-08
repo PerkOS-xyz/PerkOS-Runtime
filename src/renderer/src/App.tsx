@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderOpen, House, SquareKanban, Users, X } from 'lucide-react'
-import type { Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
+import { FolderOpen, House, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation, type LiveTurn } from './chat/Conversation'
+import { TerminalPanel } from './chat/TerminalPanel'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
 import logoName from './assets/logo-name.png'
@@ -539,10 +540,19 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
   const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
   const [folder, setFolder] = useState<string | undefined>()
+  const [access, setAccess] = useState<AccessMode>('ask')
+  const [terminal, setTerminal] = useState(false)
   useEffect(() => {
     setFolder(undefined)
+    setAccess('ask')
+    setTerminal(false)
     void window.perkos.chats.folder(bot.id).then(setFolder)
+    void window.perkos.chats.access(bot.id).then(setAccess)
   }, [bot.id])
+  const changeAccess = async (next: AccessMode): Promise<void> => {
+    await window.perkos.chats.setAccess(bot.id, next)
+    setAccess(next)
+  }
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const working = runtime?.tools === true && folder !== undefined
   const pickFolder = (): void => {
@@ -583,8 +593,21 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
                 )}
             </div>
           )}
+          {working && (
+            <div className="access-switch" role="group" aria-label={`How far ${bot.name} may reach`} data-access={access}>
+              <button type="button" aria-pressed={access === 'ask'} onClick={() => void changeAccess('ask')} title={`${bot.name} works freely in ${folderName ?? 'the folder'} and asks you before writing anywhere else`}>
+                <ShieldCheck size={13} aria-hidden="true" /> Ask first
+              </button>
+              <button type="button" aria-pressed={access === 'full'} onClick={() => void changeAccess('full')} title={`${bot.name} may run any command on this computer without asking`}>
+                <ShieldAlert size={13} aria-hidden="true" /> Full access
+              </button>
+            </div>
+          )}
         </div>
         <div className="head-actions">
+          <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
+            <SquareTerminal size={14} aria-hidden="true" /> Terminal
+          </button>
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
           {history.length > 0 && <button type="button" className="ghost" onClick={() => void window.perkos.chats.clear(bot.id).then(onCleared)}>Clear chat</button>}
         </div>
@@ -596,6 +619,8 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
         live={live}
         notice={notice}
         placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
+        {...(working && access === 'ask' ? { onAllowAll: async () => changeAccess('full') } : {})}
+        dock={terminal ? <TerminalPanel botId={bot.id} place={folder ?? 'Home folder'} onClose={() => setTerminal(false)} /> : undefined}
         onSend={text => {
           onSent({ role: 'user', content: text, at: Date.now() })
           window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))
