@@ -1379,3 +1379,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .usage-today li { grid-template-columns: 30px minmax(0, 1fr); }
   .usage-meter { grid-column: 1 / -1; }
 }
+
+/* ── Setting up a model source: steps with a command to copy ── */
+
+.setup-steps { margin: 4px 0 14px; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; color: var(--text-muted); }
+.setup-steps li::marker { color: var(--ember-soft); font-family: var(--font-mono); font-size: 12px; }
+.setup-command { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding: 6px 6px 6px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); }
+.setup-command code { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 11.5px; color: var(--text); overflow-x: auto; white-space: nowrap; scrollbar-width: none; }
+.setup-command code::-webkit-scrollbar { display: none; }
+.setup-command button { flex: none; padding: 4px 10px; font-size: 12px; }

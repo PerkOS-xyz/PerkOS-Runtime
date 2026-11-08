@@ -8,6 +8,32 @@ const STATE_LABEL: Record<RuntimeStatus['state'], string> = {
   unavailable: 'Not installed',
 }
 
+/** How to install a model source: numbered steps, each command with a copy button. */
+function SetupSteps({ steps }: { steps: NonNullable<RuntimeStatus['steps']> }) {
+  const [copied, setCopied] = useState<number | undefined>()
+  const copy = (index: number, command: string): void => {
+    void navigator.clipboard.writeText(command).then(() => {
+      setCopied(index)
+      setTimeout(() => setCopied(current => (current === index ? undefined : current)), 1600)
+    })
+  }
+  return (
+    <ol className="setup-steps">
+      {steps.map((step, index) => (
+        <li key={step.text}>
+          <span>{step.text}</span>
+          {step.command !== undefined && (
+            <div className="setup-command">
+              <code>{step.command}</code>
+              <button type="button" className="ghost" onClick={() => copy(index, step.command ?? '')}>{copied === index ? 'Copied' : 'Copy'}</button>
+            </div>
+          )}
+        </li>
+      ))}
+    </ol>
+  )
+}
+
 /** Settings, Models: one group of runtimes, what each can do now and the one next step. */
 export function RuntimeSection({ id, title, lead, runtimes }: { id: string; title: string; lead: string; runtimes: RuntimeStatus[] }) {
   const [error, setError] = useState<string | undefined>()
@@ -34,6 +60,7 @@ export function RuntimeSection({ id, title, lead, runtimes }: { id: string; titl
             </div>
             <div className="where">{runtime.where}</div>
             <p>{runtime.detail}</p>
+            {runtime.steps !== undefined && runtime.steps.length > 0 && <SetupSteps steps={runtime.steps} />}
             {runtime.progress !== undefined && (
               <>
                 <div className="progress" role="progressbar" aria-valuenow={runtime.progress.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
