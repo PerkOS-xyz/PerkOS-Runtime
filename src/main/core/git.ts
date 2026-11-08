@@ -1,0 +1,263 @@
+/**
+ * Git and GitHub for a project's folder: what changed, a branch for the work,
+ * a commit, a push, and a pull request. Every step is the person's click; the
+ * app runs git and the GitHub CLI (`gh`) signed in on this computer, and never
+ * holds a token. Work goes on a branch: pushing straight to the base branch
+ * (main) is refused, and so is a commit that looks like it carries a key.
+ */
+import { execFile } from 'node:child_process'
+import { statSync } from 'node:fs'
+import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
+import { findCli } from './cli'
+import { looksSecret } from './knowledge/note'
+
+/** The longest a git or gh command may take; pushes and pull requests reach the network. */
+const LOCAL_MS = 20_000
+const NETWORK_MS = 120_000
+/** The most diff text sent to a window. */
+const MOST_DIFF = 200_000
+
+interface Run {
+  code: number | null
+  stdout: string
+  stderr: string
+}
+
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS): Promise<Run> {
+  return new Promise(resolve => {
+    execFile(binary, args, {
+      cwd,
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      // Never stop to ask for a password in a terminal nobody sees.
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
+    }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
+      resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
+    })
+  })
+}
+
+function gitBinary(): string {
+  return findCli('git') ?? 'git'
+}
+
+async function git(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
+  return run(gitBinary(), args, folder, timeoutMs)
+}
+
+/** The first useful line of what git or gh printed when it failed. */
+function failure(result: Run, fallback: string): Error {
+  const line = `${result.stderr}\n${result.stdout}`.split('\n').map(each => each.trim().replace(/^(fatal|error|hint):\s*/i, '')).find(each => each !== '')
+  return new Error(line === undefined ? fallback : line.charAt(0).toUpperCase() + line.slice(1))
+}
+
+function ensureFolder(folder: string): void {
+  if (statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) throw new Error('The project\'s folder is gone (it was moved or deleted). Choose it again on the project.')
+}
+
+/**
+ * @param url - a remote's address, such as `git@github.com:PerkOS-xyz/PerkOS-Runtime.git`.
+ * @returns `owner/repo` when it is on GitHub.
+ */
+export function githubRepo(url: string): string | undefined {
+  const match = /github\.com[:/]+([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())
+  return match === null ? undefined : `${match[1]}/${match[2]}`
+}
+
+const KIND: Record<string, GitFile['status']> = { M: 'modified', T: 'modified', A: 'added', D: 'deleted', R: 'renamed', C: 'added', U: 'conflict', '?': 'untracked' }
+
+/**
+ * Read `git status --porcelain=v1 -b -z`.
+ * @param output - what git printed.
+ * @returns the branch line's parts and the changed files.
+ */
+export function parseStatus(output: string): { branch?: string; upstream?: string; ahead: number; behind: number; files: GitFile[] } {
+  const entries = output.split('\0')
+  const head = entries[0]?.startsWith('## ') === true ? entries.shift()?.slice(3) ?? '' : ''
+  const branchMatch = /^(?:No commits yet on )?([^.\s]+(?:\.(?!\.)[^.\s]+)*)(?:\.\.\.(\S+))?(?: \[(.*)\])?$/.exec(head)
+  const flags = branchMatch?.[3] ?? ''
+  const files: GitFile[] = []
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index] ?? ''
+    if (entry.length < 4) continue
+    const x = entry[0] ?? ' '
+    const y = entry[1] ?? ' '
+    const path = entry.slice(3)
+    // A rename or copy carries the old path in the next entry.
+    if (x === 'R' || x === 'C') index += 1
+    const conflict = x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
+    const code = conflict ? 'U' : x === '?' ? '?' : x !== ' ' ? x : y
+    files.push({ path, status: KIND[code] ?? 'modified', staged: x !== ' ' && x !== '?' })
+  }
+  return {
+    ...(branchMatch?.[1] === undefined || branchMatch[1] === 'HEAD' ? {} : { branch: branchMatch[1] }),
+    ...(branchMatch?.[2] === undefined ? {} : { upstream: branchMatch[2] }),
+    ahead: Number(/ahead (\d+)/.exec(flags)?.[1] ?? 0),
+    behind: Number(/behind (\d+)/.exec(flags)?.[1] ?? 0),
+    files,
+  }
+}
+
+/**
+ * @param folder - a project's folder.
+ * @returns whether it is a git repository, its branch, what changed, and where it lives on GitHub.
+ */
+export async function gitStatus(folder: string): Promise<GitStatus> {
+  ensureFolder(folder)
+  const inside = await git(folder, ['rev-parse', '--is-inside-work-tree'])
+  if (inside.code !== 0 || inside.stdout.trim() !== 'true') return { repo: false, ahead: 0, behind: 0, files: [] }
+  const [status, origin, base] = await Promise.all([
+    git(folder, ['status', '--porcelain=v1', '-b', '-z', '--untracked-files=all']),
+    git(folder, ['remote', 'get-url', 'origin']),
+    baseBranch(folder),
+  ])
+  if (status.code !== 0) throw failure(status, 'Git could not read this folder.')
+  const parsed = parseStatus(status.stdout)
+  const github = origin.code === 0 ? githubRepo(origin.stdout) : undefined
+  return { repo: true, ...parsed, ...(base === undefined ? {} : { base }), ...(github === undefined ? {} : { github }) }
+}
+
+/** The branch work starts from: what origin calls its default, or main, or master. */
+async function baseBranch(folder: string): Promise<string | undefined> {
+  const remote = await git(folder, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+  if (remote.code === 0 && remote.stdout.trim() !== '') return remote.stdout.trim().replace(/^origin\//, '')
+  for (const name of ['main', 'master']) {
+    if ((await git(folder, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).code === 0) return name
+  }
+  return undefined
+}
+
+/**
+ * @param folder - a project's folder.
+ * @param path - one file, or every change when absent.
+ * @returns the diff against the last commit, new files included, shortened when it is long.
+ */
+export async function gitDiff(folder: string, path?: string): Promise<string> {
+  ensureFolder(folder)
+  const status = await gitStatus(folder)
+  const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
+  const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
+  const tracked = await git(folder, hasHead ? ['diff', 'HEAD', '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  let text = tracked.stdout
+  for (const file of untracked) {
+    // A new file shows as all added lines.
+    const added = await git(folder, ['diff', '--no-index', '--', '/dev/null', file.path])
+    text += added.stdout
+  }
+  return text.length > MOST_DIFF ? `${text.slice(0, MOST_DIFF)}\n… (the rest is too long to show here)\n` : text
+}
+
+/**
+ * Start a branch for the work, from where the folder is now.
+ * @param folder - a project's folder.
+ * @param name - the branch, such as `feat/menu-page`.
+ */
+export async function gitBranch(folder: string, name: string): Promise<GitStatus> {
+  ensureFolder(folder)
+  const clean = name.trim()
+  if ((await git(folder, ['check-ref-format', '--branch', clean])).code !== 0 || clean.startsWith('-')) throw new Error('That is not a branch name git accepts. Try one like feat/menu-page.')
+  const result = await git(folder, ['switch', '-c', clean])
+  if (result.code !== 0) throw failure(result, 'Git could not start the branch.')
+  return gitStatus(folder)
+}
+
+/**
+ * Commit every change in the folder with the person's message. The author is
+ * whoever git is set up for on this computer; nothing is added to the message.
+ * @param folder - a project's folder.
+ * @param message - the commit message.
+ */
+export async function gitCommit(folder: string, message: string): Promise<GitStatus> {
+  ensureFolder(folder)
+  const text = message.trim()
+  if (text === '') throw new Error('Write what the change does, as the commit message.')
+  const before = await gitStatus(folder)
+  if (!before.repo) throw new Error('This folder is not a git repository.')
+  if (before.files.length === 0) throw new Error('There is nothing to commit: no file changed.')
+  if (before.files.some(file => file.status === 'conflict')) throw new Error('Some files still have merge conflicts. Resolve them first.')
+  const added = await git(folder, ['add', '-A'])
+  if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
+  const staged = await git(folder, ['diff', '--cached'])
+  if (looksSecret(staged.stdout)) {
+    await git(folder, ['reset', '-q'])
+    throw new Error('These changes look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.')
+  }
+  const result = await git(folder, ['commit', '-q', '-m', text])
+  if (result.code !== 0) throw failure(result, 'Git could not commit.')
+  return gitStatus(folder)
+}
+
+/**
+ * Push the branch to origin. The base branch (main) is never pushed from here:
+ * work goes on a branch and reaches main through a pull request.
+ * @param folder - a project's folder.
+ */
+export async function gitPush(folder: string): Promise<GitStatus> {
+  const status = await gitStatus(folder)
+  if (!status.repo) throw new Error('This folder is not a git repository.')
+  if (status.branch === undefined) throw new Error('Git is not on a branch here. Start a branch first.')
+  if (status.base !== undefined && status.branch === status.base) throw new Error(`This is ${status.base}. Start a branch for the work, then push it and open a pull request.`)
+  const result = await git(folder, ['push', '-u', 'origin', 'HEAD'], NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'Git could not push. Check that this computer can reach the repository.')
+  return gitStatus(folder)
+}
+
+/**
+ * Bring the branch up to date from origin, only when it can move forward without a merge.
+ * @param folder - a project's folder.
+ */
+export async function gitPull(folder: string): Promise<GitStatus> {
+  ensureFolder(folder)
+  const result = await git(folder, ['pull', '--ff-only'], NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'Git could not bring the branch up to date.')
+  return gitStatus(folder)
+}
+
+function ghBinary(): string {
+  const binary = findCli('gh')
+  if (binary === undefined) throw new Error('Pull requests need the GitHub CLI. Install it (brew install gh), run gh auth login in a terminal, and try again.')
+  return binary
+}
+
+function readPullRequest(output: string): GitPullRequest | undefined {
+  try {
+    const value = JSON.parse(output) as Record<string, unknown>
+    return typeof value['number'] === 'number' && typeof value['url'] === 'string'
+      ? { number: value['number'], url: value['url'], state: String(value['state'] ?? 'OPEN'), title: String(value['title'] ?? '') }
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * @param folder - a project's folder.
+ * @returns the pull request open for its branch, if there is one.
+ */
+export async function gitPullRequest(folder: string): Promise<GitPullRequest | undefined> {
+  ensureFolder(folder)
+  const result = await run(ghBinary(), ['pr', 'view', '--json', 'number,url,state,title'], folder, NETWORK_MS)
+  return result.code === 0 ? readPullRequest(result.stdout) : undefined
+}
+
+/**
+ * Open a pull request from the branch to the base branch. The branch is pushed
+ * first when GitHub does not have its last commit yet.
+ * @param folder - a project's folder.
+ * @param title - the pull request's title.
+ * @param body - its description.
+ * @returns the pull request, or the one already open for the branch.
+ */
+export async function gitOpenPullRequest(folder: string, title: string, body: string): Promise<GitPullRequest> {
+  const status = await gitStatus(folder)
+  if (status.github === undefined) throw new Error('This repository has no GitHub origin, so there is nowhere to open a pull request.')
+  if (status.branch === undefined || status.branch === status.base) throw new Error('Start a branch for the work first; a pull request goes from a branch to main.')
+  if (title.trim() === '') throw new Error('Give the pull request a title.')
+  const existing = await gitPullRequest(folder)
+  if (existing !== undefined && existing.state === 'OPEN') return existing
+  if (status.upstream === undefined || status.ahead > 0) await gitPush(folder)
+  const result = await run(ghBinary(), ['pr', 'create', '--title', title.trim(), '--body', body.trim(), '--head', status.branch, ...(status.base === undefined ? [] : ['--base', status.base])], folder, NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'GitHub did not open the pull request. Check that gh is signed in (gh auth status).')
+  return (await gitPullRequest(folder)) ?? { number: 0, url: result.stdout.trim().split('\n').pop() ?? '', state: 'OPEN', title: title.trim() }
+}

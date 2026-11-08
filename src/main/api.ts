@@ -8,6 +8,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
 import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus } from './core/git'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 
@@ -99,6 +100,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const linksHere = (): void => {
     if (!host.local) throw new Error('Link and unlink computers in PerkOS Agent on the computer itself.')
   }
+  /** A project's folder, for git: it must have one. */
+  const folderOf = (id: unknown): string => {
+    const project = ctx.projects.project(text(id, 'project'))
+    if (project === undefined) throw new Error('That project no longer exists.')
+    if (project.folder === undefined) throw new Error('This project has no folder yet. Choose one with Work in a folder.')
+    return project.folder
+  }
   const handlers: Record<string, Handler> = {
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
@@ -137,6 +145,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
     },
+    'projects.git.status': id => gitStatus(folderOf(id)),
+    'projects.git.diff': (id, path) => gitDiff(folderOf(id), optionalText(path, 'file')),
+    'projects.git.branch': (id, name) => gitBranch(folderOf(id), text(name, 'branch')),
+    'projects.git.commit': (id, message) => gitCommit(folderOf(id), text(message, 'message')),
+    'projects.git.push': id => gitPush(folderOf(id)),
+    'projects.git.pull': id => gitPull(folderOf(id)),
+    'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
+    'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
     'projects.setAccess': (id, access) => {
       ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
     },
