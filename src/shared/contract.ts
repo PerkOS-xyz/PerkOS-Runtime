@@ -250,6 +250,29 @@ export interface ConnectionView {
  */
 export type AccessMode = 'ask' | 'full'
 
+/** A device paired to reach this computer's agents, such as the person's phone. */
+export interface DeviceView {
+  id: string
+  name: string
+  pairedAt: number
+  lastSeenAt?: number
+  /** Connected right now. */
+  online: boolean
+}
+
+/** Whether other devices can reach this computer, and how. */
+export interface RemoteStatus {
+  enabled: boolean
+  port: number
+  /** Addresses other devices on this network (or the person's Tailscale network) can open. */
+  urls: string[]
+  /** A one-time code to pair a new device, while one is open. */
+  pairing?: { code: string; expiresAt: number }
+  devices: DeviceView[]
+  /** Why other devices cannot reach it, when they cannot. */
+  problem?: string
+}
+
 /** A tool an agent used in a turn, as the chat shows it. */
 export interface ToolView {
   /** The call's id, unique in its turn. */
@@ -306,6 +329,7 @@ export type CoreEvent =
   | { type: 'turn/tool'; botId: string; chatId: string; turnId: string; tool: ToolView }
   // An approval was asked or settled; the same id comes again when it settles.
   | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
+  | { type: 'remote'; remote: RemoteStatus }
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
@@ -399,6 +423,15 @@ export interface PerkosApi {
     /** How far the agent may reach on this computer. */
     access(botId: string): Promise<AccessMode>
     setAccess(botId: string, access: AccessMode): Promise<void>
+  }
+  /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
+  remote: {
+    status(): Promise<RemoteStatus>
+    enable(): Promise<RemoteStatus>
+    disable(): Promise<RemoteStatus>
+    /** Open a one-time pairing code for a new device. */
+    pair(): Promise<RemoteStatus>
+    revoke(deviceId: string): Promise<RemoteStatus>
   }
   /** A real terminal on this computer, for the person, in the agent's folder (or the home folder). */
   terminal: {

@@ -1,0 +1,59 @@
+/**
+ * `perkos serve`: PerkOS Agent's core with no window, for a computer the
+ * person reaches from their other devices (a Mac mini at home, a Linux box).
+ * It serves the same app to any browser on this network or the person's
+ * Tailscale network, and prints a one-time code to pair the first device;
+ * press Enter for a new code.
+ *
+ *   npm run build && npm run serve
+ *
+ * Settings: PERKOS_DATA_DIR (default ~/.perkos-agent/data), PERKOS_PORT
+ * (default 3170), PERKOS_WEB_ROOT (default the built window in out/renderer).
+ */
+import { createInterface } from 'node:readline'
+import { homedir, userInfo } from 'node:os'
+import { join, resolve } from 'node:path'
+import { startCore } from '../main/core/app'
+import { fileBox } from '../main/core/file-box'
+import { REMOTE_PORT, RemoteAccess } from '../main/remote'
+
+const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
+const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
+const port = Number(process.env['PERKOS_PORT'] ?? REMOTE_PORT)
+
+function personName(): string {
+  try {
+    const name = userInfo().username
+    return name.charAt(0).toUpperCase() + name.slice(1)
+  } catch {
+    return ''
+  }
+}
+
+const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: personName(), openUrl: url => console.log(`  Open this link on any device: ${url}`) })
+const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
+await remote.start()
+
+const showCode = (): void => {
+  const status = remote.pair()
+  if (status.problem !== undefined) {
+    console.error(`PerkOS Agent could not open port ${port}: ${status.problem}`)
+    return
+  }
+  console.log('')
+  console.log('PerkOS Agent is running. Open it on your phone or another computer:')
+  for (const url of status.urls) console.log(`  ${url}`)
+  if (status.urls.length === 0) console.log(`  (no network found; http://127.0.0.1:${port} works on this computer)`)
+  console.log(`Pairing code: ${status.pairing?.code ?? ''}  (works once, for 10 minutes; press Enter for a new one)`)
+  console.log(`Data: ${dataDir}`)
+}
+showCode()
+createInterface({ input: process.stdin }).on('line', showCode)
+
+const stop = async (): Promise<void> => {
+  await remote.stop()
+  await ctx.fiber.dispose()
+  process.exit(0)
+}
+process.on('SIGINT', () => void stop())
+process.on('SIGTERM', () => void stop())

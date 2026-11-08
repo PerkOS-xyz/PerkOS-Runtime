@@ -1,0 +1,102 @@
+/**
+ * The client half of the contract: `window.perkos` built from one generic
+ * call and one event subscription, so the window's IPC and other devices'
+ * WebSocket share the same method names.
+ */
+import type { CoreEvent, PerkosApi } from './contract'
+
+/** Calls a core method by name. */
+export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
+
+/**
+ * @param call - sends a call to the core.
+ * @param onEvent - subscribes to core events; returns the unsubscribe.
+ * @returns the API the window uses.
+ */
+export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
+  return {
+    bots: {
+      list: () => call('bots.list'),
+      create: draft => call('bots.create', draft),
+      update: (id, patch) => call('bots.update', id, patch),
+      remove: id => call('bots.remove', id),
+    },
+    runtimes: {
+      list: () => call('runtimes.list'),
+      act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
+      refresh: () => call('runtimes.refresh'),
+    },
+    orgs: {
+      list: () => call('orgs.list'),
+      create: name => call('orgs.create', name),
+      rename: (id, name) => call('orgs.rename', id, name),
+      setActive: id => call('orgs.setActive', id),
+    },
+    projects: {
+      list: () => call('projects.list'),
+      create: draft => call('projects.create', draft),
+      update: (id, patch) => call('projects.update', id, patch),
+      remove: id => call('projects.remove', id),
+      plan: id => call('projects.plan', id),
+      chat: {
+        history: (id, botId) => call('projects.chat.history', id, botId),
+        send: (id, text, botId) => call('projects.chat.send', id, text, botId),
+        stop: (id, botId) => call('projects.chat.stop', id, botId),
+        clear: (id, botId) => call('projects.chat.clear', id, botId),
+      },
+    },
+    tasks: {
+      list: projectId => call('tasks.list', projectId),
+      create: draft => call('tasks.create', draft),
+      update: (id, patch) => call('tasks.update', id, patch),
+      remove: id => call('tasks.remove', id),
+      work: () => call('tasks.work'),
+      start: id => call('tasks.start', id),
+      stop: id => call('tasks.stop', id),
+      approve: id => call('tasks.approve', id),
+      sendBack: (id, note) => call('tasks.sendBack', id, note),
+    },
+    checks: {
+      list: () => call('checks.list'),
+    },
+    home: {
+      summary: () => call('home.summary'),
+    },
+    profile: {
+      get: () => call('profile.get'),
+      update: patch => call('profile.update', patch),
+    },
+    connections: {
+      list: () => call('connections.list'),
+      connect: (providerId, key) => call('connections.connect', providerId, key),
+      disconnect: providerId => call('connections.disconnect', providerId),
+    },
+    chats: {
+      history: botId => call('chats.history', botId),
+      send: (botId, text) => call('chats.send', botId, text),
+      stop: botId => call('chats.stop', botId),
+      clear: botId => call('chats.clear', botId),
+      folder: botId => call('chats.folder', botId),
+      pickFolder: botId => call('chats.pickFolder', botId),
+      clearFolder: botId => call('chats.clearFolder', botId),
+      answer: (approvalId, allow) => call('chats.answer', approvalId, allow),
+      access: botId => call('chats.access', botId),
+      setAccess: (botId, access) => call('chats.setAccess', botId, access),
+    },
+    remote: {
+      status: () => call('remote.status'),
+      enable: () => call('remote.enable'),
+      disable: () => call('remote.disable'),
+      pair: () => call('remote.pair'),
+      revoke: deviceId => call('remote.revoke', deviceId),
+    },
+    terminal: {
+      open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
+      write: (terminalId, data) => call('terminal.write', terminalId, data),
+      resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
+      close: terminalId => call('terminal.close', terminalId),
+    },
+    openExternal: url => call('openExternal', url),
+    onEvent,
+  }
+}
