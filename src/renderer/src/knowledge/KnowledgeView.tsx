@@ -1,0 +1,227 @@
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
+import { ArrowLeft, FolderOpen, PencilLine, Plus, Trash2 } from 'lucide-react'
+import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
+import { AnswerText } from '../chat/Conversation'
+
+const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+/** Categories offered when writing a note; any other name works too. */
+const SUGGESTED: Record<KnowledgeScope['kind'], string[]> = {
+  global: ['People', 'Businesses', 'Tools', 'Preferences', 'Learned'],
+  project: ['Goal', 'Decisions', 'Customers', 'Competitors', 'Voice', 'Stack', 'Learned', 'Questions'],
+}
+
+/** What the empty fields suggest, per scope. */
+const EXAMPLE: Record<KnowledgeScope['kind'], { title: string; category: string }> = {
+  global: { title: 'Ana Ruiz', category: 'People' },
+  project: { title: 'Corner Bistro', category: 'Competitors' },
+}
+
+/** A note's text as it reads: links to other notes (`[[Menu]]`, `[[Menu|the menu]]`) show as their words. */
+const readable = (body: string): string => body.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1')
+
+/** FNV-1a, so a category keeps its colour in every scope. */
+export function categoryHue(category: string): number {
+  let value = 0x811c9dc5
+  for (const char of category.toLowerCase()) value = Math.imul(value ^ char.charCodeAt(0), 0x01000193)
+  return (value >>> 0) % 360
+}
+
+function ago(at: number): string {
+  const minutes = Math.round((Date.now() - at) / 60000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes} min ago`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
+}
+
+function sourceLabel(source: string | undefined): string {
+  if (source === undefined || source === 'person') return 'by you'
+  if (source.startsWith('task:')) return 'from approved work'
+  if (source.startsWith('agent:')) return 'by an agent'
+  return source
+}
+
+/**
+ * A knowledge scope as a list: the categories as chips with their counts, the
+ * notes newest first, and a note to read or edit. Notes are Markdown files in
+ * this computer's knowledge folder.
+ */
+export function KnowledgeView({ scope, lead, compact = false }: {
+  scope: Pick<KnowledgeScope, 'id' | 'kind' | 'label'>
+  /** What sits above the notes, such as the projects on Home. */
+  lead?: ReactNode
+  compact?: boolean
+}) {
+  const [notes, setNotes] = useState<KnowledgeNoteView[] | undefined>()
+  const [filter, setFilter] = useState<string | undefined>()
+  const [open, setOpen] = useState<KnowledgeNote | undefined>()
+  const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
+  const [error, setError] = useState<string | undefined>()
+  const [confirmDelete, setConfirmDelete] = useState(false)
+
+  const load = useCallback((): void => {
+    window.perkos.knowledge.notes(scope.id).then(setNotes, (failure: unknown) => setError(reason(failure)))
+  }, [scope.id])
+  useEffect(() => {
+    setNotes(undefined)
+    setOpen(undefined)
+    setDraft(undefined)
+    setFilter(undefined)
+    load()
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'knowledge' && (event.scopeId === scope.id || event.scopeId === '*')) load()
+    })
+  }, [scope.id, load])
+
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const note of notes ?? []) counts.set(note.category, (counts.get(note.category) ?? 0) + 1)
+    return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  }, [notes])
+  const shown = (notes ?? []).filter(note => filter === undefined || note.category === filter)
+  const suggestions = [...new Set([...categories.map(([category]) => category), ...SUGGESTED[scope.kind]])]
+
+  const read = (note: KnowledgeNoteView): void => {
+    setError(undefined)
+    setConfirmDelete(false)
+    window.perkos.knowledge.read(scope.id, note.id).then(setOpen, (failure: unknown) => setError(reason(failure)))
+  }
+  const save = (): void => {
+    if (draft === undefined) return
+    setError(undefined)
+    window.perkos.knowledge.write(scope.id, { ...(draft.id === undefined ? {} : { id: draft.id }), title: draft.title, category: draft.category, body: draft.body })
+      .then(async saved => {
+        setDraft(undefined)
+        setOpen(await window.perkos.knowledge.read(scope.id, saved.id))
+        load()
+      }, (failure: unknown) => setError(reason(failure)))
+  }
+  const remove = (note: KnowledgeNote): void => {
+    window.perkos.knowledge.remove(scope.id, note.id).then(() => {
+      setOpen(undefined)
+      setConfirmDelete(false)
+      load()
+    }, (failure: unknown) => setError(reason(failure)))
+  }
+
+  const chip = (category: string, count: number) => (
+    <button
+      key={category}
+      type="button"
+      className="kn-chip"
+      aria-pressed={filter === category}
+      style={{ '--hue': categoryHue(category) } as CSSProperties}
+      onClick={() => setFilter(current => (current === category ? undefined : category))}
+    >
+      <i aria-hidden="true" />{category}<b>{count}</b>
+    </button>
+  )
+
+  return (
+    <div className="kn" data-compact={compact}>
+      <header className="kn-head">
+        <div>
+          <h2>{scope.kind === 'global' ? 'Global knowledge' : `${scope.label} knowledge`}</h2>
+          <p>{scope.kind === 'global'
+            ? 'What Sparky and every agent know across your businesses. Each agent reads it with every message.'
+            : 'What the team knows and decided here. Approved work lands in Learned, and the project\'s agents read it.'}</p>
+        </div>
+        <div className="kn-actions">
+          <button type="button" className="ghost icon-label" onClick={() => void window.perkos.knowledge.open(scope.id).catch((failure: unknown) => setError(reason(failure)))} title="Show the Markdown files in the file manager">
+            <FolderOpen aria-hidden="true" />Show folder
+          </button>
+          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setDraft({ title: '', category: filter ?? '', body: '' }) }}>
+            <Plus aria-hidden="true" />New note
+          </button>
+        </div>
+      </header>
+      {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
+
+      {draft !== undefined
+        ? (
+          <form className="kn-editor" onSubmit={event => { event.preventDefault(); save() }}>
+            <div className="kn-editor-row">
+              <div className="field">
+                <label htmlFor="kn-title">Title</label>
+                <input id="kn-title" value={draft.title} maxLength={80} autoFocus placeholder={EXAMPLE[scope.kind].title} onChange={event => setDraft({ ...draft, title: event.target.value })} />
+              </div>
+              <div className="field">
+                <label htmlFor="kn-category">Category</label>
+                <input id="kn-category" value={draft.category} maxLength={40} list="kn-categories" placeholder={EXAMPLE[scope.kind].category} onChange={event => setDraft({ ...draft, category: event.target.value })} />
+                <datalist id="kn-categories">{suggestions.map(each => <option key={each} value={each} />)}</datalist>
+              </div>
+            </div>
+            <div className="field kn-body">
+              <label htmlFor="kn-body">Note</label>
+              <textarea id="kn-body" value={draft.body} placeholder="What to remember, in plain words. Markdown works." onChange={event => setDraft({ ...draft, body: event.target.value })} />
+            </div>
+            <div className="kn-editor-actions">
+              <button type="submit" className="primary" disabled={draft.title.trim() === ''}>Save</button>
+              <button type="button" className="ghost" onClick={() => setDraft(undefined)}>Cancel</button>
+            </div>
+          </form>
+        )
+        : open !== undefined
+        ? (
+          <article className="kn-note" style={{ '--hue': categoryHue(open.category) } as CSSProperties}>
+            <button type="button" className="kn-back" onClick={() => setOpen(undefined)}><ArrowLeft aria-hidden="true" />All notes</button>
+            <span className="kn-note-category"><i aria-hidden="true" />{open.category}</span>
+            <h3>{open.title}</h3>
+            <p className="kn-note-meta">{sourceLabel(open.source)} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
+            <div className="kn-note-body"><AnswerText text={readable(open.body.trim())} /></div>
+            <footer className="kn-note-actions">
+              <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, title: open.title, category: open.category, body: open.body })}><PencilLine aria-hidden="true" />Edit</button>
+              {confirmDelete
+                ? (
+                  <span className="kn-confirm">
+                    Move it to the trash?
+                    <button type="button" className="danger" onClick={() => remove(open)}>Move to trash</button>
+                    <button type="button" className="ghost" onClick={() => setConfirmDelete(false)}>Keep</button>
+                  </span>
+                )
+                : <button type="button" className="ghost icon-label" onClick={() => setConfirmDelete(true)}><Trash2 aria-hidden="true" />Delete</button>}
+            </footer>
+          </article>
+        )
+        : (
+          <div className="kn-scroll">
+            {lead}
+            {notes === undefined
+              ? <p className="kn-empty">Loading…</p>
+              : notes.length === 0
+              ? (
+                <div className="kn-empty">
+                  <b>Nothing here yet.</b>
+                  <span>{scope.kind === 'global'
+                    ? 'Write what every agent should know: the people you work with, your tools, how you like things done.'
+                    : 'Approved work lands here by itself. Add what the team decided, who the customers are, the competitors.'}</span>
+                </div>
+              )
+              : (
+                <>
+                  <div className="kn-chips" role="group" aria-label="Categories">
+                    <button type="button" className="kn-chip kn-chip-all" aria-pressed={filter === undefined} onClick={() => setFilter(undefined)}>All<b>{notes.length}</b></button>
+                    {categories.map(([category, count]) => chip(category, count))}
+                  </div>
+                  <ul className="kn-list">
+                    {shown.map((note, index) => (
+                      <li key={note.id} style={{ '--hue': categoryHue(note.category), animationDelay: `${Math.min(index, 12) * 25}ms` } as CSSProperties}>
+                        <button type="button" className="kn-row" onClick={() => read(note)}>
+                          <i aria-hidden="true" />
+                          <span className="kn-row-text">
+                            <span className="kn-row-title">{note.title}</span>
+                            {note.excerpt !== '' && <span className="kn-row-excerpt">{note.excerpt}</span>}
+                          </span>
+                          <span className="kn-row-meta">{note.category} · {ago(note.updatedAt)}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+          </div>
+        )}
+    </div>
+  )
+}

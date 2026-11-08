@@ -1,7 +1,9 @@
-import { ArrowRight, CircleCheck, MessageSquare, Plus, SquareKanban } from 'lucide-react'
-import type { Bot, ChatMessage, GraphNode, HomeSummary, Org, Profile } from '../../../shared/contract'
+import { type CSSProperties, useEffect, useState } from 'react'
+import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
+import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
@@ -25,7 +27,7 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * graph of everything on this computer: businesses, agents, projects, tasks,
  * the work the team finished and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onPickNode, onSend, onNewProject }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -36,10 +38,13 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   notice: string | undefined
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
+  /** Open a project on its knowledge instead of its board. */
+  onOpenProjectKnowledge: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
   onSend: (text: string) => void
   onNewProject: () => void
 }) {
+  const [side, setSide] = useState<'map' | 'notes'>('map')
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
@@ -153,7 +158,15 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
           )}
       </section>
 
-      <section className="home-map" aria-label="Knowledge graph of everything on this computer">
+      <section className="home-map" data-side={side} aria-label="What this computer knows">
+        <div className="home-map-tabs" role="group" aria-label="Show">
+          <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
+          <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
+        </div>
+        {side === 'notes'
+          ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} />
+          : (
+            <>
         <header className="home-map-head">
           <h2>Knowledge graph</h2>
           <p>Everything on this computer: businesses, agents, projects, the work they finished and the conversations kept.</p>
@@ -181,7 +194,46 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
             ].join(' · ')}
           </p>
         )}
+            </>
+          )}
       </section>
     </main>
+  )
+}
+
+/** Each project's knowledge on Home: how many notes, in which categories, one click from opening it. */
+function ProjectScopes({ orgs, onOpen }: { orgs: Org[]; onOpen: (projectId: string, orgId: string) => void }) {
+  const [scopes, setScopes] = useState<KnowledgeScope[]>([])
+  useEffect(() => {
+    const load = (): void => void window.perkos.knowledge.scopes().then(all => setScopes(all.filter(scope => scope.kind === 'project')), () => undefined)
+    load()
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'knowledge' || event.type === 'projects') load()
+    })
+  }, [])
+  if (scopes.length === 0) return null
+  return (
+    <section className="kn-scopes" aria-label="Each project's knowledge">
+      <h3>In your projects</h3>
+      <ul>
+        {scopes.map(scope => (
+          <li key={scope.id}>
+            <button type="button" onClick={() => scope.projectId !== undefined && scope.orgId !== undefined && onOpen(scope.projectId, scope.orgId)}>
+              <span className="kn-scope-name">
+                <span className="project-mark" aria-hidden="true" />
+                {scope.label}
+                {orgs.length > 1 && <small>{orgs.find(org => org.id === scope.orgId)?.name}</small>}
+              </span>
+              <span className="kn-scope-cats">
+                {scope.notes === 0
+                  ? <em>No notes yet</em>
+                  : scope.categories.slice(0, 4).map(item => <span key={item.category} style={{ '--hue': categoryHue(item.category) } as CSSProperties}><i aria-hidden="true" />{item.category} {item.count}</span>)}
+              </span>
+              <ArrowRight className="kn-scope-go" aria-hidden="true" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
   )
 }

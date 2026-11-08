@@ -1,7 +1,8 @@
 import { type ReactNode, useState } from 'react'
-import { MessageSquare, Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
+import { BookOpen, MessageSquare, Play, Plus, Sparkles, SquareKanban } from 'lucide-react'
 import type { Bot, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { PlanDialog } from './PlanDialog'
 
@@ -33,7 +34,7 @@ export function saveChatHidden(hidden: boolean): void {
  * person. Sparky proposes tasks for the team. The project's chat sits beside
  * the columns and can be hidden.
  */
-export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = false, onToggleChat, onEdit }: {
+export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = false, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   tasks: Task[]
   agents: Bot[]
@@ -41,6 +42,9 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
   chat?: ReactNode
   chatHidden?: boolean
   onToggleChat?: () => void
+  /** Show the project's knowledge instead of its columns. */
+  knowledge?: boolean
+  onToggleKnowledge?: () => void
   onEdit: () => void
 }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
@@ -79,6 +83,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
         </div>
         <div className="head-actions">
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
+          {onToggleKnowledge !== undefined && <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={onToggleKnowledge} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>}
           {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
           <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
           {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
@@ -89,6 +94,9 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
         {showChat && chat}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
+          {knowledge
+            ? <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
+            : (
           <div className="board-columns">
             {STATUSES.map(status => {
               const column = tasks.filter(task => task.status === status)
@@ -152,6 +160,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
               )
             })}
           </div>
+            )}
         </div>
       </div>
       {dialog !== undefined && (
