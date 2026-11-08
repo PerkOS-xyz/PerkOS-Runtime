@@ -34,6 +34,10 @@ export function binaryDirs(home = homedir(), platform: NodeJS.Platform = process
     join(home, '.bun', 'bin'),
     join(home, '.volta', 'bin'),
     ...nvmBins,
+    // The ChatGPT desktop app on macOS ships the Codex CLI inside its bundle.
+    ...(platform === 'darwin'
+      ? ['/Applications', join(home, 'Applications')].map(apps => join(apps, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin'))
+      : []),
   ]
 }
 

@@ -195,3 +195,12 @@ JSON`)
     await ctx.fiber.dispose()
   })
 })
+
+describe('where vendor CLIs are found', () => {
+  it('looks inside the ChatGPT app for Codex on macOS only', async () => {
+    const { binaryDirs } = await import('../src/main/core/cli')
+    expect(binaryDirs('/Users/me', 'darwin')).toContain('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin')
+    expect(binaryDirs('/Users/me', 'darwin')).toContain('/Users/me/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin')
+    expect(binaryDirs('/home/me', 'linux').some(dir => dir.includes('ChatGPT.app'))).toBe(false)
+  })
+})
