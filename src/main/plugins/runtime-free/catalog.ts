@@ -25,6 +25,8 @@ export interface FreeProvider {
   /** Preferred default models, best first. An entry matches exactly, or else as part of an id. */
   prefer: string[]
   headers?: Record<string, string>
+  /** The bearer token a keyless provider accepts, for clients that always send one. */
+  anonymousKey?: string
 }
 
 /** Ids of speech, embedding, image, safety and other models that cannot hold a chat. */
@@ -40,6 +42,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     caveat: 'Kilo may use messages sent to its free models for training.',
     baseUrl: 'https://api.kilo.ai/api/gateway/v1',
     modelsUrl: 'https://api.kilo.ai/api/gateway/models',
+    anonymousKey: 'anonymous',
     freeOnly: endsFree,
     prefer: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'nvidia/nemotron-3.5-lightning:free'],
   },

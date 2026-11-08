@@ -12,6 +12,7 @@ import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
 import { Connections } from './connections'
+import { Engine } from './engine'
 import { Home } from './home'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
@@ -45,6 +46,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
+  await ctx.plugin(Engine, { dataDir: options.dataDir })
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   await ctx.plugin(Work, { dataDir: options.dataDir })

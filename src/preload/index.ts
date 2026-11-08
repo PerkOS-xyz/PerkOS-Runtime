@@ -78,6 +78,10 @@ const api: PerkosApi = {
     send: (botId, text) => call('chats.send', botId, text),
     stop: botId => call('chats.stop', botId),
     clear: botId => call('chats.clear', botId),
+    folder: botId => call('chats.folder', botId),
+    pickFolder: botId => call('chats.pickFolder', botId),
+    clearFolder: botId => call('chats.clearFolder', botId),
+    answer: (approvalId, allow) => call('chats.answer', approvalId, allow),
   },
   openExternal: url => call('openExternal', url),
   onEvent: listener => {

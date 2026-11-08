@@ -197,6 +197,8 @@ export interface RuntimeAction {
 
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
+  /** Agents on this runtime can work in a folder with tools. */
+  tools?: boolean
   id: string
   label: string
   /** Where answers come from, for example "On this computer". */
@@ -241,10 +243,34 @@ export interface ConnectionView {
 }
 
 /** One message in a bot's conversation. */
+/** A tool an agent used in a turn, as the chat shows it. */
+export interface ToolView {
+  /** The call's id, unique in its turn. */
+  id: string
+  /** The tool, such as `bash`, `read` or `edit`. */
+  name: string
+  /** One line: the command, the file or the pattern. */
+  title: string
+  state: 'running' | 'done' | 'failed'
+  /** The end of what the tool returned, kept short. */
+  output?: string
+}
+
+/** A question the agent engine puts to the person before a tool may go further. */
+export interface ApprovalView {
+  id: string
+  tool: string
+  /** The agent's own reason for asking. */
+  reason: string
+  state: 'asking' | 'allowed' | 'refused' | 'withdrawn'
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   at: number
+  /** For assistant messages from the agent engine: the tools used on the way. */
+  tools?: ToolView[]
   /** For assistant messages: runtime and model that answered. */
   source?: string
   /** True when the answer stopped early (stopped by the person or an error). */
@@ -269,6 +295,10 @@ export type CoreEvent =
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
+  // A tool started or finished; the same id comes again with its result.
+  | { type: 'turn/tool'; botId: string; chatId: string; turnId: string; tool: ToolView }
+  // An approval was asked or settled; the same id comes again when it settles.
+  | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
@@ -348,6 +378,14 @@ export interface PerkosApi {
     send(botId: string, text: string): Promise<{ turnId: string }>
     stop(botId: string): Promise<void>
     clear(botId: string): Promise<void>
+    /** The folder an agent works in, or undefined when it only chats. */
+    folder(botId: string): Promise<string | undefined>
+    /** Ask the person for a folder and let the agent work in it. Undefined when they cancel. */
+    pickFolder(botId: string): Promise<string | undefined>
+    /** Stop working in a folder; the agent only chats again. */
+    clearFolder(botId: string): Promise<void>
+    /** Answer an approval the agent engine asked for. */
+    answer(approvalId: string, allow: boolean): Promise<void>
   }
   openExternal(url: string): Promise<void>
   onEvent(listener: (event: CoreEvent) => void): () => void

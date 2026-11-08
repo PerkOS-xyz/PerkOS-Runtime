@@ -49,7 +49,7 @@ export class Runtimes extends Service {
 
   /** @returns every runtime's current status, in registration order. */
   async statuses(): Promise<RuntimeStatus[]> {
-    return Promise.all([...this.entries.values()].map(async runtime => runtime.status()))
+    return Promise.all([...this.entries.values()].map(async runtime => ({ ...await runtime.status(), ...(runtime.route === undefined ? {} : { tools: true }) })))
   }
 
   /** Re-read every status and announce it when anything changed. */

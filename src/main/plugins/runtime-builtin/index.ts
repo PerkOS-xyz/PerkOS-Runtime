@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
 import { field } from '../../core/json'
-import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
+import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { BUILTIN_MODEL, BuiltinEngine, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
 
@@ -94,6 +94,13 @@ class BuiltinRuntime implements BotRuntime {
       this.install = undefined
       this.onChange()
     }
+  }
+
+  async route(): Promise<EngineRoute> {
+    if (!this.engine.installed()) throw new Error(`Download ${BUILTIN_MODEL.label} in Settings, under Models, first.`)
+    const server = await this.engine.start()
+    this.onChange()
+    return { id: 'builtin', label: BUILTIN_MODEL.label, baseURL: server.baseURL, apiKey: server.apiKey, model: BUILTIN_MODEL.id, contextWindow: server.context, maxTokens: 8192 }
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
