@@ -52,3 +52,14 @@ export function shortOutput(output: string, limit = 600): string {
   const trimmed = output.trim()
   return trimmed.length <= limit ? trimmed : `…${trimmed.slice(-limit)}`
 }
+
+/**
+ * A tool can return normally and still have failed: a command that exits
+ * with an error, or one the sandbox stopped.
+ * @param ok - whether the tool itself reported success.
+ * @param output - what it returned.
+ * @returns whether the chat should show it as failed.
+ */
+export function toolFailed(ok: boolean, output: string): boolean {
+  return !ok || /\[exit code: (?!0\])-?\d+\]/.test(output) || /\[sandbox: [^\]]*denied/.test(output)
+}

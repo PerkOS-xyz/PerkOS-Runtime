@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { readdirSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Engine } from './engine'
 import type { BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
@@ -81,6 +81,7 @@ export class Chats extends Service {
 
   private readonly dir: string
   private readonly foldersFile: string
+  private readonly accessFile: string
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
 
@@ -88,6 +89,7 @@ export class Chats extends Service {
     super(ctx, 'chats')
     this.dir = join(config.dataDir, 'chats')
     this.foldersFile = join(config.dataDir, 'folders.json')
+    this.accessFile = join(config.dataDir, 'access.json')
   }
 
   private folders(): Record<string, string> {
@@ -102,6 +104,29 @@ export class Chats extends Service {
   folder(chatId: string): string | undefined {
     const folder = this.folders()[chatId]
     return typeof folder === 'string' ? folder : undefined
+  }
+
+  /**
+   * @param chatId - a conversation.
+   * @returns how far its agent may reach: `ask` (the folder, and asks before going outside) or `full`.
+   */
+  access(chatId: string): AccessMode {
+    const value = readJson(this.accessFile, {})
+    return typeof value === 'object' && value !== null && (value as Record<string, unknown>)[chatId] === 'full' ? 'full' : 'ask'
+  }
+
+  /**
+   * Let the conversation's agent run anything on this computer, or only in its folder without asking.
+   * @param chatId - a conversation.
+   * @param access - the new reach; it applies from the agent's next tool call.
+   */
+  async setAccess(chatId: string, access: AccessMode): Promise<void> {
+    this.fileOf(chatId)
+    const value = readJson(this.accessFile, {})
+    const stored = typeof value === 'object' && value !== null ? value as Record<string, string> : {}
+    const { [chatId]: _previous, ...rest } = stored
+    writeJson(this.accessFile, access === 'full' ? { ...rest, [chatId]: 'full' } : rest)
+    await this.ctx.get('engine')?.setAccess(chatId, access)
   }
 
   /**
@@ -290,8 +315,13 @@ export class Chats extends Service {
       '',
       'The person\'s new message:',
     ].join('\n')
+    const access = this.access(chatId)
     const persona = [
       `You are ${bot.name}, an agent in PerkOS Agent. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
+      access === 'full'
+        ? 'You have full access to this computer: run any command the task needs, inside or outside the folder, without asking. Be careful with anything that cannot be undone.'
+        : 'Inside the folder you can run any command. A command that writes outside it needs the person\'s approval: request it with a short reason.',
+      'When a command needs the person themselves (a sign-in, a password, an interactive prompt), ask them to run it in the terminal of this chat.',
       bot.instructions,
       turn.brief,
     ].filter(part => part.trim() !== '').join('\n\n')
@@ -308,6 +338,7 @@ export class Chats extends Service {
         runtime: turn.runtime,
         model: turn.model,
         persona,
+        access,
         text: latest?.role === 'user' ? latest.content : '',
         earlier,
         signal: turn.controller.signal,

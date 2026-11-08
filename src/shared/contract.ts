@@ -243,6 +243,13 @@ export interface ConnectionView {
 }
 
 /** One message in a bot's conversation. */
+/**
+ * How far an agent that works in a folder may reach: `ask` runs anything in
+ * its folder and asks before writing outside it; `full` runs any command on
+ * this computer without asking.
+ */
+export type AccessMode = 'ask' | 'full'
+
 /** A tool an agent used in a turn, as the chat shows it. */
 export interface ToolView {
   /** The call's id, unique in its turn. */
@@ -299,6 +306,9 @@ export type CoreEvent =
   | { type: 'turn/tool'; botId: string; chatId: string; turnId: string; tool: ToolView }
   // An approval was asked or settled; the same id comes again when it settles.
   | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
+  // Output from a terminal the window opened, and its end.
+  | { type: 'terminal/data'; terminalId: string; data: string }
+  | { type: 'terminal/exit'; terminalId: string; code: number }
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
@@ -386,6 +396,16 @@ export interface PerkosApi {
     clearFolder(botId: string): Promise<void>
     /** Answer an approval the agent engine asked for. */
     answer(approvalId: string, allow: boolean): Promise<void>
+    /** How far the agent may reach on this computer. */
+    access(botId: string): Promise<AccessMode>
+    setAccess(botId: string, access: AccessMode): Promise<void>
+  }
+  /** A real terminal on this computer, for the person, in the agent's folder (or the home folder). */
+  terminal: {
+    open(botId: string, cols: number, rows: number): Promise<string>
+    write(terminalId: string, data: string): Promise<void>
+    resize(terminalId: string, cols: number, rows: number): Promise<void>
+    close(terminalId: string): Promise<void>
   }
   openExternal(url: string): Promise<void>
   onEvent(listener: (event: CoreEvent) => void): () => void

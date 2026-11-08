@@ -10,8 +10,8 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ApprovalView, ToolView } from '../../shared/contract'
-import { DshKernel, type TurnOutcome } from '../engine/dsh'
-import { describeTool, shortOutput } from '../engine/tools'
+import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
+import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
 
@@ -34,6 +34,8 @@ export interface EngineTurn {
   model: string
   /** Who the agent is and how it works, as the start of its system prompt. */
   persona: string
+  /** How far it may reach on this computer. */
+  access: Access
   text: string
   /** The conversation before the folder was set, for a session that starts now. */
   earlier: string
@@ -115,6 +117,7 @@ export class Engine extends Service {
     let thinking = false
     const outcome = await kernel.turn(agent, {
       route,
+      access: turn.access,
       persona: turn.persona,
       text,
       signal: turn.signal,
@@ -135,7 +138,7 @@ export class Engine extends Service {
           }
           case 'tool-end': {
             const started = tools.get(event.id)
-            const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: event.ok ? 'done' : 'failed', output: shortOutput(event.output) }
+            const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: toolFailed(event.ok, event.output) ? 'failed' : 'done', output: shortOutput(event.output) }
             tools.set(event.id, tool)
             turn.onTool(tool)
             return
@@ -160,6 +163,16 @@ export class Engine extends Service {
     }).finally(() => this.waiting.delete(approval.id))
     turn.onApproval({ ...approval, state: allow === undefined ? 'withdrawn' : allow ? 'allowed' : 'refused' })
     return allow === true
+  }
+
+  /**
+   * Change how far a conversation's agent may reach, from its next tool call.
+   * @param chatId - the conversation.
+   * @param access - the new reach.
+   */
+  async setAccess(chatId: string, access: Access): Promise<void> {
+    const current = this.live.get(chatId)
+    if (current !== undefined) (await this.kernel)?.setAccess(current.agent, access)
   }
 
   /**

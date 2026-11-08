@@ -64,6 +64,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
  * @returns a disposer that removes the handlers.
  */
 export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
+  const opened = new Set<string>()
   const handlers: Record<string, (...args: unknown[]) => unknown> = {
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
@@ -133,6 +134,19 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     },
     'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
     'chats.answer': (approvalId, allow) => ctx.engine.answer(text(approvalId, 'approval'), allow === true),
+    'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
+    'chats.setAccess': (botId, access) => ctx.chats.setAccess(text(botId, 'agent'), access === 'full' ? 'full' : 'ask'),
+    'terminal.open': (botId, cols, rows) => {
+      const id = ctx.terminals.open(ctx.chats.folder(text(botId, 'agent')), Number(cols), Number(rows))
+      opened.add(id)
+      return id
+    },
+    'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
+    'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
+    'terminal.close': id => {
+      opened.delete(text(id, 'terminal'))
+      ctx.terminals.close(text(id, 'terminal'))
+    },
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')
@@ -156,9 +170,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow): () => void {
     ctx.on('work/changed', work => send({ type: 'work', work })),
     ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
     ctx.on('turn/event', event => send(event)),
+    ctx.on('terminal/data', (terminalId, data) => send({ type: 'terminal/data', terminalId, data })),
+    ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
   ]
   return () => {
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
+    // Terminals belong to the window that opened them.
+    for (const id of opened) ctx.terminals.close(id)
     for (const dispose of disposers) dispose()
   }
 }
