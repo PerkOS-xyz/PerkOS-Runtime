@@ -101,18 +101,23 @@ export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'p
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
   id: string
-  type: 'sparky' | 'business' | 'agent' | 'project' | 'task' | 'model'
+  /** `chat`: a conversation the system keeps, with an agent or about a project. */
+  type: 'sparky' | 'business' | 'agent' | 'project' | 'task' | 'model' | 'chat'
   label: string
   /** The business it belongs to, so a click can open it there. */
   orgId?: string
   /** For agents and models: whether they can answer now. For tasks: the column. */
   state?: string
+  /** For tasks: the team finished work on it, which the system now keeps. */
+  learned?: boolean
+  /** A line to show on hover: the finished work, or how long a conversation is. */
+  detail?: string
 }
 
 export interface GraphLink {
   source: string
   target: string
-  kind: 'works for' | 'belongs to' | 'on' | 'assigned to' | 'thinks with' | 'coordinates'
+  kind: 'works for' | 'belongs to' | 'on' | 'assigned to' | 'thinks with' | 'coordinates' | 'talked with' | 'about'
 }
 
 /** A conversation to pick up, from any business. */

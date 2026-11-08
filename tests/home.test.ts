@@ -8,7 +8,9 @@ import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import type { BotRuntime } from '../src/main/core/runtime'
+import { ProjectChat } from '../src/main/core/project-chat'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { sparkyOf } from '../src/shared/setup'
 import { Runtimes } from '../src/main/core/runtimes'
 
 let dataDir: string
@@ -21,12 +23,20 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
+let requests: RuntimeChatRequest[] = []
+
 const echo: BotRuntime = {
   id: 'echo',
   status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
-  async *chat() {
+  async *chat(request) {
+    requests.push(request)
     yield { type: 'text', delta: 'On it.' }
   },
+}
+
+const until = async (check: () => boolean): Promise<void> => {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
+  expect(check()).toBe(true)
 }
 
 describe('home', () => {
@@ -71,6 +81,53 @@ describe('home', () => {
       expect(nodes.some(node => node.id === link.source)).toBe(true)
       expect(nodes.some(node => node.id === link.target)).toBe(true)
     }
+    await ctx.fiber.dispose()
+  })
+
+  it('keeps conversations and finished work in the graph, and tells Sparky where every business stands', async () => {
+    requests = []
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(ProjectChat)
+    await ctx.plugin(Home)
+    ctx.effect(() => ctx.runtimes.add(echo))
+    const sparky = sparkyOf(ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is missing.')
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'echo', model: '', instructions: '' })
+    const launch = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
+    const menu = ctx.projects.createTask({ projectId: launch.id, name: 'Write the menu', agentId: scout.id })
+    ctx.projects.record(menu.id, { status: 'Review', result: 'Six drinks.' })
+    ctx.orgs.create('Two-Table Cafe')
+
+    ctx.chats.send(sparky.id, 'What is waiting for me?')
+    await until(() => ctx.chats.history(sparky.id).length === 2)
+    const brief = requests[0]?.bot.instructions ?? ''
+    expect(brief).toContain('- My business. Agents: Scout (researcher).')
+    expect(brief).toContain('  - Launch day: 0 of 1 done. Goal: Open on Friday.')
+    // A new business opens as it is made.
+    expect(brief).toContain('- Two-Table Cafe (open now). Agents: none yet.')
+    expect(brief).toContain('Waiting for the person\'s review:\n- Write the menu (Launch day, Scout)')
+    // Other agents' own chats do not get Sparky's brief.
+    ctx.chats.send(scout.id, 'Hello')
+    await until(() => ctx.chats.history(scout.id).length === 2)
+    expect(requests[1]?.bot.instructions).toBe('')
+
+    ctx.projectChat.send(launch.id, 'Where are we?', scout.id)
+    await until(() => ctx.projectChat.history(launch.id, scout.id).length === 2)
+    const { nodes, links } = (await ctx.home.summary()).graph
+    expect(nodes.find(node => node.id === `task:${menu.id}`)).toMatchObject({ learned: true, detail: 'Six drinks.' })
+    expect(nodes.filter(node => node.type === 'chat').map(node => node.label).sort()).toEqual(['Chat with Scout', 'Chat with Sparky', 'Scout on Launch day'])
+    expect(links).toEqual(expect.arrayContaining([
+      { source: `chat:${sparky.id}`, target: 'sparky', kind: 'talked with' },
+      { source: `chat:${scout.id}`, target: `agent:${scout.id}`, kind: 'talked with' },
+      { source: `chat:project-${launch.id}-${scout.id}`, target: `project:${launch.id}`, kind: 'about' },
+      { source: `chat:project-${launch.id}-${scout.id}`, target: `agent:${scout.id}`, kind: 'talked with' },
+    ]))
     await ctx.fiber.dispose()
   })
 })

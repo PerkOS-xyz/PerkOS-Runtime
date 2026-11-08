@@ -13,7 +13,7 @@ import logoName from './assets/logo-name.png'
 import { Embers } from './welcome/Embers'
 import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
-import { BusinessSwitcher } from './work/BusinessSwitcher'
+import { BusinessTile, TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
@@ -25,11 +25,11 @@ type LiveAnswer = LiveTurn & { botId: string }
 
 type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings'
 
-/** The tabs at the top of the rail, with their keyboard shortcuts. */
+/** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 const TABS = [
   { id: 'home', label: 'Home', Icon: House, key: '1' },
-  { id: 'agents', label: 'Agents', Icon: Users, key: '2' },
-  { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '3' },
+  { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
+  { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
 ] as const
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
 
@@ -214,7 +214,7 @@ export function App() {
     }
   }, [projectId, projectSpeaker])
 
-  // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the tabs from anywhere.
+  // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the sections from anywhere.
   useEffect(() => {
     if (screen !== 'app') return
     const onKey = (event: KeyboardEvent): void => {
@@ -233,14 +233,13 @@ export function App() {
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
 
-  // Home: Sparky's conversation. Home, Agents and Projects: a fresh summary whenever the work changes while they are open.
+  // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
   useEffect(() => {
     if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
   }, [view, sparky?.id])
-  const overview = view === 'home' || view === 'agents' || view === 'projects'
   useEffect(() => {
-    if (!overview || screen !== 'app') return
+    if (screen !== 'app') return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const load = (): void => {
@@ -256,7 +255,7 @@ export function App() {
       if (timer !== undefined) clearTimeout(timer)
       off()
     }
-  }, [overview, screen])
+  }, [screen])
 
   /** Open an agent's chat, switching to its business first when it works for another one. */
   const openChat = (botId: string, orgId?: string): void => {
@@ -277,8 +276,10 @@ export function App() {
     else if (kind === 'task') {
       const project = summary?.graph.links.find(link => link.source === node.id && link.kind === 'on')?.target.replace('project:', '')
       if (project !== undefined) openProject(project, node.orgId ?? activeOrgId)
-    } else if (kind === 'org' && id !== activeOrgId) void window.perkos.orgs.setActive(id)
-    else if (kind === 'model') openSettings('models')
+    } else if (kind === 'org') {
+      if (id !== activeOrgId) void window.perkos.orgs.setActive(id)
+      setView('projects')
+    } else if (kind === 'model') openSettings('models')
   }
 
   // Switching business leaves the other business's agent and project behind.
@@ -311,6 +312,13 @@ export function App() {
     }
   }
   const inProject = view === 'project' && project !== undefined
+  /** Switch business and stay in the section; a project or an agent of the other business is left behind. */
+  const switchBusiness = (orgId: string): void => {
+    if (orgId === activeOrgId) return
+    void window.perkos.orgs.setActive(orgId)
+    if (view === 'project') setView('projects')
+    else if (view === 'chat' && bot?.orgId !== undefined) setView('agents')
+  }
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
     <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => setView(id)}>
       <Icon aria-hidden="true" />
@@ -354,63 +362,41 @@ export function App() {
     <div className="app">
       <nav className="rail" aria-label="PerkOS Agent">
         <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Agent</span></button>
-        {/* Home spans every business; Agents and Projects belong to the open one, so they sit under its switcher. */}
+        {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
         <div className="rail-tabs rail-tabs-home">{TABS.filter(item => item.id === 'home').map(railTab)}</div>
-        <BusinessSwitcher orgs={orgs} activeOrgId={activeOrgId} onNew={() => setBusinessDialog({})} onRename={org => setBusinessDialog({ org })} />
-        <div className="rail-tabs">{TABS.filter(item => item.id !== 'home').map(railTab)}</div>
-        <div className="rail-scroll">
-          <div className="eyebrow">Agents{inProject && <span className="eyebrow-hint">talk beside the board</span>}</div>
-          <ul className="bot-list">
-            {agents.map((item, index) => {
-              const runtime = runtimeOf(item)
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    className="bot-item"
-                    style={{ animationDelay: `${index * 40}ms` }}
-                    aria-current={inProject ? (projectSpeaker ?? sparky?.id) === item.id : view === 'chat' && item.id === selectedId}
-                    title={inProject ? `Talk to ${item.name} beside the board` : undefined}
-                    onClick={() => {
-                      if (inProject) {
-                        talkInProject(item.id)
-                        return
-                      }
-                      setSelectedId(item.id)
-                      setView('chat')
-                    }}
-                  >
-                    <AgentOrb name={item.name} role={item.role} {...(item.avatar === undefined ? {} : { avatar: item.avatar })} size={42} status={runtime?.state === 'ready' ? 'available' : null} thinking={answering(item.id) || work.some(run => run.agentId === item.id && run.state === 'working')} />
-                    <span>
-                      <span className="name">{item.name}</span>
-                      <br />
-                      <span className="meta">{runtime?.label ?? item.runtime}{item.model !== '' ? ` · ${item.model}` : ''}</span>
-                    </span>
-                    <span className="dot" data-state={runtime?.state ?? 'unavailable'} />
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-          <div className="eyebrow eyebrow-row">
-            <span>Projects</span>
-            <button type="button" className="eyebrow-add" aria-label="New project" title="New project" onClick={() => setProjectDialog({})}>+</button>
-          </div>
-          <ul className="project-list">
-            {orgProjects.map(item => (
-              <li key={item.id}>
-                <button type="button" className="project-item" aria-current={view === 'project' && item.id === projectId} onClick={() => { setProjectId(item.id); setView('project') }}>
-                  <span className="project-mark" aria-hidden="true" />
-                  <span className="project-name">{item.name}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          {orgProjects.length === 0 && <button type="button" className="project-empty" onClick={() => setProjectDialog({})}>Start a project and give its tasks to your agents.</button>}
+        <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
+          <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span>{activeOrg?.name ?? 'This business'}</span></div>
+          <div className="rail-tabs">{TABS.filter(item => item.id !== 'home').map(railTab)}</div>
         </div>
-        <button type="button" className="new-bot" onClick={() => setDialog({})}>+ New agent</button>
+        <div className="rail-fill" />
         <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
       </nav>
+
+      <div className="frame">
+        <TopBar
+          place={view}
+          orgs={orgs}
+          activeOrg={activeOrg}
+          projects={orgProjects}
+          project={view === 'project' ? project : undefined}
+          agents={agents}
+          agent={view === 'chat' ? bot : undefined}
+          sparky={sparky}
+          summary={summary}
+          onBusiness={switchBusiness}
+          onNewBusiness={() => setBusinessDialog({})}
+          onRenameBusiness={org => setBusinessDialog({ org })}
+          onProjects={() => setView('projects')}
+          onProject={id => openProject(id, activeOrgId)}
+          onNewProject={() => setProjectDialog({})}
+          onAgents={() => setView('agents')}
+          onAgent={id => openChat(id)}
+          onNewAgent={() => setDialog({})}
+          onSparky={() => {
+            if (inProject) talkInProject(undefined)
+            else setView('home')
+          }}
+        />
 
       {view === 'home'
         ? (
@@ -420,15 +406,19 @@ export function App() {
             summary={summary}
             bots={bots}
             orgs={orgs}
-            activeOrgId={activeOrgId}
             history={sparky !== undefined && selectedId === sparky.id ? history : []}
             live={sparky === undefined ? undefined : live[sparky.id]}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
             onPickNode={pickNode}
-            onSent={message => setHistory(messages => [...messages, message])}
-            onNotice={text => { if (sparky !== undefined) setNotice({ chatId: sparky.id, text }) }}
+            onSend={text => {
+              if (sparky === undefined) return
+              setNotice(current => (current?.chatId === sparky.id ? undefined : current))
+              setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
+              window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
+            }}
+            onNewProject={() => setProjectDialog({})}
           />
         )
         : view === 'agents'
@@ -473,6 +463,7 @@ export function App() {
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.chatId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
+      </div>
 
       {businessDialog !== undefined && (
         <BusinessDialog

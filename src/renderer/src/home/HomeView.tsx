@@ -1,13 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, CircleCheck, MessageSquare, SquareKanban } from 'lucide-react'
+import { ArrowRight, CircleCheck, MessageSquare, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, ChatMessage, GraphNode, HomeSummary, Org, Profile } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { KnowledgeGraph } from './KnowledgeGraph'
-
-export interface LiveSparky {
-  text: string
-  status?: string
-}
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -18,168 +13,174 @@ function ago(at: number): string {
   return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`
 }
 
+/** How many items each "pick up" list shows on Home. */
+const PICK = 3
+
+const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
+
 /**
- * Home: Sparky at the center of the local knowledge graph, ready to talk, and
- * everything to pick up from any business: work waiting for review, projects
- * and conversations. Opening something from another business switches to it.
+ * Home, in two halves. On the left, Sparky waits for the person: to pick up a
+ * project or a conversation from any business, to start a new project, or just
+ * to answer a question with no project at all. On the right, the knowledge
+ * graph of everything on this computer: businesses, agents, projects, tasks,
+ * the work the team finished and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, activeOrgId, history, live, notice, onOpenChat, onOpenProject, onPickNode, onSent, onNotice }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onPickNode, onSend, onNewProject }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
   bots: Bot[]
   orgs: Org[]
-  activeOrgId: string
   history: ChatMessage[]
-  live: LiveSparky | undefined
+  live: LiveTurn | undefined
   notice: string | undefined
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
-  onSent: (message: ChatMessage) => void
-  onNotice: (text: string) => void
+  onSend: (text: string) => void
+  onNewProject: () => void
 }) {
-  const [draft, setDraft] = useState('')
-  const convo = useRef<HTMLDivElement>(null)
-  const recent = history.slice(-4)
-  const businessOf = (orgId: string | undefined): string | undefined => (orgId === undefined || orgId === activeOrgId ? undefined : orgs.find(org => org.id === orgId)?.name)
-
-  useEffect(() => {
-    convo.current?.scrollTo({ top: convo.current.scrollHeight, behavior: 'smooth' })
-  }, [history.length, live?.text])
-
-  const send = (): void => {
-    const text = draft.trim()
-    if (text === '' || sparky === undefined || live !== undefined) return
-    setDraft('')
-    window.perkos.chats.send(sparky.id, text).then(
-      () => onSent({ role: 'user', content: text, at: Date.now() }),
-      (failure: unknown) => onNotice(failure instanceof Error ? failure.message : String(failure)),
-    )
-  }
-
+  // With more than one business, every item says whose it is.
+  const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
-  const nothing = summary !== undefined && summary.review.length === 0 && summary.projects.length === 0 && summary.chats.length === 0
+  const review = summary?.review.slice(0, PICK) ?? []
+  const projects = summary?.projects.slice(0, PICK) ?? []
+  const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
+  const anything = review.length > 0 || projects.length > 0 || chats.length > 0
+  const nodes = summary?.graph.nodes ?? []
+  const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
+  const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
+
+  const pickUp = (
+    <section className="home-pick" aria-label="Pick up where you left off">
+      <div className="home-pick-intro">
+        {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={26} />}
+        <p>{summary === undefined ? 'Looking at your work…' : anything ? 'Here is where we left off. Pick something up, start a new project, or just ask me anything.' : 'Nothing to pick up yet. Start a project, or just ask me anything.'}</p>
+      </div>
+      {review.length > 0 && (
+        <div className="home-pick-group">
+          <h3><CircleCheck aria-hidden="true" />Waiting for your review</h3>
+          {review.map(item => {
+            const agent = bots.find(bot => bot.id === item.agentId)
+            return (
+              <button key={item.taskId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
+                {agent !== undefined ? <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} /> : <span className="resume-dot" />}
+                <span className="resume-text">
+                  <span className="resume-name">{item.name}</span>
+                  <span className="resume-meta">{[agent?.name, businessOf(item.orgId), ago(item.at)].filter(Boolean).join(' · ')}</span>
+                </span>
+                <ArrowRight className="resume-go" aria-hidden="true" />
+              </button>
+            )
+          })}
+        </div>
+      )}
+      {projects.length > 0 && (
+        <div className="home-pick-group">
+          <h3><SquareKanban aria-hidden="true" />Projects</h3>
+          {projects.map(item => (
+            <button key={item.projectId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
+              <span className="resume-project" aria-hidden="true" />
+              <span className="resume-text">
+                <span className="resume-name">{item.name}</span>
+                <span className="resume-progress" aria-label={`${item.done} of ${item.total} done`}><i style={{ width: `${item.total === 0 ? 0 : Math.round((item.done / item.total) * 100)}%` }} /></span>
+                <span className="resume-meta">{[`${item.done} of ${item.total} done`, item.working > 0 ? `${item.working} in progress` : '', item.review > 0 ? `${item.review} to review` : '', businessOf(item.orgId)].filter(Boolean).join(' · ')}</span>
+              </span>
+              <ArrowRight className="resume-go" aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      )}
+      {chats.length > 0 && (
+        <div className="home-pick-group">
+          <h3><MessageSquare aria-hidden="true" />Conversations</h3>
+          {chats.map(item => {
+            const agent = bots.find(bot => bot.id === item.botId)
+            if (agent === undefined) return null
+            return (
+              <button key={item.botId} type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
+                <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} />
+                <span className="resume-text">
+                  <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
+                  <span className="resume-meta">{item.fromAgent ? '' : 'You: '}{item.snippet}</span>
+                </span>
+                <ArrowRight className="resume-go" aria-hidden="true" />
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
 
   return (
     <main className="stage home">
-      <section className="home-main" aria-label="Sparky and your system">
-        <div className="home-graph">
-          {summary !== undefined && <KnowledgeGraph nodes={summary.graph.nodes} links={summary.graph.links} bots={bots} onPick={onPickNode} />}
-          <div className="home-legend" aria-hidden="true">
-            <span data-kind="business">Businesses</span>
-            <span data-kind="agent">Agents</span>
-            <span data-kind="project">Projects</span>
-            <span data-kind="task">Tasks</span>
-            <span data-kind="model">Models</span>
+      <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
+        <header className="home-sparky-head">
+          {sparky !== undefined && (
+            <span className="home-sparky-face" data-live={live !== undefined}>
+              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={72} thinking={live !== undefined} />
+            </span>
+          )}
+          <div>
+            <h1>{greeting}, {profile.name}.</h1>
+            <p>What should we work on?</p>
           </div>
-        </div>
-        <h1 className="home-hello">{greeting}, {profile.name}. <span>What should we work on?</span></h1>
-        <div className="home-talk">
-          {(recent.length > 0 || live !== undefined) && (
-            <div className="home-convo" ref={convo} aria-live="polite">
-              {recent.map(message => (
-                <div key={`${message.at}-${message.role}`} className="home-msg" data-role={message.role}>
-                  {message.role === 'assistant' && sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={24} />}
-                  <span>{message.content}</span>
-                </div>
-              ))}
-              {live !== undefined && (
-                <div className="home-msg" data-role="assistant" data-live="true">
-                  {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={24} thinking />}
-                  <span>{live.text === '' ? live.status ?? 'Thinking…' : live.text}</span>
+        </header>
+        {sparky === undefined
+          ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
+          : (
+            <Conversation
+              speaker={sparky}
+              history={history}
+              live={live}
+              notice={notice}
+              placeholder="Ask Sparky anything, about any project or none"
+              lead={pickUp}
+              empty={null}
+              onSend={onSend}
+              onStop={() => void window.perkos.chats.stop(sparky.id)}
+              above={(
+                <div className="home-starts">
+                  <button type="button" className="home-start" data-primary="true" onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
+                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What needs me today?')}>What needs me today?</button>
+                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What can you and the team do for me?')}>What can you do?</button>
                 </div>
               )}
-            </div>
-          )}
-          {notice !== undefined && <p className="notice home-notice">{notice}</p>}
-          <form className="home-ask" onSubmit={event => { event.preventDefault(); send() }}>
-            <textarea
-              rows={1}
-              value={draft}
-              placeholder="Ask Sparky to plan a project, set up an agent, or explain anything here"
-              aria-label="Message Sparky"
-              onChange={event => setDraft(event.target.value)}
-              onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send() } }}
             />
-            {live !== undefined && sparky !== undefined
-              ? <button type="button" className="ghost" onClick={() => void window.perkos.chats.stop(sparky.id)}>Stop</button>
-              : <button type="submit" className="primary" disabled={draft.trim() === '' || sparky === undefined}>Send</button>}
-          </form>
-        </div>
+          )}
       </section>
 
-      <aside className="home-resume" aria-label="Pick up where you left off">
-        <h2>Pick up where you left off</h2>
-        {summary === undefined && <p className="home-empty">Looking at your work…</p>}
-        {nothing && <p className="home-empty">Nothing yet. Start a project in the left column, or ask Sparky to plan one.</p>}
-        {summary !== undefined && summary.review.length > 0 && (
-          <section>
-            <h3><CircleCheck aria-hidden="true" />Waiting for your review</h3>
-            <ul>
-              {summary.review.map(item => {
-                const agent = bots.find(bot => bot.id === item.agentId)
-                return (
-                  <li key={item.taskId}>
-                    <button type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-                      {agent !== undefined ? <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={30} /> : <span className="resume-dot" />}
-                      <span className="resume-text">
-                        <span className="resume-name">{item.name}</span>
-                        <span className="resume-meta">{[agent?.name, businessOf(item.orgId), ago(item.at)].filter(Boolean).join(' · ')}</span>
-                      </span>
-                      <ArrowRight className="resume-go" aria-hidden="true" />
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          </section>
+      <section className="home-map" aria-label="Knowledge graph of everything on this computer">
+        <header className="home-map-head">
+          <h2>Knowledge graph</h2>
+          <p>Everything on this computer: businesses, agents, projects, the work they finished and the conversations kept.</p>
+        </header>
+        <div className="home-graph">
+          {summary !== undefined && <KnowledgeGraph nodes={summary.graph.nodes} links={summary.graph.links} bots={bots} onPick={onPickNode} />}
+        </div>
+        <div className="home-legend" aria-hidden="true">
+          <span data-kind="business">Businesses</span>
+          <span data-kind="agent">Agents</span>
+          <span data-kind="project">Projects</span>
+          <span data-kind="task">Tasks</span>
+          <span data-kind="learned">Finished work</span>
+          <span data-kind="chat">Conversations</span>
+          <span data-kind="model">Models</span>
+        </div>
+        {summary !== undefined && (
+          <p className="home-map-stats">
+            {[
+              plural(count(node => node.type === 'business'), 'business', 'businesses'),
+              plural(count(node => node.type === 'agent' || node.type === 'sparky'), 'agent'),
+              plural(count(node => node.type === 'project'), 'project'),
+              `${count(node => node.learned === true)} finished`,
+              plural(count(node => node.type === 'chat'), 'conversation'),
+            ].join(' · ')}
+          </p>
         )}
-        {summary !== undefined && summary.projects.length > 0 && (
-          <section>
-            <h3><SquareKanban aria-hidden="true" />Projects</h3>
-            <ul>
-              {summary.projects.slice(0, 6).map(item => (
-                <li key={item.projectId}>
-                  <button type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-                    <span className="resume-project" aria-hidden="true" />
-                    <span className="resume-text">
-                      <span className="resume-name">{item.name}</span>
-                      <span className="resume-progress" aria-label={`${item.done} of ${item.total} done`}><i style={{ width: `${item.total === 0 ? 0 : Math.round((item.done / item.total) * 100)}%` }} /></span>
-                      <span className="resume-meta">{[`${item.done} of ${item.total} done`, item.working > 0 ? `${item.working} in progress` : '', item.review > 0 ? `${item.review} to review` : '', businessOf(item.orgId)].filter(Boolean).join(' · ')}</span>
-                    </span>
-                    <ArrowRight className="resume-go" aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-        {summary !== undefined && summary.chats.length > 0 && (
-          <section>
-            <h3><MessageSquare aria-hidden="true" />Conversations</h3>
-            <ul>
-              {summary.chats.map(item => {
-                const agent = bots.find(bot => bot.id === item.botId)
-                if (agent === undefined) return null
-                return (
-                  <li key={item.botId}>
-                    <button type="button" className="resume-item" onClick={() => onOpenChat(item.botId, item.orgId)}>
-                      <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={30} />
-                      <span className="resume-text">
-                        <span className="resume-name">{agent.name}<span className="resume-when">{ago(item.at)}</span></span>
-                        <span className="resume-meta">{item.fromAgent ? '' : 'You: '}{item.snippet}</span>
-                      </span>
-                      <ArrowRight className="resume-go" aria-hidden="true" />
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          </section>
-        )}
-      </aside>
+      </section>
     </main>
   )
 }

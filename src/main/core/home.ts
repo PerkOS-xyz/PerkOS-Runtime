@@ -2,12 +2,16 @@
  * The `home` service: what the Home screen shows. Where to pick up, from any
  * business (the latest chats, the projects with their progress, the work
  * waiting for review), and the local system as a knowledge graph with Sparky
- * at its center: businesses, their agents and projects, the projects' tasks,
- * and the models each agent thinks with. Built from local data on request.
+ * at its center: businesses, their agents and projects, the projects' tasks
+ * and the work finished on them, the conversations kept, and the models each
+ * agent thinks with. Built from local data on request. It also tells Sparky,
+ * in its own chat, where every business stands, so Home's conversation can
+ * pick up a project or start one.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { AgentLoad, GraphLink, GraphNode, HomeSummary, ProjectProgress, RecentChat } from '../../shared/contract'
+import { projectChatId } from '../../shared/chats'
+import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectProgress, RecentChat } from '../../shared/contract'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -30,6 +34,40 @@ export class Home extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'home')
+    ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
+  }
+
+  /**
+   * What Sparky knows in its own chat: every business, its agents and projects
+   * with their progress, and the work waiting for the person.
+   * @returns instructions added to Sparky's own.
+   */
+  sparkyBrief(): string {
+    const bots = this.ctx.bots.list()
+    const active = this.ctx.orgs.active()
+    const team = (orgId: string): Bot[] => bots.filter(bot => bot.orgId === orgId)
+    const review: string[] = []
+    const businesses = this.ctx.orgs.list().map(org => {
+      const projects = this.ctx.projects.list().filter(project => project.orgId === org.id)
+      const lines = projects.map(project => {
+        const tasks = this.ctx.projects.board(project.id)
+        const done = tasks.filter(task => task.status === 'Done').length
+        const working = tasks.filter(task => task.status === 'In progress').length
+        for (const task of tasks.filter(item => item.status === 'Review')) review.push(`- ${task.name} (${project.name}, ${bots.find(bot => bot.id === task.agentId)?.name ?? 'nobody'})`)
+        return `  - ${project.name}: ${tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done${working > 0 ? `, ${working} in progress` : ''}`}${project.goal === '' ? '' : `. Goal: ${shorten(project.goal, 160)}`}`
+      })
+      const agents = team(org.id).map(bot => `${bot.name} (${bot.role || 'generalist'})`)
+      return [
+        `- ${org.name}${org.id === active ? ' (open now)' : ''}. Agents: ${agents.length === 0 ? 'none yet' : agents.join(', ')}.`,
+        projects.length === 0 ? '  No projects yet.' : `  Projects:\n${lines.join('\n')}`,
+      ].join('\n')
+    })
+    return [
+      'You are on Home, where the person starts the day. You coordinate every business they run on this computer:',
+      businesses.join('\n'),
+      review.length === 0 ? 'Nothing is waiting for the person\'s review.' : `Waiting for the person's review:\n${review.join('\n')}`,
+      'Help them pick up a project (where it stands and what is next; they open it from Projects), start a new one (help them name it and set a goal, then they use "Start a new project"), or just answer their questions. You cannot create, move or start anything yourself from here. Answer in plain text, without Markdown.',
+    ].join('\n\n')
   }
 
   /** @returns where to pick up, and the system graph. */
@@ -105,13 +143,38 @@ export class Home extends Service {
       nodes.push({ id: `project:${project.id}`, type: 'project', label: project.name, orgId: project.orgId })
       links.push({ source: `project:${project.id}`, target: `org:${project.orgId}`, kind: 'belongs to' })
       for (const task of (boards.get(project.id) ?? []).slice(-TASKS_PER_PROJECT)) {
-        nodes.push({ id: `task:${task.id}`, type: 'task', label: task.name, orgId: project.orgId, state: task.status })
+        // Work the team finished and the system keeps: in Review or Done, with a result.
+        const learned = task.result !== undefined && (task.status === 'Review' || task.status === 'Done')
+        nodes.push({ id: `task:${task.id}`, type: 'task', label: task.name, orgId: project.orgId, state: task.status, ...(learned ? { learned, detail: shorten(task.result ?? '', 140) } : {}) })
         links.push({ source: `task:${task.id}`, target: `project:${project.id}`, kind: 'on' })
         if (task.agentId !== undefined) {
           const agent = task.agentId === sparky?.id ? 'sparky' : `agent:${task.agentId}`
           if (nodes.some(node => node.id === agent)) links.push({ source: `task:${task.id}`, target: agent, kind: 'assigned to' })
         }
       }
+    }
+
+    // The conversations the system keeps: each agent's own chat, each project's chat, and each agent's chat inside a project.
+    const agentNode = (botId: string): string | undefined => (botId === sparky?.id ? 'sparky' : nodes.some(node => node.id === `agent:${botId}`) ? `agent:${botId}` : undefined)
+    for (const chatId of this.ctx.chats.ids('')) {
+      const messages = this.ctx.chats.history(chatId)
+      if (messages.length === 0) continue
+      const detail = `${messages.length} ${messages.length === 1 ? 'message' : 'messages'} · ${shorten(messages.at(-1)?.content ?? '', 90)}`
+      const bot = bots.find(item => item.id === chatId)
+      if (bot !== undefined) {
+        const target = agentNode(bot.id)
+        if (target === undefined) continue
+        nodes.push({ id: `chat:${chatId}`, type: 'chat', label: `Chat with ${bot.name}`, ...(bot.orgId === undefined ? {} : { orgId: bot.orgId }), detail })
+        links.push({ source: `chat:${chatId}`, target, kind: 'talked with' })
+        continue
+      }
+      const project = projects.find(item => chatId === projectChatId(item.id) || chatId.startsWith(`${projectChatId(item.id)}-`))
+      if (project === undefined) continue
+      const member = chatId === projectChatId(project.id) ? undefined : bots.find(item => projectChatId(project.id, item.id) === chatId)
+      nodes.push({ id: `chat:${chatId}`, type: 'chat', label: member === undefined ? `${project.name} chat` : `${member.name} on ${project.name}`, orgId: project.orgId, detail })
+      links.push({ source: `chat:${chatId}`, target: `project:${project.id}`, kind: 'about' })
+      const target = member === undefined ? undefined : agentNode(member.id)
+      if (target !== undefined) links.push({ source: `chat:${chatId}`, target, kind: 'talked with' })
     }
     return { chats, projects: progress, agents, review, graph: { nodes, links } }
   }
