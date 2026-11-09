@@ -1,0 +1,423 @@
+/**
+ * The `oplog` service: shared data kept as a log of changes, so every node
+ * that shares a scope (`global`, or `project:<id>`) ends up with the same
+ * values without a server.
+ *
+ * A change sets one field of one entity. It carries the node that made it,
+ * that node's sequence number in the scope, a Lamport clock, and `base`: the
+ * change it replaced on that node. Nodes exchange what the other has not
+ * seen (`since` and `apply`, by the last sequence number seen from each node),
+ * so a change sent twice lands once, and changes arrive in clock order.
+ *
+ * Two changes to the same field made without seeing each other are a
+ * conflict: both values are kept in `conflicts`, and every node shows the same
+ * one (the later clock, then the larger node id), so nodes agree while the
+ * person decides. A later write that saw the current value settles it.
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Transaction } from './db'
+import type {} from './nodes'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    oplog: Oplog
+  }
+  interface Events {
+    /** Shared data in a scope changed, here or from a linked node. */
+    'oplog/changed'(scope: string): void
+  }
+}
+
+/** One change to one field. */
+export interface Op {
+  id: string
+  scope: string
+  node: string
+  /** This change's number among the node's changes in the scope, from 1. */
+  seq: number
+  lamport: number
+  entity: string
+  entityId: string
+  field: string
+  /** Any JSON value; `null` clears the field. */
+  value: unknown
+  /** The change this one replaced where it was made; `null` for a field's first value. */
+  base: string | null
+  at: string
+}
+
+/** The last sequence number seen from each node. */
+export type Vector = Record<string, number>
+
+/** What `apply` did with the changes it got. */
+export interface ApplyReport {
+  applied: number
+  /** Already here. */
+  known: number
+  /** An earlier change from the same node is missing; they come again in a later sync. */
+  waiting: number
+  /** Malformed, too large, or claiming to come from this node. */
+  refused: number
+  conflicts: number
+}
+
+export interface ConflictView {
+  id: string
+  scope: string
+  entity: string
+  entityId: string
+  field: string
+  /** The value every node shows now. */
+  kept: { op: string; value: unknown }
+  /** The value it was chosen over. */
+  other: { op: string; value: unknown }
+  at: string
+}
+
+/** Longest scope, entity, id or field name. */
+const MAX_NAME = 200
+/** Largest value of one change, as JSON. */
+const MAX_VALUE = 64 * 1024
+/** Most changes in one `since` or `apply`. */
+export const MAX_BATCH = 1000
+
+interface OpRow {
+  id: string
+  scope: string
+  node: string
+  seq: number
+  lamport: number
+  entity: string
+  entity_id: string
+  field: string
+  value: string
+  base: string | null
+  at: string
+}
+
+interface StateRow {
+  value: string
+  op: string
+  lamport: number
+  node: string
+}
+
+interface ConflictRow {
+  id: string
+  scope: string
+  entity: string
+  entity_id: string
+  field: string
+  kept_op: string
+  kept_value: string
+  other_op: string
+  other_value: string
+  at: string
+}
+
+const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_NAME
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+
+function name(value: string, label: string): string {
+  if (!isName(value)) throw new Error(`${label} must be 1 to ${MAX_NAME} characters.`)
+  return value
+}
+
+function fromRow(row: OpRow): Op {
+  return {
+    id: row.id, scope: row.scope, node: row.node, seq: Number(row.seq), lamport: Number(row.lamport),
+    entity: row.entity, entityId: row.entity_id, field: row.field, value: JSON.parse(row.value) as unknown, base: row.base, at: row.at,
+  }
+}
+
+/** The vector a caller sent, without anything that is not a node and a count. */
+export function cleanVector(value: unknown): Vector {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  return Object.fromEntries(Object.entries(value).filter(([node, seq]) => isName(node) && (seq === 0 || isCount(seq))))
+}
+
+/** The log of one node, over its database. */
+export class OpLog {
+  constructor(
+    private readonly database: DatabaseSync,
+    /** This node's id. */
+    readonly node: string,
+    private readonly transaction: Transaction,
+  ) {}
+
+  private seen(scope: string, node: string): number {
+    const row = this.database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?').get(scope, node) as { seq: number } | undefined
+    return row === undefined ? 0 : Number(row.seq)
+  }
+
+  private clock(): number {
+    const row = this.database.prepare('SELECT COALESCE(MAX(lamport), 0) AS lamport FROM ops').get() as { lamport: number }
+    return Number(row.lamport)
+  }
+
+  private current(scope: string, entity: string, entityId: string, field: string): StateRow | undefined {
+    return this.database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
+      .get(scope, entity, entityId, field) as StateRow | undefined
+  }
+
+  private record(op: Op, value: string): void {
+    this.database.prepare('INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at)
+    this.database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
+      .run(op.scope, op.node, op.seq)
+  }
+
+  private show(op: Op, value: string): void {
+    this.database.prepare(`INSERT INTO state (scope, entity, entity_id, field, value, op, lamport, node) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (scope, entity, entity_id, field) DO UPDATE SET value = excluded.value, op = excluded.op, lamport = excluded.lamport, node = excluded.node`)
+      .run(op.scope, op.entity, op.entityId, op.field, value, op.id, op.lamport, op.node)
+  }
+
+  /** A write that saw the current value settles the field's open conflicts. */
+  private settle(op: Op): void {
+    this.database.prepare('UPDATE conflicts SET closed_at = ? WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ? AND closed_at IS NULL')
+      .run(op.at, op.scope, op.entity, op.entityId, op.field)
+  }
+
+  /**
+   * Set fields of one entity on this node. Fields set to the value they
+   * already have are skipped, so writing the same thing twice syncs nothing.
+   * @param scope - `global` or `project:<id>`.
+   * @param entity - the kind, such as `task`.
+   * @param entityId - which one.
+   * @param fields - JSON values; `undefined` is skipped and `null` clears.
+   * @param always - write a change even for a value that is already there.
+   * @returns the changes written.
+   */
+  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, always = false): Op[] {
+    name(scope, 'A scope'); name(entity, 'An entity'); name(entityId, 'An id')
+    return this.transaction(() => {
+      const ops: Op[] = []
+      let seq = this.seen(scope, this.node)
+      let lamport = this.clock()
+      for (const [field, raw] of Object.entries(fields)) {
+        if (raw === undefined) continue
+        name(field, 'A field')
+        const value = JSON.stringify(raw) as string | undefined
+        if (value === undefined) throw new Error(`${field} must be a JSON value.`)
+        if (value.length > MAX_VALUE) throw new Error(`${field} is larger than ${MAX_VALUE / 1024} KB.`)
+        const now = this.current(scope, entity, entityId, field)
+        if (!always && now?.value === value) continue
+        seq += 1
+        lamport += 1
+        const op: Op = { id: randomUUID(), scope, node: this.node, seq, lamport, entity, entityId, field, value: JSON.parse(value) as unknown, base: now?.op ?? null, at: new Date().toISOString() }
+        this.record(op, value)
+        this.show(op, value)
+        this.settle(op)
+        ops.push(op)
+      }
+      return ops
+    })
+  }
+
+  /** @returns an entity's fields, or undefined when nothing was ever written. */
+  get(scope: string, entity: string, entityId: string): Record<string, unknown> | undefined {
+    const rows = this.database.prepare('SELECT field, value FROM state WHERE scope = ? AND entity = ? AND entity_id = ?').all(scope, entity, entityId) as Array<{ field: string; value: string }>
+    if (rows.length === 0) return undefined
+    return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value) as unknown]))
+  }
+
+  /** @returns every entity of one kind in a scope, with its fields. */
+  list(scope: string, entity: string): Array<{ id: string; fields: Record<string, unknown> }> {
+    const rows = this.database.prepare('SELECT entity_id, field, value FROM state WHERE scope = ? AND entity = ? ORDER BY entity_id').all(scope, entity) as Array<{ entity_id: string; field: string; value: string }>
+    const byId = new Map<string, Record<string, unknown>>()
+    for (const row of rows) {
+      const fields = byId.get(row.entity_id) ?? {}
+      fields[row.field] = JSON.parse(row.value) as unknown
+      byId.set(row.entity_id, fields)
+    }
+    return [...byId].map(([id, fields]) => ({ id, fields }))
+  }
+
+  /** @returns the scopes that hold changes. */
+  scopes(): string[] {
+    return (this.database.prepare('SELECT DISTINCT scope FROM versions ORDER BY scope').all() as Array<{ scope: string }>).map(row => row.scope)
+  }
+
+  /** @returns the last change seen from each node in a scope. */
+  vector(scope: string): Vector {
+    const rows = this.database.prepare('SELECT node, seq FROM versions WHERE scope = ?').all(scope) as Array<{ node: string; seq: number }>
+    return Object.fromEntries(rows.map(row => [row.node, Number(row.seq)]))
+  }
+
+  /**
+   * The changes in a scope that a node with `vector` has not seen, in clock order.
+   * @param scope - `global` or `project:<id>`.
+   * @param vector - what the other node has seen.
+   * @param limit - most changes to return; the rest come in the next call.
+   * @returns the changes, the earliest first.
+   */
+  since(scope: string, vector: Vector, limit = MAX_BATCH): Op[] {
+    const rows = this.database.prepare(`SELECT o.* FROM ops o LEFT JOIN json_each(?) v ON v.key = o.node
+      WHERE o.scope = ? AND o.seq > COALESCE(v.value, 0) ORDER BY o.lamport, o.node LIMIT ?`)
+      .all(JSON.stringify(cleanVector(vector)), scope, Math.max(1, Math.min(limit, MAX_BATCH))) as unknown as OpRow[]
+    return rows.map(fromRow)
+  }
+
+  private parse(scope: string, value: unknown): { op: Op; json: string } | undefined {
+    if (typeof value !== 'object' || value === null) return undefined
+    const raw = value as Record<string, unknown>
+    if (!isName(raw['id']) || raw['scope'] !== scope || !isName(raw['node']) || !isCount(raw['seq']) || !isCount(raw['lamport'])) return undefined
+    if (!isName(raw['entity']) || !isName(raw['entityId']) || !isName(raw['field']) || typeof raw['at'] !== 'string' || raw['at'].length > 64) return undefined
+    if (raw['base'] !== null && !isName(raw['base'])) return undefined
+    if (!('value' in raw) || raw['value'] === undefined) return undefined
+    const json = JSON.stringify(raw['value']) as string | undefined
+    if (json === undefined || json.length > MAX_VALUE) return undefined
+    return {
+      json,
+      op: {
+        id: raw['id'], scope, node: raw['node'], seq: raw['seq'], lamport: raw['lamport'], entity: raw['entity'],
+        entityId: raw['entityId'], field: raw['field'], value: JSON.parse(json) as unknown, base: raw['base'], at: raw['at'],
+      },
+    }
+  }
+
+  /**
+   * Take changes made on other nodes. Each lands once, in clock order; a
+   * change whose earlier ones from the same node are missing waits.
+   * @param scope - the scope the changes belong to.
+   * @param incoming - changes as another node's `since` returned them.
+   * @returns what happened to them.
+   */
+  apply(scope: string, incoming: readonly unknown[]): ApplyReport {
+    name(scope, 'A scope')
+    const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
+    const parsed: Array<{ op: Op; json: string }> = []
+    for (const value of incoming.slice(0, MAX_BATCH)) {
+      const each = this.parse(scope, value)
+      if (each === undefined) report.refused += 1
+      else parsed.push(each)
+    }
+    report.refused += Math.max(0, incoming.length - MAX_BATCH)
+    parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
+    this.transaction(() => {
+      for (const { op, json } of parsed) {
+        if (this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.id) !== undefined) {
+          report.known += 1
+          continue
+        }
+        // This node's changes only ever start here.
+        if (op.node === this.node) {
+          report.refused += 1
+          continue
+        }
+        const seen = this.seen(scope, op.node)
+        // Another change already holds this number: the sender's copy is not the node's own.
+        if (op.seq <= seen) {
+          report.refused += 1
+          continue
+        }
+        // An earlier change from the same node, or the change this one replaced, has not arrived yet.
+        if (op.seq > seen + 1 || (op.base !== null && this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.base) === undefined)) {
+          report.waiting += 1
+          continue
+        }
+        this.record(op, json)
+        report.applied += 1
+        const now = this.current(scope, op.entity, op.entityId, op.field)
+        if (now === undefined || op.base === now.op) {
+          this.show(op, json)
+          if (now !== undefined) this.settle(op)
+          continue
+        }
+        // Made without seeing the value shown here: keep both, and show the same one every node shows.
+        const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
+        const kept = wins ? { op: op.id, value: json } : { op: now.op, value: now.value }
+        const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
+        const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)
+        this.database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, scope, op.entity, op.entityId, op.field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
+        report.conflicts += 1
+        if (wins) this.show(op, json)
+      }
+    })
+    return report
+  }
+
+  /** @returns the open conflicts in a scope, the newest first. */
+  conflicts(scope: string): ConflictView[] {
+    const rows = this.database.prepare('SELECT * FROM conflicts WHERE scope = ? AND closed_at IS NULL ORDER BY at DESC').all(scope) as unknown as ConflictRow[]
+    return rows.map(row => ({
+      id: row.id, scope: row.scope, entity: row.entity, entityId: row.entity_id, field: row.field, at: row.at,
+      kept: { op: row.kept_op, value: JSON.parse(row.kept_value) as unknown },
+      other: { op: row.other_op, value: JSON.parse(row.other_value) as unknown },
+    }))
+  }
+
+  /**
+   * Settle a conflict with one of its two values. It is written as a new
+   * change, so every node that shares the scope settles it too.
+   * @param scope - the conflict's scope.
+   * @param conflictId - which conflict.
+   * @param choice - `kept` for the value shown now, `other` for the one it was chosen over.
+   * @returns the change written.
+   */
+  resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
+    const conflict = this.conflicts(scope).find(each => each.id === conflictId)
+    if (conflict === undefined) throw new Error('That conflict is already settled.')
+    return this.write(scope, conflict.entity, conflict.entityId, { [conflict.field]: conflict[choice].value }, true)
+  }
+}
+
+export class Oplog extends Service {
+  static readonly inject = ['db', 'nodes']
+
+  private readonly log: OpLog
+
+  constructor(ctx: Context) {
+    super(ctx, 'oplog')
+    this.log = new OpLog(ctx.db.database, ctx.nodes.self().id, ctx.db.transaction)
+  }
+
+  /** See `OpLog.write`. */
+  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
+    const ops = this.log.write(scope, entity, entityId, fields)
+    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    return ops
+  }
+
+  get(scope: string, entity: string, entityId: string): Record<string, unknown> | undefined {
+    return this.log.get(scope, entity, entityId)
+  }
+
+  list(scope: string, entity: string): Array<{ id: string; fields: Record<string, unknown> }> {
+    return this.log.list(scope, entity)
+  }
+
+  scopes(): string[] {
+    return this.log.scopes()
+  }
+
+  vector(scope: string): Vector {
+    return this.log.vector(scope)
+  }
+
+  since(scope: string, vector: Vector, limit?: number): Op[] {
+    return this.log.since(scope, vector, limit)
+  }
+
+  /** See `OpLog.apply`. */
+  apply(scope: string, incoming: readonly unknown[]): ApplyReport {
+    const report = this.log.apply(scope, incoming)
+    if (report.applied > 0) this.ctx.emit('oplog/changed', scope)
+    return report
+  }
+
+  conflicts(scope: string): ConflictView[] {
+    return this.log.conflicts(scope)
+  }
+
+  /** See `OpLog.resolve`. */
+  resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
+    const ops = this.log.resolve(scope, conflictId, choice)
+    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    return ops
+  }
+}

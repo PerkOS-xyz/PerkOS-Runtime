@@ -1,0 +1,180 @@
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
+
+const folders: string[] = []
+const tempDir = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-oplog-'))
+  folders.push(dir)
+  return dir
+}
+
+function log(node: string): OpLog {
+  const database = openDatabase(':memory:')
+  return new OpLog(database, node, transactor(database))
+}
+
+/** Each side takes what the other has, as a sync does. */
+function swap(a: OpLog, b: OpLog, scope = 'global'): void {
+  b.apply(scope, a.since(scope, b.vector(scope)))
+  a.apply(scope, b.since(scope, a.vector(scope)))
+}
+
+afterEach(() => {
+  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('the database', () => {
+  it('keeps its data across opens, is readable only by its owner, and refuses a newer schema', () => {
+    const file = join(tempDir(), 'perkos.db')
+    const first = openDatabase(file)
+    new OpLog(first, 'node-a', transactor(first)).write('global', 'setting', 'theme', { value: 'dark' })
+    first.close()
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    const again = openDatabase(file)
+    expect(new OpLog(again, 'node-a', transactor(again)).get('global', 'setting', 'theme')).toEqual({ value: 'dark' })
+    again.exec(`PRAGMA user_version = ${MIGRATIONS.length + 10}`)
+    again.close()
+    expect(() => openDatabase(file)).toThrow(/newer PerkOS Runtime/)
+  })
+
+  it('keeps nothing from a transaction that fails, also inside another one', () => {
+    const database = openDatabase(':memory:')
+    const transaction = transactor(database)
+    const oplog = new OpLog(database, 'node-a', transaction)
+    expect(() => transaction(() => {
+      oplog.write('global', 'task', 't1', { name: 'Draft the menu' })
+      throw new Error('stop')
+    })).toThrow('stop')
+    expect(oplog.get('global', 'task', 't1')).toBeUndefined()
+    transaction(() => {
+      oplog.write('global', 'task', 't1', { name: 'Draft the menu' })
+      expect(() => transaction(() => {
+        oplog.write('global', 'task', 't2', { name: 'Price the menu' })
+        throw new Error('inner')
+      })).toThrow('inner')
+    })
+    expect(oplog.list('global', 'task').map(each => each.id)).toEqual(['t1'])
+  })
+})
+
+describe('the log of one node', () => {
+  it('writes each field as a change on the one before it, and skips values already there', () => {
+    const a = log('node-a')
+    const [name, status] = a.write('global', 'task', 't1', { name: 'Draft the menu', status: 'Backlog', skipped: undefined })
+    expect(name).toMatchObject({ node: 'node-a', seq: 1, lamport: 1, field: 'name', base: null })
+    expect(a.write('global', 'task', 't1', { name: 'Draft the menu', status: 'Backlog' })).toEqual([])
+    const [moved] = a.write('global', 'task', 't1', { status: 'In progress' })
+    expect(moved).toMatchObject({ seq: 3, lamport: 3, base: status?.id })
+    expect(a.get('global', 'task', 't1')).toEqual({ name: 'Draft the menu', status: 'In progress' })
+    expect(a.vector('global')).toEqual({ 'node-a': 3 })
+    expect(() => a.write('global', 'task', 't1', { status: () => 'x' })).toThrow(/JSON value/)
+    expect(() => a.write('global', 'task', 't1', { notes: 'x'.repeat(70_000) })).toThrow(/larger than/)
+  })
+
+  it('brings changes both ways, and a change sent again lands only once', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    a.write('global', 'task', 't1', { name: 'Draft the menu' })
+    b.write('global', 'task', 't2', { name: 'Call the bakery' })
+    swap(a, b)
+    for (const each of [a, b]) expect(each.list('global', 'task')).toEqual([{ id: 't1', fields: { name: 'Draft the menu' } }, { id: 't2', fields: { name: 'Call the bakery' } }])
+    expect(b.apply('global', a.since('global', {}))).toMatchObject({ applied: 0, known: 2 })
+    expect(a.vector('global')).toEqual(b.vector('global'))
+    // A later change on b counts after what it saw from a.
+    const [later] = b.write('global', 'task', 't1', { status: 'Done' })
+    expect(later?.lamport).toBe(2)
+  })
+
+  it('keeps both values when two nodes change one field apart, and every node shows the same one', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    a.write('global', 'task', 't1', { status: 'Backlog' })
+    swap(a, b)
+    a.write('global', 'task', 't1', { status: 'In progress' })
+    b.write('global', 'task', 't1', { status: 'Review' })
+    swap(a, b)
+    // Same clock on both: the larger node id is shown everywhere.
+    for (const each of [a, b]) expect(each.get('global', 'task', 't1')).toEqual({ status: 'Review' })
+    const [conflict] = a.conflicts('global')
+    expect(conflict).toMatchObject({ entity: 'task', entityId: 't1', field: 'status', kept: { value: 'Review' }, other: { value: 'In progress' } })
+    expect(b.conflicts('global').map(each => each.id)).toEqual([conflict?.id])
+    // A third node that gets everything from a sees the same.
+    const c = log('node-c')
+    c.apply('global', a.since('global', {}))
+    expect(c.get('global', 'task', 't1')).toEqual({ status: 'Review' })
+    expect(c.conflicts('global').map(each => each.id)).toEqual([conflict?.id])
+
+    // Settling it on a, with the value that lost, settles it everywhere.
+    a.resolve('global', conflict?.id ?? '', 'other')
+    swap(a, b)
+    c.apply('global', a.since('global', c.vector('global')))
+    for (const each of [a, b, c]) {
+      expect(each.get('global', 'task', 't1')).toEqual({ status: 'In progress' })
+      expect(each.conflicts('global')).toEqual([])
+    }
+    expect(() => a.resolve('global', conflict?.id ?? '', 'kept')).toThrow(/already settled/)
+  })
+
+  it('settles a conflict when someone writes the field after seeing it, and keeps the value it was chosen over', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    a.write('global', 'task', 't1', { owner: 'Claude' })
+    b.write('global', 'task', 't1', { owner: 'Codex' })
+    swap(a, b)
+    expect(a.conflicts('global')[0]?.other.value).toBe('Claude')
+    // Keeping the value shown is a change too, so the other node settles it.
+    a.resolve('global', a.conflicts('global')[0]?.id ?? '', 'kept')
+    swap(a, b)
+    expect([a.conflicts('global').length, b.conflicts('global').length]).toEqual([0, 0])
+    b.write('global', 'task', 't1', { owner: 'Cursor' })
+    a.write('global', 'task', 't1', { owner: 'Sparky' })
+    swap(a, b)
+    expect(b.conflicts('global')).toHaveLength(1)
+    b.write('global', 'task', 't1', { owner: 'Claude' })
+    swap(a, b)
+    for (const each of [a, b]) {
+      expect(each.conflicts('global')).toEqual([])
+      expect(each.get('global', 'task', 't1')).toEqual({ owner: 'Claude' })
+    }
+  })
+
+  it('waits for missing changes, and refuses changes claiming to be its own or reusing a number', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    a.write('global', 'task', 't1', { name: 'One' })
+    a.write('global', 'task', 't1', { name: 'Two' })
+    a.write('global', 'task', 't2', { name: 'Three' })
+    const ops = a.since('global', {})
+    expect(b.apply('global', [ops[2], ops[1]])).toMatchObject({ applied: 0, waiting: 2 })
+    expect(b.apply('global', ops)).toMatchObject({ applied: 3, waiting: 0 })
+    expect(b.get('global', 'task', 't1')).toEqual({ name: 'Two' })
+
+    const forged = { ...ops[0], id: 'other-id', node: 'node-b', seq: 9 }
+    const reused = { ...ops[0], id: 'another-id' }
+    const wrongScope = { ...ops[0], id: 'third-id', seq: 4, scope: 'project:x' }
+    const report = b.apply('global', [forged, reused, wrongScope, { id: 'x' }, null, 'text'])
+    expect(report).toEqual({ applied: 0, known: 0, waiting: 0, refused: 6, conflicts: 0 })
+    expect(b.since('global', {})).toHaveLength(3)
+  })
+
+  it('catches up after a long time apart, in batches', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    for (let i = 0; i < 2500; i++) a.write('project:p1', 'task', `t${i}`, { name: `Task ${i}` })
+    let rounds = 0
+    for (;;) {
+      const batch = a.since('project:p1', b.vector('project:p1'), 1000)
+      if (batch.length === 0) break
+      b.apply('project:p1', batch)
+      rounds += 1
+    }
+    expect(rounds).toBe(3)
+    expect(b.list('project:p1', 'task')).toHaveLength(2500)
+    expect(b.vector('project:p1')).toEqual({ 'node-a': 2500 })
+    expect(b.scopes()).toEqual(['project:p1'])
+  })
+})
