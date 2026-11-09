@@ -6,8 +6,9 @@
  * sends what the other lacks. A change sent twice lands once, so a sync that
  * stops halfway starts over safely.
  *
- * It runs when a link opens and every few minutes for every shared scope, and
- * for one scope when it changes here or on the other node. What arrives from
+ * It runs when a link opens, when either node takes on or drops a project, and
+ * every few minutes for every shared scope, and for one scope when it changes
+ * here or on the other node. What arrives from
  * one node is sent on to the others in the next sync.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -66,9 +67,14 @@ export class OplogSync extends Service {
     ctx.on('nodes/changed', nodes => this.watch(nodes))
     ctx.on('nodes/event', (nodeId, event) => {
       if (event.type === 'oplog') this.schedule(nodeId, SETTLE_MS, event.scope)
+      // A project taken on there, or dropped, changes which scopes both share.
+      else if (event.type === 'projects') this.schedule(nodeId, SETTLE_MS)
     })
     ctx.on('oplog/changed', scope => {
       for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS, scope)
+    })
+    ctx.on('projects/changed', () => {
+      for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS)
     })
     ctx.effect(() => {
       const timer = setInterval(() => {

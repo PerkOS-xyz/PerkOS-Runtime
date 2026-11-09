@@ -67,7 +67,34 @@ export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 
 export type TaskPriority = 'High' | 'Medium' | 'Low'
 
-/** One card on a project's board, optionally assigned to one of the business's agents. */
+/** A check run on a task's work, or a link that shows it, such as its pull request. */
+export interface TaskProof {
+  status: 'passed' | 'failed' | 'skipped'
+  label: string
+  /** The command that ran, such as `npm test`. */
+  command?: string
+  note?: string
+  at: number
+}
+
+/** One field of a task changed on two computers at once: both values are kept until the person picks one. */
+export interface TaskConflict {
+  id: string
+  field: string
+  /** The value every computer shows now. */
+  kept: unknown
+  /** The value it was chosen over. */
+  other: unknown
+}
+
+/** Where the run of a task is, on the computer that does it. */
+export type DispatchState = 'queued' | 'working'
+
+/**
+ * One card on a project's board, optionally assigned to one of the business's
+ * agents. Every computer that works on the project shows the same board; the
+ * computer whose agent does a task is its owner, and only it records the run.
+ */
 export interface Task {
   id: string
   projectId: string
@@ -76,7 +103,25 @@ export interface Task {
   prompt: string
   status: TaskStatus
   priority: TaskPriority
+  /** The agent, on the owner computer. */
   agentId?: string
+  /** The agent's name, for computers that cannot see that agent. */
+  agentName?: string
+  /** The computer whose agent does the task, and its name as last known. */
+  ownerNode?: string
+  ownerName?: string
+  /** Tasks that must be Done before this one starts. */
+  parents?: string[]
+  /** What must be true for the work to count as done. */
+  acceptance?: string
+  /** The checks run on the work, and links that show it. */
+  proof?: TaskProof[]
+  /** While the owner computer runs it. */
+  dispatchState?: DispatchState
+  /** The pull request the work went to. */
+  pr?: string
+  /** Fields changed on two computers at once, waiting for the person. */
+  conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
   result?: string
   /** Why the last run stopped without a result. */
@@ -217,7 +262,8 @@ export interface PlannedTask {
   agentId?: string
 }
 
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId'>>
+/** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance'>>
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
@@ -634,6 +680,8 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
+    /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
+    resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
   home: {
     summary(): Promise<HomeSummary>

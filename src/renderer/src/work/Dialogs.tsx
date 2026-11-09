@@ -1,6 +1,8 @@
 import { type ReactNode, useState } from 'react'
-import type { Bot, Project, Task, TaskPriority, TaskStatus, WorkState } from '../../../shared/contract'
+import { GitCompareArrows } from 'lucide-react'
+import type { Project, Task, TaskConflict, TaskPriority, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -88,30 +90,58 @@ export function ProjectDialog({ project, orgId, onSaved, onClose }: { project?: 
   )
 }
 
+/** Field names as the dialog labels them, for a change made on two computers. */
+const FIELD_LABELS: Record<string, string> = {
+  name: 'Task', prompt: 'What to do', status: 'Column', priority: 'Priority', agentId: 'Agent', ownerNode: 'Computer',
+  result: 'The work', feedback: 'Your note', acceptance: 'Done when', deleted: 'Deleted',
+}
+
+/** One choice of the agent picker: a computer and one of its agents. */
+const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
+
 /**
  * Create or edit a task on a project's board, have its agent do it, and review
- * the work: approve it to Done, or send it back with a note.
+ * the work: approve it to Done, or send it back with a note. The agent can be
+ * on this computer or on a linked one that works on the project; that
+ * computer runs the task.
  */
-export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
+export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
   task?: Task
   projectId: string
   /** The column a new task starts in. */
   status?: TaskStatus
-  /** The agents who can take it: the business's, and Sparky. */
-  agents: Bot[]
-  /** The agent's run, while it works on this task or waits to. */
+  /** The agents who can take it, by computer: the business's, and Sparky. This computer first. */
+  crews: Crew[]
+  /** The agent's run on this computer, while it works on this task or waits to. */
   run?: WorkState
   onClose: () => void
 }) {
+  const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [agentId, setAgentId] = useState(task?.agentId ?? '')
+  const [choice, setChoice] = useState(task?.agentId === undefined ? '' : pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId))
   const [priority, setPriority] = useState<TaskPriority>(task?.priority ?? 'Medium')
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
-  const agent = agents.find(item => item.id === agentId)
-  const fields = { name, prompt, agentId, priority, status: column }
+  const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
+  const chosen = { ownerNode, agentId }
+  const agent = agentOf(crews, chosen)
+  const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
+  const crew = crewOf(crews, chosen)
+  // A run on a linked computer: its state comes with the board.
+  const away = run === undefined ? task?.dispatchState : undefined
+  const awayOn = task === undefined ? undefined : ownerShort(crews, task)
+  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
+  /** How a value of a field changed on two computers reads. */
+  const show = (conflict: TaskConflict, value: unknown): string => {
+    if (value === null || value === undefined || value === '') return 'Empty'
+    if (conflict.field === 'agentId') return crews.flatMap(each => each.agents).find(each => each.id === value)?.name ?? 'Another agent'
+    if (conflict.field === 'ownerNode') return crews.find(each => each.nodeId === value)?.short ?? 'Another computer'
+    if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+    const text = typeof value === 'string' ? value : JSON.stringify(value)
+    return text.length > 140 ? `${text.slice(0, 140)}…` : text
+  }
   const save = (): void => {
     setError(undefined)
     const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
@@ -127,8 +157,8 @@ export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
     setError(undefined)
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
-  const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined
-  const canStart = run === undefined && agent !== undefined && column !== 'Done' && !inReview
+  const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined
+  const canStart = run === undefined && away === undefined && agentName !== undefined && crew?.offline !== true && column !== 'Done' && !inReview
   return (
     <Frame title={task === undefined ? 'New task' : 'Edit task'} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
@@ -144,14 +174,25 @@ export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
         <div className="field">
           <label htmlFor="task-agent">Agent</label>
           <div className="task-agent">
-            {agent === undefined
+            {agentName === undefined
               ? <span className="task-agent-empty" aria-hidden="true">?</span>
-              : <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
-            <select id="task-agent" value={agentId} onChange={event => setAgentId(event.target.value)}>
+              : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
+            <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
               <option value="">Nobody yet</option>
-              {agents.map(item => <option key={item.id} value={item.id}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+              {crews.length === 1
+                ? crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)
+                : crews.map(each => (
+                  <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
+                    {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+                  </optgroup>
+                ))}
+              {/* An agent on a computer this one cannot see still shows as the task's agent. */}
+              {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
+                <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+              )}
             </select>
           </div>
+          {crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
         </div>
         <div className="task-row">
           <div className="field">
@@ -179,13 +220,38 @@ export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
             {run.text !== '' && <pre className="work-text">{run.text}</pre>}
           </div>
         )}
-        {run === undefined && task?.result !== undefined && (
+        {away !== undefined && task !== undefined && (
+          <div className="work-box" data-live="true">
+            <div className="work-head">
+              {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
+              <span>{away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
+              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
+            </div>
+          </div>
+        )}
+        {task?.conflicts !== undefined && (
+          <div className="conflict-box" role="group" aria-labelledby="conflict-head">
+            <div className="conflict-head" id="conflict-head"><GitCompareArrows aria-hidden="true" />Changed on two computers at once. Keep one:</div>
+            {task.conflicts.map(conflict => (
+              <div key={conflict.id} className="conflict-row">
+                <span className="conflict-field">{FIELD_LABELS[conflict.field] ?? conflict.field}</span>
+                <button type="button" className="conflict-pick" data-shown="true" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'kept'))}>
+                  <small>Shown now</small>{show(conflict, conflict.kept)}
+                </button>
+                <button type="button" className="conflict-pick" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'other'))}>
+                  <small>The other</small>{show(conflict, conflict.other)}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        {run === undefined && away === undefined && task?.result !== undefined && (
           <div className="work-box">
             <div className="work-head"><span>{task.status === 'Done' ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
             <pre className="work-text">{task.result}</pre>
           </div>
         )}
-        {run === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+        {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
         {inReview && task !== undefined && (note === undefined
           ? (
             <div className="review-actions">
@@ -200,7 +266,7 @@ export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
               <textarea id="review-note" autoFocus value={note} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote(event.target.value)} />
               <div className="review-actions">
                 <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agent?.name ?? 'the agent'}</button>
+                <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agentName ?? 'the agent'}</button>
               </div>
             </div>
           ))}
@@ -208,7 +274,7 @@ export function TaskDialog({ task, projectId, status, agents, run, onClose }: {
           {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
           <span className="dialog-spacer" />
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{task?.result === undefined ? `Have ${agent.name} do it` : `Have ${agent.name} redo it`}</button>}
+          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
           <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
         </div>
       </form>

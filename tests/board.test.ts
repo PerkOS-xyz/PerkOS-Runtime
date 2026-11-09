@@ -1,0 +1,143 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Task } from '../src/shared/contract'
+import { fit } from '../src/main/core/board'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { MAX_VALUE, OpLog } from '../src/main/core/oplog'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { sharedData } from './shared-data'
+
+let dataDir: string
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-board-'))
+})
+
+afterEach(() => {
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+async function core(): Promise<Context> {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  return ctx
+}
+
+/** Another computer's log, to bring its changes in as a sync would. */
+function otherComputer(node = 'node-z'): OpLog {
+  const database = openDatabase(':memory:', MIGRATIONS)
+  return new OpLog(database, node, transactor(database))
+}
+
+describe('the board in the shared change log', () => {
+  it('moves the boards kept in tasks.json into the log once, and keeps the file as a copy', async () => {
+    writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
+      { id: 'a', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'free', model: '', instructions: '', createdAt: 1 },
+      { id: 'b', name: 'Scout', role: 'researcher', avatar: 2, runtime: 'free', model: '', instructions: '', createdAt: 2 },
+    ]))
+    writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([{ id: 'p1', orgId: 'org', name: 'Launch day', goal: '', createdAt: 1 }]))
+    writeFileSync(join(dataDir, 'tasks.json'), JSON.stringify([
+      { id: 't1', projectId: 'p1', name: 'Draft the menu', prompt: 'Two pages', status: 'Review', priority: 'High', agentId: 'b', result: 'Menu v1', createdAt: 10, updatedAt: 20 },
+      { id: 't2', projectId: 'p1', name: 'Call the bakery', status: 'Backlog', priority: 'Low', createdAt: 11 },
+      { id: 'broken' },
+    ]))
+    const ctx = await core()
+    const self = ctx.nodes.self()
+    const board = ctx.projects.board('p1')
+    expect(board.map(task => task.id)).toEqual(['t1', 't2'])
+    expect(board[0]).toMatchObject({ name: 'Draft the menu', prompt: 'Two pages', status: 'Review', priority: 'High', agentId: 'b', agentName: 'Scout', ownerNode: self.id, ownerName: self.name, result: 'Menu v1', createdAt: 10 })
+    expect(board[1]?.ownerNode).toBeUndefined()
+    expect(existsSync(join(dataDir, 'tasks.json'))).toBe(false)
+    expect(existsSync(join(dataDir, 'tasks.imported.json'))).toBe(true)
+    const vector = ctx.oplog.vector('project:p1')
+    await ctx.fiber.dispose()
+
+    // The next start reads the board from the log, and writes nothing again.
+    const again = await core()
+    expect(again.projects.board('p1').map(task => task.name)).toEqual(['Draft the menu', 'Call the bakery'])
+    expect(again.oplog.vector('project:p1')).toEqual(vector)
+    await again.fiber.dispose()
+  })
+
+  it('leaves the run to the computer that does the task, and the plan and the verdict to the person anywhere', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const scope = `project:${project.id}`
+    const boards: Array<Task[]> = []
+    ctx.on('tasks/changed', (projectId, tasks) => {
+      if (projectId === project.id) boards.push(tasks)
+    })
+
+    // A task the kitchen computer's agent does arrives from there.
+    const kitchen = otherComputer()
+    kitchen.write(scope, 'task', 't9', { name: 'Price the menu', status: 'Backlog', priority: 'Medium', agentId: 'chef', agentName: 'Chef', ownerNode: 'node-z', ownerName: 'Kitchen Mac', createdAt: 5 })
+    ctx.oplog.apply(scope, kitchen.since(scope, {}))
+    expect(boards.at(-1)?.map(task => task.name)).toEqual(['Price the menu'])
+    const task = ctx.projects.task('t9') as Task
+    expect(ctx.projects.owns(task)).toBe(false)
+    expect(() => ctx.projects.record('t9', { result: 'Prices' })).toThrow('Kitchen Mac does this task, so only it records the work.')
+    expect(() => ctx.work.start('t9')).toThrow('Kitchen Mac does this task. Start it there.')
+
+    // The person changes the plan and gives the verdict from here.
+    expect(ctx.projects.updateTask('t9', { priority: 'High', acceptance: 'Every dish has a price.' })).toMatchObject({ priority: 'High', acceptance: 'Every dish has a price.', agentName: 'Chef', ownerNode: 'node-z' })
+    expect(ctx.work.approve('t9').status).toBe('Done')
+
+    // Deleting it leaves a mark that reaches the kitchen too.
+    ctx.projects.removeTask('t9')
+    expect(ctx.projects.task('t9')).toBeUndefined()
+    expect(ctx.projects.board(project.id)).toEqual([])
+    kitchen.apply(scope, ctx.oplog.since(scope, kitchen.vector(scope)))
+    expect(kitchen.get(scope, 'task', 't9')).toMatchObject({ deleted: true, status: 'Done', priority: 'High' })
+    await ctx.fiber.dispose()
+  })
+
+  it('marks a task changed on two computers at once, and settles it with the value the person picks', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const scope = `project:${project.id}`
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the sign' })
+    const kitchen = otherComputer()
+    kitchen.apply(scope, ctx.oplog.since(scope, {}))
+    ctx.projects.updateTask(task.id, { priority: 'High' })
+    kitchen.write(scope, 'task', task.id, { priority: 'Low' })
+    ctx.oplog.apply(scope, kitchen.since(scope, ctx.oplog.vector(scope)))
+
+    const [conflict] = ctx.projects.board(project.id)[0]?.conflicts ?? []
+    expect(conflict?.field).toBe('priority')
+    expect([conflict?.kept, conflict?.other].sort()).toEqual(['High', 'Low'])
+    expect(ctx.projects.task(task.id)?.priority).toBe(conflict?.kept)
+
+    const settled = ctx.projects.resolve(task.id, conflict?.id ?? '', 'other')
+    expect(settled.priority).toBe(conflict?.other)
+    expect(settled.conflicts).toBeUndefined()
+    expect(() => ctx.projects.resolve(task.id, conflict?.id ?? '', 'kept')).toThrow('already settled')
+    await ctx.fiber.dispose()
+  })
+
+  it('cuts a long result so it fits in one change', async () => {
+    const quotes = '"'.repeat(45_000)
+    expect(JSON.stringify(fit(quotes)).length).toBeLessThanOrEqual(MAX_VALUE)
+    expect(fit('short')).toBe('short')
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the sign' })
+    const result = ctx.projects.record(task.id, { status: 'Review', result: quotes }).result ?? ''
+    expect(result.length).toBeGreaterThan(20_000)
+    expect(result.length).toBeLessThan(quotes.length)
+    await ctx.fiber.dispose()
+  })
+})

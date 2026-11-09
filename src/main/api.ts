@@ -14,6 +14,7 @@ import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequ
 import type {} from './core/knowledge-sync'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
+import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 
@@ -77,12 +78,18 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
   const status = field(value, 'status')
   const priority = field(value, 'priority')
   const agentId = field(value, 'agentId')
+  const ownerNode = field(value, 'ownerNode')
+  const parents = field(value, 'parents')
+  const acceptance = field(value, 'acceptance')
   return {
     ...(typeof name === 'string' ? { name } : {}),
     ...(typeof prompt === 'string' ? { prompt } : {}),
     ...(TASK_STATUSES.includes(status as TaskStatus) ? { status: status as TaskStatus } : {}),
     ...(TASK_PRIORITIES.includes(priority as TaskPriority) ? { priority: priority as TaskPriority } : {}),
     ...(typeof agentId === 'string' ? { agentId } : {}),
+    ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
+    ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
+    ...(typeof acceptance === 'string' ? { acceptance } : {}),
   }
 }
 
@@ -115,6 +122,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
     if (!host.local) throw new Error('Link and unlink computers in PerkOS Agent on the computer itself.')
+  }
+  /**
+   * Do something with a task's run on the computer that does it: here, or on
+   * the linked computer that owns it, once that computer has the project's
+   * board as this one has it. A call from a linked computer is never sent on.
+   */
+  const onOwner = async (id: unknown, method: string, args: unknown[], here: (taskId: string) => unknown): Promise<unknown> => {
+    const taskId = text(id, 'task')
+    const task = ctx.projects.task(taskId)
+    if (task === undefined || task.ownerNode === undefined || ctx.projects.owns(task)) return here(taskId)
+    const node = ctx.nodes.list().find(each => each.id === task.ownerNode)
+    const name = node?.name ?? task.ownerName ?? 'Another computer'
+    if (node === undefined || host.peer !== undefined) throw new Error(`${name} does this task. Do it from ${name}, or from the computer linked to it.`)
+    if (node.state !== 'online') throw new Error(`${name} is offline. Its agent can take the task once it is back.`)
+    const sync = ctx.get('oplogSync')
+    if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
+      throw new Error(`${name} does not work on this project yet. Add the project there first.`)
+    }
+    return ctx.nodes.call(node.id, method, [taskId, ...args])
   }
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
@@ -198,15 +224,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
     'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),
-    'tasks.remove': id => {
-      ctx.work.stop(text(id, 'task'))
+    'tasks.remove': async id => {
+      // Stopping its run where it runs is worth a try; the task goes either way.
+      await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch(() => undefined)
       ctx.projects.removeTask(text(id, 'task'))
     },
     'tasks.work': () => ctx.work.states(),
-    'tasks.start': id => ctx.work.start(text(id, 'task')),
-    'tasks.stop': id => ctx.work.stop(text(id, 'task')),
+    // The run happens on the computer whose agent does the task.
+    'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.start(taskId)),
+    'tasks.stop': id => onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
+    'tasks.sendBack': (id, note) => onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'))),
+    // The person's verdict lands wherever they are.
     'tasks.approve': id => ctx.work.approve(text(id, 'task')),
-    'tasks.sendBack': (id, note) => ctx.work.sendBack(text(id, 'task'), text(note, 'note')),
+    'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
     'home.summary': () => ctx.home.summary(),
     'profile.get': () => ctx.profile.get(),

@@ -8,6 +8,7 @@ import { Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 
 let dataDir: string
 let vault: string
@@ -19,6 +20,7 @@ beforeEach(async () => {
   ctx = new Context()
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: vault })
 })

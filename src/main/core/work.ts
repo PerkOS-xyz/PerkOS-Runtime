@@ -125,9 +125,9 @@ export class Work extends Service {
     let moved = 0
     for (const taskId of this.unfinished.splice(0)) {
       const task = this.ctx.projects.task(taskId)
-      if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId)) continue
+      if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
       const agent = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-      this.ctx.projects.record(taskId, { status: 'Backlog', error: `PerkOS Agent closed while ${agent?.name ?? 'the agent'} was working on it. Start it again.` })
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: `PerkOS Agent closed while ${agent?.name ?? 'the agent'} was working on it. Start it again.` })
       moved += 1
     }
     this.note()
@@ -141,6 +141,7 @@ export class Work extends Service {
 
   /**
    * Have the task's agent do it. Each agent works one task at a time; later ones wait their turn.
+   * Only the computer that owns the task runs it.
    * @param taskId - the task.
    */
   start(taskId: string): void {
@@ -148,8 +149,13 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.agentId === undefined) throw new Error('Give the task to an agent first.')
-    if (this.ctx.bots.get(task.agentId) === undefined) throw new Error('That agent no longer exists.')
-    this.ctx.projects.record(taskId, { status: 'In progress', error: null })
+    if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
+    const agent = this.ctx.bots.get(task.agentId)
+    if (agent === undefined) throw new Error('That agent no longer exists.')
+    // An agent chosen on another computer is checked here, where it works.
+    const project = this.ctx.projects.project(task.projectId)
+    if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued' })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
     this.note()
     this.push(true)
@@ -166,7 +172,7 @@ export class Work extends Service {
     }
     this.runs.delete(taskId)
     this.note()
-    this.ctx.projects.record(taskId, { status: 'Backlog' })
+    this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null })
     this.push(true)
   }
 
@@ -176,7 +182,8 @@ export class Work extends Service {
    * @returns the task.
    */
   approve(taskId: string): Task {
-    const task = this.ctx.projects.record(taskId, { status: 'Done', feedback: null })
+    // The person's decision, from any computer: the owner keeps the run, the person the verdict.
+    const task = this.ctx.projects.decide(taskId, { status: 'Done', feedback: null })
     // Approved work becomes what the project knows.
     this.ctx.get('knowledge')?.tryLearn(task)
     return task
@@ -229,6 +236,9 @@ export class Work extends Service {
     const run = runs.find(item => item.state.state === 'queued')
     if (run === undefined) return
     run.state.state = 'working'
+    // Linked computers that show this board see the task being worked here.
+    const task = this.ctx.projects.task(run.state.taskId)
+    if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(run.state.taskId, { dispatchState: 'working' })
     this.push(true)
     void this.work(run).finally(() => {
       this.runs.delete(run.state.taskId)
@@ -270,12 +280,13 @@ export class Work extends Service {
         this.push(true)
       })
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
-      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null })
+      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null })
     } catch (error) {
       const stopped = run.controller.signal.aborted
-      // The task may have been deleted while its agent worked; then there is nothing to record.
-      if (this.ctx.projects.task(taskId) === undefined) return
-      this.ctx.projects.record(taskId, { status: 'Backlog', error: stopped ? 'Stopped before it was done.' : error instanceof Error ? error.message : String(error) })
+      // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
+      const now = this.ctx.projects.task(taskId)
+      if (now === undefined || !this.ctx.projects.owns(now)) return
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: stopped ? 'Stopped before it was done.' : error instanceof Error ? error.message : String(error) })
     }
   }
 

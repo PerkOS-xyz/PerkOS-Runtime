@@ -1,10 +1,11 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { BookOpen, FolderOpen, GitBranch, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
+import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
 import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
+import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { GitPanel } from './GitPanel'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { PlanDialog } from './PlanDialog'
@@ -35,12 +36,16 @@ export function saveChatHidden(hidden: boolean): void {
  * move it, or open it to change anything, its column included. Agents work
  * started tasks live on their cards; finished work waits in Review for the
  * person. Sparky proposes tasks for the team. The project's chat sits beside
- * the columns and can be hidden.
+ * the columns and can be hidden. Every computer that works on the project
+ * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = false, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHidden = false, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   tasks: Task[]
+  /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
+  /** The agents on this computer and on each linked one that works on the project, this one first. */
+  crews: Crew[]
   work: WorkState[]
   chat?: ReactNode
   chatHidden?: boolean
@@ -78,7 +83,8 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
     if (work.length === 0) readGit()
   }, [work.length, readGit])
   const done = tasks.filter(task => task.status === 'Done').length
-  const ready = tasks.filter(task => task.status === 'Backlog' && task.agentId !== undefined && !work.some(item => item.taskId === task.id))
+  // Ready: assigned, not running anywhere, and on a computer that is reachable now.
+  const ready = tasks.filter(task => task.status === 'Backlog' && task.agentId !== undefined && task.dispatchState === undefined && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const startReady = (): void => {
     setError(undefined)
     for (const task of ready) window.perkos.tasks.start(task.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
@@ -154,36 +160,47 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
                   </header>
                   <ul className="board-cards">
                     {column.map((task, index) => {
-                      const agent = agents.find(item => item.id === task.agentId)
+                      const agent = agentOf(crews, task)
+                      const agentName = agent?.name ?? task.agentName
                       const run = work.find(item => item.taskId === task.id)
+                      // Run on a linked computer: its state arrives with the board, its words stay there.
+                      const away = run === undefined ? task.dispatchState : undefined
                       return (
                         <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
                           <button
                             type="button"
                             className="board-card"
-                            data-working={run?.state === 'working'}
+                            data-working={run?.state === 'working' || away === 'working'}
+                            data-conflict={task.conflicts !== undefined}
                             draggable
                             onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
                             onClick={() => setDialog({ task })}
                           >
                             <span className="board-card-name">{task.name}</span>
-                            {run === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                            {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                            {away !== undefined && (
+                              <span className="board-card-live" role="status">
+                                {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
+                              </span>
+                            )}
                             {run !== undefined && (
                               <span className="board-card-live" role="status">
                                 {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {run === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
-                            {run === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
+                            {run === undefined && away === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                            {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
+                            {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
                             <span className="board-card-foot">
                               <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                              {agent === undefined
+                              {crews.length > 1 && <ComputerChip crews={crews} task={task} />}
+                              {agentName === undefined
                                 ? <span className="board-card-agent muted">Nobody yet</span>
                                 : (
                                   <span className="board-card-agent">
-                                    <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working'} />
-                                    {agent.name}
+                                    <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
+                                    {agentName}
                                   </span>
                                 )}
                             </span>
@@ -206,7 +223,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           projectId={project.id}
-          agents={agents}
+          crews={crews}
           {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
           onClose={() => setDialog(undefined)}
         />

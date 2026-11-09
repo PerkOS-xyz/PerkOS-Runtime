@@ -85,6 +85,13 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX conflicts_open ON conflicts (scope, entity, entity_id, field) WHERE closed_at IS NULL;
     `,
   },
+  {
+    version: 2,
+    sql: `
+      -- Finding a task by its id alone, without its project.
+      CREATE INDEX state_entity ON state (entity, entity_id);
+    `,
+  },
 ]
 
 /**

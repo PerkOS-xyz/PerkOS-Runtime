@@ -221,7 +221,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
     : nodes.find(node => node.id === editing)
   const rows: NodeChip[] = pending === undefined
     ? project.nodes
-    : [...project.nodes, { nodeId: pending.id, short: shortNodeName(pending.name), name: pending.name, state: 'idle', offline: pending.state !== 'online' }]
+    : [...project.nodes, { nodeId: pending.id, short: shortNodeName(pending.name), name: pending.name, state: 'idle', offline: pending.state !== 'online', orgId: project.orgId }]
   const keyOf = (chip: NodeChip): string => chip.nodeId ?? 'local'
 
   const choose = (chip: NodeChip): void => {

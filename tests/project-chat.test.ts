@@ -10,6 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat, mentioned, projectBrief, projectChatId } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 
@@ -43,6 +44,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(ProjectChat)
   ctx.effect(() => ctx.runtimes.add(echo))
