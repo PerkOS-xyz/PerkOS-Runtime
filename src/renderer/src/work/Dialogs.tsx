@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from 'react'
-import { GitCompareArrows } from 'lucide-react'
-import type { Project, Task, TaskConflict, TaskPriority, TaskStatus, WorkState } from '../../../shared/contract'
+import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest } from 'lucide-react'
+import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import { isShipping, pullNumber } from '../../../shared/proof'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 
@@ -96,6 +97,58 @@ const FIELD_LABELS: Record<string, string> = {
   result: 'The work', feedback: 'Your note', acceptance: 'Done when', deleted: 'Deleted',
 }
 
+/** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
+function ProofList({ proof }: { proof: TaskProof[] }) {
+  const icon = { passed: CircleCheck, failed: CircleX, skipped: CircleMinus }
+  return (
+    <ul className="proof-list" aria-label="Checks of the work">
+      {proof.map((line, index) => {
+        const Icon = icon[line.status]
+        const link = isShipping(line) && line.note?.startsWith('https://') === true ? line.note : undefined
+        return (
+          <li key={`${line.label}-${index}`} data-status={line.status}>
+            <div className="proof-row">
+              <Icon className="proof-icon" aria-label={line.status} />
+              <span className="proof-label">{line.label}</span>
+              {line.command !== undefined && <code className="proof-command">{line.command}</code>}
+              {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
+            </div>
+            {line.note !== undefined && link === undefined && (line.status === 'passed'
+              ? <p className="proof-note">{line.note.split('\n').at(-1)}</p>
+              : <pre className="proof-output">{line.note}</pre>)}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+/** What the task's branch changed, read from the computer that has its working copy when asked. */
+function TaskChanges({ taskId }: { taskId: string }) {
+  const [diff, setDiff] = useState<string | undefined>()
+  const [failed, setFailed] = useState<string | undefined>()
+  const show = (): void => {
+    setFailed(undefined)
+    window.perkos.tasks.diff(taskId).then(setDiff, (failure: unknown) => setFailed(reason(failure)))
+  }
+  if (diff === undefined) {
+    return (
+      <div className="task-changes">
+        <button type="button" className="ghost" onClick={show}>Show the changes</button>
+        {failed !== undefined && <span className="error-line">{failed}</span>}
+      </div>
+    )
+  }
+  if (diff.trim() === '') return <p className="field-hint task-changes">No file changed.</p>
+  return (
+    <pre className="git-diff task-diff" aria-label="The changes">
+      {diff.split('\n').map((line, index) => (
+        <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
+      ))}
+    </pre>
+  )
+}
+
 /** One choice of the agent picker: a computer and one of its agents. */
 const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
 
@@ -130,7 +183,10 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
   // A run on a linked computer: its state comes with the board.
-  const away = run === undefined ? task?.dispatchState : undefined
+  const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
+  // Approved work that is a pull request now, waiting for the person to merge it.
+  const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
+  const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
   /** How a value of a field changed on two computers reads. */
@@ -157,8 +213,9 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
     setError(undefined)
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
-  const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined
-  const canStart = run === undefined && away === undefined && agentName !== undefined && crew?.offline !== true && column !== 'Done' && !inReview
+  const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  // While its pull request waits for the merge, changes go through Send back, with a note.
+  const canStart = run === undefined && away === undefined && merging === undefined && agentName !== undefined && crew?.offline !== true && column !== 'Done' && !inReview
   return (
     <Frame title={task === undefined ? 'New task' : 'Edit task'} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
@@ -251,15 +308,28 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
             <pre className="work-text">{task.result}</pre>
           </div>
         )}
+        {run === undefined && away === undefined && task?.proof !== undefined && <ProofList proof={task.proof} />}
+        {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
-        {inReview && task !== undefined && (note === undefined
-          ? (
-            <div className="review-actions">
-              <span>Is this what you wanted?</span>
-              <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
-              <button type="button" className="primary" onClick={() => act(window.perkos.tasks.approve(task.id))}>Approve</button>
-            </div>
-          )
+        {(inReview || merging !== undefined) && task !== undefined && (note === undefined
+          ? merging !== undefined
+            ? (
+              <div className="review-actions merge-wait">
+                <span><GitPullRequest aria-hidden="true" />Pull request #{pullNumber(merging)} waits for your merge. The task is Done once it is merged.</span>
+                <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
+                <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
+              </div>
+            )
+            : (
+              <div className="review-actions">
+                <span>{shipping ? 'Committing, pushing and opening the pull request…' : 'Is this what you wanted?'}</span>
+                <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>
+                <button type="button" className="primary" disabled={shipping} onClick={() => {
+                  if (task.worktree !== undefined) setShipping(true)
+                  act(window.perkos.tasks.approve(task.id).finally(() => setShipping(false)))
+                }}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+              </div>
+            )
           : (
             <div className="field review-note">
               <label htmlFor="review-note">What should change?</label>

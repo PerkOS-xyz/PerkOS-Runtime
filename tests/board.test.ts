@@ -94,7 +94,7 @@ describe('the board in the shared change log', () => {
 
     // The person changes the plan and gives the verdict from here.
     expect(ctx.projects.updateTask('t9', { priority: 'High', acceptance: 'Every dish has a price.' })).toMatchObject({ priority: 'High', acceptance: 'Every dish has a price.', agentName: 'Chef', ownerNode: 'node-z' })
-    expect(ctx.work.approve('t9').status).toBe('Done')
+    expect((await ctx.work.approve('t9')).status).toBe('Done')
 
     // Deleting it leaves a mark that reaches the kitchen too.
     ctx.projects.removeTask('t9')

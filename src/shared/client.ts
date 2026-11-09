@@ -70,6 +70,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
       approve: id => call('tasks.approve', id),
+      diff: id => call('tasks.diff', id),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },

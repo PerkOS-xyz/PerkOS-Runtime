@@ -4,13 +4,14 @@
  * Every argument that arrives is checked here; what only the computer itself
  * can do (a folder picker, opening a browser) comes from the host.
  */
+import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
-import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus } from './core/git'
+import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitWorkDiff } from './core/git'
 import type {} from './core/knowledge-sync'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
@@ -234,8 +235,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.start(taskId)),
     'tasks.stop': id => onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
     'tasks.sendBack': (id, note) => onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'))),
-    // The person's verdict lands wherever they are.
-    'tasks.approve': id => ctx.work.approve(text(id, 'task')),
+    // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
+    'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
+      ? ctx.work.approve(text(id, 'task'))
+      : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId))),
+    'tasks.diff': id => onOwner(id, 'tasks.diff', [], taskId => {
+      const worktree = ctx.projects.task(taskId)?.worktree
+      return worktree === undefined || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true ? '' : gitWorkDiff(worktree)
+    }),
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
     'home.summary': () => ctx.home.summary(),

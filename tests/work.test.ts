@@ -73,6 +73,8 @@ describe('agents working their tasks', () => {
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
     const ctx = await core()
     try {
       const { task } = setup(ctx)
@@ -120,7 +122,7 @@ describe('agents working their tasks', () => {
         expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
-        const approved = reloaded.work.approve(a.id)
+        const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
@@ -130,7 +132,8 @@ describe('agents working their tasks', () => {
     } finally {
       await ctx.fiber.dispose()
     }
-  })
+    // Real git work, slower when the whole suite runs at once.
+  }, 20_000)
 
   it('recreates a task\'s worktree on its existing branch when the folder was deleted', async () => {
     const repo = join(dataDir, 'repo')
@@ -200,7 +203,7 @@ describe('agents working their tasks', () => {
     expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
     expect(ctx.work.states()).toEqual([])
 
-    expect(ctx.work.approve(menu.id).status).toBe('Done')
+    expect((await ctx.work.approve(menu.id)).status).toBe('Done')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     await ctx.fiber.dispose()
   })
