@@ -119,6 +119,21 @@ describe('the log of one node', () => {
     expect(() => a.resolve('global', conflict?.id ?? '', 'kept')).toThrow(/already settled/)
   })
 
+  it('keeps no conflict when two nodes write the same value apart, and both show the same change', () => {
+    const a = log('node-a')
+    const b = log('node-b')
+    a.write('global', 'task', 't1', { name: 'Draft the menu', status: 'Backlog' })
+    b.write('global', 'task', 't1', { name: 'Draft the menu', status: 'In progress' })
+    swap(a, b)
+    expect(a.conflicts('global').map(each => each.field)).toEqual(['status'])
+    expect(b.conflicts('global').map(each => each.field)).toEqual(['status'])
+    // A later write on either side builds on the change both show.
+    const [renamed] = a.write('global', 'task', 't1', { name: 'Write the menu' })
+    b.apply('global', [renamed])
+    expect(b.get('global', 'task', 't1')?.['name']).toBe('Write the menu')
+    expect(b.conflicts('global').map(each => each.field)).toEqual(['status'])
+  })
+
   it('settles a conflict when someone writes the field after seeing it, and keeps the value it was chosen over', () => {
     const a = log('node-a')
     const b = log('node-b')

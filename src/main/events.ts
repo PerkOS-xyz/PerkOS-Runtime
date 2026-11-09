@@ -6,6 +6,7 @@ import type { CoreEvent } from '../shared/contract'
 import type {} from './core/knowledge'
 import type {} from './core/nodes'
 import type {} from './core/oplog'
+import type {} from './core/plan'
 import type {} from './remote'
 
 /**
@@ -33,6 +34,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),
+    ctx.on('plans/changed', (projectId, plan) => send({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
   ]
   return () => {
     for (const dispose of disposers) dispose()

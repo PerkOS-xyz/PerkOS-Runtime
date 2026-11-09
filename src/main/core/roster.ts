@@ -1,0 +1,67 @@
+/**
+ * The `roster` service: every computer announces, in the shared global log,
+ * its agents (with the business each works for) and how many tasks they are
+ * on, so the leader can plan work across computers it may not be linked to.
+ */
+import { type Context, Service } from '@deepseek-ai/cordis'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import type { RosterNode } from '../../shared/contract'
+import type {} from './bots'
+import type {} from './nodes'
+import type {} from './oplog'
+import type {} from './orgs'
+import type {} from './work'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    roster: Roster
+  }
+}
+
+const NODE = 'node'
+
+function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode | undefined {
+  if (typeof fields['name'] !== 'string') return undefined
+  const agents = Array.isArray(fields['agents']) ? fields['agents'].flatMap((item): RosterNode['agents'] => {
+    if (typeof item !== 'object' || item === null) return []
+    const raw = item as Record<string, unknown>
+    if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
+    return [{ id: raw['id'], name: raw['name'], role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
+  }) : []
+  return { nodeId, name: fields['name'], agents, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+}
+
+export class Roster extends Service {
+  static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work']
+
+  constructor(ctx: Context) {
+    super(ctx, 'roster')
+    ctx.on('bots/changed', () => this.announce())
+    ctx.on('orgs/changed', () => this.announce())
+    // Only a run starting or ending changes the load; streamed text does not.
+    ctx.on('work/changed', () => this.announce())
+    this.announce()
+  }
+
+  /** Write this computer's agents and load; a value that did not change is not written again. */
+  announce(): void {
+    const self = this.ctx.nodes.self()
+    const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
+    const agents = this.ctx.bots.list().map(bot => {
+      const business = bot.orgId === undefined ? undefined : orgs.get(bot.orgId)
+      return { id: bot.id, name: bot.name, role: bot.role, ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
+    })
+    this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, busy: this.ctx.work.states().length })
+  }
+
+  /** @returns every computer as it last announced itself, this one first. */
+  list(): RosterNode[] {
+    const self = this.ctx.nodes.self().id
+    return this.ctx.oplog.list('global', NODE)
+      .flatMap(each => {
+        const node = readNode(each.id, each.fields)
+        return node === undefined ? [] : [node]
+      })
+      .sort((a, b) => (a.nodeId === self ? -1 : b.nodeId === self ? 1 : a.name.localeCompare(b.name)))
+  }
+}

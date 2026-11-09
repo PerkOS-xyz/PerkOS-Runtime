@@ -62,6 +62,13 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         clear: (id, botId) => call('projects.chat.clear', id, botId),
       },
     },
+    plans: {
+      get: projectId => call('plans.get', projectId),
+      draft: projectId => call('plans.draft', projectId),
+      update: (projectId, planId, tasks) => call('plans.update', projectId, planId, tasks),
+      approve: (projectId, planId, autoRun) => call('plans.approve', projectId, planId, autoRun),
+      discard: (projectId, planId) => call('plans.discard', projectId, planId),
+    },
     tasks: {
       list: projectId => call('tasks.list', projectId),
       create: draft => call('tasks.create', draft),

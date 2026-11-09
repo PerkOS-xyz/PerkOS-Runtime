@@ -331,6 +331,18 @@ export class Work extends Service {
     return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
   }
 
+  /**
+   * Ask this computer's Sparky one question and get the whole answer, such as for a plan.
+   * @param prompt - the question.
+   * @param signal - aborts it; three minutes when absent.
+   * @returns Sparky's answer.
+   */
+  async consult(prompt: string, signal: AbortSignal = AbortSignal.timeout(180_000)): Promise<string> {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
+    return this.ask(sparky, prompt, signal)
+  }
+
   /** @returns whether the agent works a task now, or has one waiting. */
   busy(agentId: string): boolean {
     return [...this.runs.values()].some(run => run.state.agentId === agentId)
