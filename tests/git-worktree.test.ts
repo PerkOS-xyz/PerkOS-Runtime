@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -66,6 +66,48 @@ describe('worktrees', () => {
     const all = await Promise.all([1, 2, 3, 4].map(n => worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: `t${n}`, shortId: 's' })))
     expect(new Set(all.map(each => each.branch)).size).toBe(4)
     for (const each of all) expect(existsSync(each.worktreePath)).toBe(true)
+  })
+
+  it('names the branch from the task name and records the base in git config', async () => {
+    const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'id-1', shortId: 'ab12cd34', name: '  Harden Task Worktrees in git.ts!  ' })
+    expect(result.branch).toBe('perkos/harden-task-worktrees-in-git-ts-ab12cd34')
+    expect(sh(repo, 'config', '--get', `branch.${result.branch}.perkos-base`)).toBe('origin/trunk')
+    const long = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'id-2', shortId: 'ef56', name: 'A very long task name that goes on and on and on forever' })
+    const slug = long.branch.slice('perkos/'.length, -'-ef56'.length)
+    expect(slug.length).toBeLessThanOrEqual(40)
+    expect(slug).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/)
+    const unnamed = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'id-3', shortId: 'x', name: '???' })
+    expect(unnamed.branch).toBe('perkos/task-x')
+  })
+
+  it('records HEAD as the base when there is no remote', async () => {
+    sh(repo, 'remote', 'remove', 'origin')
+    const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 't', shortId: 's' })
+    expect(sh(repo, 'config', '--get', `branch.${result.branch}.perkos-base`)).toBe('HEAD')
+  })
+
+  it('recreates the worktree on the task\'s existing branch when its folder is gone', async () => {
+    const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })
+    writeFileSync(join(first.worktreePath, 'work.md'), 'w')
+    sh(first.worktreePath, 'add', '-A')
+    sh(first.worktreePath, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'work')
+    // The folder is deleted behind git's back, so git still lists it.
+    rmSync(first.worktreePath, { recursive: true, force: true })
+    const again = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work', branch: first.branch })
+    expect(again.branch).toBe(first.branch)
+    expect(again.worktreePath).toBe(first.worktreePath)
+    expect(again.baseRef).toBe('origin/trunk')
+    expect(existsSync(join(again.worktreePath, 'work.md'))).toBe(true)
+    expect(sh(again.worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(first.branch)
+    expect(sh(repo, 'config', '--get', `branch.${first.branch}.perkos-base`)).toBe('origin/trunk')
+  })
+
+  it('leaves no branch behind when the worktree cannot be created', async () => {
+    const taken = join(data, 'worktrees', 'p', 'a')
+    mkdirSync(taken, { recursive: true })
+    writeFileSync(join(taken, 'in-the-way.txt'), 'x')
+    await expect(worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })).rejects.toThrow()
+    expect(sh(repo, 'branch', '--list', 'perkos/*')).toBe('')
   })
 
   it('removes the worktree but keeps the branch unless asked', async () => {

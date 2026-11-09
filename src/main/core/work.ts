@@ -13,6 +13,7 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { gitStatus, worktreeAdd } from './git'
+import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
 
@@ -265,10 +266,14 @@ export class Work extends Service {
         if (task.worktree !== undefined && statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() === true) {
           folder = task.worktree
         } else {
-          const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8) })
+          const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8), name: task.name, ...(task.branch === undefined ? {} : { branch: task.branch }) })
           this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath })
           folder = added.worktreePath
         }
+        // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
+        // It comes from the repository, so in Ask first only a plain install runs on its own.
+        const repoRoot = project.folder ?? folder
+        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command) })
       }
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
