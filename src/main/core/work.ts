@@ -437,7 +437,7 @@ export class Work extends Service {
         await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command) })
         worktree = folder
       }
-      const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId }
+      const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(project.allow === undefined ? {} : { allow: project.allow }) }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
         run.state.text += delta
         this.push(false)
@@ -493,7 +493,7 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string }, onActivity?: (text: string) => void): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void): Promise<string> {
     const picked = await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
     const limit = this.ctx.get('usage')?.check(agent)
@@ -537,7 +537,7 @@ export class Work extends Service {
       if (signal.aborted) throw new Error('Stopped.')
       return answer
     }
-    const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access } : undefined
+    const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
     const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (chunk.type === 'tool') {

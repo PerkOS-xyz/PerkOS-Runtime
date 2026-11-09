@@ -60,6 +60,11 @@ export interface Project {
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
   autoRun?: boolean
+  /**
+   * Commands the person lets the project's agents run in Ask first besides
+   * the build and test ones, such as `npm run e2e`; shared by every computer.
+   */
+  allow?: string[]
   createdAt: number
   updatedAt: number
 }
@@ -722,6 +727,8 @@ export interface PerkosApi {
     setAccess(id: string, access: AccessMode): Promise<void>
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     setAutoRun(id: string, on: boolean): Promise<Project>
+    /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
+    setAllowed(id: string, commands: string[]): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a
      * branch, and the base branch (main) is never pushed from here.

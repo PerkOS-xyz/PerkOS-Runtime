@@ -40,6 +40,8 @@ export interface AgentInput extends ChatInput {
    * without asking.
    */
   approvals?: { url: string; token: string; toolName: string }
+  /** Commands the person also allows in Ask first, such as `npm run e2e`. */
+  allow?: readonly string[]
 }
 
 /** What a reader keeps between lines of one answer. */
@@ -317,6 +319,14 @@ export const signedOut = (message: string): boolean =>
 export const needsUpdate = (message: string): boolean => /outdated|upgrade required|update to version|too old/i.test(message)
 
 /**
+ * @param allow - commands the person also allows, such as `npm run e2e`.
+ * @returns the pre-allow list with each of those commands, with any arguments.
+ */
+export function allowList(allow: readonly string[] = []): string[] {
+  return [...CLAUDE_ASK_TOOLS, ...allow.filter(plainCommand).map(command => `Bash(${command}:*)`)]
+}
+
+/**
  * The permission arguments Claude Code runs with. `full`: bypass. `ask` with
  * approvals: safe read-only tools pre-allowed, every write or command sent
  * through the host's MCP endpoint. `ask` with no approvals (a board task):
@@ -326,7 +336,7 @@ export const needsUpdate = (message: string): boolean => /outdated|upgrade requi
  * @param approvals - the host's MCP endpoint, when a person can answer.
  * @returns the extra CLI arguments.
  */
-export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['approvals']): string[] {
+export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['approvals'], allow: readonly string[] = []): string[] {
   if (access === 'full') return ['--permission-mode', 'bypassPermissions']
   if (approvals !== undefined) {
     // The host matches every tool on `CLAUDE_ASK_TOOLS` and asks the person
@@ -343,7 +353,7 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
     ]
   }
   // dontAsk refuses every tool not allowed beforehand; --allowedTools splits on spaces and breaks "Bash(npm test:*)".
-  return ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: CLAUDE_ASK_TOOLS } })]
+  return ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: allowList(allow) } })]
 }
 
 export const CLAUDE_CODE: Vendor = {
@@ -391,13 +401,13 @@ export const CLAUDE_CODE: Vendor = {
     stdin: prompt,
   }),
   // Claude Code as the coding agent it is, in the folder: its own system prompt with the agent's added.
-  agent: ({ system, prompt, model, access, approvals }) => ({
+  agent: ({ system, prompt, model, access, approvals, allow }) => ({
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--strict-mcp-config', '--no-session-persistence',
       `--append-system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
-      ...claudePermissionArgs(access, approvals),
+      ...claudePermissionArgs(access, approvals, allow),
     ],
     stdin: prompt,
   }),

@@ -12,6 +12,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
+import type {} from './coordinator'
+import type {} from './nodes'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -98,7 +100,11 @@ export class Home extends Service {
       threads.sort((a, b) => rank(b) - rank(a) || b.at - a.at)
       const tasks = this.ctx.projects.board(project.id)
       const working = threads.filter(thread => thread.state === 'working').length + work.filter(run => run.projectId === project.id && run.state === 'working').length
-      const waiting = threads.filter(thread => thread.state === 'waiting').length + tasks.filter(task => task.status === 'Review').length
+      // What waits for the person here: approvals on this computer, its own work in Review, and the lead's questions it asked.
+      const self = this.ctx.get('nodes')?.self().id
+      const mine = (owner: string | undefined): boolean => owner === undefined || self === undefined || owner === self
+      const questions = this.ctx.get('coordinator')?.messages(project.id).filter(message => message.to === 'person' && message.ok !== true && mine(message.from)).length ?? 0
+      const waiting = threads.filter(thread => thread.state === 'waiting').length + tasks.filter(task => task.status === 'Review' && mine(task.ownerNode)).length + questions
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
       return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, threads, updatedAt }
     })
