@@ -8,6 +8,7 @@ import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import { ProjectChat } from '../src/main/core/project-chat'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
@@ -46,6 +47,7 @@ describe('home', () => {
     await ctx.plugin(Orgs, { dataDir })
     await ctx.plugin(Bots, { dataDir })
     await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     await ctx.plugin(Home)
     ctx.effect(() => ctx.runtimes.add(echo))
@@ -91,6 +93,7 @@ describe('home', () => {
     await ctx.plugin(Orgs, { dataDir })
     await ctx.plugin(Bots, { dataDir })
     await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     await ctx.plugin(ProjectChat)
     await ctx.plugin(Home)

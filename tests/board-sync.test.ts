@@ -1,0 +1,107 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createApi } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { fileBox } from '../src/main/core/file-box'
+import { Nodes } from '../src/main/core/nodes'
+import { OplogSync } from '../src/main/core/oplog-sync'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Secrets } from '../src/main/core/secrets'
+import { Work } from '../src/main/core/work'
+import { RemoteAccess } from '../src/main/remote'
+import { sharedData } from './shared-data'
+
+const folders: string[] = []
+interface Machine { ctx: Context; remote?: RemoteAccess; port: number }
+let nextPort = 4650 + Math.floor(Math.random() * 300)
+const machines: Machine[] = []
+
+/** An agent runtime that answers at once. */
+const fake: BotRuntime = {
+  id: 'fake',
+  status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+  async *chat(request) {
+    yield { type: 'text', delta: `Done: ${request.messages.at(-1)?.content.split('\n').find(line => line.startsWith('Your task:')) ?? ''}` }
+  },
+}
+
+async function machine(serve: boolean): Promise<Machine> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-board-sync-'))
+  folders.push(dataDir)
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(OplogSync)
+  ctx.effect(() => ctx.runtimes.add(fake))
+  const made: Machine = { ctx, port: nextPort++ }
+  if (serve) {
+    made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
+    await made.remote.enable()
+  }
+  machines.push(made)
+  return made
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 15))
+  if (!check()) throw new Error('timed out waiting')
+}
+
+afterEach(async () => {
+  for (const each of machines.splice(0)) {
+    await each.remote?.dispose()
+    await each.ctx.fiber.dispose()
+  }
+  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('one board across linked computers', () => {
+  it('shows a task made on the laptop on the studio, runs it there, and brings the work back', async () => {
+    const studio = await machine(true)
+    const laptop = await machine(false)
+    const chef = studio.ctx.bots.create({ name: 'Chef', role: 'cook', runtime: 'fake', model: '', instructions: '' })
+    const code = studio.remote?.pair().pairing?.code ?? ''
+    const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, code)
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+    const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
+    studio.ctx.projects.adopt({ id: project.id, name: project.name })
+    const window = createApi(laptop.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+
+    // Made on the laptop for the studio's agent: it shows on both boards.
+    const task = await window['tasks.create']?.({ projectId: project.id, name: 'Price the menu', agentId: chef.id, ownerNode: node.id }) as { id: string }
+    expect(laptop.ctx.projects.task(task.id)).toMatchObject({ agentId: chef.id, ownerNode: node.id, ownerName: node.name })
+    await until(() => studio.ctx.projects.task(task.id)?.name === 'Price the menu')
+
+    // Started from the laptop, it runs on the studio; the work comes back to the laptop's board.
+    await window['tasks.start']?.(task.id)
+    await until(() => laptop.ctx.projects.task(task.id)?.status === 'Review')
+    expect(laptop.ctx.projects.task(task.id)).toMatchObject({ result: 'Done: Your task: Price the menu', ownerNode: node.id })
+    expect(laptop.ctx.projects.task(task.id)?.dispatchState).toBeUndefined()
+    expect(laptop.ctx.work.states()).toEqual([])
+    expect(() => laptop.ctx.projects.record(task.id, { result: 'From the laptop' })).toThrow(/only it records the work/)
+
+    // The studio moves it, and the change comes back.
+    studio.ctx.projects.updateTask(task.id, { status: 'Done' })
+    await until(() => laptop.ctx.projects.task(task.id)?.status === 'Done')
+    expect(laptop.ctx.projects.task(task.id)?.conflicts).toBeUndefined()
+
+    // A project the studio does not work on cannot send it a task to run.
+    const other = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Only here' })
+    const stranded = laptop.ctx.projects.createTask({ projectId: other.id, name: 'Count the chairs', agentId: chef.id, ownerNode: node.id })
+    await expect(Promise.resolve(window['tasks.start']?.(stranded.id))).rejects.toThrow(/does not work on this project yet/)
+  }, 20_000)
+})

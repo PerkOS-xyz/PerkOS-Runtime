@@ -12,6 +12,7 @@ import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/
 import { Nodes } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 
@@ -56,6 +57,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)

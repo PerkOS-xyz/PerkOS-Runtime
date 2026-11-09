@@ -56,6 +56,9 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  // Shared data, before the projects whose boards live in it.
+  await ctx.plugin(Db, { dataDir: options.dataDir })
+  await ctx.plugin(Oplog)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
@@ -69,8 +72,6 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
-  await ctx.plugin(Db, { dataDir: options.dataDir })
-  await ctx.plugin(Oplog)
   await ctx.plugin(OplogSync)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })

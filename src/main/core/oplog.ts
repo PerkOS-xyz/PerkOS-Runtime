@@ -79,7 +79,7 @@ export interface ConflictView {
 /** Longest scope, entity, id or field name. */
 const MAX_NAME = 200
 /** Largest value of one change, as JSON. */
-const MAX_VALUE = 64 * 1024
+export const MAX_VALUE = 64 * 1024
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
@@ -234,6 +234,33 @@ export class OpLog {
       byId.set(row.entity_id, fields)
     }
     return [...byId].map(([id, fields]) => ({ id, fields }))
+  }
+
+  /** @returns the scope an entity lives in and its fields, or undefined when nothing was ever written. */
+  find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
+    const row = this.database.prepare('SELECT scope FROM state WHERE entity = ? AND entity_id = ? LIMIT 1').get(entity, entityId) as { scope: string } | undefined
+    if (row === undefined) return undefined
+    const fields = this.get(row.scope, entity, entityId)
+    return fields === undefined ? undefined : { scope: row.scope, fields }
+  }
+
+  /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
+  changedAt(scope: string, entity: string): Map<string, string> {
+    const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
+      WHERE s.scope = ? AND s.entity = ? GROUP BY s.entity_id`).all(scope, entity) as Array<{ id: string; at: string }>
+    return new Map(rows.map(row => [row.id, row.at]))
+  }
+
+  /**
+   * Forget a scope on this node, such as a project it no longer works on.
+   * Other nodes keep theirs; taking the project on again brings it all back.
+   * @param scope - `project:<id>`.
+   */
+  forget(scope: string): void {
+    name(scope, 'A scope')
+    this.transaction(() => {
+      for (const table of ['ops', 'state', 'versions', 'conflicts']) this.database.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope)
+    })
   }
 
   /** @returns the scopes that hold changes. */
@@ -412,6 +439,20 @@ export class Oplog extends Service {
 
   conflicts(scope: string): ConflictView[] {
     return this.log.conflicts(scope)
+  }
+
+  find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
+    return this.log.find(entity, entityId)
+  }
+
+  changedAt(scope: string, entity: string): Map<string, string> {
+    return this.log.changedAt(scope, entity)
+  }
+
+  /** See `OpLog.forget`. */
+  forget(scope: string): void {
+    this.log.forget(scope)
+    this.ctx.emit('oplog/changed', scope)
   }
 
   /** See `OpLog.resolve`. */

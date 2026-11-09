@@ -1,16 +1,24 @@
 /**
- * The `projects` service: each business's projects and every project's task
- * board, kept in `<dataDir>/projects.json` and `<dataDir>/tasks.json`. A task
- * can be assigned to one of the business's agents, or to Sparky, who works
- * for every business.
+ * The `projects` service: each business's projects, kept in
+ * `<dataDir>/projects.json`, and every project's task board, kept in the
+ * shared change log so every computer that works on the project shows the
+ * same board (see `board.ts`). A task can be assigned to one of the business's
+ * agents on this computer or a linked one, or to Sparky, who works for every
+ * business.
  */
 import { randomUUID } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { existsSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, Project, Task, TaskDraft, TaskPriority, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, Project, Task, TaskDraft, TaskProof, TaskStatus } from '../../shared/contract'
+import { fit, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
+import type {} from './db'
 import { field } from './json'
+import type {} from './nodes'
+import type {} from './oplog'
 import { readJson, writeJson } from './store'
+
+export { TASK_PRIORITIES, TASK_STATUSES }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -19,7 +27,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A project was added, edited or deleted. */
     'projects/changed'(projects: Project[]): void
-    /** A project's board changed. */
+    /** A project's board changed, here or on a linked computer. */
     'tasks/changed'(projectId: string, tasks: Task[]): void
   }
 }
@@ -27,9 +35,6 @@ declare module '@deepseek-ai/cordis' {
 export interface ProjectsConfig {
   dataDir: string
 }
-
-export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
-export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
 
@@ -51,33 +56,22 @@ function readProject(value: unknown): Project | undefined {
   }
 }
 
-function readTask(value: unknown): Task | undefined {
-  const [id, projectId, name, prompt, agentId, result, error, feedback, branch, worktree] = ['id', 'projectId', 'name', 'prompt', 'agentId', 'result', 'error', 'feedback', 'branch', 'worktree'].map(key => text(field(value, key)))
-  const status = field(value, 'status')
-  const priority = field(value, 'priority')
-  const createdAt = field(value, 'createdAt')
-  const updatedAt = field(value, 'updatedAt')
-  if (id === undefined || projectId === undefined || name === undefined || typeof createdAt !== 'number') return undefined
-  return {
-    id,
-    projectId,
-    name,
-    prompt: prompt ?? '',
-    status: TASK_STATUSES.includes(status as TaskStatus) ? (status as TaskStatus) : 'Backlog',
-    priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
-    ...(agentId === undefined || agentId === '' ? {} : { agentId }),
-    ...(result === undefined ? {} : { result }),
-    ...(error === undefined ? {} : { error }),
-    ...(feedback === undefined ? {} : { feedback }),
-    ...(branch === undefined ? {} : { branch }),
-    ...(worktree === undefined ? {} : { worktree }),
-    createdAt,
-    updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
-  }
-}
+/** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
+export type WorkRecord = Partial<{
+  status: TaskStatus
+  result: string | null
+  error: string | null
+  feedback: string | null
+  branch: string | null
+  worktree: string | null
+  pr: string | null
+  dispatchState: DispatchState | null
+  proof: TaskProof[] | null
+}>
 
-/** What a run of the task's agent records. `null` clears a field. */
-export type WorkRecord = Partial<{ status: TaskStatus; result: string | null; error: string | null; feedback: string | null; branch: string | null; worktree: string | null }>
+/** Who does a task: an agent and the computer it is on. */
+type Assignee = { agentId: string | null; agentName: string | null; ownerNode: string | null; ownerName: string | null }
+const NOBODY: Assignee = { agentId: null, agentName: null, ownerNode: null, ownerName: null }
 
 function cleanName(name: string, what: string): string {
   const trimmed = name.trim().slice(0, 120)
@@ -85,22 +79,50 @@ function cleanName(name: string, what: string): string {
   return trimmed
 }
 
+/** The plan fields of a draft: the tasks it waits for, and what done means. */
+function plan(draft: Partial<Pick<TaskDraft, 'parents' | 'acceptance'>>): Record<string, unknown> {
+  return {
+    ...(draft.parents === undefined ? {} : { parents: [...new Set(draft.parents)].slice(0, 50) }),
+    ...(draft.acceptance === undefined ? {} : { acceptance: draft.acceptance.trim().slice(0, 4000) }),
+  }
+}
+
 export class Projects extends Service {
-  static readonly inject = ['orgs', 'bots']
+  static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
-  private readonly tasksFile: string
   private items: Project[]
-  private tasks: Task[]
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
-    this.tasksFile = join(config.dataDir, 'tasks.json')
     const projects = readJson(this.projectsFile, [])
-    const tasks = readJson(this.tasksFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
-    this.tasks = Array.isArray(tasks) ? tasks.map(readTask).filter((task): task is Task => task !== undefined) : []
+    this.importTasks(join(config.dataDir, 'tasks.json'))
+    // A board changes here or arrives from a linked computer: the window and the summary follow.
+    ctx.on('oplog/changed', scope => {
+      const projectId = scopeProject(scope)
+      if (projectId !== undefined) ctx.emit('tasks/changed', projectId, this.board(projectId))
+    })
+  }
+
+  /**
+   * Move the boards kept in `tasks.json`, from before boards were shared, into
+   * the change log, once. The file stays beside it as `tasks.imported.json`.
+   */
+  private importTasks(file: string): void {
+    if (!existsSync(file)) return
+    const saved = readSavedTasks(readJson(file, []), this.ctx.nodes.self(), id => this.ctx.bots.get(id)?.name)
+    this.ctx.db.transaction(() => {
+      for (const task of saved) {
+        try {
+          this.ctx.db.transaction(() => this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, task.fields))
+        } catch {
+          // A task that cannot be written stays in the copy of the file.
+        }
+      }
+    })
+    renameSync(file, file.replace(/tasks\.json$/, 'tasks.imported.json'))
   }
 
   /** @returns every project in every business, oldest first. */
@@ -198,20 +220,31 @@ export class Projects extends Service {
     return { ...next }
   }
 
-  /** @param id - the project to delete, with its whole board. */
+  /**
+   * Delete the project on this computer, with its board here. Linked
+   * computers that work on it keep theirs.
+   * @param id - the project.
+   */
   remove(id: string): void {
     this.items = this.items.filter(project => project.id !== id)
-    this.tasks = this.tasks.filter(task => task.projectId !== id)
     this.saveProjects()
-    this.saveTasks(id)
+    this.ctx.oplog.forget(projectScope(id))
   }
 
   /**
    * @param projectId - the project.
-   * @returns its board, oldest first.
+   * @returns its board from every computer that works on it, oldest first.
    */
   board(projectId: string): Task[] {
-    return this.tasks.filter(task => task.projectId === projectId).map(task => ({ ...task }))
+    const scope = projectScope(projectId)
+    const changedAt = this.ctx.oplog.changedAt(scope, TASK)
+    const conflicts = this.ctx.oplog.conflicts(scope)
+    return this.ctx.oplog.list(scope, TASK)
+      .flatMap(each => {
+        const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
+        return task === undefined ? [] : [task]
+      })
+      .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
 
   /**
@@ -221,47 +254,43 @@ export class Projects extends Service {
   createTask(draft: TaskDraft): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const now = Date.now()
-    const task: Task = {
-      id: randomUUID(),
-      projectId: project.id,
+    const id = randomUUID()
+    const assignee = draft.agentId === undefined || draft.agentId === '' ? {} : this.assignee(project, draft.agentId, draft.ownerNode)
+    this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
       priority: draft.priority ?? 'Medium',
-      ...this.assignee(project, draft.agentId),
-      createdAt: now,
-      updatedAt: now,
-    }
-    this.tasks.push(task)
-    this.saveTasks(project.id)
-    return { ...task }
+      ...plan(draft),
+      ...assignee,
+      createdAt: Date.now(),
+    })
+    return this.task(id) as Task
   }
 
   /**
+   * Change the plan of a task: the person's, from any computer.
    * @param id - the task.
    * @param patch - fields to change; an empty `agentId` unassigns it.
    * @returns the updated task.
    */
   updateTask(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Task {
-    const index = this.tasks.findIndex(task => task.id === id)
-    const current = this.tasks[index]
+    const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     const project = this.items.find(item => item.id === current.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const { agentId: _previous, ...rest } = current
-    const next: Task = {
-      ...(patch.agentId === undefined ? current : rest),
+    // The same agent again, without a computer, is the assignment the task already has.
+    const ownerNode = patch.ownerNode ?? (patch.agentId === current.agentId ? current.ownerNode : undefined)
+    const reassigned = patch.agentId !== undefined && (patch.agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
+    this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
       ...(patch.status === undefined ? {} : { status: patch.status }),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
-      ...(patch.agentId === undefined ? {} : this.assignee(project, patch.agentId)),
-      updatedAt: Date.now(),
-    }
-    this.tasks[index] = next
-    this.saveTasks(project.id)
-    return { ...next }
+      ...plan(patch),
+      ...(!reassigned ? {} : patch.agentId === '' ? NOBODY : this.assignee(project, patch.agentId ?? '', ownerNode)),
+    })
+    return this.task(id) as Task
   }
 
   /**
@@ -269,8 +298,10 @@ export class Projects extends Service {
    * @returns the task, or undefined.
    */
   task(id: string): Task | undefined {
-    const task = this.tasks.find(item => item.id === id)
-    return task === undefined ? undefined : { ...task }
+    const found = this.ctx.oplog.find(TASK, id)
+    const projectId = found === undefined ? undefined : scopeProject(found.scope)
+    if (found === undefined || projectId === undefined) return undefined
+    return readTask(projectId, id, found.fields, this.ctx.oplog.changedAt(found.scope, TASK).get(id), this.ctx.oplog.conflicts(found.scope))
   }
 
   /**
@@ -283,50 +314,97 @@ export class Projects extends Service {
   }
 
   /**
-   * Record what a run of the task's agent produced. Only the work service calls this.
+   * @param task - a task.
+   * @returns whether this computer does it: it is the owner, or nobody is yet.
+   */
+  owns(task: Task): boolean {
+    return task.ownerNode === undefined || task.ownerNode === this.ctx.nodes.self().id
+  }
+
+  /**
+   * Record what a run of the task's agent produced. Only the work service of
+   * the computer that does the task calls this; any other is refused.
    * @param id - the task.
    * @param record - the new column, result, error or note.
    * @returns the updated task.
    */
   record(id: string, record: WorkRecord): Task {
-    const index = this.tasks.findIndex(task => task.id === id)
-    const current = this.tasks[index]
+    const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    const next: Task = { ...current, ...(record.status === undefined ? {} : { status: record.status }), updatedAt: Date.now() }
-    for (const key of ['result', 'error', 'feedback', 'branch', 'worktree'] as const) {
+    if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
+    const fields: Record<string, unknown> = {}
+    if (record.status !== undefined) fields['status'] = record.status
+    for (const key of ['result', 'error', 'feedback', 'branch', 'worktree', 'pr'] as const) {
       const value = record[key]
-      if (value === null) delete next[key]
-      else if (value !== undefined) next[key] = value.slice(0, 40_000)
+      if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    this.tasks[index] = next
-    this.saveTasks(current.projectId)
-    return { ...next }
+    if (record.dispatchState !== undefined) fields['dispatchState'] = record.dispatchState
+    if (record.proof !== undefined) fields['proof'] = record.proof
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
+    return this.task(id) as Task
   }
 
-  /** @param id - the task to delete. */
+  /**
+   * The person's decision on a task, from any computer: a column, or clearing their note once the work is approved.
+   * @param id - the task.
+   * @param decision - the new column and note.
+   * @returns the updated task.
+   */
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null }): Task {
+    const current = this.task(id)
+    if (current === undefined) throw new Error('That task no longer exists.')
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
+      ...(decision.status === undefined ? {} : { status: decision.status }),
+      ...(decision.feedback === undefined ? {} : { feedback: null }),
+    })
+    return this.task(id) as Task
+  }
+
+  /**
+   * Settle a field of a task changed on two computers at once.
+   * @param id - the task.
+   * @param conflictId - which of its conflicts.
+   * @param choice - `kept` for the value shown, `other` for the one it was chosen over.
+   * @returns the task.
+   */
+  resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Task {
+    const current = this.task(id)
+    if (current === undefined) throw new Error('That task no longer exists.')
+    if (current.conflicts?.some(each => each.id === conflictId) !== true) throw new Error('That change was already settled.')
+    this.ctx.oplog.resolve(projectScope(current.projectId), conflictId, choice)
+    return this.task(id) as Task
+  }
+
+  /**
+   * Delete a task on every computer that works on its project.
+   * @param id - the task.
+   */
   removeTask(id: string): void {
-    const task = this.tasks.find(item => item.id === id)
+    const task = this.task(id)
     if (task === undefined) return
-    this.tasks = this.tasks.filter(item => item.id !== id)
-    this.saveTasks(task.projectId)
+    this.ctx.oplog.write(projectScope(task.projectId), TASK, id, { deleted: true })
   }
 
-  /** Only an agent of the project's business, or one who works for every business, can take its tasks. */
-  private assignee(project: Project, agentId: string | undefined): { agentId?: string } {
-    if (agentId === undefined || agentId === '') return {}
-    const agent = this.ctx.bots.get(agentId)
-    if (agent === undefined) throw new Error('That agent no longer exists.')
-    if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-    return { agentId }
+  /**
+   * Who takes a task: an agent here, of the project's business or one who
+   * works for every business, or an agent of a linked computer, which checks
+   * it when the task starts there.
+   */
+  private assignee(project: Project, agentId: string, ownerNode: string | undefined): Assignee {
+    const self = this.ctx.nodes.self()
+    if (ownerNode === undefined || ownerNode === self.id) {
+      const agent = this.ctx.bots.get(agentId)
+      if (agent === undefined) throw new Error('That agent no longer exists.')
+      if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+      return { agentId, agentName: agent.name, ownerNode: self.id, ownerName: self.name }
+    }
+    const node = this.ctx.nodes.list().find(each => each.id === ownerNode)
+    if (node === undefined) throw new Error('That computer is not linked to this one.')
+    return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
   }
 
   private saveProjects(): void {
     writeJson(this.projectsFile, this.items)
     this.ctx.emit('projects/changed', this.list())
-  }
-
-  private saveTasks(projectId: string): void {
-    writeJson(this.tasksFile, this.tasks)
-    this.ctx.emit('tasks/changed', projectId, this.board(projectId))
   }
 }

@@ -10,6 +10,7 @@ import { Checks, describeRuntimes } from '../src/main/core/checks'
 import { Connections } from '../src/main/core/connections'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
@@ -32,6 +33,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir })
   await ctx.plugin(Checks)

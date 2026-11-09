@@ -1,0 +1,144 @@
+/**
+ * The project board as shared data. Each task is an entity `task` in its
+ * project's scope of the change log, so every computer that works on the
+ * project shows the same board, and a task written on one reaches the others.
+ *
+ * One hand per part of a task, so two computers rarely write the same field:
+ * - the plan (name, what to do, priority, parents, acceptance, and which
+ *   computer and agent do it) is the person's, or the leader's for them;
+ * - the run (progress, result, error, checks, branch, pull request) is only
+ *   the owner computer's, the one whose agent does the task;
+ * - the decision (approve, send back, move it) is the person's, from any computer.
+ */
+import type { ConflictView } from './oplog'
+import { MAX_VALUE } from './oplog'
+import type { DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus } from '../../shared/contract'
+
+export const TASK = 'task'
+
+export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
+export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
+const DISPATCH: readonly DispatchState[] = ['queued', 'working']
+const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
+
+/** @returns the scope of a project's shared data. */
+export const projectScope = (projectId: string): string => `project:${projectId}`
+
+/** @returns the project of a scope, or undefined for one that is not a project's. */
+export const scopeProject = (scope: string): string | undefined => (scope.startsWith('project:') ? scope.slice('project:'.length) : undefined)
+
+const text = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined)
+
+/** The longest text one field keeps. */
+const LONGEST = 40_000
+
+/**
+ * Cut a text so it fits in one change.
+ * @param value - the text.
+ * @param longest - the most characters it keeps.
+ * @returns the text, cut where needed.
+ */
+export function fit(value: string, longest = LONGEST): string {
+  let cut = value.slice(0, longest)
+  // Quotes and line breaks grow as JSON: cut again until it fits.
+  while (JSON.stringify(cut).length > MAX_VALUE) cut = cut.slice(0, Math.floor(cut.length * 0.9))
+  return cut
+}
+
+function readProof(value: unknown): TaskProof[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const proof = value.flatMap((item): TaskProof[] => {
+    if (typeof item !== 'object' || item === null) return []
+    const raw = item as Record<string, unknown>
+    const label = text(raw['label'])
+    const at = raw['at']
+    if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
+    const command = text(raw['command'])
+    const note = text(raw['note'])
+    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+  })
+  return proof.length === 0 ? undefined : proof
+}
+
+/**
+ * A task as its fields in the change log hold it.
+ * @param projectId - the project whose scope it is in.
+ * @param id - the task.
+ * @param fields - its fields.
+ * @param changedAt - when it last changed, as an ISO time.
+ * @param conflicts - its open conflicts.
+ * @returns the task, or undefined when it was deleted or never got a name.
+ */
+export function readTask(projectId: string, id: string, fields: Record<string, unknown>, changedAt?: string, conflicts: readonly ConflictView[] = []): Task | undefined {
+  const name = text(fields['name'])
+  if (name === undefined || fields['deleted'] === true) return undefined
+  const createdAt = typeof fields['createdAt'] === 'number' ? fields['createdAt'] : 0
+  const updatedAt = changedAt === undefined ? createdAt : Date.parse(changedAt)
+  const status = fields['status']
+  const priority = fields['priority']
+  const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
+  const proof = readProof(fields['proof'])
+  const optional: Partial<Task> = {}
+  for (const key of ['agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'branch', 'worktree', 'pr'] as const) {
+    const value = text(fields[key])
+    if (value !== undefined) optional[key] = value
+  }
+  const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
+  return {
+    id,
+    projectId,
+    name,
+    prompt: text(fields['prompt']) ?? '',
+    status: TASK_STATUSES.includes(status as TaskStatus) ? (status as TaskStatus) : 'Backlog',
+    priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
+    ...optional,
+    ...(parents.length === 0 ? {} : { parents }),
+    ...(proof === undefined ? {} : { proof }),
+    ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
+    ...(mine.length === 0 ? {} : { conflicts: mine }),
+    createdAt,
+    updatedAt: Number.isFinite(updatedAt) ? Math.max(updatedAt, createdAt) : createdAt,
+  }
+}
+
+/** A task as `tasks.json` kept it, before boards were shared. */
+export interface SavedTask {
+  id: string
+  projectId: string
+  fields: Record<string, unknown>
+}
+
+/**
+ * Read the tasks of `tasks.json`, the file boards were kept in before they
+ * were shared, as the fields to write for each.
+ * @param value - the file's contents.
+ * @param owner - this computer, which ran every task it had.
+ * @param agentName - an agent's name by id, when the agent still exists.
+ * @returns the tasks that can be read.
+ */
+export function readSavedTasks(value: unknown, owner: { id: string; name: string }, agentName: (agentId: string) => string | undefined): SavedTask[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): SavedTask[] => {
+    if (typeof item !== 'object' || item === null) return []
+    const raw = item as Record<string, unknown>
+    const id = text(raw['id'])
+    const projectId = text(raw['projectId'])
+    const name = text(raw['name'])
+    if (id === undefined || projectId === undefined || name === undefined || typeof raw['createdAt'] !== 'number') return []
+    const agentId = text(raw['agentId'])
+    const agent = agentId === undefined ? undefined : agentName(agentId)
+    const fields: Record<string, unknown> = {
+      name: name.slice(0, 120),
+      prompt: typeof raw['prompt'] === 'string' ? raw['prompt'].slice(0, 8000) : '',
+      status: TASK_STATUSES.includes(raw['status'] as TaskStatus) ? raw['status'] : 'Backlog',
+      priority: TASK_PRIORITIES.includes(raw['priority'] as TaskPriority) ? raw['priority'] : 'Medium',
+      createdAt: raw['createdAt'],
+    }
+    if (agentId !== undefined) Object.assign(fields, { agentId, ownerNode: owner.id, ownerName: owner.name, ...(agent === undefined ? {} : { agentName: agent }) })
+    for (const key of ['result', 'error', 'feedback', 'branch', 'worktree'] as const) {
+      const each = text(raw[key])
+      if (each !== undefined) fields[key] = fit(each)
+    }
+    return [{ id, projectId, fields }]
+  })
+}

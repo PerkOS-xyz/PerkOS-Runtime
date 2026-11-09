@@ -11,6 +11,7 @@ import { LiveTurns } from '../src/main/core/live'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
@@ -38,6 +39,7 @@ beforeEach(async () => {
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir })
   await ctx.plugin(ProjectChat)

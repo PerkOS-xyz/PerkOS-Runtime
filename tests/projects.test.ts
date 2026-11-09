@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -7,6 +7,7 @@ import type { Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { sharedData } from './shared-data'
 
 let dataDir: string
 
@@ -22,6 +23,7 @@ async function core(): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
+  await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   return ctx
 }
@@ -78,7 +80,7 @@ describe('businesses, projects and boards', () => {
     expect(ctx.projects.board(other.id)).toEqual([])
     ctx.projects.remove(launch.id)
     expect(ctx.projects.board(launch.id)).toEqual([])
-    expect(JSON.parse(readFileSync(join(dataDir, 'tasks.json'), 'utf8'))).toEqual([])
+    expect(existsSync(join(dataDir, 'tasks.json'))).toBe(false)
     await ctx.fiber.dispose()
   })
 
