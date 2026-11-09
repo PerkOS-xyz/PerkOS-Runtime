@@ -36,6 +36,8 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
+/** Failed runs in a row before a board that runs on its own stops trying a task. */
+export const RETRIES = 2
 /** The most tasks one plan proposes. */
 const PLAN_LIMIT = 8
 const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -100,6 +102,23 @@ export function readPlan(reply: string, team: readonly Bot[]): PlannedTask[] {
       ...(agentId === undefined ? {} : { agentId }),
     }]
   })
+}
+
+/**
+ * @param reply - what Sparky answered when asked to pick a teammate.
+ * @param candidates - the teammates.
+ * @returns the teammate named first in the reply, or undefined.
+ */
+export function pickByName<T extends { name: string }>(reply: string, candidates: readonly T[]): T | undefined {
+  const text = reply.toLowerCase()
+  let best: { bot: T; at: number } | undefined
+  for (const bot of candidates) {
+    const name = bot.name.trim().toLowerCase()
+    if (name === '') continue
+    const match = new RegExp(`(^|[^\\p{L}\\p{N}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\p{L}\\p{N}])`, 'u').exec(text)
+    if (match !== null && (best === undefined || match.index < best.at)) best = { bot, at: match.index }
+  }
+  return best?.bot
 }
 
 export interface WorkConfig {
@@ -192,7 +211,8 @@ export class Work extends Service {
     }
     this.runs.delete(taskId)
     this.note()
-    this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null })
+    // The person stopped it: a board that runs on its own leaves it until they start it again.
+    this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held' })
     this.push(true)
   }
 
@@ -262,6 +282,58 @@ export class Work extends Service {
       }
     }
     return merged
+  }
+
+  /**
+   * Have the task done, picking its agent first when its computer was chosen
+   * but no agent was: Sparky picks, among this computer's agents of the
+   * project's business, the one whose role fits.
+   * @param taskId - the task.
+   */
+  async assignAndStart(taskId: string): Promise<void> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId)
+    this.start(taskId)
+  }
+
+  /**
+   * Pick the agent for a task this computer does and that has none. One
+   * teammate is picked without asking; among several, Sparky picks by role.
+   * @param taskId - the task.
+   * @returns the task with its agent.
+   */
+  async pickAgent(taskId: string): Promise<Task> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (task.agentId !== undefined) return task
+    if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
+    const project = this.ctx.projects.project(task.projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const bots = this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
+    const sparky = sparkyOf(bots)
+    const team = bots.filter(bot => bot !== sparky)
+    const candidates = team.length > 0 ? team : bots
+    const first = candidates[0]
+    if (first === undefined) throw new Error('No agent on this computer can take it. Add one here first.')
+    let chosen = first
+    if (candidates.length > 1 && sparky !== undefined) {
+      const prompt = [
+        'You are Sparky, the coordinator. Pick the teammate who should do this task.',
+        `Task: ${task.name}`,
+        task.prompt === '' ? '' : `What to do: ${task.prompt}`,
+        `Teammates, one per line as "name: role":\n${candidates.map(bot => `- ${bot.name}: ${bot.role || 'generalist'}`).join('\n')}`,
+        'Reply with the name only.',
+      ].filter(line => line !== '').join('\n\n')
+      const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000)).catch(() => '')
+      chosen = pickByName(reply, candidates) ?? first
+    }
+    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
+  }
+
+  /** @returns whether the agent works a task now, or has one waiting. */
+  busy(agentId: string): boolean {
+    return [...this.runs.values()].some(run => run.state.agentId === agentId)
   }
 
   /**
@@ -365,13 +437,19 @@ export class Work extends Service {
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       // The project's own checks run on the work before the person sees it.
       const proof = worktree === undefined ? undefined : await this.check(run, worktree, project)
-      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, ...(proof === undefined ? {} : { proof }) })
+      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) })
     } catch (error) {
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || !this.ctx.projects.owns(now)) return
-      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: stopped ? 'Stopped before it was done.' : error instanceof Error ? error.message : String(error) })
+      if (stopped) {
+        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: 'Stopped before it was done.' })
+        return
+      }
+      // Two failed runs in a row: a board that runs on its own stops trying until the person looks.
+      const failures = (now.failures ?? 0) + 1
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: failures >= RETRIES ? 'failed' : null, failures, error: error instanceof Error ? error.message : String(error) })
     }
   }
 

@@ -1,7 +1,8 @@
 import { type ReactNode, useState } from 'react'
-import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest } from 'lucide-react'
+import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
+import { waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 
@@ -158,8 +159,10 @@ const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onClose }: {
   task?: Task
+  /** The project's board, for the tasks this one waits for. */
+  tasks: Task[]
   projectId: string
   /** The column a new task starts in. */
   status?: TaskStatus
@@ -173,7 +176,8 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
   const [note, setNote] = useState<string | undefined>()
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [choice, setChoice] = useState(task?.agentId === undefined ? '' : pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId))
+  const [choice, setChoice] = useState(task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
+  const [parents, setParents] = useState<string[]>(task?.parents ?? [])
   const [priority, setPriority] = useState<TaskPriority>(task?.priority ?? 'Medium')
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
@@ -182,13 +186,19 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
   const agent = agentOf(crews, chosen)
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
+  // A computer without an agent: Sparky there picks one when the task starts.
+  const sparkyPicks = ownerNode !== '' && agentId === ''
+  // A task cannot wait for one that waits for it.
+  const waiters = task === undefined ? new Set<string>() : waitersOf(tasks, task.id)
+  const choices = tasks.filter(each => each.id !== task?.id && !parents.includes(each.id) && !waiters.has(each.id))
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
-  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
+  const sameParents = parents.length === (task?.parents ?? []).length && parents.every(id => task?.parents?.includes(id) === true)
+  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column, ...(sameParents ? {} : { parents }) }
   /** How a value of a field changed on two computers reads. */
   const show = (conflict: TaskConflict, value: unknown): string => {
     if (value === null || value === undefined || value === '') return 'Empty'
@@ -215,7 +225,7 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   // While its pull request waits for the merge, changes go through Send back, with a note.
-  const canStart = run === undefined && away === undefined && merging === undefined && agentName !== undefined && crew?.offline !== true && column !== 'Done' && !inReview
+  const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   return (
     <Frame title={task === undefined ? 'New task' : 'Edit task'} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
@@ -237,20 +247,55 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
             <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
               <option value="">Nobody yet</option>
               {crews.length === 1
-                ? crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)
+                ? (
+                  <>
+                    <option value={pick(crews[0]?.nodeId ?? '', '')}>Sparky picks</option>
+                    {crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+                  </>
+                )
                 : crews.map(each => (
                   <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
+                    <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
                     {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
                   </optgroup>
                 ))}
+              {/* A computer this one cannot see still shows as the task's. */}
+              {task?.agentId === undefined && task?.ownerNode !== undefined && crew === undefined && choice === pick(task.ownerNode, '') && (
+                <option value={choice}>Sparky picks{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+              )}
               {/* An agent on a computer this one cannot see still shows as the task's agent. */}
               {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
                 <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
               )}
             </select>
           </div>
-          {crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+          {sparkyPicks
+            ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
+            : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
         </div>
+        {(parents.length > 0 || choices.length > 0) && (
+          <div className="field">
+            <label htmlFor="task-parents">Starts after</label>
+            <div className="task-parents">
+              {parents.map(id => {
+                const parent = tasks.find(each => each.id === id)
+                if (parent === undefined) return null
+                return (
+                  <span key={id} className="parent-chip" data-done={parent.status === 'Done'} title={parent.status === 'Done' ? 'Done' : `Still in ${parent.status}`}>
+                    {parent.name}
+                    <button type="button" aria-label={`Stop waiting for ${parent.name}`} onClick={() => setParents(list => list.filter(each => each !== id))}><X aria-hidden="true" /></button>
+                  </span>
+                )
+              })}
+              {choices.length > 0 && (
+                <select id="task-parents" value="" onChange={event => { const id = event.target.value; if (id !== '') setParents(list => [...list, id]) }}>
+                  <option value="">{parents.length === 0 ? 'Any time' : 'And after…'}</option>
+                  {choices.map(each => <option key={each.id} value={each.id}>{each.name}</option>)}
+                </select>
+              )}
+            </div>
+          </div>
+        )}
         <div className="task-row">
           <div className="field">
             <label id="task-priority-label">Priority</label>
@@ -344,7 +389,7 @@ export function TaskDialog({ task, projectId, status, crews, run, onClose }: {
           {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
           <span className="dialog-spacer" />
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
+          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
           <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
         </div>
       </form>

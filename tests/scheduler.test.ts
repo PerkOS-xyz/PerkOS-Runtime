@@ -1,0 +1,168 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Task } from '../src/shared/contract'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler, waitingFor } from '../src/main/core/scheduler'
+import { pickByName, Work } from '../src/main/core/work'
+import { sharedData } from './shared-data'
+
+let dataDir: string
+/** How the fake agents answer; a test changes it. */
+let answer: (request: RuntimeChatRequest, task: string) => Promise<string>
+/** Each task name as its agent took it, in order. */
+let took: string[]
+const releases = new Map<string, () => void>()
+
+beforeEach(() => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-scheduler-'))
+  took = []
+  releases.clear()
+  // By default an agent works until the test lets it finish, or it is stopped.
+  answer = async (request, task) => working(request, task)
+})
+
+/** An agent at work until the test releases it; stopping it ends the run, as a real runtime does. */
+async function working(request: RuntimeChatRequest, task: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    releases.set(task, () => resolve(`${task}: done.`))
+    request.signal?.addEventListener('abort', () => reject(new Error('Stopped.')), { once: true })
+  })
+}
+
+afterEach(() => {
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+const fake: BotRuntime = {
+  id: 'fake',
+  status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+  async *chat(request) {
+    const prompt = request.messages.at(-1)?.content ?? ''
+    const task = prompt.split('\n').find(line => line.startsWith('Your task:'))?.replace('Your task: ', '') ?? 'pick'
+    took.push(task)
+    yield { type: 'text', delta: await answer(request, task) }
+  },
+}
+
+async function core(): Promise<Context> {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Scheduler)
+  ctx.effect(() => ctx.runtimes.add(fake))
+  return ctx
+}
+
+const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
+
+describe('a board that runs on its own', () => {
+  it('starts nothing until the person turns it on, then the ready tasks by priority, one at a time per agent', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const task = (name: string, priority: Task['priority'] = 'Medium', parents?: string[]): Task => ctx.projects.createTask({ projectId: project.id, name, priority, agentId: claude.id, ...(parents === undefined ? {} : { parents }) })
+    const menu = task('Write the menu', 'Low')
+    const prices = task('Price the menu', 'High')
+    const print = task('Print the menu', 'High', [menu.id, prices.id])
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.project(project.id)?.autoRun).toBeUndefined()
+
+    expect(ctx.projects.setAutoRun(project.id, true).autoRun).toBe(true)
+    expect(await ctx.scheduler.look()).toEqual([prices.id])
+    await expect.poll(() => took).toEqual(['Price the menu'])
+    // Its agent is busy: the next one waits for it.
+    expect(await ctx.scheduler.look()).toEqual([])
+    releases.get('Price the menu')?.()
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['Price the menu', 'Write the menu'])
+    expect(ctx.projects.task(prices.id)?.status).toBe('Review')
+
+    // Printing waits for both: one in Review is not Done yet.
+    releases.get('Write the menu')?.()
+    await expect.poll(() => ctx.projects.task(menu.id)?.status).toBe('Review')
+    expect(waitingFor(ctx.projects.board(project.id)).get(print.id)?.map(each => each.name)).toEqual(['Write the menu', 'Price the menu'])
+    await ctx.work.approve(menu.id)
+    expect(await ctx.scheduler.look()).toEqual([])
+    await ctx.work.approve(prices.id)
+    await expect.poll(() => took, { timeout: 5000 }).toContain('Print the menu')
+    await ctx.fiber.dispose()
+  })
+
+  it('tries a failed task once more, then leaves it to the person, and never starts again what the person stopped', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const codex = ctx.bots.create({ ...agent, name: 'Codex' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    answer = async (request, task) => {
+      if (task === 'Flaky') throw new Error('The model is down.')
+      return working(request, task)
+    }
+    const flaky = ctx.projects.createTask({ projectId: project.id, name: 'Flaky', agentId: claude.id })
+    const long = ctx.projects.createTask({ projectId: project.id, name: 'Long', agentId: codex.id })
+    ctx.projects.setAutoRun(project.id, true)
+    await expect.poll(() => ctx.projects.task(flaky.id)?.dispatchState, { timeout: 5000 }).toBe('failed')
+    expect(took.filter(each => each === 'Flaky')).toHaveLength(2)
+    expect(ctx.projects.task(flaky.id)).toMatchObject({ status: 'Backlog', failures: 2, error: expect.stringContaining('The model is down.') })
+
+    await expect.poll(() => took).toContain('Long')
+    ctx.work.stop(long.id)
+    await expect.poll(() => ctx.projects.task(long.id)?.dispatchState).toBe('held')
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(took.filter(each => each === 'Long')).toHaveLength(1)
+
+    // The person starts it again: it runs, and a success clears the count.
+    answer = async (_request, task) => `${task}: done.`
+    ctx.work.start(flaky.id)
+    await expect.poll(() => ctx.projects.task(flaky.id)?.status).toBe('Review')
+    expect(ctx.projects.task(flaky.id)?.failures).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('has Sparky pick the agent of a task given to this computer only, and leaves other computers\' tasks alone', async () => {
+    const ctx = await core()
+    ctx.bots.create({ ...agent, name: 'Claude', role: 'designer' })
+    const codex = ctx.bots.create({ ...agent, name: 'Codex', role: 'backend developer' })
+    const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
+    if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const self = ctx.nodes.self()
+    answer = async (_request, task) => (task === 'pick' ? 'Codex should take it.' : `${task}: done.`)
+    const api = ctx.projects.createTask({ projectId: project.id, name: 'Add the booking API', ownerNode: self.id })
+    expect(api).toMatchObject({ ownerNode: self.id, ownerName: self.name })
+    expect(api.agentId).toBeUndefined()
+
+    // Another computer's task arrives with the board: it is not this computer's to start.
+    const scope = `project:${project.id}`
+    const other = new OpLog(openDatabase(':memory:', MIGRATIONS), 'node-z', transactor(openDatabase(':memory:', MIGRATIONS)))
+    other.write(scope, 'task', 'far', { name: 'Paint the sign', status: 'Backlog', priority: 'High', agentId: 'chef', ownerNode: 'node-z', createdAt: 1 })
+    ctx.oplog.apply(scope, other.since(scope, {}))
+
+    ctx.projects.setAutoRun(project.id, true)
+    await expect.poll(() => ctx.projects.task(api.id)?.status, { timeout: 5000 }).toBe('Review')
+    expect(ctx.projects.task(api.id)).toMatchObject({ agentId: codex.id, agentName: 'Codex' })
+    expect(took).toEqual(['pick', 'Add the booking API'])
+    expect(ctx.projects.task('far')?.status).toBe('Backlog')
+    await ctx.fiber.dispose()
+  })
+
+  it('reads the teammate Sparky names first, as a whole word', () => {
+    const team = [{ name: 'Claude' }, { name: 'Codex' }, { name: 'Ana' }]
+    expect(pickByName('I would give it to Codex, not Claude.', team)?.name).toBe('Codex')
+    expect(pickByName('Banana', team)).toBeUndefined()
+    expect(pickByName('ana', team)?.name).toBe('Ana')
+  })
+})

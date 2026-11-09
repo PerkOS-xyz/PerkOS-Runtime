@@ -11,7 +11,7 @@ import { existsSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, Project, Task, TaskDraft, TaskProof, TaskStatus } from '../../shared/contract'
-import { fit, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
+import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -67,6 +67,11 @@ export type WorkRecord = Partial<{
   pr: string | null
   dispatchState: DispatchState | null
   proof: TaskProof[] | null
+  /** Runs in a row that failed; cleared when one succeeds. */
+  failures: number | null
+  /** The agent this computer picked for a task that had none. */
+  agentId: string | null
+  agentName: string | null
 }>
 
 /** Who does a task: an agent and the computer it is on. */
@@ -92,6 +97,8 @@ export class Projects extends Service {
 
   private readonly projectsFile: string
   private items: Project[]
+  /** Which boards run on their own, as last told, so a change of it reaches the window. */
+  private readonly running = new Map<string, boolean>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -102,7 +109,13 @@ export class Projects extends Service {
     // A board changes here or arrives from a linked computer: the window and the summary follow.
     ctx.on('oplog/changed', scope => {
       const projectId = scopeProject(scope)
-      if (projectId !== undefined) ctx.emit('tasks/changed', projectId, this.board(projectId))
+      if (projectId === undefined) return
+      ctx.emit('tasks/changed', projectId, this.board(projectId))
+      const autoRun = this.autoRun(projectId)
+      if ((this.running.get(projectId) ?? false) !== autoRun) {
+        this.running.set(projectId, autoRun)
+        ctx.emit('projects/changed', this.list())
+      }
     })
   }
 
@@ -127,7 +140,29 @@ export class Projects extends Service {
 
   /** @returns every project in every business, oldest first. */
   list(): Project[] {
-    return this.items.map(project => ({ ...project }))
+    return this.items.map(project => this.withBoard(project))
+  }
+
+  /** A project with its board's shared settings. */
+  private withBoard(project: Project): Project {
+    return { ...project, ...(this.autoRun(project.id) ? { autoRun: true } : {}) }
+  }
+
+  private autoRun(projectId: string): boolean {
+    return this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['autoRun'] === true
+  }
+
+  /**
+   * Let each computer's agents start the ready tasks of the board on their
+   * own, or only when the person says. Every computer on the project follows.
+   * @param id - the project.
+   * @param on - whether the board runs on its own.
+   */
+  setAutoRun(id: string, on: boolean): Project {
+    const project = this.items.find(item => item.id === id)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { autoRun: on })
+    return this.withBoard(project)
   }
 
   /**
@@ -255,7 +290,7 @@ export class Projects extends Service {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const id = randomUUID()
-    const assignee = draft.agentId === undefined || draft.agentId === '' ? {} : this.assignee(project, draft.agentId, draft.ownerNode)
+    const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
@@ -271,7 +306,8 @@ export class Projects extends Service {
   /**
    * Change the plan of a task: the person's, from any computer.
    * @param id - the task.
-   * @param patch - fields to change; an empty `agentId` unassigns it.
+   * @param patch - fields to change; an empty `agentId` unassigns it, or with
+   *   `ownerNode` leaves the agent to that computer.
    * @returns the updated task.
    */
   updateTask(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Task {
@@ -280,15 +316,16 @@ export class Projects extends Service {
     const project = this.items.find(item => item.id === current.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     // The same agent again, without a computer, is the assignment the task already has.
-    const ownerNode = patch.ownerNode ?? (patch.agentId === current.agentId ? current.ownerNode : undefined)
-    const reassigned = patch.agentId !== undefined && (patch.agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
+    const agentId = patch.agentId ?? current.agentId ?? ''
+    const ownerNode = patch.ownerNode ?? (patch.agentId === undefined || patch.agentId === current.agentId ? current.ownerNode : undefined)
+    const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
       ...(patch.status === undefined ? {} : { status: patch.status }),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan(patch),
-      ...(!reassigned ? {} : patch.agentId === '' ? NOBODY : this.assignee(project, patch.agentId ?? '', ownerNode)),
+      ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
     })
     return this.task(id) as Task
   }
@@ -310,7 +347,7 @@ export class Projects extends Service {
    */
   project(id: string): Project | undefined {
     const project = this.items.find(item => item.id === id)
-    return project === undefined ? undefined : { ...project }
+    return project === undefined ? undefined : this.withBoard(project)
   }
 
   /**
@@ -338,8 +375,9 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    if (record.dispatchState !== undefined) fields['dispatchState'] = record.dispatchState
-    if (record.proof !== undefined) fields['proof'] = record.proof
+    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName'] as const) {
+      if (record[key] !== undefined) fields[key] = record[key]
+    }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     return this.task(id) as Task
   }
@@ -390,6 +428,20 @@ export class Projects extends Service {
    * works for every business, or an agent of a linked computer, which checks
    * it when the task starts there.
    */
+  private assign(project: Project, agentId: string, ownerNode: string | undefined): Assignee {
+    if (agentId !== '') return this.assignee(project, agentId, ownerNode)
+    // A computer without an agent: that computer picks one when the task starts.
+    return ownerNode === undefined ? NOBODY : { agentId: null, agentName: null, ...this.computer(ownerNode) }
+  }
+
+  private computer(ownerNode: string): { ownerNode: string; ownerName: string } {
+    const self = this.ctx.nodes.self()
+    if (ownerNode === self.id) return { ownerNode: self.id, ownerName: self.name }
+    const node = this.ctx.nodes.list().find(each => each.id === ownerNode)
+    if (node === undefined) throw new Error('That computer is not linked to this one.')
+    return { ownerNode, ownerName: node.name }
+  }
+
   private assignee(project: Project, agentId: string, ownerNode: string | undefined): Assignee {
     const self = this.ctx.nodes.self()
     if (ownerNode === undefined || ownerNode === self.id) {

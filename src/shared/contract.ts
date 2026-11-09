@@ -58,6 +58,8 @@ export interface Project {
   folder?: string
   /** How far its agents may reach in that folder; `ask` when absent. */
   access?: AccessMode
+  /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
+  autoRun?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -87,8 +89,13 @@ export interface TaskConflict {
   other: unknown
 }
 
-/** Where the run of a task is, on the computer that does it; `awaiting_merge` once its approved work is a pull request. */
-export type DispatchState = 'queued' | 'working' | 'awaiting_merge'
+/**
+ * Where the run of a task is, on the computer that does it: `awaiting_merge`
+ * once its approved work is a pull request, `held` when the person stopped it,
+ * `failed` after two failed runs in a row. A board that runs on its own does
+ * not start held or failed tasks again; the person does.
+ */
+export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 /**
  * One card on a project's board, optionally assigned to one of the business's
@@ -120,6 +127,8 @@ export interface Task {
   dispatchState?: DispatchState
   /** The pull request the work went to. */
   pr?: string
+  /** Runs in a row that failed. */
+  failures?: number
   /** Fields changed on two computers at once, waiting for the person. */
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
@@ -635,6 +644,8 @@ export interface PerkosApi {
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
+    /** Let each computer's agents start the board's ready tasks on their own, or not. */
+    setAutoRun(id: string, on: boolean): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a
      * branch, and the base branch (main) is never pushed from here.

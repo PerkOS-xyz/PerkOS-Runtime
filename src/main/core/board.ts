@@ -15,10 +15,12 @@ import { MAX_VALUE } from './oplog'
 import type { DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus } from '../../shared/contract'
 
 export const TASK = 'task'
+/** A project's board settings, shared like its tasks: one entity per project, named by its id. */
+export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['queued', 'working', 'awaiting_merge']
+const DISPATCH: readonly DispatchState[] = ['queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */
@@ -95,6 +97,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     ...(parents.length === 0 ? {} : { parents }),
     ...(proof === undefined ? {} : { proof }),
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
+    ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
     ...(mine.length === 0 ? {} : { conflicts: mine }),
     createdAt,
     updatedAt: Number.isFinite(updatedAt) ? Math.max(updatedAt, createdAt) : createdAt,
