@@ -44,6 +44,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setFolderPath: (id, path) => call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
+      setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
