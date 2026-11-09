@@ -341,6 +341,37 @@ function ProjectFolder({ project, onError }: { project: Project; onError: (text:
           </button>
         </div>
       )}
+      {project.folder !== undefined && access === 'ask' && <AllowedCommands project={project} onError={onError} />}
+    </div>
+  )
+}
+
+/**
+ * The commands the person also lets the project's agents run in Ask first,
+ * on every computer of the project: each one with any arguments.
+ */
+function AllowedCommands({ project, onError }: { project: Project; onError: (text: string) => void }) {
+  const allow = project.allow ?? []
+  const [adding, setAdding] = useState<string | undefined>()
+  const save = (commands: string[]): void => {
+    window.perkos.projects.setAllowed(project.id, commands).then(() => setAdding(undefined), (failure: unknown) => onError(failure instanceof Error ? failure.message : String(failure)))
+  }
+  return (
+    <div className="allowed" role="group" aria-label="Also allowed in Ask first">
+      {allow.map(command => (
+        <span key={command} className="allowed-chip" title={`Agents may run ${command} with any arguments, without asking`}>
+          <code>{command}</code>
+          <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>
+        </span>
+      ))}
+      {adding === undefined
+        ? <button type="button" className="folder-link allowed-add" onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
+        : (
+          <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (adding.trim() !== '') save([...allow, adding]) }}>
+            <input autoFocus value={adding} placeholder="npm run e2e" aria-label="Command to allow" onChange={event => setAdding(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setAdding(undefined) }} />
+            <button type="submit" className="folder-link">Allow</button>
+          </form>
+        )}
     </div>
   )
 }

@@ -218,6 +218,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
     'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
+    'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
       ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
     },

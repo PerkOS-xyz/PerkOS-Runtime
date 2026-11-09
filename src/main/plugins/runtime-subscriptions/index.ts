@@ -17,7 +17,7 @@ import { describeTool } from '../../engine/tools'
 import { readJson, writeJson } from '../../core/store'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
-import { type Account, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
+import { type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -418,9 +418,9 @@ class SubscriptionRuntime implements BotRuntime {
     const state: ReadState = { streamed: false, ...(working === undefined ? {} : { folder: realFolder(working.folder) }) }
     // Live approvals: Claude Code reaches a loopback MCP endpoint for anything outside its allow list.
     const live = working?.live === true && working.access === 'ask' && this.vendor.id === CLAUDE_CODE.id
-    const approvals = live && working !== undefined ? await this.startApprovals(state.folder ?? working.folder, request.signal) : undefined
+    const approvals = live && working !== undefined ? await this.startApprovals(state.folder ?? working.folder, request.signal, working.allow) : undefined
     const { args, stdin } = working !== undefined && this.vendor.agent !== undefined
-      ? this.vendor.agent({ system, prompt: promptOf(request), model: request.model, cwd, access: working.access, ...(approvals === undefined ? {} : { approvals: { url: approvals.server.url, token: approvals.server.token, toolName: approvals.server.toolName } }) })
+      ? this.vendor.agent({ system, prompt: promptOf(request), model: request.model, cwd, access: working.access, ...(working.allow === undefined ? {} : { allow: working.allow }), ...(approvals === undefined ? {} : { approvals: { url: approvals.server.url, token: approvals.server.token, toolName: approvals.server.toolName } }) })
       : this.vendor.chat({ system, prompt: promptOf(request), model: request.model, cwd })
     try {
       if (approvals === undefined) {
@@ -461,7 +461,8 @@ class SubscriptionRuntime implements BotRuntime {
    * put on a queue as an `approval` chunk the chat can emit, and the person's
    * Allow or Refuse unblocks it.
    */
-  private async startApprovals(folder: string, signal: AbortSignal): Promise<Approvals> {
+  private async startApprovals(folder: string, signal: AbortSignal, allow?: readonly string[]): Promise<Approvals> {
+    const allowed = allowList(allow)
     const queue = new ChunkQueue()
     const pending = new Map<string, {
       request: ApprovalRequest
@@ -471,7 +472,7 @@ class SubscriptionRuntime implements BotRuntime {
     const server = await startApprovalsServer({
       onApproval: async request => {
         // The host's own allow list runs free, so a person is not asked for an `ls` or an edit inside the folder.
-        if (matchesAllow(request.toolName, request.input, folder)) {
+        if (matchesAllow(request.toolName, request.input, folder, allowed)) {
           return { behavior: 'allow', updatedInput: request.input }
         }
         if (signal.aborted) return { behavior: 'deny', message: 'The turn stopped before this could be answered.' }

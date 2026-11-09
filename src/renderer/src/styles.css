@@ -773,6 +773,15 @@ button { cursor: pointer; }
 .lead-notes li[data-decided='true'] { color: var(--text-muted); font-size: 12.5px; }
 .lead-note-text { flex: 1; min-width: 200px; line-height: 1.45; }
 .board-lead { margin-left: 8px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); white-space: nowrap; }
+/* Commands also allowed in Ask first, beside the access switch. */
+.allowed { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.allowed-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 3px 1px 8px; border-radius: 999px; border: 1px solid rgba(127, 214, 163, 0.3); background: rgba(127, 214, 163, 0.06); }
+.allowed-chip code { font-family: var(--font-mono); font-size: 11px; color: var(--ok); }
+.allowed-chip button { display: grid; place-items: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
+.allowed-chip button:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.allowed-add { font-size: 12px; }
+.allowed-form { display: inline-flex; align-items: center; gap: 6px; }
+.allowed-form input { width: 150px; padding: 3px 8px; font-family: var(--font-mono); font-size: 11.5px; }
 .conflict-box { margin: 4px 0 14px; padding: 10px 12px 12px; border-radius: 12px; border: 1px dashed rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.05); display: flex; flex-direction: column; gap: 8px; }
 .conflict-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ember-soft); }
 .conflict-head svg { width: 14px; height: 14px; flex: none; }

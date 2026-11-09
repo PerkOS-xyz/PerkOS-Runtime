@@ -39,6 +39,8 @@ export interface RuntimeChatRequest {
      * for background runs (board tasks), which keep the vendor's own refuse.
      */
     live?: boolean
+    /** Commands the person allows in Ask first besides the build and test ones, such as `npm run e2e`. */
+    allow?: string[]
   }
 }
 

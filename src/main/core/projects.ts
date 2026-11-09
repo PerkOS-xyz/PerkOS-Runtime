@@ -97,8 +97,8 @@ export class Projects extends Service {
 
   private readonly projectsFile: string
   private items: Project[]
-  /** Which boards run on their own, as last told, so a change of it reaches the window. */
-  private readonly running = new Map<string, boolean>()
+  /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
+  private readonly settings = new Map<string, string>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -111,9 +111,9 @@ export class Projects extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const autoRun = this.autoRun(projectId)
-      if ((this.running.get(projectId) ?? false) !== autoRun) {
-        this.running.set(projectId, autoRun)
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId)])
+      if ((this.settings.get(projectId) ?? JSON.stringify([false, []])) !== settings) {
+        this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
     })
@@ -145,7 +145,32 @@ export class Projects extends Service {
 
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
-    return { ...project, ...(this.autoRun(project.id) ? { autoRun: true } : {}) }
+    const allow = this.allowed(project.id)
+    return { ...project, ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+  }
+
+  private allowed(projectId: string): string[] {
+    const allow = this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['allow']
+    return Array.isArray(allow) ? allow.filter((each): each is string => typeof each === 'string') : []
+  }
+
+  /**
+   * Let the project's agents also run these commands in Ask first, on every
+   * computer on the project: the person's list, never the repository's.
+   * @param id - the project.
+   * @param commands - single plain commands, such as `npm run e2e`; each allows it with any arguments.
+   * @returns the project.
+   */
+  setAllowed(id: string, commands: readonly string[]): Project {
+    const project = this.items.find(item => item.id === id)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const clean = [...new Set(commands.map(each => each.trim().replace(/\s+/g, ' ')).filter(each => each !== ''))]
+    for (const command of clean) {
+      if (command.length > 120 || !/^[\w@./:=+-]+( [\w@./:=+-]+)*$/.test(command)) throw new Error(`"${command.slice(0, 60)}" is not one plain command. Allow a command like npm run e2e, without pipes, chains or redirections.`)
+    }
+    if (clean.length > 20) throw new Error('Allow up to 20 commands.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: clean })
+    return this.withBoard(project)
   }
 
   private autoRun(projectId: string): boolean {

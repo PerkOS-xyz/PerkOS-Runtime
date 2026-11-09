@@ -175,6 +175,7 @@ export class ProjectChat extends Service {
         brief: () => this.brief(projectId, agent.id, 'own'),
         folder: () => this.ctx.projects.project(projectId)?.folder,
         access: () => this.ctx.projects.project(projectId)?.access ?? 'ask',
+        allow: () => this.ctx.projects.project(projectId)?.allow,
       }, text)
     }
     if (sparky === undefined) throw new Error('Sparky coordinates the project chat. Add an agent named Sparky.')

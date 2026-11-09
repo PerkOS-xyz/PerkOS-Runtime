@@ -46,6 +46,8 @@ export interface ChatThread {
   folder?: () => string | undefined
   /** How far it may reach there, read with the folder. */
   access?: () => AccessMode
+  /** Commands the person also allows there in Ask first. */
+  allow?: () => string[] | undefined
 }
 
 /** The most teammates who answer after the first speaker, per message. */
@@ -340,7 +342,8 @@ export class Chats extends Service {
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
-    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access, live: true } : undefined
+    const allow = this.folder(chatId) === undefined ? thread.allow?.() : undefined
+    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access, live: true, ...(allow === undefined ? {} : { allow }) } : undefined
 
     let answer = ''
     let afterTool = false
