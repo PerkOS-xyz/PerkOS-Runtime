@@ -456,8 +456,8 @@ export function App() {
 
   return (
     <div className="app">
-      <nav className="rail" aria-label="PerkOS Agent">
-        <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Agent</span></button>
+      <nav className="rail" aria-label="PerkOS Runtime">
+        <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
         {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
         <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>

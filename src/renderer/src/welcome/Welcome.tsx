@@ -23,7 +23,7 @@ export function Welcome({ phase, duration, running, checks, onStart }: {
     <main className="hero">
       <div className="hero-copy">
         <img className="hero-mark" src={logoName} alt="PerkOS" />
-        <span className="hero-kicker">PerkOS Agent</span>
+        <span className="hero-kicker">PerkOS Runtime</span>
         <h1 className="hero-title">
           Hi, I&apos;m Sparky.
           <span>Let&apos;s get your team thinking.</span>
