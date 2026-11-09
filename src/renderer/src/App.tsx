@@ -24,11 +24,15 @@ import { ProjectsView } from './work/ProjectsView'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
+import { RailProjects } from './work/RailProjects'
+import { RemoteProjectChat } from './work/RemoteProjectChat'
+import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
+import type { JoinedProject } from '../../shared/projects-across-nodes'
 
 /** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
 
-type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat'
+type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 /** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 const TABS = [
@@ -78,8 +82,13 @@ export function App() {
   const { nodes, teams } = useNodes()
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
+  /** A linked node's project chat open in the window: by node and project, with the speaker (undefined for the project chat). */
+  const [remoteChat, setRemoteChat] = useState<{ nodeId: string; projectId: string; botId?: string } | undefined>()
   /** The open project shows its knowledge instead of its board. */
   const [projectKnowledge, setProjectKnowledge] = useState(false)
+  const { projects: allProjects } = useProjectsAcrossNodes(nodes)
+  // When we open a project with a specific speaker (an agent inside it), the effect that reacts to `projectId` picks it up.
+  const pendingSpeakerRef = useRef<string | undefined>(undefined)
   const [loaded, setLoaded] = useState(false)
   const [welcomed, setWelcomed] = useState(false)
   const [showing, setShowing] = useState(false)
@@ -234,7 +243,9 @@ export function App() {
   }, [selectedId])
 
   useEffect(() => {
-    setProjectSpeaker(undefined)
+    // Opening a project from a thread can carry the agent whose chat to open beside the board.
+    setProjectSpeaker(pendingSpeakerRef.current)
+    pendingSpeakerRef.current = undefined
     if (projectId === undefined) {
       setTasks([])
       return
@@ -311,6 +322,42 @@ export function App() {
     setProjectKnowledge(knowledge)
     setView('project')
   }
+  /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
+  const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => {
+    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
+    if (projectRef.current === id) {
+      setProjectSpeaker(speaker)
+    } else {
+      pendingSpeakerRef.current = speaker
+      setProjectId(id)
+      setProjectKnowledge(false)
+    }
+    if (chatHidden) {
+      setChatHidden(false)
+      saveChatHidden(false)
+    }
+    setView('project')
+  }
+  /** Open a project chat on a linked node. */
+  const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => {
+    setRemoteChat({ nodeId, projectId: projectIdRemote, ...(botId === undefined ? {} : { botId }) })
+    setView('remote-project-chat')
+  }
+  /**
+   * Ask a linked node to take on a project it does not have yet, under the same
+   * id. The person then chooses the folder on that node.
+   */
+  const adoptOnNode = async (nodeId: string, project: JoinedProject): Promise<void> => {
+    const local = projects.find(item => item.id === project.projectId)
+    const business = orgs.find(item => item.id === project.orgId)?.name
+    const goal = local?.goal
+    await window.perkos.nodes.call(nodeId, 'projects.adopt', [{
+      id: project.projectId,
+      name: project.name,
+      ...(goal === undefined || goal === '' ? {} : { goal }),
+      ...(business === undefined ? {} : { business }),
+    }])
+  }
   const pickNode = (node: GraphNode): void => {
     const [kind, id = ''] = node.id.split(/:(.*)/)
     if (kind === 'agent') openChat(id, node.orgId)
@@ -336,9 +383,13 @@ export function App() {
 
   const bot = agents.find(item => item.id === selectedId)
   const activeOrg = orgs.find(item => item.id === activeOrgId)
-  const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view
+  // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
+  const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view === 'remote-project-chat' ? 'projects' : view
   const chatNode = nodes.find(item => item.id === nodeChat?.nodeId)
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
+  const remoteChatNode = nodes.find(item => item.id === remoteChat?.nodeId)
+  const remoteChatBot = remoteChat?.botId === undefined || remoteChat === undefined ? undefined : teams[remoteChat.nodeId]?.bots.find(item => item.id === remoteChat.botId)
+  const remoteChatProjectName = remoteChat === undefined ? '' : allProjects.find(project => project.projectId === remoteChat.projectId)?.name ?? 'Project'
   const answering = (botId: string): boolean => Object.values(live).some(turn => turn.botId === botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
@@ -413,13 +464,21 @@ export function App() {
           <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span>{activeOrg?.name ?? 'This business'}</span></div>
           <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         </div>
+        {/* A project's work can live on several of the person's computers; this list joins them, per project id. */}
+        <RailProjects
+          projects={allProjects}
+          nodes={nodes}
+          onOpenLocal={openLocalThread}
+          onOpenRemote={openRemoteThread}
+          onAdopt={adoptOnNode}
+        />
         <div className="rail-fill" />
         <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
       </nav>
 
       <div className="frame">
         <TopBar
-          place={view}
+          place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
           orgs={orgs}
           activeOrg={activeOrg}
@@ -516,6 +575,10 @@ export function App() {
         ? (chatNode !== undefined && chatNodeBot !== undefined
           ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not here</h2><p>The computer was unlinked, or the agent was removed there.</p></div></div></main>)
+        : view === 'remote-project-chat'
+        ? (remoteChat !== undefined && remoteChatNode !== undefined
+          ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
+          : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
         : bot === undefined
