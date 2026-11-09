@@ -14,9 +14,10 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
-import { gitStatus, worktreeAdd, worktreeRemove } from './git'
+import { gitExclude, gitStatus, worktreeAdd, worktreeRemove } from './git'
 import { runChecks } from './proof'
-import { checksOf, githubPullRequests, type PullRequests, shipTask } from './ship'
+import { checksOf } from '../../shared/proof'
+import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
@@ -344,6 +345,8 @@ export class Work extends Service {
           this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath })
           folder = added.worktreePath
         }
+        // The app's notes in the worktree (its setup's log) never show as the work's changes.
+        await gitExclude(folder, '.perkos/')
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder

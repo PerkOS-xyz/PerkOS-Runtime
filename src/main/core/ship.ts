@@ -5,7 +5,8 @@
  * come from the task: its name, the first sentence of the work, the checks.
  * The commit is the computer's own git user's; nothing is added to it.
  */
-import type { GitPullRequest, Task, TaskProof } from '../../shared/contract'
+import type { GitPullRequest, Task } from '../../shared/contract'
+import { checksOf } from '../../shared/proof'
 import { gitCommit, gitCommitsAhead, gitExclude, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus } from './git'
 
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
@@ -24,11 +25,6 @@ export type Shipped =
   /** The agent changed no file. */
   | { kind: 'nothing' }
 
-/** Proof lines about shipping, not checks: they are written again on each approval. */
-const SHIPPING = /^(Pull request|Committed|Merged)\b/
-
-/** @returns the proof lines that are checks of the work. */
-export const checksOf = (proof: readonly TaskProof[] | undefined): TaskProof[] => (proof ?? []).filter(line => !SHIPPING.test(line.label))
 
 /** @returns the commit message and pull request title: the task's name, on one line. */
 export function commitMessage(task: Pick<Task, 'name'>): string {

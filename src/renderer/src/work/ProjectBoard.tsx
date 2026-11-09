@@ -1,10 +1,11 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
+import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
 import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
+import { checksOf, pullNumber } from '../../../shared/proof'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { GitPanel } from './GitPanel'
 import { STATUSES, TaskDialog } from './Dialogs'
@@ -164,7 +165,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const agentName = agent?.name ?? task.agentName
                       const run = work.find(item => item.taskId === task.id)
                       // Run on a linked computer: its state arrives with the board, its words stay there.
-                      const away = run === undefined ? task.dispatchState : undefined
+                      const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
+                      const merging = run === undefined && task.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
+                      const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
+                      const failed = checks.filter(line => line.status === 'failed').length
                       return (
                         <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
                           <button
@@ -189,7 +193,11 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {run === undefined && away === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                            {run === undefined && away === undefined && merging === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                            {merging !== undefined && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(merging)} · waiting for merge</span>}
+                            {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
+                              <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+                            )}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
                             <span className="board-card-foot">

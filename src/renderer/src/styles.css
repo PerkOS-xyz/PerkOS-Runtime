@@ -729,6 +729,30 @@ button { cursor: pointer; }
 .board-card[data-conflict='true'] { border-color: rgba(255, 106, 43, 0.4); }
 .board-card-conflict { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.35; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 8px; color: var(--ember-soft); border: 1px dashed rgba(255, 106, 43, 0.5); background: rgba(255, 106, 43, 0.07); }
 .board-card-conflict svg { width: 11px; height: 11px; flex: none; }
+.board-card-pr { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.35; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 8px; color: #9fdcf7; border: 1px solid rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.07); }
+.board-card-pr svg { width: 11px; height: 11px; flex: none; }
+.board-card-checks { font-family: var(--font-mono); font-size: 10.5px; color: var(--ok); }
+.board-card-checks::before { content: '✓ '; }
+.board-card-checks[data-failed='true'] { color: var(--danger); }
+.board-card-checks[data-failed='true']::before { content: '✕ '; }
+/* The checks of a task's work, and what shipping it did. */
+.proof-list { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.proof-list li { padding: 8px 12px; border-top: 1px solid var(--line); }
+.proof-list li:first-child { border-top: 0; }
+.proof-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
+.proof-icon { width: 15px; height: 15px; flex: none; color: var(--text-faint); }
+.proof-list [data-status='passed'] .proof-icon { color: var(--ok); }
+.proof-list [data-status='failed'] .proof-icon { color: var(--danger); }
+.proof-label { font-weight: 600; white-space: nowrap; }
+.proof-command { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
+.proof-link { margin-left: auto; flex: none; }
+.proof-note { margin: 3px 0 0 23px; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.proof-output { margin: 6px 0 0 23px; max-height: 150px; overflow: auto; padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); font-family: var(--font-mono); font-size: 11px; line-height: 1.5; color: #ffaba0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.proof-list [data-status='skipped'] .proof-output { color: var(--text-muted); }
+.task-changes { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
+.task-diff { max-height: 280px; margin: 0 0 12px; }
+.review-actions.merge-wait > span { display: inline-flex; align-items: center; gap: 7px; }
+.review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
 .conflict-box { margin: 4px 0 14px; padding: 10px 12px 12px; border-radius: 12px; border: 1px dashed rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.05); display: flex; flex-direction: column; gap: 8px; }
 .conflict-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ember-soft); }
 .conflict-head svg { width: 14px; height: 14px; flex: none; }

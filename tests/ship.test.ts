@@ -109,7 +109,11 @@ describe('approving work done in a repository', () => {
 
       const menu = await run('Write the menu')
       const worktree = ctx.projects.task(menu)?.worktree ?? ''
-      expect(await window['tasks.diff']?.(menu)).toContain('+Soup, $8')
+      const diff = await window['tasks.diff']?.(menu)
+      expect(diff).toContain('+Soup, $8')
+      // The setup ran, and its notes are not part of the work.
+      expect(existsSync(join(worktree, '.perkos', 'setup-done'))).toBe(true)
+      expect(diff).not.toContain('.perkos')
       const approved = await ctx.work.approve(menu)
       expect(approved).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/perkos-test/cafe/pull/1' })
       expect(approved.proof?.map(each => each.label)).toEqual(['Tests', 'Pull request #1'])
