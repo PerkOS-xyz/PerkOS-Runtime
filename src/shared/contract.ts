@@ -263,6 +263,51 @@ export interface ProjectOverview {
   updatedAt: number
 }
 
+/** Where a project's plan is, with PerkOS Cloud's names: the person approves it, then it becomes tasks. */
+export type PlanState = 'plan_proposed' | 'approved' | 'materialized'
+
+/** One task of a plan. On approval it becomes a task on the board under the same id. */
+export interface PlanTask {
+  id: string
+  name: string
+  prompt: string
+  /** What must be true for the work to count as done. */
+  acceptance: string
+  priority: TaskPriority
+  /** Plan tasks this one starts after. */
+  deps: string[]
+  /** The computer that does it, and its agent; with no agent, Sparky there picks one. */
+  ownerNode?: string
+  ownerName?: string
+  agentId?: string
+  agentName?: string
+}
+
+/**
+ * A project's plan, shared by every computer on the project: Sparky drafts
+ * it from the goal and the agents on each computer, the person edits and
+ * approves it, and then it becomes the board's tasks, once.
+ */
+export interface ProjectPlan {
+  id: string
+  projectId: string
+  state: PlanState
+  tasks: PlanTask[]
+  /** The computer whose Sparky drafted it. */
+  byName: string
+  createdAt: number
+}
+
+/** The agents of one computer as it announces them to the others, and how busy it is. */
+export interface RosterNode {
+  nodeId: string
+  name: string
+  /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
+  agents: Array<{ id: string; name: string; role: string; business?: string; sparky?: boolean }>
+  /** Tasks its agents work on now or wait to. */
+  busy: number
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -566,6 +611,7 @@ export type CoreEvent =
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
   | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'work'; work: WorkState[] }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
@@ -676,6 +722,19 @@ export interface PerkosApi {
       stop(id: string, botId?: string): Promise<void>
       clear(id: string, botId?: string): Promise<void>
     }
+  }
+  /** The project's shared plan: Sparky drafts it, the person edits and approves it. */
+  plans: {
+    /** The plan waiting for the person, if any. */
+    get(projectId: string): Promise<ProjectPlan | undefined>
+    /** Have this computer's Sparky draft a new plan from the goal, the board and every computer's agents. */
+    draft(projectId: string): Promise<ProjectPlan>
+    /** Change the plan's tasks before approving it. */
+    update(projectId: string, planId: string, tasks: PlanTask[]): Promise<ProjectPlan>
+    /** Turn the plan into the board's tasks, once; `autoRun` lets each computer start them as they get ready. */
+    approve(projectId: string, planId: string, autoRun: boolean): Promise<ProjectPlan>
+    /** Drop the plan; nothing is added. */
+    discard(projectId: string, planId: string): Promise<void>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>

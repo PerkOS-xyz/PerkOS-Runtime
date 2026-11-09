@@ -215,7 +215,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
                             <span className="board-card-foot">
                               <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                              {crews.length > 1 && <ComputerChip crews={crews} task={task} />}
+                              {/* With other computers on the project, or a task one of them does, the card says which computer. */}
+                              {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
                               {agentName === undefined
                                 ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
                                 : (
@@ -250,7 +251,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           onClose={() => setDialog(undefined)}
         />
       )}
-      {planning && <PlanDialog project={project} agents={agents} onClose={() => setPlanning(false)} />}
+      {planning && <PlanDialog project={project} agents={agents} crews={crews} onClose={() => setPlanning(false)} />}
     </main>
   )
 }

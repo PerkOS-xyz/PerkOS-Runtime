@@ -1,0 +1,173 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { RosterNode } from '../src/shared/contract'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
+import { Orgs } from '../src/main/core/orgs'
+import { cleanPlanTasks, Plans, readDraft } from '../src/main/core/plan'
+import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { sharedData } from './shared-data'
+
+const folders: string[] = []
+afterEach(() => {
+  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const roster: RosterNode[] = [
+  { nodeId: 'laptop', name: 'Julio’s MacBook Pro', busy: 0, agents: [{ id: 'l-claude', name: 'Claude', role: 'designer' }] },
+  { nodeId: 'studio', name: 'zkNexus’s Mac Studio', busy: 1, agents: [{ id: 's-codex', name: 'Codex', role: 'backend developer' }, { id: 's-claude', name: 'Claude', role: 'designer' }] },
+]
+
+describe('reading Sparky\'s draft', () => {
+  it('matches each task to a computer and an agent by name, and keeps what each starts after to earlier tasks', () => {
+    const reply = `Here is the plan:\n${JSON.stringify({ tasks: [
+      { key: 'a', name: 'Design the menu page', prompt: 'One page.', acceptance: 'It shows every dish.', priority: 'High', agent: 'Claude' },
+      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Mac Studio', after: ['a', 'c'] },
+      { key: 'c', name: 'Write the copy', agent: 'Nobody', computer: 'Mac Studio', after: ['b'] },
+      { key: 'd', name: 'Check it', agent: 'Claude', computer: 'zkNexus’s Mac Studio', after: ['a', 'a'] },
+    ] })}\nThat is all.`
+    const [design, api, copy, check] = readDraft(reply, roster, 'laptop')
+    // Without a computer, this computer's agent of that name comes first.
+    expect(design).toMatchObject({ name: 'Design the menu page', acceptance: 'It shows every dish.', priority: 'High', ownerNode: 'laptop', agentId: 'l-claude', deps: [] })
+    // A task waits only for tasks before it, so no loop can form.
+    expect(api).toMatchObject({ ownerNode: 'studio', ownerName: 'zkNexus’s Mac Studio', agentId: 's-codex', agentName: 'Codex', deps: [design?.id], priority: 'Medium' })
+    expect(copy?.deps).toEqual([api?.id])
+    // A computer with no agent of that name: Sparky there picks one.
+    expect(copy?.ownerNode).toBe('studio')
+    expect(copy?.agentId).toBeUndefined()
+    expect(check).toMatchObject({ ownerNode: 'studio', agentId: 's-claude', deps: [design?.id] })
+    expect(() => readDraft('No plan today.', roster, 'laptop')).toThrow(/could not be read/)
+  })
+
+  it('keeps ten tasks at most, each once, waiting only for tasks before it', () => {
+    const many = Array.from({ length: 14 }, (_, index) => ({ id: `t${index}`, name: `Task ${index}`, deps: [`t${index + 1}`, `t${index - 1}`] }))
+    const kept = cleanPlanTasks([...many, { id: 't0', name: 'Again' }, { id: '', name: 'No id' }, 'text'])
+    expect(kept).toHaveLength(10)
+    expect(kept[0]?.deps).toEqual([])
+    expect(kept[3]?.deps).toEqual(['t2'])
+  })
+})
+
+/** Sparky's answer to the next plan request. */
+let draftReply = ''
+
+const fake: BotRuntime = {
+  id: 'fake',
+  status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+  async *chat(request) {
+    prompts.push(request.messages.at(-1)?.content ?? '')
+    yield { type: 'text', delta: draftReply }
+  },
+}
+const prompts: string[] = []
+
+async function core(): Promise<Context> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-plan-'))
+  folders.push(dataDir)
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Plans)
+  ctx.effect(() => ctx.runtimes.add(fake))
+  const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
+  if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
+  return ctx
+}
+
+/** Each side takes what the other has, as a sync does. */
+function swap(a: Context, b: Context, scope: string): void {
+  b.oplog.apply(scope, a.oplog.since(scope, b.oplog.vector(scope)))
+  a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
+}
+
+describe('a project\'s shared plan', () => {
+  it('is drafted from every computer\'s agents, edited, and approved into the board once', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ name: 'Claude', role: 'designer', runtime: 'fake', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site', goal: 'Take bookings online.' })
+    // The kitchen computer announced its agents in the shared log.
+    const kitchen = new OpLog(openDatabase(':memory:', MIGRATIONS), 'node-z', transactor(openDatabase(':memory:', MIGRATIONS)))
+    kitchen.write('global', 'node', 'node-z', { name: 'Julio’s Kitchen Mac', busy: 2, agents: [{ id: 'k-codex', name: 'Codex', role: 'backend developer', business: 'My business' }, { id: 'k-other', name: 'Barista', role: 'coffee', business: 'Corner Shop' }, { id: 'k-sparky', name: 'Sparky', role: 'assistant', sparky: true }] })
+    ctx.oplog.apply('global', kitchen.since('global', {}))
+    expect(ctx.roster.list().map(node => node.name)).toEqual([ctx.nodes.self().name, 'Julio’s Kitchen Mac'])
+
+    draftReply = JSON.stringify({ tasks: [
+      { key: 'a', name: 'Design the booking page', agent: 'Claude', acceptance: 'A guest can pick a table.' },
+      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Kitchen Mac', after: ['a'], priority: 'High' },
+      { key: 'c', name: 'Write the menu copy', agent: 'Claude' },
+    ] })
+    const events: Array<string | undefined> = []
+    ctx.on('plans/changed', (projectId, plan) => {
+      if (projectId === project.id) events.push(plan?.state)
+    })
+    const plan = await ctx.plans.draft(project.id)
+    expect(plan).toMatchObject({ state: 'plan_proposed', byName: ctx.nodes.self().name })
+    expect(ctx.plans.get(project.id)?.id).toBe(plan.id)
+    expect(events).toContain('plan_proposed')
+    // Sparky saw both computers, their load, and only the agents of the project's business, without the coordinators.
+    expect(prompts.at(-1)).toContain('Kitchen Mac (offline, 2 tasks running)')
+    expect(prompts.at(-1)).toContain('- Codex: backend developer')
+    expect(prompts.at(-1)).not.toContain('Barista')
+    expect(prompts.at(-1)).not.toMatch(/- Sparky:/)
+    const [design, api, copy] = plan.tasks
+    expect(design).toMatchObject({ agentId: claude.id, ownerNode: ctx.nodes.self().id })
+    expect(api).toMatchObject({ agentId: 'k-codex', ownerNode: 'node-z', deps: [design?.id] })
+
+    // The person drops the copy task and approves; the board gets the rest, with what each waits for.
+    const edited = ctx.plans.update(project.id, plan.id, plan.tasks.filter(task => task.id !== copy?.id))
+    expect(edited.tasks).toHaveLength(2)
+    const approved = ctx.plans.approve(project.id, plan.id, true)
+    expect(approved.state).toBe('materialized')
+    expect(ctx.plans.get(project.id)).toBeUndefined()
+    expect(ctx.projects.project(project.id)?.autoRun).toBe(true)
+    const board = ctx.projects.board(project.id)
+    expect(board.map(task => task.id)).toEqual([design?.id, api?.id])
+    expect(board[0]).toMatchObject({ name: 'Design the booking page', acceptance: 'A guest can pick a table.', agentName: 'Claude', status: 'Backlog' })
+    expect(board[1]).toMatchObject({ parents: [design?.id], ownerNode: 'node-z', ownerName: 'Julio’s Kitchen Mac', agentId: 'k-codex', priority: 'High' })
+
+    // Approving again adds nothing; an old plan cannot be edited.
+    const vector = ctx.oplog.vector(`project:${project.id}`)
+    ctx.plans.approve(project.id, plan.id, true)
+    expect(ctx.oplog.vector(`project:${project.id}`)).toEqual(vector)
+    expect(() => ctx.plans.update(project.id, plan.id, [])).toThrow(/already on the board/)
+    await ctx.fiber.dispose()
+  })
+
+  it('gives the same board without conflicts when two computers approve the same plan at once', async () => {
+    const laptop = await core()
+    const studio = await core()
+    const project = laptop.projects.create({ orgId: laptop.orgs.active(), name: 'Cafe site' })
+    studio.projects.adopt({ id: project.id, name: project.name })
+    const scope = `project:${project.id}`
+    draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Design the booking page' }, { key: 'b', name: 'Add the booking API', after: ['a'] }] })
+    const plan = await laptop.plans.draft(project.id)
+    swap(laptop, studio, scope)
+    expect(studio.plans.get(project.id)?.tasks.map(task => task.name)).toEqual(['Design the booking page', 'Add the booking API'])
+
+    laptop.plans.approve(project.id, plan.id, false)
+    studio.plans.approve(project.id, plan.id, false)
+    swap(laptop, studio, scope)
+    swap(laptop, studio, scope)
+    for (const each of [laptop, studio]) {
+      expect(each.oplog.conflicts(scope)).toEqual([])
+      expect(each.projects.board(project.id).map(task => task.name)).toEqual(['Design the booking page', 'Add the booking API'])
+    }
+    await laptop.fiber.dispose()
+    await studio.fiber.dispose()
+  })
+})

@@ -356,6 +356,11 @@ export class OpLog {
         }
         // Made without seeing the value shown here: keep both, and show the same one every node shows.
         const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
+        // The same value written in two places is no choice to make: only which change every node shows.
+        if (json === now.value) {
+          if (wins) this.show(op, json)
+          continue
+        }
         const kept = wins ? { op: op.id, value: json } : { op: now.op, value: now.value }
         const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
         const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)

@@ -1,86 +1,152 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { Bot, PlannedTask, Project } from '../../../shared/contract'
+import { useEffect, useRef, useState } from 'react'
+import { X } from 'lucide-react'
+import type { Bot, CoreEvent, PlanTask, Project, ProjectPlan } from '../../../shared/contract'
+import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
+import type { Crew } from './crews'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
+/** One choice of the picker: a computer and one of its agents, or none for Sparky there to pick. */
+const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
+
 /**
- * Sparky proposes tasks for the project's team. Nothing is added until the
- * person picks which proposals to keep.
+ * The project's plan, shared by every computer on it. Sparky drafts it from
+ * the goal and the agents on each computer; the person changes who does what,
+ * drops tasks, and approves it. Nothing reaches the board until then, and
+ * approving it adds each task once.
  */
-export function PlanDialog({ project, agents, onClose }: { project: Project; agents: Bot[]; onClose: () => void }) {
-  const [plan, setPlan] = useState<PlannedTask[] | undefined>()
-  const [keep, setKeep] = useState<boolean[]>([])
+export function PlanDialog({ project, agents, crews, onClose }: { project: Project; agents: Bot[]; crews: Crew[]; onClose: () => void }) {
+  const [plan, setPlan] = useState<ProjectPlan | undefined>()
+  const [drafting, setDrafting] = useState(false)
   const [error, setError] = useState<string | undefined>()
+  const [autoRun, setAutoRun] = useState(true)
   const [adding, setAdding] = useState(false)
   const sparky = sparkyOf(agents)
+  const asked = useRef(false)
 
-  const ask = useCallback((): void => {
-    setPlan(undefined)
+  const draft = (): void => {
+    setDrafting(true)
     setError(undefined)
-    window.perkos.projects.plan(project.id).then(
-      proposals => {
-        setPlan(proposals)
-        setKeep(proposals.map(() => true))
-      },
-      (failure: unknown) => setError(reason(failure)),
-    )
+    window.perkos.plans.draft(project.id).then(setPlan, (failure: unknown) => setError(reason(failure))).finally(() => setDrafting(false))
+  }
+  // The plan waiting, if there is one; otherwise Sparky drafts one.
+  useEffect(() => {
+    if (asked.current) return
+    asked.current = true
+    window.perkos.plans.get(project.id).then(current => (current === undefined ? draft() : setPlan(current)), (failure: unknown) => setError(reason(failure)))
   }, [project.id])
-  useEffect(ask, [ask])
+  // Another computer changing or approving the plan shows here too.
+  useEffect(() => window.perkos.onEvent((event: CoreEvent) => {
+    if (event.type !== 'plan' || event.projectId !== project.id) return
+    setPlan(current => (event.plan === undefined ? (current === undefined ? undefined : { ...current, state: 'materialized' }) : event.plan))
+  }), [project.id])
 
-  const add = (): void => {
+  const change = (tasks: PlanTask[]): void => {
+    if (plan === undefined) return
+    setPlan({ ...plan, tasks })
+    setError(undefined)
+    window.perkos.plans.update(project.id, plan.id, tasks).then(setPlan, (failure: unknown) => setError(reason(failure)))
+  }
+  const remove = (id: string): void => change((plan?.tasks ?? []).filter(task => task.id !== id).map(task => ({ ...task, deps: task.deps.filter(dep => dep !== id) })))
+  const assign = (id: string, choice: string): void => {
+    const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
+    const crew = crews.find(each => each.nodeId === ownerNode)
+    const agent = crew?.agents.find(each => each.id === agentId)
+    change((plan?.tasks ?? []).map(task => {
+      if (task.id !== id) return task
+      const { ownerNode: _node, ownerName: _name, agentId: _agent, agentName: _agentName, ...rest } = task
+      return {
+        ...rest,
+        ...(ownerNode === '' ? {} : { ownerNode, ownerName: crew?.name ?? task.ownerName ?? 'Another computer' }),
+        ...(agentId === '' ? {} : { agentId, agentName: agent?.name ?? task.agentName ?? 'An agent' }),
+      }
+    }))
+  }
+  const approve = (): void => {
     if (plan === undefined) return
     setAdding(true)
     setError(undefined)
-    const chosen = plan.filter((_, index) => keep[index] === true)
-    chosen.reduce<Promise<unknown>>((chain, task) => chain.then(() => window.perkos.tasks.create({ projectId: project.id, ...task })), Promise.resolve())
-      .then(onClose, (failure: unknown) => setError(reason(failure)))
-      .finally(() => setAdding(false))
+    window.perkos.plans.approve(project.id, plan.id, autoRun).then(onClose, (failure: unknown) => setError(reason(failure))).finally(() => setAdding(false))
   }
-  const count = keep.filter(Boolean).length
+  const discard = (): void => {
+    if (plan === undefined) {
+      onClose()
+      return
+    }
+    window.perkos.plans.discard(project.id, plan.id).then(onClose, (failure: unknown) => setError(reason(failure)))
+  }
+  const tasks = plan?.state === 'plan_proposed' ? plan.tasks : []
+  const done = plan !== undefined && plan.state !== 'plan_proposed'
 
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog plan-dialog" role="dialog" aria-modal="true" aria-labelledby="plan-title">
         <h2 id="plan-title">
-          {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={44} thinking={plan === undefined && error === undefined} />}
+          {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={44} thinking={drafting} />}
           Plan {project.name}
         </h2>
-        {plan === undefined && error === undefined && <p className="dialog-lead" role="status">Sparky is reading the goal and the team, and planning the work…</p>}
+        {drafting && <p className="dialog-lead" role="status">Sparky is reading the goal, the board and every computer's agents, and planning the work…</p>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {plan !== undefined && (
+        {done && <p className="dialog-lead" role="status">This plan is on the board now.</p>}
+        {!drafting && plan !== undefined && !done && (
           <>
-            <p className="dialog-lead">{plan.length === 0 ? 'Sparky has nothing to add right now.' : 'Keep the tasks you want on the board. Nothing starts until you start it.'}</p>
-            <ul className="plan-list">
-              {plan.map((task, index) => {
-                const agent = agents.find(item => item.id === task.agentId)
+            <p className="dialog-lead">
+              {tasks.length === 0 ? 'Sparky has nothing to add right now.' : `Drafted by Sparky on ${shortNodeName(plan.byName)}. Change who does what, drop what you do not want, then add it to the board. Every computer on the project sees this plan.`}
+            </p>
+            <ol className="plan-list">
+              {tasks.map((task, index) => {
+                const crew = crews.find(each => each.nodeId === task.ownerNode)
+                const agent = crew?.agents.find(each => each.id === task.agentId)
+                const value = task.ownerNode === undefined ? '' : pick(task.ownerNode, task.agentId ?? '')
+                const after = task.deps.flatMap(dep => tasks.filter(each => each.id === dep))
                 return (
-                  <li key={`${task.name}-${index}`}>
-                    <label className="plan-item" data-keep={keep[index] === true}>
-                      <input type="checkbox" checked={keep[index] === true} onChange={event => setKeep(current => current.map((value, at) => (at === index ? event.target.checked : value)))} />
-                      <span className="plan-text">
-                        <span className="plan-name">{task.name}</span>
-                        {task.prompt !== '' && <span className="plan-prompt">{task.prompt}</span>}
+                  <li key={task.id} className="plan-item plan-step" style={{ animationDelay: `${index * 40}ms` }}>
+                    <span className="plan-number" aria-hidden="true">{index + 1}</span>
+                    <span className="plan-text">
+                      <span className="plan-name">{task.name}</span>
+                      {task.prompt !== '' && <span className="plan-prompt">{task.prompt}</span>}
+                      {task.acceptance !== '' && <span className="plan-done"><b>Done when</b> {task.acceptance}</span>}
+                      {after.length > 0 && <span className="plan-after">After {after.map(each => `${tasks.indexOf(each) + 1}. ${each.name}`).join(', ')}</span>}
+                    </span>
+                    <span className="plan-meta">
+                      <span className="plan-assign">
+                        <AgentOrb name={agent?.name ?? task.agentName ?? '?'} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={22} />
+                        <select aria-label={`Who does ${task.name}`} value={value} onChange={event => assign(task.id, event.target.value)}>
+                          <option value="">Nobody yet</option>
+                          {crews.map(each => (
+                            <optgroup key={each.nodeId} label={each.local ? 'This computer' : each.short}>
+                              <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
+                              {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+                            </optgroup>
+                          ))}
+                          {/* A computer this one is not linked to, as Sparky chose it from what it announced. */}
+                          {task.ownerNode !== undefined && crew === undefined && <option value={value}>{task.agentName ?? 'Sparky picks'} on {shortNodeName(task.ownerName ?? 'another computer')}</option>}
+                        </select>
                       </span>
-                      <span className="plan-meta">
-                        <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                        {agent === undefined
-                          ? <span className="board-card-agent muted">Nobody yet</span>
-                          : <span className="board-card-agent"><AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={22} />{agent.name}</span>}
-                      </span>
-                    </label>
+                      <span className="priority" data-priority={task.priority}>{task.priority}</span>
+                    </span>
+                    <button type="button" className="plan-remove" aria-label={`Drop ${task.name}`} title="Drop this task" onClick={() => remove(task.id)}><X aria-hidden="true" /></button>
                   </li>
                 )
               })}
-            </ul>
+            </ol>
+            {tasks.length > 0 && (
+              <label className="plan-autorun">
+                <input type="checkbox" checked={autoRun} onChange={event => setAutoRun(event.target.checked)} />
+                Start each task on its own once what it waits for is done
+              </label>
+            )}
           </>
         )}
         <div className="dialog-actions">
-          {(plan !== undefined || error !== undefined) && <button type="button" className="ghost" onClick={ask}>Ask again</button>}
+          {!drafting && !done && <button type="button" className="ghost" onClick={draft}>Ask Sparky again</button>}
           <span className="dialog-spacer" />
-          <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          <button type="button" className="primary" disabled={plan === undefined || count === 0 || adding} onClick={add}>{adding ? 'Adding…' : `Add ${count} ${count === 1 ? 'task' : 'tasks'}`}</button>
+          {!done && <button type="button" className="ghost" onClick={discard}>{plan === undefined ? 'Cancel' : 'Drop the plan'}</button>}
+          {done
+            ? <button type="button" className="primary" onClick={onClose}>Close</button>
+            : <button type="button" className="primary" disabled={drafting || adding || tasks.length === 0} onClick={approve}>{adding ? 'Adding…' : drafting || tasks.length === 0 ? 'Add to the board' : `Add ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'} to the board`}</button>}
         </div>
       </div>
     </div>

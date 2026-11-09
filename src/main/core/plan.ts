@@ -1,0 +1,278 @@
+/**
+ * The `plans` service: a project's plan as shared data. Sparky drafts it from
+ * the project's goal, its board and the agents every computer announces (see
+ * `roster.ts`); the person edits it and approves it; then it becomes the
+ * board's tasks, with what each starts after and the computer and agent that
+ * do it. Each plan task becomes the task of the same id, so approving twice,
+ * here or on another computer, adds nothing more. From there each computer's
+ * scheduler takes its tasks.
+ *
+ * The plan lives in the project's scope as an entity `plan`; the project's
+ * entity points at the current one and says the workflow's phase.
+ */
+import { randomUUID } from 'node:crypto'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { PlanState, PlanTask, Project, ProjectPlan, RosterNode, TaskPriority } from '../../shared/contract'
+import { PROJECT, projectScope, scopeProject, TASK } from './board'
+import type {} from './db'
+import { field } from './json'
+import type {} from './nodes'
+import type {} from './oplog'
+import type {} from './projects'
+import type {} from './roster'
+import type {} from './work'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    plans: Plans
+  }
+  interface Events {
+    /** A project's plan changed, here or on a linked computer; undefined when there is none. */
+    'plans/changed'(projectId: string, plan: ProjectPlan | undefined): void
+  }
+}
+
+const PLAN = 'plan'
+/** The most tasks one plan holds. */
+const MOST_TASKS = 10
+const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
+const STATES: readonly PlanState[] = ['plan_proposed', 'approved', 'materialized']
+
+const text = (value: unknown, longest: number): string => (typeof value === 'string' ? value.trim().slice(0, longest) : '')
+const same = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
+/** "Mac Studio" from "zkNexus's Mac Studio". */
+const short = (name: string): string => (/[’']s\s+(.+)$/.exec(name)?.[1] ?? name).trim()
+
+/** A plan task as the log holds it, cleaned. */
+function readPlanTask(value: unknown): PlanTask | undefined {
+  const id = text(field(value, 'id'), 64)
+  const name = text(field(value, 'name'), 120)
+  if (id === '' || name === '') return undefined
+  const priority = field(value, 'priority')
+  const deps = field(value, 'deps')
+  const optional: Partial<PlanTask> = {}
+  for (const key of ['ownerNode', 'ownerName', 'agentId', 'agentName'] as const) {
+    const each = text(field(value, key), 200)
+    if (each !== '') optional[key] = each
+  }
+  return {
+    id,
+    name,
+    prompt: text(field(value, 'prompt'), 8000),
+    acceptance: text(field(value, 'acceptance'), 4000),
+    priority: PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
+    deps: Array.isArray(deps) ? deps.filter((each): each is string => typeof each === 'string') : [],
+    ...optional,
+  }
+}
+
+/**
+ * Keep a plan's tasks sound: at most ten, each one's deps only on tasks
+ * before it (so there is no loop), and no task twice.
+ * @param tasks - the tasks as they came.
+ * @returns the tasks to keep.
+ */
+export function cleanPlanTasks(tasks: readonly unknown[]): PlanTask[] {
+  const kept: PlanTask[] = []
+  for (const value of tasks) {
+    const task = readPlanTask(value)
+    if (task === undefined || kept.some(each => each.id === task.id) || kept.length >= MOST_TASKS) continue
+    const before = new Set(kept.map(each => each.id))
+    kept.push({ ...task, deps: [...new Set(task.deps)].filter(id => before.has(id)) })
+  }
+  return kept
+}
+
+/**
+ * The prompt Sparky drafts a plan from.
+ * @param input - the project, its business, the board's task names, and every computer's agents for that business.
+ * @returns the prompt.
+ */
+export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: Array<{ name: string; online: boolean; busy: number; agents: Array<{ name: string; role: string }> }> }): string {
+  const { project, business, board, computers } = input
+  return [
+    `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
+    project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
+    board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
+    `The computers and their agents, as "name: role":\n${computers.map(computer => `${short(computer.name)} (${computer.online ? 'online' : 'offline'}, ${computer.busy} ${computer.busy === 1 ? 'task' : 'tasks'} running):\n${computer.agents.map(agent => `- ${agent.name}: ${agent.role || 'generalist'}`).join('\n') || '- no agents'}`).join('\n')}`,
+    `Propose up to ${MOST_TASKS - 2} new tasks that move the project toward its goal without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
+    'Reply with JSON only, no other text, in this form:',
+    '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","after":[],"agent":"agent name","computer":"computer name"}]}',
+  ].join('\n\n')
+}
+
+/**
+ * Read Sparky's draft: the first JSON object in the reply, with a `tasks`
+ * list, each matched to a computer and an agent by name.
+ * @param reply - what Sparky answered.
+ * @param roster - the computers and their agents that may take the tasks.
+ * @param selfId - this computer, the one tried first for an agent named without a computer.
+ * @returns the plan's tasks.
+ */
+export function readDraft(reply: string, roster: readonly RosterNode[], selfId: string): PlanTask[] {
+  const start = reply.indexOf('{')
+  const end = reply.lastIndexOf('}')
+  let parsed: unknown
+  try {
+    parsed = start < 0 || end <= start ? undefined : JSON.parse(reply.slice(start, end + 1))
+  } catch {
+    parsed = undefined
+  }
+  const items = field(parsed, 'tasks')
+  if (!Array.isArray(items)) throw new Error('Sparky\'s plan could not be read. Ask again, or add tasks by hand.')
+  const ids = new Map<string, string>()
+  const ordered = [...roster].sort((a, b) => (a.nodeId === selfId ? -1 : b.nodeId === selfId ? 1 : 0))
+  const tasks = items.slice(0, MOST_TASKS).map((item, index) => {
+    const id = randomUUID()
+    ids.set(text(field(item, 'key'), 60) || `#${index}`, id)
+    const computerName = text(field(item, 'computer'), 200)
+    const agentName = text(field(item, 'agent'), 120)
+    const computer = computerName === '' ? undefined : ordered.find(node => same(node.name, computerName) || same(short(node.name), computerName))
+    const found = (computer === undefined ? ordered : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, agentName)).map(agent => ({ node, agent })))[0]
+    const owner = found?.node ?? computer
+    return {
+      id,
+      name: text(field(item, 'name'), 120),
+      prompt: text(field(item, 'prompt'), 8000),
+      acceptance: text(field(item, 'acceptance'), 4000),
+      priority: field(item, 'priority'),
+      after: field(item, 'after'),
+      ...(owner === undefined ? {} : { ownerNode: owner.nodeId, ownerName: owner.name }),
+      ...(found === undefined ? {} : { agentId: found.agent.id, agentName: found.agent.name }),
+    }
+  })
+  return cleanPlanTasks(tasks.map(({ after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
+}
+
+export class Plans extends Service {
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'db']
+
+  constructor(ctx: Context) {
+    super(ctx, 'plans')
+    ctx.on('oplog/changed', scope => {
+      const projectId = scopeProject(scope)
+      if (projectId !== undefined) ctx.emit('plans/changed', projectId, this.get(projectId))
+    })
+  }
+
+  private pointer(projectId: string): string | undefined {
+    const planId = this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['planId']
+    return typeof planId === 'string' && planId !== '' ? planId : undefined
+  }
+
+  private read(projectId: string, planId: string): ProjectPlan | undefined {
+    const fields = this.ctx.oplog.get(projectScope(projectId), PLAN, planId)
+    if (fields === undefined) return undefined
+    const state = fields['state']
+    return {
+      id: planId,
+      projectId,
+      state: STATES.includes(state as PlanState) ? (state as PlanState) : 'plan_proposed',
+      tasks: cleanPlanTasks(Array.isArray(fields['tasks']) ? fields['tasks'] : []),
+      byName: typeof fields['byName'] === 'string' ? fields['byName'] : 'A computer',
+      createdAt: typeof fields['createdAt'] === 'number' ? fields['createdAt'] : 0,
+    }
+  }
+
+  /**
+   * @param projectId - the project.
+   * @returns its plan waiting for the person, if there is one.
+   */
+  get(projectId: string): ProjectPlan | undefined {
+    const planId = this.pointer(projectId)
+    const plan = planId === undefined ? undefined : this.read(projectId, planId)
+    return plan?.state === 'plan_proposed' ? plan : undefined
+  }
+
+  private project(projectId: string): Project {
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    return project
+  }
+
+  private plan(projectId: string, planId: string): ProjectPlan {
+    const plan = this.read(projectId, planId)
+    if (plan === undefined || this.pointer(projectId) !== planId) throw new Error('That plan was replaced or dropped. Look at the current one.')
+    return plan
+  }
+
+  /**
+   * Have this computer's Sparky draft a plan, replacing the one waiting.
+   * @param projectId - the project.
+   * @param signal - aborts the request.
+   * @returns the plan.
+   */
+  async draft(projectId: string, signal?: AbortSignal): Promise<ProjectPlan> {
+    const project = this.project(projectId)
+    const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
+    const self = this.ctx.nodes.self()
+    const online = new Set([self.id, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
+    // The agents of the project's business, and those who work for every business, on each computer; Sparky coordinates.
+    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))) }))
+    const computers = roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents }))
+    const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status }))
+    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers }), signal)
+    const tasks = readDraft(reply, roster, self.id)
+    const id = randomUUID()
+    this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, byName: self.name, createdAt: Date.now() })
+    this.ctx.oplog.write(projectScope(projectId), PROJECT, projectId, { planId: id, phase: 'planning' })
+    return this.read(projectId, id) as ProjectPlan
+  }
+
+  /**
+   * Change the plan's tasks: the person's, before approving.
+   * @returns the plan.
+   */
+  update(projectId: string, planId: string, tasks: readonly unknown[]): ProjectPlan {
+    this.project(projectId)
+    const plan = this.plan(projectId, planId)
+    if (plan.state !== 'plan_proposed') throw new Error('That plan is already on the board.')
+    this.ctx.oplog.write(projectScope(projectId), PLAN, planId, { tasks: cleanPlanTasks(tasks) })
+    return this.read(projectId, planId) as ProjectPlan
+  }
+
+  /**
+   * Turn the plan into the board's tasks. Each plan task becomes the task of
+   * the same id, with the same values everywhere, so approving it again here
+   * or on another computer adds nothing.
+   * @param autoRun - also let each computer start its tasks as they get ready.
+   * @returns the plan, now materialized.
+   */
+  approve(projectId: string, planId: string, autoRun: boolean): ProjectPlan {
+    this.project(projectId)
+    const plan = this.read(projectId, planId)
+    if (plan === undefined) throw new Error('That plan was replaced or dropped. Look at the current one.')
+    if (plan.state !== 'materialized') {
+      const scope = projectScope(projectId)
+      // One step and one value per field, so two computers approving at once write the same thing.
+      this.ctx.db.transaction(() => {
+        plan.tasks.forEach((task, index) => {
+          if (this.ctx.oplog.get(scope, TASK, task.id) !== undefined) return
+          this.ctx.oplog.write(scope, TASK, task.id, {
+            name: task.name,
+            prompt: task.prompt,
+            status: 'Backlog',
+            priority: task.priority,
+            ...(task.acceptance === '' ? {} : { acceptance: task.acceptance }),
+            ...(task.deps.length === 0 ? {} : { parents: task.deps }),
+            ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode, ownerName: task.ownerName ?? 'Another computer' }),
+            ...(task.agentId === undefined ? {} : { agentId: task.agentId, agentName: task.agentName ?? 'An agent' }),
+            // From the plan, not the clock: the same on every computer that approves it.
+            createdAt: plan.createdAt + index,
+          })
+        })
+        this.ctx.oplog.write(scope, PLAN, planId, { state: 'materialized' })
+        this.ctx.oplog.write(scope, PROJECT, projectId, { phase: 'working' })
+      })
+    }
+    if (autoRun) this.ctx.projects.setAutoRun(projectId, true)
+    return this.read(projectId, planId) as ProjectPlan
+  }
+
+  /** Drop the plan waiting; nothing is added. */
+  discard(projectId: string, planId: string): void {
+    this.project(projectId)
+    if (this.pointer(projectId) !== planId) return
+    this.ctx.oplog.write(projectScope(projectId), PROJECT, projectId, { planId: null })
+  }
+}
