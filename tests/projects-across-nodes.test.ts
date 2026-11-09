@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ProjectOverview, ProjectThread } from '../src/shared/contract'
-import { adoptableNodes, joinProjectOverviews, shortNodeName } from '../src/shared/projects-across-nodes'
+import { adoptableNodes, homeRelative, joinProjectOverviews, shortNodeName } from '../src/shared/projects-across-nodes'
 
 /** Shape a ProjectOverview for the tests. */
 const overview = (patch: Partial<ProjectOverview> & Pick<ProjectOverview, 'projectId' | 'orgId' | 'name'>): ProjectOverview => ({
@@ -120,5 +120,39 @@ describe('adoptableNodes', () => {
       { nodeId: 'laptop', nodeName: 'Laptop', offline: true },
     ]
     expect(adoptableNodes(joined!, other)).toEqual([{ nodeId: 'laptop', nodeName: 'Laptop', offline: true }])
+  })
+})
+
+describe('folders per node', () => {
+  it('keeps each node\'s own folder on its chip', () => {
+    const [joined] = joinProjectOverviews({
+      local: [overview({ projectId: 'p1', orgId: 'b', name: 'Site', folder: '/Users/ana/Projects/site' })],
+      localName: 'Ana\'s MacBook',
+      remote: [
+        { nodeId: 'studio', nodeName: 'Ana\'s Mac Studio', offline: false, overviews: [overview({ projectId: 'p1', orgId: 'x', name: 'Site', folder: '/Users/studio/Projects/site' })] },
+        { nodeId: 'mini', nodeName: 'Ana\'s Mac mini', offline: false, overviews: [overview({ projectId: 'p1', orgId: 'y', name: 'Site' })] },
+      ],
+    })
+    expect(joined?.nodes.map(chip => [chip.short, chip.folder])).toEqual([
+      ['MacBook', '/Users/ana/Projects/site'],
+      ['Mac mini', undefined],
+      ['Mac Studio', '/Users/studio/Projects/site'],
+    ])
+  })
+})
+
+describe('homeRelative', () => {
+  it('writes a folder inside the home folder from ~, so another computer finds it in its own home', () => {
+    expect(homeRelative('/Users/osx/Projects/PerkOS/PerkOS-Runtime', '/Users/osx')).toBe('~/Projects/PerkOS/PerkOS-Runtime')
+    expect(homeRelative('/home/ana/code/site/', '/home/ana/')).toBe('~/code/site')
+    expect(homeRelative('/Users/osx', '/Users/osx')).toBe('~')
+    expect(homeRelative('C:\\Users\\Ana\\Projects\\Site', 'c:\\users\\ana')).toBe('~/Projects/Site')
+  })
+
+  it('gives nothing for a folder outside the home folder, or a look-alike beside it', () => {
+    expect(homeRelative('/Volumes/HD/Projects/site', '/Users/osx')).toBeUndefined()
+    expect(homeRelative('/Users/osx2/Projects', '/Users/osx')).toBeUndefined()
+    expect(homeRelative(undefined, '/Users/osx')).toBeUndefined()
+    expect(homeRelative('/Users/osx/Projects', undefined)).toBeUndefined()
   })
 })

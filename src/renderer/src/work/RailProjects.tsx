@@ -1,7 +1,8 @@
 import { ChevronRight, MonitorSmartphone } from 'lucide-react'
-import { useState } from 'react'
-import type { NodeView } from '../../../shared/contract'
-import { adoptableNodes, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
+import { useEffect, useState } from 'react'
+import type { FolderInfo, NodeView } from '../../../shared/contract'
+import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
+import { folderInfo, FolderPathField } from '../chat/FolderPath'
 
 /** How many threads a row shows before "Show more". */
 const THREADS_SHOWN = 5
@@ -46,6 +47,11 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
   /** Ask a linked node to take on this project under the same id. */
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
 }) {
+  // This computer's home and picker: a folder chosen here suggests the same place, from ~, on another computer.
+  const [here, setHere] = useState<FolderInfo | undefined>()
+  useEffect(() => {
+    folderInfo().then(setHere, () => undefined)
+  }, [])
   if (projects.length === 0) return null
   return (
     <div className="rail-group rail-projects-group" aria-label="Projects across your computers">
@@ -56,6 +62,7 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
             key={project.projectId}
             project={project}
             nodes={nodes}
+            here={here}
             onOpenLocal={onOpenLocal}
             onOpenRemote={onOpenRemote}
             onAdopt={onAdopt}
@@ -67,9 +74,10 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
 }
 
 /** One project, with its chips and (when open) its threads. */
-function Row({ project, nodes, onOpenLocal, onOpenRemote, onAdopt }: {
+function Row({ project, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
   project: JoinedProject
   nodes: NodeView[]
+  here: FolderInfo | undefined
   onOpenLocal: (projectId: string, orgId: string, speaker: string | undefined) => void
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
@@ -78,11 +86,17 @@ function Row({ project, nodes, onOpenLocal, onOpenRemote, onAdopt }: {
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
   const [adoptError, setAdoptError] = useState<string | undefined>()
+  /** The node whose folder is being typed; `local` for this computer. */
+  const [editing, setEditing] = useState<string | undefined>()
   const adopt = (nodeId: string): void => {
     setAdopting(nodeId)
     setAdoptError(undefined)
     onAdopt(nodeId, project).then(
-      () => setAdopting(undefined),
+      () => {
+        setAdopting(undefined)
+        // The project is there now, with no folder yet: ask for it at once.
+        setEditing(nodeId)
+      },
       (error: unknown) => {
         setAdopting(undefined)
         setAdoptError(error instanceof Error ? error.message : String(error))
@@ -155,6 +169,8 @@ function Row({ project, nodes, onOpenLocal, onOpenRemote, onAdopt }: {
               </ul>
             )}
 
+          <Folders project={project} nodes={nodes} here={here} editing={editing} onEdit={setEditing} />
+
           {canAdoptFrom.length > 0 && (
             <div className="rail-project-adopt" aria-label="Work on this project from another computer">
               <span className="rail-project-adopt-head">Also work on it from</span>
@@ -166,7 +182,7 @@ function Row({ project, nodes, onOpenLocal, onOpenRemote, onAdopt }: {
                   data-offline={node.offline}
                   disabled={node.offline || adopting !== undefined}
                   onClick={() => adopt(node.nodeId)}
-                  title={node.offline ? `${node.nodeName} is offline` : `${node.nodeName} takes this project on and chooses its folder there`}
+                  title={node.offline ? `${node.nodeName} is offline` : `${node.nodeName} takes this project on; then choose its folder there`}
                 >
                   <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />
                   <span>{adopting === node.nodeId ? 'Asking…' : shortNodeName(node.nodeName)}</span>
@@ -178,5 +194,91 @@ function Row({ project, nodes, onOpenLocal, onOpenRemote, onAdopt }: {
         </div>
       )}
     </li>
+  )
+}
+
+/** The last part of a folder's path, which is what the rail has room for. */
+const folderName = (folder: string): string => folder.split(/[\\/]/).filter(part => part !== '').pop() ?? folder
+
+/**
+ * Where the project's agents work on each node, and a way to choose it from
+ * here: this computer's picker, or the path typed for another node, which
+ * that node checks. A folder chosen here is offered, from ~, to the others.
+ */
+function Folders({ project, nodes, here, editing, onEdit }: {
+  project: JoinedProject
+  nodes: NodeView[]
+  here: FolderInfo | undefined
+  editing: string | undefined
+  onEdit: (key: string | undefined) => void
+}) {
+  const [problem, setProblem] = useState<string | undefined>()
+  const local = project.nodes.find(chip => chip.nodeId === undefined)
+  const guess = homeRelative(local?.folder, here?.home)
+  // A node that just took the project on shows before its overview is read again.
+  const pending = editing === undefined || editing === 'local' || project.nodes.some(chip => chip.nodeId === editing)
+    ? undefined
+    : nodes.find(node => node.id === editing)
+  const rows: NodeChip[] = pending === undefined
+    ? project.nodes
+    : [...project.nodes, { nodeId: pending.id, short: shortNodeName(pending.name), name: pending.name, state: 'idle', offline: pending.state !== 'online' }]
+  const keyOf = (chip: NodeChip): string => chip.nodeId ?? 'local'
+
+  const choose = (chip: NodeChip): void => {
+    setProblem(undefined)
+    if (chip.nodeId === undefined && here?.picker === true) {
+      window.perkos.projects.pickFolder(project.projectId).catch((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)))
+      return
+    }
+    onEdit(keyOf(chip))
+  }
+  const save = async (chip: NodeChip, path: string): Promise<void> => {
+    if (chip.nodeId === undefined) await window.perkos.projects.setFolderPath(project.projectId, path)
+    else {
+      // The other computer checks the path and answers about itself: say which one.
+      await window.perkos.nodes.call<string>(chip.nodeId, 'projects.setFolderPath', [project.projectId, path]).catch((error: unknown) => {
+        throw new Error(`${chip.name}: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
+    onEdit(undefined)
+  }
+
+  return (
+    <div className="rail-folders" aria-label="Where its agents work on each computer">
+      <span className="rail-project-adopt-head">Folders</span>
+      <ul>
+        {rows.map(chip => (
+          <li key={keyOf(chip)} className="rail-folder" data-set={chip.folder !== undefined} data-offline={chip.offline}>
+            {chip.nodeId === undefined
+              ? <span className="rail-chip-here" aria-hidden="true" />
+              : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
+            <span className="rail-folder-where">{chip.nodeId === undefined ? 'This computer' : chip.short}</span>
+            <button
+              type="button"
+              className="rail-folder-change"
+              disabled={chip.offline || editing === keyOf(chip)}
+              onClick={() => choose(chip)}
+              title={chip.offline ? `${chip.name} is offline` : `Choose where the project's agents work on ${chip.nodeId === undefined ? 'this computer' : chip.name}`}
+            >
+              {chip.folder === undefined ? 'Choose' : 'Change'}
+            </button>
+            {chip.folder === undefined
+              ? <span className="rail-folder-path" data-none="true">No folder yet: its agents only talk</span>
+              : <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>}
+            {editing === keyOf(chip) && (
+              <div className="rail-folder-field">
+                <FolderPathField
+                  example={chip.nodeId === undefined ? here?.example ?? '~/Projects' : '~/Projects'}
+                  current={chip.folder ?? (chip.nodeId === undefined ? undefined : guess)}
+                  onChoose={path => save(chip, path)}
+                  onCancel={() => onEdit(undefined)}
+                />
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {problem !== undefined && <p className="rail-project-error" role="alert">{problem}</p>}
+    </div>
   )
 }
