@@ -827,6 +827,9 @@ button { cursor: pointer; }
 .plan-remove { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
 .plan-remove:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
 .plan-remove svg { width: 14px; height: 14px; }
+.plan-ask { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.plan-ask label { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }
+.plan-ask textarea { min-height: 96px; }
 .plan-autorun { display: flex; align-items: center; gap: 8px; margin: 4px 0 2px; font-size: 13px; color: var(--text-muted); }
 .plan-autorun input { accent-color: var(--ember); }
 @media (max-width: 560px) { .plan-step { grid-template-columns: auto 1fr auto; } .plan-meta { grid-column: 2 / -1; align-items: flex-start; flex-direction: row; } }

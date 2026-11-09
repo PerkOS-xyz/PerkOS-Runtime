@@ -99,20 +99,22 @@ export function describeComputers(computers: readonly TeamComputer[]): string {
 
 /**
  * The prompt Sparky drafts a plan from.
- * @param input - the project, its business, the board's task names, and every computer's agents for that business.
+ * @param input - the project, its business, the board's task names, every computer's agents for that business, and what the person asks to plan.
  * @returns the prompt.
  */
-export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: TeamComputer[] }): string {
+export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: TeamComputer[]; brief?: string }): string {
   const { project, business, board, computers } = input
+  const brief = input.brief?.trim() ?? ''
   return [
     `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
     project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
+    brief === '' ? '' : `The person asks you to plan this, and only this:\n${brief}`,
     board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
     describeComputers(computers),
-    `Propose up to ${MOST_TASKS - 2} new tasks that move the project toward its goal without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
+    `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
     'Reply with JSON only, no other text, in this form:',
     '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","after":[],"agent":"agent name","computer":"computer name"}]}',
-  ].join('\n\n')
+  ].filter(part => part !== '').join('\n\n')
 }
 
 /**
@@ -216,17 +218,18 @@ export class Plans extends Service {
    * @param signal - aborts the request.
    * @returns the plan.
    */
-  async draft(projectId: string, options: { signal?: AbortSignal; forwarded?: boolean } = {}): Promise<ProjectPlan> {
+  async draft(projectId: string, options: { signal?: AbortSignal; forwarded?: boolean; brief?: string } = {}): Promise<ProjectPlan> {
+    const brief = (options.brief ?? '').trim().slice(0, 4000)
     const project = this.project(projectId)
     // The lead plans: asked here, the request goes to it when this computer can reach it.
     const lead = this.ctx.coordinator.route(projectId, options.forwarded === true)
-    if (lead !== undefined) return await this.ctx.nodes.call(lead, 'plans.draft', [projectId]) as ProjectPlan
+    if (lead !== undefined) return await this.ctx.nodes.call(lead, 'plans.draft', [projectId, brief]) as ProjectPlan
     this.ctx.coordinator.take(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self()
     const { roster, computers } = this.ctx.coordinator.team(project)
     const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status }))
-    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers }), options.signal)
+    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief }), options.signal)
     const tasks = readDraft(reply, roster, self.id)
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, byName: self.name, createdAt: Date.now() })

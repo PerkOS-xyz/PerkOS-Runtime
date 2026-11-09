@@ -154,10 +154,12 @@ describe('the lead of a project', () => {
 
     const before = asked.length
     const window = createApi(laptop.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
-    const plan = await window['plans.draft']?.(project.id) as { id: string; byName: string }
+    const plan = await window['plans.draft']?.(project.id, 'Design the booking flow.') as { id: string; byName: string }
     expect(plan.byName).toBe(studio.ctx.nodes.self().name)
     // One Sparky planned it, the lead's.
     expect(asked.slice(before).filter(each => each.agent === 'Sparky')).toHaveLength(1)
+    // What the person asked here reaches the lead's Sparky.
+    expect(asked.slice(before).find(each => each.agent === 'Sparky')?.prompt).toContain('Design the booking flow.')
     await laptop.ctx.oplogSync.sync(node.id)
     expect(laptop.ctx.plans.get(project.id)?.id).toBe(plan.id)
     expect(studio.ctx.coordinator.lead(project.id)?.holder).toBe(studio.ctx.nodes.self().id)

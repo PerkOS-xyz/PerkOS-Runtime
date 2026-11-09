@@ -117,8 +117,11 @@ describe('a project\'s shared plan', () => {
     ctx.on('plans/changed', (projectId, plan) => {
       if (projectId === project.id) events.push(plan?.state)
     })
-    const plan = await ctx.plans.draft(project.id)
+    const plan = await ctx.plans.draft(project.id, { brief: 'Take bookings for groups of up to six.' })
     expect(plan).toMatchObject({ state: 'plan_proposed', byName: ctx.nodes.self().name })
+    // What the person asked is what Sparky plans.
+    expect(prompts.at(-1)).toContain('The person asks you to plan this, and only this:\nTake bookings for groups of up to six.')
+    expect(prompts.at(-1)).toContain('new tasks that do what the person asks')
     expect(ctx.plans.get(project.id)?.id).toBe(plan.id)
     expect(events).toContain('plan_proposed')
     // Sparky saw both computers, their load, and only the agents of the project's business, without the coordinators.

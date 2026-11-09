@@ -23,19 +23,23 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
   const [error, setError] = useState<string | undefined>()
   const [autoRun, setAutoRun] = useState(true)
   const [adding, setAdding] = useState(false)
+  // What the person asks Sparky to plan; empty plans from the project's goal.
+  const [brief, setBrief] = useState('')
+  const [asking, setAsking] = useState(false)
   const sparky = sparkyOf(agents)
   const asked = useRef(false)
 
   const draft = (): void => {
+    setAsking(false)
     setDrafting(true)
     setError(undefined)
-    window.perkos.plans.draft(project.id).then(setPlan, (failure: unknown) => setError(reason(failure))).finally(() => setDrafting(false))
+    window.perkos.plans.draft(project.id, brief).then(setPlan, (failure: unknown) => setError(reason(failure))).finally(() => setDrafting(false))
   }
-  // The plan waiting, if there is one; otherwise Sparky drafts one.
+  // The plan waiting, if there is one; otherwise the person says what to plan.
   useEffect(() => {
     if (asked.current) return
     asked.current = true
-    window.perkos.plans.get(project.id).then(current => (current === undefined ? draft() : setPlan(current)), (failure: unknown) => setError(reason(failure)))
+    window.perkos.plans.get(project.id).then(current => (current === undefined ? setAsking(true) : setPlan(current)), (failure: unknown) => setError(reason(failure)))
   }, [project.id])
   // Another computer changing or approving the plan shows here too.
   useEffect(() => window.perkos.onEvent((event: CoreEvent) => {
@@ -87,10 +91,17 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
           {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={44} thinking={drafting} />}
           Plan {project.name}
         </h2>
+        {asking && (
+          <form className="plan-ask" onSubmit={event => { event.preventDefault(); draft() }}>
+            <label htmlFor="plan-brief">What should Sparky plan?</label>
+            <textarea id="plan-brief" autoFocus value={brief} maxLength={4000} placeholder="Replace the old app name in every message people see, and keep the names the app stores data under." onChange={event => setBrief(event.target.value)} />
+            <p className="field-hint">Sparky splits it into tasks for the agents on every computer of the project. Leave it empty to plan from the project's goal.</p>
+          </form>
+        )}
         {drafting && <p className="dialog-lead" role="status">Sparky is reading the goal, the board and every computer's agents, and planning the work…</p>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         {done && <p className="dialog-lead" role="status">This plan is on the board now.</p>}
-        {!drafting && plan !== undefined && !done && (
+        {!drafting && !asking && plan !== undefined && !done && (
           <>
             <p className="dialog-lead">
               {tasks.length === 0 ? 'Sparky has nothing to add right now.' : `Drafted by Sparky on ${shortNodeName(plan.byName)}. Change who does what, drop what you do not want, then add it to the board. Every computer on the project sees this plan.`}
@@ -141,11 +152,13 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
           </>
         )}
         <div className="dialog-actions">
-          {!drafting && !done && <button type="button" className="ghost" onClick={draft}>Ask Sparky again</button>}
+          {!drafting && !done && !asking && plan !== undefined && <button type="button" className="ghost" onClick={() => setAsking(true)}>Ask Sparky again</button>}
           <span className="dialog-spacer" />
           {!done && <button type="button" className="ghost" onClick={discard}>{plan === undefined ? 'Cancel' : 'Drop the plan'}</button>}
           {done
             ? <button type="button" className="primary" onClick={onClose}>Close</button>
+            : asking
+            ? <button type="button" className="primary" onClick={draft}>Draft the plan</button>
             : <button type="button" className="primary" disabled={drafting || adding || tasks.length === 0} onClick={approve}>{adding ? 'Adding…' : drafting || tasks.length === 0 ? 'Add to the board' : `Add ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'} to the board`}</button>}
         </div>
       </div>

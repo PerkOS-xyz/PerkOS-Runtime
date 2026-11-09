@@ -764,8 +764,11 @@ export interface PerkosApi {
   plans: {
     /** The plan waiting for the person, if any. */
     get(projectId: string): Promise<ProjectPlan | undefined>
-    /** Have this computer's Sparky draft a new plan from the goal, the board and every computer's agents. */
-    draft(projectId: string): Promise<ProjectPlan>
+    /**
+     * Have the lead's Sparky draft a new plan from the goal, the board and every
+     * computer's agents; `brief` says what the person asks it to plan.
+     */
+    draft(projectId: string, brief?: string): Promise<ProjectPlan>
     /** Change the plan's tasks before approving it. */
     update(projectId: string, planId: string, tasks: PlanTask[]): Promise<ProjectPlan>
     /** Turn the plan into the board's tasks, once; `autoRun` lets each computer start them as they get ready. */
