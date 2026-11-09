@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { runShell } from './shell'
 
 /**
  * The install commands a project in Ask first may run on its own: the same ones its
@@ -55,45 +55,14 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   await rm(join(markers, 'setup-failed'), { force: true })
   await writeFile(join(markers, 'setup-running'), command + '\n')
   let output = ''
-  const append = (chunk: string): void => {
-    // Bound memory even when a command prints a very long line.
-    output = (output + chunk).slice(-16_384).split('\n').slice(-50).join('\n')
-  }
   try {
-    signal?.throwIfAborted()
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(command, {
-        shell: true,
-        cwd: worktreePath,
-        detached: process.platform !== 'win32',
-        env: { ...process.env, PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-      child.stdout.setEncoding('utf8').on('data', append)
-      child.stderr.setEncoding('utf8').on('data', append)
-      const abort = (): void => {
-        if (child.pid === undefined) return
-        try {
-          if (process.platform === 'win32') child.kill('SIGKILL')
-          else process.kill(-child.pid, 'SIGKILL')
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') reject(error)
-        }
-      }
-      signal?.addEventListener('abort', abort, { once: true })
-      child.once('error', reject)
-      child.once('close', (code, exitSignal) => {
-        signal?.removeEventListener('abort', abort)
-        if (signal?.aborted) reject(signal.reason)
-        else if (code === 0) resolve()
-        else reject(new Error(`Worktree setup failed (${exitSignal ?? `exit ${code}`}).`))
-      })
-      if (signal?.aborted) abort()
-    })
+    const result = await runShell({ command, cwd: worktreePath, env: { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }, ...(signal === undefined ? {} : { signal }) })
+    output = result.output
+    if (result.code !== 0) throw new Error(`Worktree setup failed (${result.signal ?? `exit ${result.code}`}).`)
     await writeFile(join(markers, 'setup-done'), output)
     return 'done'
   } catch (error) {
-    append(`\n${error instanceof Error ? error.message : String(error)}\n`)
+    output += `\n${error instanceof Error ? error.message : String(error)}\n`
     await writeFile(join(markers, 'setup-failed'), output)
     throw error
   } finally {

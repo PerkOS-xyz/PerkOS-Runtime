@@ -10,9 +10,10 @@ import { statSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { gitStatus, worktreeAdd } from './git'
+import { runChecks } from './proof'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
@@ -259,6 +260,7 @@ export class Work extends Service {
     try {
       const knowledge = this.ctx.get('knowledge')?.brief(`project:${project.id}`, 'What the team already knows in this project (its knowledge notes):') ?? ''
       let folder = project.folder
+      let worktree: string | undefined
       if (folder !== undefined && statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
         throw new Error(`The project's folder ${basename(folder)} is gone (it was moved or deleted). Choose it again on the project.`)
       }
@@ -274,6 +276,7 @@ export class Work extends Service {
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder
         await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command) })
+        worktree = folder
       }
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
@@ -285,13 +288,37 @@ export class Work extends Service {
         this.push(true)
       })
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
-      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null })
+      // The project's own checks run on the work before the person sees it.
+      const proof = worktree === undefined ? undefined : await this.check(run, worktree, project)
+      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, ...(proof === undefined ? {} : { proof }) })
     } catch (error) {
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || !this.ctx.projects.owns(now)) return
       this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: stopped ? 'Stopped before it was done.' : error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /**
+   * Run the project's checks on a task's worktree, showing each on its card.
+   * A check list that cannot be read is a failed check, not lost work.
+   */
+  private async check(run: Run, worktree: string, project: Project): Promise<TaskProof[]> {
+    try {
+      return await runChecks({
+        folder: worktree,
+        ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
+        full: (project.access ?? 'ask') === 'full',
+        signal: run.controller.signal,
+        onCheck: check => {
+          run.state.activity = `Checking: ${check.command}`
+          this.push(true)
+        },
+      })
+    } catch (error) {
+      if (run.controller.signal.aborted) throw error
+      return [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
     }
   }
 
