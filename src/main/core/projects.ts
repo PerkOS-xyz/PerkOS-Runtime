@@ -52,7 +52,7 @@ function readProject(value: unknown): Project | undefined {
 }
 
 function readTask(value: unknown): Task | undefined {
-  const [id, projectId, name, prompt, agentId, result, error, feedback] = ['id', 'projectId', 'name', 'prompt', 'agentId', 'result', 'error', 'feedback'].map(key => text(field(value, key)))
+  const [id, projectId, name, prompt, agentId, result, error, feedback, branch, worktree] = ['id', 'projectId', 'name', 'prompt', 'agentId', 'result', 'error', 'feedback', 'branch', 'worktree'].map(key => text(field(value, key)))
   const status = field(value, 'status')
   const priority = field(value, 'priority')
   const createdAt = field(value, 'createdAt')
@@ -69,13 +69,15 @@ function readTask(value: unknown): Task | undefined {
     ...(result === undefined ? {} : { result }),
     ...(error === undefined ? {} : { error }),
     ...(feedback === undefined ? {} : { feedback }),
+    ...(branch === undefined ? {} : { branch }),
+    ...(worktree === undefined ? {} : { worktree }),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
   }
 }
 
 /** What a run of the task's agent records. `null` clears a field. */
-export type WorkRecord = Partial<{ status: TaskStatus; result: string | null; error: string | null; feedback: string | null }>
+export type WorkRecord = Partial<{ status: TaskStatus; result: string | null; error: string | null; feedback: string | null; branch: string | null; worktree: string | null }>
 
 function cleanName(name: string, what: string): string {
   const trimmed = name.trim().slice(0, 120)
@@ -291,7 +293,7 @@ export class Projects extends Service {
     const current = this.tasks[index]
     if (current === undefined) throw new Error('That task no longer exists.')
     const next: Task = { ...current, ...(record.status === undefined ? {} : { status: record.status }), updatedAt: Date.now() }
-    for (const key of ['result', 'error', 'feedback'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'branch', 'worktree'] as const) {
       const value = record[key]
       if (value === null) delete next[key]
       else if (value !== undefined) next[key] = value.slice(0, 40_000)

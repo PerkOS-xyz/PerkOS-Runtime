@@ -7,6 +7,8 @@
  */
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
+import { mkdir } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
@@ -260,4 +262,80 @@ export async function gitOpenPullRequest(folder: string, title: string, body: st
   const result = await run(ghBinary(), ['pr', 'create', '--title', title.trim(), '--body', body.trim(), '--head', status.branch, ...(status.base === undefined ? [] : ['--base', status.base])], folder, NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub did not open the pull request. Check that gh is signed in (gh auth status).')
   return (await gitPullRequest(folder)) ?? { number: 0, url: result.stdout.trim().split('\n').pop() ?? '', state: 'OPEN', title: title.trim() }
+}
+
+/** Per repository, the tail of the git steps that must not overlap (fetch, worktree add/remove). */
+const queues = new Map<string, Promise<unknown>>()
+
+function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
+  const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
+  const tail = result.catch(() => undefined)
+  queues.set(repoPath, tail)
+  void tail.then(() => { if (queues.get(repoPath) === tail) queues.delete(repoPath) })
+  return result
+}
+
+/** Keep letters, digits, dot, dash and underscore, so an id is safe in a branch name and a path. */
+function safeId(id: string): string {
+  const clean = id.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '-').replace(/-{2,}/g, '-').replace(/^[-.]+|[-.]+$/g, '').replace(/\.lock$/i, '')
+  return clean === '' ? 'x' : clean
+}
+
+/** The remote's default branch: origin/HEAD, or what the remote itself reports. */
+async function defaultBranch(repoPath: string): Promise<string | undefined> {
+  const local = await git(repoPath, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
+  if (local.code === 0 && local.stdout.trim() !== '') return local.stdout.trim().replace(/^origin\//, '')
+  const remote = await git(repoPath, ['ls-remote', '--symref', 'origin', 'HEAD'], NETWORK_MS)
+  const match = remote.code === 0 ? /^ref:\s+refs\/heads\/(\S+)\s+HEAD/m.exec(remote.stdout) : null
+  return match?.[1]
+}
+
+/**
+ * Give a task its own working copy of the repository on a new branch, cut from
+ * the remote's default branch (or the current HEAD when there is no remote).
+ * @param options.repoPath - the project's repository.
+ * @param options.dataDir - the app's data folder; worktrees live in `<dataDir>/worktrees/<projectId>/<taskId>`.
+ * @returns the worktree's folder, its new branch, and the ref it started from.
+ */
+export async function worktreeAdd(options: { repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string }): Promise<{ worktreePath: string; branch: string; baseRef: string }> {
+  const { repoPath } = options
+  ensureFolder(repoPath)
+  const task = safeId(options.taskId)
+  const branch = `perkos/${task}-${safeId(options.shortId)}`
+  const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
+  return serialized(repoPath, async () => {
+    const remotes = await git(repoPath, ['remote'])
+    const hasOrigin = remotes.code === 0 && remotes.stdout.split('\n').some(each => each.trim() === 'origin')
+    let baseRef = 'HEAD'
+    if (hasOrigin) {
+      const fetched = await git(repoPath, ['fetch', '--prune', 'origin'], NETWORK_MS)
+      if (fetched.code !== 0) throw failure(fetched, 'Git could not fetch from origin.')
+      const name = await defaultBranch(repoPath)
+      if (name === undefined) throw new Error('Could not tell which branch is origin\'s default.')
+      baseRef = `origin/${name}`
+    }
+    await mkdir(dirname(worktreePath), { recursive: true })
+    const added = await git(repoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], NETWORK_MS)
+    if (added.code !== 0) throw failure(added, 'Git could not create the worktree.')
+    return { worktreePath, branch, baseRef }
+  })
+}
+
+/**
+ * Take a task's worktree away. The branch stays unless asked: it may hold work not pushed yet.
+ * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
+ */
+export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
+  const { repoPath, worktreePath, branch, deleteBranch = false } = options
+  ensureFolder(repoPath)
+  await serialized(repoPath, async () => {
+    const removed = await git(repoPath, ['worktree', 'remove', '--force', worktreePath])
+    // A folder already gone is fine; prune below clears git's record of it.
+    if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
+    await git(repoPath, ['worktree', 'prune'])
+    if (deleteBranch && branch !== undefined && branch !== '') {
+      const deleted = await git(repoPath, ['branch', '-D', branch])
+      if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
+    }
+  })
 }

@@ -12,6 +12,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
+import { gitStatus, worktreeAdd } from './git'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
 
@@ -103,12 +104,14 @@ export class Work extends Service {
 
   private readonly runs = new Map<string, Run>()
   private readonly journal: string
+  private readonly dataDir: string
   /** Tasks the last session was working on when the app closed. */
   private readonly unfinished: string[]
   private lastPush = 0
 
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
+    this.dataDir = config.dataDir
     this.journal = join(config.dataDir, 'work.json')
     const noted = readJson(this.journal, [])
     this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
@@ -244,9 +247,18 @@ export class Work extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
       const knowledge = this.ctx.get('knowledge')?.brief(`project:${project.id}`, 'What the team already knows in this project (its knowledge notes):') ?? ''
-      const folder = project.folder
+      let folder = project.folder
       if (folder !== undefined && statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
         throw new Error(`The project's folder ${basename(folder)} is gone (it was moved or deleted). Choose it again on the project.`)
+      }
+      if (folder !== undefined && (await gitStatus(folder)).repo) {
+        if (task.worktree !== undefined && statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() === true) {
+          folder = task.worktree
+        } else {
+          const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8) })
+          this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath })
+          folder = added.worktreePath
+        }
       }
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
