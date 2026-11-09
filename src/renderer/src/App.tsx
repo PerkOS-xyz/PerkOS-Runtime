@@ -27,7 +27,8 @@ import { useNodes } from './nodes/useNodes'
 import { RailProjects } from './work/RailProjects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
 import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
-import type { JoinedProject } from '../../shared/projects-across-nodes'
+import { type JoinedProject, shortNodeName } from '../../shared/projects-across-nodes'
+import type { Crew } from './work/crews'
 
 /** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
@@ -86,7 +87,7 @@ export function App() {
   const [remoteChat, setRemoteChat] = useState<{ nodeId: string; projectId: string; botId?: string } | undefined>()
   /** The open project shows its knowledge instead of its board. */
   const [projectKnowledge, setProjectKnowledge] = useState(false)
-  const { projects: allProjects } = useProjectsAcrossNodes(nodes)
+  const { projects: allProjects, localId, localName } = useProjectsAcrossNodes(nodes)
   // When we open a project with a specific speaker (an agent inside it), the effect that reacts to `projectId` picks it up.
   const pendingSpeakerRef = useRef<string | undefined>(undefined)
   const [loaded, setLoaded] = useState(false)
@@ -284,6 +285,18 @@ export function App() {
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
+  // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
+  const crews: Crew[] = [
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents },
+    ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
+      nodeId: chip.nodeId,
+      short: chip.short,
+      name: chip.name,
+      local: false,
+      offline: chip.offline,
+      agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
+    }])),
+  ]
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
@@ -538,6 +551,7 @@ export function App() {
             project={project}
             tasks={tasks}
             agents={agents}
+            crews={crews}
             work={work.filter(run => run.projectId === project.id)}
             onEdit={() => setProjectDialog({ project })}
             chatHidden={chatHidden}

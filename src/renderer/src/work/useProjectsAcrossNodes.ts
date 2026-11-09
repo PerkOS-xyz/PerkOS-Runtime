@@ -21,13 +21,17 @@ const SETTLE_MS = 400
  * one list of projects, keyed by project id. The list follows live events
  * (this computer's and each node's) and refreshes at most every few seconds.
  */
-export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedProject[]; localName: string } {
+export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedProject[]; localName: string; localId: string } {
   const [local, setLocal] = useState<ProjectOverview[]>([])
   const [remote, setRemote] = useState<Record<string, ProjectOverview[]>>({})
   const [localName, setLocalName] = useState<string>('')
+  const [localId, setLocalId] = useState<string>('')
 
   useEffect(() => {
-    void window.perkos.nodes.self().then(self => setLocalName(self.name)).catch(() => undefined)
+    void window.perkos.nodes.self().then(self => {
+      setLocalName(self.name)
+      setLocalId(self.id)
+    }).catch(() => undefined)
   }, [])
 
   // One pending refresh per source, so a burst of events reads once.
@@ -94,5 +98,5 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     })),
   }), [local, remote, nodes, localName])
 
-  return { projects, localName }
+  return { projects, localName, localId }
 }
