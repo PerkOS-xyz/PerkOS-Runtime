@@ -120,6 +120,27 @@ export class Projects extends Service {
   }
 
   /**
+   * Take on a project another computer works on, under the same id, so both
+   * computers' work on it shows as one project. It goes into the business of
+   * the same name here, or the default one; its folder here is chosen here.
+   * A project this computer already has stays as it is.
+   * @param shared - the project's id, name and goal, and its business's name.
+   * @returns the project here.
+   */
+  adopt(shared: { id: string; name: string; goal?: string; business?: string }): Project {
+    if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
+    const known = this.items.find(project => project.id === shared.id)
+    if (known !== undefined) return { ...known }
+    const business = shared.business?.trim().toLowerCase()
+    const org = this.ctx.orgs.list().find(item => business !== undefined && item.name.trim().toLowerCase() === business) ?? this.ctx.orgs.defaultOrg()
+    const now = Date.now()
+    const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
+    this.items.push(project)
+    this.saveProjects()
+    return { ...project }
+  }
+
+  /**
    * @param id - the project.
    * @param patch - a new name or goal.
    * @returns the updated project.

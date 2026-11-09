@@ -11,7 +11,7 @@
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
-import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectProgress, RecentChat } from '../../shared/contract'
+import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -71,6 +71,40 @@ export class Home extends Service {
   }
 
   /** @returns where to pick up, and the system graph. */
+  /**
+   * Every project at a glance, for a list of projects across computers: its
+   * conversations with what happens in each now, how many agents work on it,
+   * and how much waits for the person (approvals asked, work in Review).
+   * @returns the projects, the ones with something happening first.
+   */
+  projects(): ProjectOverview[] {
+    const bots = this.ctx.bots.list()
+    const live = this.ctx.get('live')?.list() ?? []
+    const work = this.ctx.get('work')?.states() ?? []
+    const overviews = this.ctx.projects.list().map(project => {
+      const prefix = projectChatId(project.id)
+      const threads: ProjectThread[] = []
+      for (const chatId of this.ctx.chats.ids(prefix)) {
+        if (chatId !== prefix && !chatId.startsWith(`${prefix}-`)) continue
+        const member = chatId === prefix ? undefined : bots.find(bot => projectChatId(project.id, bot.id) === chatId)
+        if (chatId !== prefix && member === undefined) continue
+        const turn = live.find(item => item.chatId === chatId)
+        const last = this.ctx.chats.history(chatId).at(-1)?.at
+        if (last === undefined && turn === undefined) continue
+        const state = turn === undefined ? undefined : turn.approvals.some(approval => approval.state === 'asking') ? 'waiting' as const : 'working' as const
+        threads.push({ chatId, ...(member === undefined ? {} : { botId: member.id }), title: member?.name ?? 'Project chat', at: last ?? Date.now(), ...(state === undefined ? {} : { state }) })
+      }
+      const rank = (thread: ProjectThread): number => (thread.state === 'waiting' ? 2 : thread.state === 'working' ? 1 : 0)
+      threads.sort((a, b) => rank(b) - rank(a) || b.at - a.at)
+      const tasks = this.ctx.projects.board(project.id)
+      const working = threads.filter(thread => thread.state === 'working').length + work.filter(run => run.projectId === project.id && run.state === 'working').length
+      const waiting = threads.filter(thread => thread.state === 'waiting').length + tasks.filter(task => task.status === 'Review').length
+      const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
+      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, threads, updatedAt }
+    })
+    return overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
+  }
+
   async summary(): Promise<HomeSummary> {
     const bots = this.ctx.bots.list()
     const projects = this.ctx.projects.list()

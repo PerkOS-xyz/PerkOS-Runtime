@@ -178,6 +178,34 @@ export interface GitPullRequest {
   title: string
 }
 
+/** A conversation inside a project, as a list of projects shows it. */
+export interface ProjectThread {
+  chatId: string
+  /** The agent whose own chat it is in the project; none for the project chat. */
+  botId?: string
+  /** "Project chat", or the agent's name. */
+  title: string
+  /** The last message, or when an answer started. */
+  at: number
+  /** `working`: an answer is running now; `waiting`: it asks the person to approve something. */
+  state?: 'working' | 'waiting'
+}
+
+/** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
+export interface ProjectOverview {
+  projectId: string
+  orgId: string
+  name: string
+  folder?: string
+  /** Agents answering in its chats or working its tasks now. */
+  working: number
+  /** What waits for the person: approvals its agents asked for, and finished work in Review. */
+  waiting: number
+  /** Its conversations, the ones with something happening first, then the newest. */
+  threads: ProjectThread[]
+  updatedAt: number
+}
+
 /** A task Sparky proposes for a project; nothing is added until the person accepts it. */
 export interface PlannedTask {
   name: string
@@ -532,6 +560,13 @@ export interface PerkosApi {
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
     plan(id: string): Promise<PlannedTask[]>
+    /** Every project at a glance: its conversations, who works now, what waits for the person. */
+    overview(): Promise<ProjectOverview[]>
+    /**
+     * Take on a project another computer works on, under the same id, so both computers' work
+     * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
+     */
+    adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
     /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
     pickFolder(id: string): Promise<string | undefined>
     /** Stop working in a folder: the project's agents only talk again. */
