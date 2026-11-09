@@ -1,0 +1,98 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
+import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
+
+/** Inner events that change what `projects.overview()` would return. */
+const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
+  'turn/start',
+  'turn/done',
+  'turn/error',
+  'turn/approval',
+  'projects',
+  'tasks',
+  'work',
+])
+
+/** How long to hold refreshes, so a burst of events reads once, not every tick. */
+const SETTLE_MS = 400
+
+/**
+ * Join `projects.overview()` from this computer and every linked node into
+ * one list of projects, keyed by project id. The list follows live events
+ * (this computer's and each node's) and refreshes at most every few seconds.
+ */
+export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedProject[]; localName: string } {
+  const [local, setLocal] = useState<ProjectOverview[]>([])
+  const [remote, setRemote] = useState<Record<string, ProjectOverview[]>>({})
+  const [localName, setLocalName] = useState<string>('')
+
+  useEffect(() => {
+    void window.perkos.nodes.self().then(self => setLocalName(self.name)).catch(() => undefined)
+  }, [])
+
+  // One pending refresh per source, so a burst of events reads once.
+  const localTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const remoteTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+
+  const readLocal = (): void => {
+    if (localTimer.current !== undefined) return
+    localTimer.current = setTimeout(() => {
+      localTimer.current = undefined
+      window.perkos.projects.overview().then(setLocal, () => undefined)
+    }, SETTLE_MS)
+  }
+  const readRemote = (nodeId: string): void => {
+    if (remoteTimers.current.has(nodeId)) return
+    const timer = setTimeout(() => {
+      remoteTimers.current.delete(nodeId)
+      window.perkos.nodes.call<ProjectOverview[]>(nodeId, 'projects.overview').then(
+        list => setRemote(current => ({ ...current, [nodeId]: list })),
+        () => undefined,
+      )
+    }, SETTLE_MS)
+    remoteTimers.current.set(nodeId, timer)
+  }
+
+  useEffect(() => {
+    void window.perkos.projects.overview().then(setLocal, () => undefined)
+  }, [])
+
+  // The linked nodes: read each on mount and whenever the list changes.
+  useEffect(() => {
+    const ids = new Set(nodes.map(node => node.id))
+    for (const node of nodes) readRemote(node.id)
+    // Drop a node that was unlinked, so stale overviews do not haunt the list.
+    setRemote(current => {
+      const next: Record<string, ProjectOverview[]> = {}
+      for (const [id, list] of Object.entries(current)) if (ids.has(id)) next[id] = list
+      return next
+    })
+  }, [nodes.map(node => node.id).join(',')])
+
+  useEffect(() => {
+    const off = window.perkos.onEvent((event: CoreEvent) => {
+      if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
+      else if (event.type === 'node/reset') readRemote(event.nodeId)
+      else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
+    })
+    return () => {
+      off()
+      if (localTimer.current !== undefined) clearTimeout(localTimer.current)
+      for (const timer of remoteTimers.current.values()) clearTimeout(timer)
+      remoteTimers.current.clear()
+    }
+  }, [])
+
+  const projects = useMemo(() => joinProjectOverviews({
+    local,
+    localName,
+    remote: nodes.map(node => ({
+      nodeId: node.id,
+      nodeName: node.name,
+      offline: node.state !== 'online',
+      overviews: remote[node.id] ?? [],
+    })),
+  }), [local, remote, nodes, localName])
+
+  return { projects, localName }
+}

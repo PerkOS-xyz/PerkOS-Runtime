@@ -952,6 +952,52 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-tabs-home { margin: -10px 0 16px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .rail-fill { flex: 1; min-height: 12px; }
 
+/* ── rail: projects across nodes ─────────────────────────────────── */
+/* A dense list, like a file tree, of the projects on every linked computer. */
+.rail-projects-group { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); min-height: 0; max-height: 50vh; display: flex; flex-direction: column; }
+.rail-projects-group > .rail-group-label { display: flex; align-items: center; justify-content: space-between; padding: 0 10px 6px; }
+.rail-projects-count { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.rail-projects { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; display: flex; flex-direction: column; gap: 1px; }
+.rail-project { display: flex; flex-direction: column; }
+.rail-project-head { display: grid; grid-template-columns: 12px 10px 1fr; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-muted); font-size: 12.5px; text-align: left; min-width: 0; cursor: pointer; }
+.rail-project-head:hover { background: var(--surface); color: var(--text); }
+.rail-project-twist { width: 12px; height: 12px; color: var(--text-faint); transition: transform 160ms ease; }
+.rail-project[data-open='true'] .rail-project-twist { transform: rotate(90deg); color: var(--ember-soft); }
+.rail-project-head .project-mark { width: 7px; height: 7px; }
+.rail-project-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; grid-column: 3; min-width: 0; }
+.rail-project[data-waiting='true'] .rail-project-name { color: var(--text); font-weight: 600; }
+.rail-project-chips { grid-column: 3; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.rail-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px 1px 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); max-width: 100%; }
+.rail-chip[data-local='true'] { padding: 1px 5px; }
+.rail-chip[data-offline='true'] { opacity: 0.45; }
+.rail-chip-icon { width: 10px; height: 10px; flex: none; }
+.rail-chip-here { width: 7px; height: 7px; border-radius: 2px; background: linear-gradient(135deg, var(--ember-soft), #ec1b69); transform: rotate(45deg); flex: none; }
+.rail-chip-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 80px; }
+.rail-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--off); flex: none; }
+.rail-chip-dot[data-state='working'] { background: var(--ok); box-shadow: 0 0 6px rgba(127, 214, 163, 0.65); }
+.rail-chip-dot[data-state='waiting'] { background: #38bdf8; box-shadow: 0 0 6px rgba(56, 189, 248, 0.75); }
+.rail-chip-dot[data-state='idle'] { background: transparent; border: 1px solid var(--off); }
+
+.rail-project-body { padding: 4px 6px 10px 22px; display: flex; flex-direction: column; gap: 4px; }
+.rail-project-empty { margin: 4px 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
+.rail-threads { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+.rail-thread { display: grid; grid-template-columns: 6px 1fr auto; align-items: center; gap: 6px; width: 100%; padding: 4px 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--text-muted); font-size: 12px; text-align: left; cursor: pointer; }
+.rail-thread:hover { background: var(--surface); color: var(--text); border-color: var(--line); }
+.rail-thread[data-offline='true'] { opacity: 0.55; }
+.rail-thread-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.rail-thread-where { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); }
+.rail-thread-where svg { width: 10px; height: 10px; }
+.rail-thread-more { margin-top: 2px; padding: 3px 8px; border: 0; background: transparent; color: var(--text-faint); font-family: var(--font-mono); font-size: 10.5px; text-align: left; cursor: pointer; }
+.rail-thread-more:hover { color: var(--ember-soft); }
+
+.rail-project-adopt { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 2px 2px; border-top: 1px dashed var(--line); margin-top: 4px; }
+.rail-project-adopt-head { font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); margin-right: 2px; }
+.rail-adopt-link { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 999px; border: 1px dashed var(--line-strong); background: transparent; color: var(--text-muted); font-family: var(--font-mono); font-size: 10px; cursor: pointer; }
+.rail-adopt-link:hover:not(:disabled) { color: var(--text); border-color: var(--ember-soft); }
+.rail-adopt-link:disabled { opacity: 0.5; cursor: default; }
+.rail-adopt-link svg { width: 10px; height: 10px; }
+.rail-project-error { flex-basis: 100%; margin: 2px 0 0; font-family: var(--font-mono); font-size: 10px; color: var(--danger); }
+
 .frame { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .frame > .stage { flex: 1; min-height: 0; }
 
@@ -1287,6 +1333,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
     background: rgba(13, 10, 9, 0.97);
   }
   .rail .wordmark, .rail-group-label, .rail-fill, .rail-count { display: none; }
+  /* The "Projects across your computers" list stays on the desktop: on the phone it would double the bar. */
+  .rail-projects-group { display: none; }
   .rail-group { display: contents; }
   .rail-tabs, .rail-tabs-home, .rail-group .rail-tabs { flex-direction: row; margin: 0; padding: 0; border: 0; gap: 2px; }
   .rail-tabs-home { flex: 1; }
