@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, ChatMessage, CoreEvent, NodeView, QueuedMessage, RuntimeStatus } from '../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { computerName } from './computer'
 import { NodeLink, type LinkOptions } from './node-link'
 import { readJson, writeJson } from './store'
@@ -61,6 +61,7 @@ interface Linked {
 }
 
 interface Cache {
+  projects: ProjectOverview[]
   bots: Bot[]
   runtimes: RuntimeStatus[]
   histories: Record<string, ChatMessage[]>
@@ -157,7 +158,7 @@ export class Nodes extends Service {
 
   private cache(nodeId: string): Cache {
     const value = readJson(join(this.folder(nodeId), 'cache.json'), {}) as Partial<Cache>
-    return { bots: value.bots ?? [], runtimes: value.runtimes ?? [], histories: value.histories ?? {}, folders: value.folders ?? {} }
+    return { projects: value.projects ?? [], bots: value.bots ?? [], runtimes: value.runtimes ?? [], histories: value.histories ?? {}, folders: value.folders ?? {} }
   }
 
   private remember(nodeId: string, change: (cache: Cache) => void): void {
@@ -256,6 +257,8 @@ export class Nodes extends Service {
     const result = await link.call(method, args)
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
     if (method === 'runtimes.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.runtimes = result as RuntimeStatus[] })
+    // Without what is happening now: a computer that is away has nothing running that this one can see.
+    if (method === 'projects.overview' && Array.isArray(result)) this.remember(nodeId, cache => { cache.projects = (result as ProjectOverview[]).map(project => ({ ...project, working: 0, threads: project.threads.map(({ state: _state, ...thread }) => thread) })) })
     if (method === 'chats.history' && typeof args[0] === 'string' && Array.isArray(result)) {
       const chatId = args[0]
       this.remember(nodeId, cache => { cache.histories[chatId] = (result as ChatMessage[]).slice(-CACHED_MESSAGES) })
@@ -275,6 +278,8 @@ export class Nodes extends Service {
         return cache.bots
       case 'runtimes.list':
         return cache.runtimes
+      case 'projects.overview':
+        return cache.projects
       case 'chats.history':
         return cache.histories[chatId] ?? []
       case 'chats.folder':
@@ -427,6 +432,22 @@ export class Nodes extends Service {
     if (event.type === 'turn/done' || event.type === 'turn/error') {
       if (this.outbox(nodeId).some(item => item.state === 'waiting')) setTimeout(() => void this.flush(nodeId), AFTER_TURN_MS).unref()
     }
+  }
+
+  /**
+   * @param nodeId - a linked computer.
+   * @param botId - one of its agents.
+   * @returns the computer's name and the agent's, as last read, for a notice.
+   */
+  names(nodeId: string, botId: string): { node: string; agent: string } {
+    const node = this.linked().find(each => each.id === nodeId)?.name ?? 'Another computer'
+    let agent = 'An agent'
+    try {
+      agent = this.cache(nodeId).bots.find(bot => bot.id === botId)?.name ?? agent
+    } catch {
+      // An id that is not a folder name: the generic name stands.
+    }
+    return { node, agent }
   }
 
   /** Try every link again now, such as after the computer wakes from sleep. */

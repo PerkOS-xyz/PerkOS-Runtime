@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { notifyApprovals } from './notify'
 import { startCore } from './core/app'
 import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
@@ -69,11 +70,14 @@ async function main(): Promise<void> {
   window.webContents.on('will-navigate', event => event.preventDefault())
 
   const disconnect = connectBridge(ctx, window, remote)
+  // An approval waiting on a linked computer, or here while the window is behind, reaches the person anyway.
+  const stopNotices = notifyApprovals(ctx, window)
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
   app.on('window-all-closed', () => {
+    stopNotices()
     disconnect()
     void remote.dispose()
     void ctx.fiber.dispose()

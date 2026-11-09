@@ -135,6 +135,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
+    'projects.overview': () => ctx.home.projects(),
+    'projects.adopt': value => ctx.projects.adopt({
+      id: text(field(value, 'id'), 'project'),
+      name: text(field(value, 'name'), 'name'),
+      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+      ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
+    }),
     'projects.pickFolder': async id => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
