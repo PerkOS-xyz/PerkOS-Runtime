@@ -22,11 +22,13 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
-import { basename, dirname, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
 import type {} from './chats'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from './knowledge/note'
+import type { SyncEntry } from './knowledge/sync'
+import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -62,6 +64,25 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
 function categoryOf(value: string | undefined): string {
   const clean = fileTitle(value ?? '').slice(0, 40)
   return value === undefined || value.trim() === '' || clean === 'Untitled' ? PLAIN : clean.charAt(0).toUpperCase() + clean.slice(1)
+}
+
+/** @returns a note's content hash, as sync compares them. */
+export function hashOf(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
+}
+
+/**
+ * A synced note's path, kept inside its scope's folder: relative, no `..`, no hidden folders, a Markdown file, not the overview.
+ * @param path - the path the peer sent.
+ * @returns the path to write, or undefined when it would leave the folder.
+ */
+export function syncPath(path: string): string | undefined {
+  if (path === '' || isAbsolute(path) || path.includes('\\')) return undefined
+  const clean = normalize(path).split(sep).join('/')
+  const parts = clean.split('/')
+  if (parts.some(part => part === '..' || part === '' || part.startsWith('.'))) return undefined
+  if (!/\.md$/i.test(clean) || clean.toLowerCase() === INDEX) return undefined
+  return clean
 }
 
 /** Write a file through a temporary file and a rename, so an editor never reads half a note. */
@@ -389,6 +410,124 @@ export class Knowledge extends Service {
     if (existsSync(target)) target = target.replace(/\.md$/i, ` ${Date.now()}.md`)
     mkdirSync(dirname(target), { recursive: true })
     renameSync(join(this.dir, note.path), target)
+    this.ctx.emit('knowledge/changed', scopeId)
+  }
+
+  /** Where sync keeps what is not a note: the last look at each scope (for deletes), bases, base contents. */
+  get syncDir(): string {
+    return join(dirname(this.dir), 'knowledge-sync')
+  }
+
+  private syncStateFile(scopeId: string): string {
+    return join(this.syncDir, 'state', `${scopeId.replace(/[^\w-]/g, '-')}.json`)
+  }
+
+  /**
+   * Every note of a scope as sync sees it: its id, its path in the scope's
+   * folder and its content's hash, plus the notes deleted since the last look.
+   * A note with no `perkos-id` (written by another editor) gets one. A note
+   * that looks like it holds a key stays on this computer.
+   * @param scopeId - the scope.
+   * @returns the notes, and the paths kept back.
+   */
+  syncEntries(scopeId: string): { entries: SyncEntry[]; held: string[] } {
+    this.plan(scopeId)
+    const folder = this.locate(scopeId)
+    const previous = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
+    const now: Record<string, SyncEntry> = {}
+    const held: string[] = []
+    for (const file of folder === undefined ? [] : this.files(folder)) {
+      const absolute = join(this.dir, file.path)
+      let content: string
+      try {
+        content = readFileSync(absolute, 'utf8')
+      } catch {
+        continue
+      }
+      const path = relative(folder ?? '', file.path).split(sep).join('/')
+      if (looksSecret(content)) {
+        held.push(path)
+        continue
+      }
+      const note = parseNote(content)
+      let id = note.fields.get('perkos-id')
+      // A note another editor wrote, or a copy of one: it gets an id of its own.
+      if (id === undefined || !/^[\w-]{1,80}$/.test(id) || now[id] !== undefined) {
+        id = randomUUID()
+        content = formatNote({ fields: new Map([['perkos-id', id], ...[...note.fields].filter(([key]) => key !== 'perkos-id')]), body: note.body })
+        writeText(absolute, content)
+      }
+      now[id] = { id, path, hash: hashOf(content) }
+    }
+    // A note gone since the last look was deleted here: the peer learns it as a delete.
+    for (const [id, entry] of Object.entries(previous)) {
+      if (now[id] === undefined) now[id] = { id, path: entry.path, hash: '', deleted: true }
+    }
+    writeJson(this.syncStateFile(scopeId), now)
+    return { entries: Object.values(now), held }
+  }
+
+  /**
+   * @param scopeId - the scope.
+   * @param ids - notes to read.
+   * @returns each note's path in the scope's folder and its file, for the ones that are here.
+   */
+  syncRead(scopeId: string, ids: readonly string[]): Array<{ id: string; path: string; content: string }> {
+    this.plan(scopeId)
+    const wanted = new Set(ids)
+    const folder = this.locate(scopeId)
+    const found: Array<{ id: string; path: string; content: string }> = []
+    for (const file of folder === undefined ? [] : this.files(folder)) {
+      const content = readFileSync(join(this.dir, file.path), 'utf8')
+      const id = parseNote(content).fields.get('perkos-id')
+      if (id !== undefined && wanted.has(id) && !looksSecret(content)) found.push({ id, path: relative(folder ?? '', file.path).split(sep).join('/'), content })
+    }
+    return found
+  }
+
+  /**
+   * Write what a sync brought: notes written or moved (by id) and notes deleted.
+   * Paths stay inside the scope's folder, and a note that looks like it holds a key is refused.
+   * @param scopeId - the scope.
+   * @param changes - each note's new path and file, or that it was deleted.
+   */
+  syncApply(scopeId: string, changes: ReadonlyArray<{ id: string; path?: string; content?: string; deleted?: boolean }>): void {
+    if (changes.length === 0) return
+    const folder = this.ensure(scopeId)
+    const where = new Map<string, string>()
+    for (const file of this.files(folder)) {
+      const id = parseNote(readFileSync(join(this.dir, file.path), 'utf8')).fields.get('perkos-id')
+      if (id !== undefined) where.set(id, file.path)
+    }
+    // What arrives is part of the last look too, so a later delete or edit here is seen as one.
+    const state = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
+    const inScope = (file: string): string => relative(folder, file).split(sep).join('/')
+    for (const change of changes) {
+      const current = where.get(change.id)
+      if (change.deleted === true) {
+        const known = state[change.id]
+        if (known !== undefined || current !== undefined) state[change.id] = { id: change.id, path: known?.path ?? inScope(current ?? ''), hash: '', deleted: true }
+        if (current === undefined) continue
+        let target = join(this.dir, '.trash', current)
+        if (existsSync(target)) target = target.replace(/\.md$/i, ` ${Date.now()}.md`)
+        mkdirSync(dirname(target), { recursive: true })
+        renameSync(join(this.dir, current), target)
+        where.delete(change.id)
+        continue
+      }
+      if (change.content === undefined || change.path === undefined) continue
+      const path = syncPath(change.path)
+      if (path === undefined) throw new Error(`A synced note has a path that leaves its folder: ${change.path}`)
+      if (looksSecret(change.content)) throw new Error('A synced note looks like it holds a key, and was not written.')
+      let target = join(folder, path)
+      // Another note already sits there: this one goes beside it.
+      for (let n = 2; target !== current && existsSync(join(this.dir, target)); n++) target = join(folder, path.replace(/\.md$/i, ` ${n}.md`))
+      writeText(join(this.dir, target), change.content)
+      if (current !== undefined && current !== target) rmSync(join(this.dir, current), { force: true })
+      where.set(change.id, target)
+      state[change.id] = { id: change.id, path: inScope(target), hash: hashOf(change.content) }
+    }
+    writeJson(this.syncStateFile(scopeId), state)
     this.ctx.emit('knowledge/changed', scopeId)
   }
 

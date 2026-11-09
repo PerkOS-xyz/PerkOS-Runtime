@@ -1,0 +1,244 @@
+/**
+ * The `knowledgeSync` service: the knowledge a project's agents read stays the
+ * same on every node that works on the project, whatever node and model each
+ * agent uses. This node syncs, over each link it holds, the global scope and
+ * every project both nodes have (one project id, adopted on each). It runs when
+ * a link opens, when a note changes here or there, and every few minutes.
+ *
+ * The node that holds the link keeps the bases (`knowledge-sync/peers/<node>/`)
+ * and the bases' contents (`knowledge-sync/objects/`): see `knowledge/sync.ts`
+ * for how each note is decided. When two nodes link each other, only the one
+ * with the smaller id syncs, so a conflict is never copied twice.
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { NodeView, Project } from '../../shared/contract'
+import { GLOBAL_SCOPE, hashOf } from './knowledge'
+import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
+import type {} from './nodes'
+import { readJson, writeJson } from './store'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    knowledgeSync: KnowledgeSync
+  }
+}
+
+/** How often every online link syncs, besides the changes that start one at once. */
+const EVERY_MS = 5 * 60_000
+/** How long a burst of changes settles before a sync starts. */
+const SETTLE_MS = 1500
+
+/** One change written on one side. */
+interface Change {
+  id: string
+  path?: string
+  content?: string
+  deleted?: boolean
+}
+
+/** What a sync with one node did, scope by scope. */
+export interface SyncReport {
+  scopeId: string
+  pulled: number
+  pushed: number
+  merged: number
+  conflicts: number
+}
+
+const isEntry = (value: unknown): value is SyncEntry => typeof value === 'object' && value !== null && typeof (value as SyncEntry).id === 'string' && typeof (value as SyncEntry).path === 'string'
+
+export class KnowledgeSync extends Service {
+  static readonly inject = ['knowledge', 'nodes', 'projects']
+
+  private readonly running = new Map<string, Promise<SyncReport[]>>()
+  private readonly timers = new Map<string, NodeJS.Timeout>()
+  private online = new Set<string>()
+
+  constructor(ctx: Context) {
+    super(ctx, 'knowledgeSync')
+    ctx.on('nodes/changed', nodes => this.watch(nodes))
+    ctx.on('nodes/event', (nodeId, event) => {
+      if (event.type === 'knowledge') this.schedule(nodeId, SETTLE_MS)
+    })
+    ctx.on('knowledge/changed', () => {
+      for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS)
+    })
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        for (const nodeId of this.online) this.schedule(nodeId, 0)
+      }, EVERY_MS)
+      timer.unref()
+      return () => {
+        clearInterval(timer)
+        for (const pending of this.timers.values()) clearTimeout(pending)
+        this.timers.clear()
+      }
+    })
+  }
+
+  /** A link that just opened syncs at once. */
+  private watch(nodes: NodeView[]): void {
+    const now = new Set(nodes.filter(node => node.state === 'online').map(node => node.id))
+    for (const nodeId of now) if (!this.online.has(nodeId)) this.schedule(nodeId, 0)
+    this.online = now
+  }
+
+  private schedule(nodeId: string, delay: number): void {
+    const pending = this.timers.get(nodeId)
+    if (pending !== undefined) clearTimeout(pending)
+    const timer = setTimeout(() => {
+      this.timers.delete(nodeId)
+      void this.sync(nodeId).catch(() => undefined)
+    }, delay)
+    timer.unref()
+    this.timers.set(nodeId, timer)
+  }
+
+  /**
+   * Sync the knowledge this node shares with one linked node: the global scope and every project both have.
+   * @param nodeId - a linked node, online.
+   * @returns what happened in each scope; empty when the other node is the one that syncs.
+   */
+  async sync(nodeId: string): Promise<SyncReport[]> {
+    // One sync per node at a time; a sync asked for during one runs right after it, so it sees every change.
+    const before = this.running.get(nodeId) ?? Promise.resolve([])
+    const run = before.catch(() => []).then(async () => this.syncNode(nodeId))
+    this.running.set(nodeId, run)
+    void run.catch(() => undefined).finally(() => {
+      if (this.running.get(nodeId) === run) this.running.delete(nodeId)
+    })
+    return run
+  }
+
+  private async syncNode(nodeId: string): Promise<SyncReport[]> {
+    const self = this.ctx.nodes.self()
+    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', []) as { id?: unknown; links?: unknown }
+    const links = Array.isArray(hello.links) ? hello.links : []
+    // Both link each other: the smaller id syncs, so a conflict is never copied twice.
+    if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
+    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', []) as Project[]
+    const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
+    const scopes = [GLOBAL_SCOPE, ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
+    const reports: SyncReport[] = []
+    for (const scopeId of scopes) reports.push(await this.syncScope(nodeId, scopeId))
+    return reports
+  }
+
+  private peerName(nodeId: string): string {
+    return this.ctx.nodes.list().find(node => node.id === nodeId)?.name ?? 'another computer'
+  }
+
+  private baseFile(nodeId: string, scopeId: string): string {
+    return join(this.ctx.knowledge.syncDir, 'peers', nodeId.replace(/[^\w-]/g, '-'), `${scopeId.replace(/[^\w-]/g, '-')}.json`)
+  }
+
+  private objectFile(hash: string): string {
+    return join(this.ctx.knowledge.syncDir, 'objects', hash.slice(0, 2), hash)
+  }
+
+  private keep(content: string): string {
+    const hash = hashOf(content)
+    const file = this.objectFile(hash)
+    if (!existsSync(file)) {
+      mkdirSync(join(file, '..'), { recursive: true })
+      writeFileSync(file, content, { mode: 0o600 })
+    }
+    return hash
+  }
+
+  private object(hash: string | undefined): string | undefined {
+    if (hash === undefined || hash === '') return undefined
+    try {
+      return readFileSync(this.objectFile(hash), 'utf8')
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Sync one scope with one node, and keep the new base once both sides hold it. */
+  private async syncScope(nodeId: string, scopeId: string): Promise<SyncReport> {
+    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args)
+    const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
+    const local = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
+    const remoteList = await call('knowledge.sync.entries', [scopeId])
+    const remote = new Map((Array.isArray(remoteList) ? remoteList.filter(isEntry) : []).map(entry => [entry.id, entry]))
+    const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
+    const base = new Map(Object.values(stored).filter(isEntry).map(entry => [entry.id, entry]))
+    const steps = planSync(local, remote, base)
+
+    // Read what each side must send, in one call each.
+    const needRemote = steps.filter(step => (step.kind === 'pull' || step.kind === 'merge') && remote.get(step.id)?.deleted !== true).map(step => step.id)
+    const needLocal = steps.filter(step => step.kind !== 'drop' && local.get(step.id) !== undefined && local.get(step.id)?.deleted !== true).map(step => step.id)
+    const fromRemote = new Map(((await call('knowledge.sync.read', [scopeId, needRemote])) as Array<{ id: string; path: string; content: string }>).map(note => [note.id, note]))
+    const fromLocal = new Map(this.ctx.knowledge.syncRead(scopeId, needLocal).map(note => [note.id, note]))
+
+    const here: Change[] = []
+    const there: Change[] = []
+    const next = new Map<string, SyncEntry>()
+    const deleted = (entry: SyncEntry): SyncEntry => ({ id: entry.id, path: entry.path, hash: '', deleted: true })
+    // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
+    const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
+    for (const step of steps) {
+      const a = seen(local.get(step.id), base.get(step.id))
+      const b = seen(remote.get(step.id), base.get(step.id))
+      const mine = fromLocal.get(step.id)
+      const theirs = fromRemote.get(step.id)
+      if (step.kind === 'drop') continue
+      if (step.kind === 'same') {
+        if (a !== undefined) next.set(step.id, a)
+        if (mine !== undefined) this.keep(mine.content)
+        continue
+      }
+      if (step.kind === 'pull' && b !== undefined) {
+        if (b.deleted === true) here.push({ id: step.id, deleted: true })
+        else if (theirs !== undefined) here.push({ id: step.id, path: theirs.path, content: theirs.content })
+        else continue
+        next.set(step.id, b.deleted === true ? deleted(b) : { id: step.id, path: b.path, hash: this.keep(theirs?.content ?? '') })
+        report.pulled += 1
+        continue
+      }
+      if (step.kind === 'push' && a !== undefined) {
+        if (a.deleted === true) there.push({ id: step.id, deleted: true })
+        else if (mine !== undefined) there.push({ id: step.id, path: mine.path, content: mine.content })
+        else continue
+        next.set(step.id, a.deleted === true ? deleted(a) : { id: step.id, path: a.path, hash: this.keep(mine?.content ?? '') })
+        report.pushed += 1
+        continue
+      }
+      if (step.kind === 'merge' && mine !== undefined && theirs !== undefined) {
+        const s = base.get(step.id)
+        const original = this.object(s?.hash)
+        const merged = original === undefined ? { clean: false as const } : mergeNote(mine.content, original, theirs.content)
+        if (merged.clean) {
+          // A move on one side keeps its place; a move on both sides keeps this node's.
+          const path = mine.path === s?.path ? theirs.path : mine.path
+          here.push({ id: step.id, path, content: merged.content })
+          there.push({ id: step.id, path, content: merged.content })
+          next.set(step.id, { id: step.id, path, hash: this.keep(merged.content) })
+          report.merged += 1
+        } else {
+          // The same lines changed on both sides: this node's version stays, the other one sits beside it.
+          const copyId = randomUUID()
+          const copyPath = conflictPath(theirs.path, this.peerName(nodeId), new Date())
+          const copy = withId(theirs.content, copyId)
+          there.push({ id: step.id, path: mine.path, content: mine.content })
+          here.push({ id: copyId, path: copyPath, content: copy })
+          there.push({ id: copyId, path: copyPath, content: copy })
+          next.set(step.id, { id: step.id, path: mine.path, hash: this.keep(mine.content) })
+          next.set(copyId, { id: copyId, path: copyPath, hash: this.keep(copy) })
+          report.conflicts += 1
+        }
+      }
+    }
+    // The peer first: if the link drops now, nothing changed here and the next sync starts over from the same base.
+    if (there.length > 0) await call('knowledge.sync.apply', [scopeId, there])
+    this.ctx.knowledge.syncApply(scopeId, here)
+    // Both sides now hold this: it is the base the next sync compares with. A note that landed
+    // at another path here (its place was taken) shows as a move next time, and settles.
+    writeJson(this.baseFile(nodeId, scopeId), Object.fromEntries(next))
+    return report
+  }
+}

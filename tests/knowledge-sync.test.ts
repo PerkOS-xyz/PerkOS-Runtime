@@ -1,0 +1,192 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createApi } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { fileBox } from '../src/main/core/file-box'
+import { Knowledge, syncPath } from '../src/main/core/knowledge'
+import { KnowledgeSync } from '../src/main/core/knowledge-sync'
+import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
+import { Nodes } from '../src/main/core/nodes'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Secrets } from '../src/main/core/secrets'
+import { RemoteAccess } from '../src/main/remote'
+
+const entry = (id: string, hash: string, path = `${id}.md`, deleted = false): SyncEntry => ({ id, path, hash, ...(deleted ? { deleted } : {}) })
+const map = (...entries: SyncEntry[]): Map<string, SyncEntry> => new Map(entries.map(item => [item.id, item]))
+
+describe('deciding each note', () => {
+  it('takes the side that changed, merges when both did, and lets an edit beat a delete', () => {
+    const base = map(entry('same', 'h1'), entry('mine', 'h1'), entry('theirs', 'h1'), entry('both', 'h1'), entry('editdel', 'h1'), entry('gone', 'h1'))
+    const local = map(entry('same', 'h1'), entry('mine', 'h2'), entry('theirs', 'h1'), entry('both', 'h2'), entry('editdel', 'h1', 'editdel.md', true), entry('gone', '', 'gone.md', true), entry('new-here', 'h9'))
+    const remote = map(entry('same', 'h1'), entry('mine', 'h1'), entry('theirs', 'h3'), entry('both', 'h3'), entry('editdel', 'h4'), entry('new-there', 'h8'))
+    const steps = Object.fromEntries(planSync(local, remote, base).map(step => [step.id, step.kind]))
+    // `gone` was deleted here and the other side no longer lists it: gone on both, nothing to do.
+    expect(steps).toEqual({ same: 'same', mine: 'push', theirs: 'pull', both: 'merge', editdel: 'pull', gone: 'same', 'new-here': 'push', 'new-there': 'pull' })
+    // A rename on one side is a change on that side.
+    expect(planSync(map(entry('n', 'h1', 'Moved.md')), map(entry('n', 'h1', 'n.md')), map(entry('n', 'h1', 'n.md')))[0]?.kind).toBe('push')
+  })
+
+  it('merges edits in different places, the frontmatter key by key, and reports edits to the same lines', () => {
+    const base = '---\nperkos-id: x\nupdated: 2026-11-08T10:00:00.000Z\n---\nIntro.\n\nMiddle.\n\nEnd.\n'
+    const mine = '---\nperkos-id: x\nupdated: 2026-11-08T11:00:00.000Z\n---\nIntro, sharper.\n\nMiddle.\n\nEnd.\n'
+    const theirs = '---\nperkos-id: x\nupdated: 2026-11-08T12:00:00.000Z\ncategory: Decisions\n---\nIntro.\n\nMiddle.\n\nEnd, with a date.\n'
+    const merged = mergeNote(mine, base, theirs)
+    expect(merged).toEqual({ clean: true, content: '---\nperkos-id: x\nupdated: 2026-11-08T12:00:00.000Z\ncategory: Decisions\n---\nIntro, sharper.\n\nMiddle.\n\nEnd, with a date.\n' })
+    expect(mergeNote(mine, base, mine.replace('Intro, sharper.', 'Intro, other.')).clean).toBe(false)
+  })
+
+  it('keeps a synced path inside its folder', () => {
+    expect(syncPath('People/Ana.md')).toBe('People/Ana.md')
+    for (const path of ['../escape.md', '/etc/passwd.md', 'People/../../x.md', '.obsidian/workspace.md', '_index.md', 'notes.txt', '']) expect(syncPath(path), path).toBeUndefined()
+  })
+})
+
+interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
+let nextPort = 3950 + Math.floor(Math.random() * 300)
+const machines: Machine[] = []
+
+async function machine(serve: boolean): Promise<Machine> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-ksync-'))
+  const ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  await ctx.plugin(KnowledgeSync)
+  const made: Machine = { ctx, dataDir, port: nextPort++ }
+  if (serve) {
+    made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
+    await made.remote.enable()
+  }
+  machines.push(made)
+  return made
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 15))
+  if (!check()) throw new Error('timed out waiting')
+}
+
+/** A laptop linked to a home node, with the automatic syncs settled. */
+async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
+  const home = await machine(true)
+  const laptop = await machine(false)
+  const code = home.remote?.pair().pairing?.code ?? ''
+  const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, code)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  await laptop.ctx.knowledgeSync.sync(node.id)
+  return { laptop, home, homeId: node.id }
+}
+
+const titles = (m: Machine, scopeId: string): string[] => m.ctx.knowledge.notes(scopeId).map(note => note.title).sort()
+const bodyOf = (m: Machine, scopeId: string, title: string): string => {
+  const note = m.ctx.knowledge.notes(scopeId).find(each => each.title === title)
+  return note === undefined ? '' : m.ctx.knowledge.read(scopeId, note.id).body
+}
+
+afterEach(async () => {
+  for (const each of machines.splice(0)) {
+    await each.remote?.dispose()
+    await each.ctx.fiber.dispose()
+    rmSync(each.dataDir, { recursive: true, force: true })
+  }
+})
+
+describe('knowledge between two nodes', () => {
+  it('brings global notes both ways, and a shared project\'s notes only where the project is', async () => {
+    const { laptop, home, homeId } = await pair()
+    laptop.ctx.knowledge.write('global', { title: 'Ana', category: 'People', body: 'Runs the kitchen.' })
+    home.ctx.knowledge.write('global', { title: 'Square POS', category: 'Tools', body: 'The register.' })
+    const shared = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const privateOne = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Only here' })
+    home.ctx.projects.adopt({ id: shared.id, name: 'Cafe site' })
+    home.ctx.knowledge.write(`project:${shared.id}`, { title: 'Corner Bistro', category: 'Competitors', body: 'Cheaper lunch.' })
+    laptop.ctx.knowledge.write(`project:${privateOne.id}`, { title: 'Secret plan', body: 'Not for the home node.' })
+
+    const reports = await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(reports.map(report => report.scopeId).sort()).toEqual(['global', `project:${shared.id}`].sort())
+    expect(titles(home, 'global')).toEqual(['Ana', 'Square POS'])
+    expect(titles(laptop, 'global')).toEqual(['Ana', 'Square POS'])
+    expect(titles(laptop, `project:${shared.id}`)).toEqual(['Corner Bistro'])
+    expect(bodyOf(laptop, `project:${shared.id}`, 'Corner Bistro')).toContain('Cheaper lunch.')
+    const ana = laptop.ctx.knowledge.notes('global').find(note => note.title === 'Ana')
+    expect(home.ctx.knowledge.notes('global').find(note => note.title === 'Ana')?.id).toBe(ana?.id)
+    expect(home.ctx.projects.project(privateOne.id)).toBeUndefined()
+    // A second sync with nothing new changes nothing.
+    const quiet = await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(quiet.every(report => report.pulled + report.pushed + report.merged + report.conflicts === 0)).toBe(true)
+  })
+
+  it('merges edits made apart, and keeps the other side beside it when both edited the same line', async () => {
+    const { laptop, home, homeId } = await pair()
+    const note = laptop.ctx.knowledge.write('global', { title: 'Menu', category: 'Decisions', body: 'Five dishes.\n\nOpen at 8.\n\nNo dessert.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+
+    laptop.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Five dishes, short names.\n\nOpen at 8.\n\nNo dessert.' })
+    const there = home.ctx.knowledge.notes('global').find(each => each.title === 'Menu')
+    home.ctx.knowledge.write('global', { id: there?.id ?? '', title: 'Menu', category: 'Decisions', body: 'Five dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
+    const merged = await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(merged.find(report => report.scopeId === 'global')?.merged).toBe(1)
+    for (const each of [laptop, home]) expect(bodyOf(each, 'global', 'Menu')).toBe('Five dishes, short names.\n\nOpen at 8.\n\nFlan for dessert.\n')
+
+    laptop.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Six dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
+    home.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Four dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
+    const conflicted = await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(conflicted.find(report => report.scopeId === 'global')?.conflicts).toBe(1)
+    for (const each of [laptop, home]) {
+      expect(bodyOf(each, 'global', 'Menu')).toContain('Six dishes.')
+      const copy = each.ctx.knowledge.notes('global').find(item => item.title.startsWith('Menu (conflicted copy'))
+      expect(copy, 'conflict copy').toBeDefined()
+      expect(each.ctx.knowledge.read('global', copy?.id ?? '').body).toContain('Four dishes.')
+    }
+  })
+
+  it('lets an edit beat a delete, carries a delete and a rename, and keeps a note with a key at home', async () => {
+    const { laptop, home, homeId } = await pair()
+    const keep = laptop.ctx.knowledge.write('global', { title: 'Hours', body: '8 to 15.' })
+    const drop = laptop.ctx.knowledge.write('global', { title: 'Old idea', body: 'Brunch on Sunday.' })
+    const move = laptop.ctx.knowledge.write('global', { title: 'Supplier', category: 'Tools', body: 'Coffee from Lima Roasters.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+
+    laptop.ctx.knowledge.remove('global', keep.id)
+    home.ctx.knowledge.write('global', { id: keep.id, title: 'Hours', body: '8 to 16 on Fridays.' })
+    home.ctx.knowledge.remove('global', drop.id)
+    // A rename made in the file manager on the home node.
+    const homeFolder = join(home.dataDir, 'knowledge', 'Global', 'Tools')
+    renameSync(join(homeFolder, 'Supplier.md'), join(homeFolder, 'Coffee supplier.md'))
+    // A key someone pasted into a note never leaves this computer.
+    mkdirSync(join(laptop.dataDir, 'knowledge', 'Global'), { recursive: true })
+    writeFileSync(join(laptop.dataDir, 'knowledge', 'Global', 'Keys.md'), 'OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n')
+
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, 'global')).toEqual(['Coffee supplier', 'Hours', 'Keys'])
+    expect(titles(home, 'global')).toEqual(['Coffee supplier', 'Hours'])
+    expect(bodyOf(laptop, 'global', 'Hours')).toContain('8 to 16 on Fridays.')
+    expect(laptop.ctx.knowledge.notes('global').find(note => note.title === 'Coffee supplier')?.id).toBe(move.id)
+    expect(existsSync(join(laptop.dataDir, 'knowledge', '.trash', 'Global', 'Old idea.md'))).toBe(true)
+    expect(readdirSync(join(home.dataDir, 'knowledge', 'Global')).some(name => name.startsWith('Keys'))).toBe(false)
+    expect(readFileSync(join(home.dataDir, 'knowledge', 'Global', 'Hours.md'), 'utf8')).toContain('8 to 16 on Fridays.')
+    // Deletes and moves settle: the next sync has nothing to carry.
+    const quiet = await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(quiet.every(report => report.pulled + report.pushed + report.merged + report.conflicts === 0)).toBe(true)
+    // A note that arrived by sync and is then deleted where it arrived goes away on the other side too.
+    const hours = home.ctx.knowledge.notes('global').find(note => note.title === 'Hours')
+    home.ctx.knowledge.remove('global', hours?.id ?? '')
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, 'global')).toEqual(['Coffee supplier', 'Keys'])
+  })
+
+  it('lets only linked computers sync, never a paired phone', async () => {
+    const home = await machine(false)
+    const phone = createApi(home.ctx, { local: false, pickFolder: async () => undefined, openExternal: async () => undefined })
+    expect(() => phone.handlers['knowledge.sync.entries']?.('global')).toThrow(/Only linked computers/)
+    const computer = createApi(home.ctx, { local: false, peer: 'some-node', pickFolder: async () => undefined, openExternal: async () => undefined })
+    expect(computer.handlers['knowledge.sync.entries']?.('global')).toEqual([])
+  })
+})
