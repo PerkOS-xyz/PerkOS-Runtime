@@ -92,6 +92,8 @@ export class Chats extends Service {
   private readonly runningFile: string
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
+  /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
+  private readonly pendingApprovals = new Map<string, (allow: boolean) => void>()
 
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
@@ -211,6 +213,23 @@ export class Chats extends Service {
   }
 
   /**
+   * Answer an approval the window showed. Both the agent engine and a
+   * runtime's own coding agent (Claude Code's live approvals) go through here,
+   * so the window calls one API for every approval.
+   * @param approvalId - from the approval event.
+   * @param allow - true lets the tool go further once.
+   */
+  answer(approvalId: string, allow: boolean): void {
+    const runtime = this.pendingApprovals.get(approvalId)
+    if (runtime !== undefined) {
+      this.pendingApprovals.delete(approvalId)
+      runtime(allow)
+      return
+    }
+    this.ctx.get('engine')?.answer(approvalId, allow)
+  }
+
+  /**
    * Start a turn in an agent's own chat. The answer arrives as `turn/*` events.
    * @param botId - bot to talk to.
    * @param text - the person's message.
@@ -320,8 +339,8 @@ export class Chats extends Service {
       const brief = thread.brief?.(botId) ?? ''
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit })
     }
-    // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself.
-    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access } : undefined
+    // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
+    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access, live: true } : undefined
 
     let answer = ''
     let afterTool = false
@@ -336,25 +355,40 @@ export class Chats extends Service {
         ? [{ role: 'user' as const, content: transcript(history, id => this.ctx.bots.get(id ?? '')?.name ?? 'An agent', bot.name), at: Date.now() }]
         : history.slice(-HISTORY_WINDOW)
       const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
-      for await (const chunk of chunks) {
-        if (chunk.type === 'text') {
-          // Text after a tool call starts a new paragraph.
-          const fresh = afterTool && answer !== ''
-          const delta = fresh ? `\n\n${chunk.delta.trimStart()}` : chunk.delta
-          if (fresh) answer = answer.trimEnd()
-          afterTool = false
-          answer += delta
-          emit({ type: 'turn/text', botId, chatId, turnId, delta })
-        } else if (chunk.type === 'tool') {
-          afterTool = true
-          const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
-          tools = tools.some(each => each.id === tool.id) ? tools.map(each => (each.id === tool.id ? tool : each)) : [...tools, tool]
-          emit({ type: 'turn/tool', botId, chatId, turnId, tool: chunk.tool })
-        } else if (chunk.type === 'usage') {
-          this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: runtime.id, route: chunk.route ?? runtime.id, model, prompt: chunk.prompt, output: chunk.output })
-        } else {
-          emit({ type: 'turn/status', botId, chatId, turnId, text: chunk.text })
+      const asked = new Set<string>()
+      try {
+        for await (const chunk of chunks) {
+          if (chunk.type === 'text') {
+            // Text after a tool call starts a new paragraph.
+            const fresh = afterTool && answer !== ''
+            const delta = fresh ? `\n\n${chunk.delta.trimStart()}` : chunk.delta
+            if (fresh) answer = answer.trimEnd()
+            afterTool = false
+            answer += delta
+            emit({ type: 'turn/text', botId, chatId, turnId, delta })
+          } else if (chunk.type === 'tool') {
+            afterTool = true
+            const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
+            tools = tools.some(each => each.id === tool.id) ? tools.map(each => (each.id === tool.id ? tool : each)) : [...tools, tool]
+            emit({ type: 'turn/tool', botId, chatId, turnId, tool: chunk.tool })
+          } else if (chunk.type === 'usage') {
+            this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: runtime.id, route: chunk.route ?? runtime.id, model, prompt: chunk.prompt, output: chunk.output })
+          } else if (chunk.type === 'approval') {
+            // The runtime's own coding agent asks the person; the closure comes on the asking chunk only.
+            if (chunk.answer !== undefined) {
+              asked.add(chunk.approval.id)
+              this.pendingApprovals.set(chunk.approval.id, chunk.answer)
+            } else {
+              this.pendingApprovals.delete(chunk.approval.id)
+            }
+            emit({ type: 'turn/approval', botId, chatId, turnId, approval: chunk.approval })
+          } else {
+            emit({ type: 'turn/status', botId, chatId, turnId, text: chunk.text })
+          }
         }
+      } finally {
+        // A turn that ends with approvals still on the queue (the runtime withdrew them) must not keep the map growing.
+        for (const id of asked) this.pendingApprovals.delete(id)
       }
     } catch (error) {
       failure = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))

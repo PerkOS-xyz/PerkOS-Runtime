@@ -86,7 +86,7 @@ describe('a project in a folder', () => {
     events.length = 0
     ctx.projectChat.send(project.id, 'Add a menu page.', coderBot.id)
     await until(() => events.some(event => event.type === 'turn/done'))
-    expect(requests.at(-1)?.workspace).toEqual({ folder: repo, access: 'ask' })
+    expect(requests.at(-1)?.workspace).toEqual({ folder: repo, access: 'ask', live: true })
     expect(events.filter(event => event.type === 'turn/tool')).toHaveLength(2)
     const answer = ctx.chats.history(projectChatId(project.id, coderBot.id)).at(-1)
     expect(answer?.tools).toEqual([{ id: 't1', name: 'bash', title: '$ npm test', state: 'done', output: '12 passed' }])

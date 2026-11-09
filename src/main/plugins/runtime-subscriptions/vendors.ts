@@ -4,6 +4,8 @@
  * in (the vendor's login command), how to ask for one answer, and how to read
  * what the CLI prints.
  */
+import { existsSync, realpathSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { field } from '../../core/json'
 import type { AccessMode, ToolView } from '../../../shared/contract'
 import type { RuntimeChunk } from '../../core/runtime'
@@ -31,6 +33,13 @@ export interface ChatInput {
 export interface AgentInput extends ChatInput {
   /** `ask`: edit files and run common development commands in the folder; `full`: anything. */
   access: AccessMode
+  /**
+   * When set, Claude Code reaches the host over MCP for every tool outside the
+   * pre-allowed list, so a person on the chat can allow or refuse it. When
+   * absent (a board task), the vendor refuses anything outside the allow list
+   * without asking.
+   */
+  approvals?: { url: string; token: string; toolName: string }
 }
 
 /** What a reader keeps between lines of one answer. */
@@ -55,8 +64,94 @@ export const CLAUDE_ASK_TOOLS = [
   'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(bun:*)', 'Bash(node:*)', 'Bash(make:*)',
   'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(python -m pytest:*)', 'Bash(pytest:*)',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git branch:*)',
-  'Bash(ls:*)', 'Bash(cat:*)', 'Bash(head:*)', 'Bash(tail:*)', 'Bash(wc:*)', 'Bash(pwd)',
+  // No cat, head or tail: they read any file on the computer, and the Read tool already reads inside the folder.
+  'Bash(ls:*)', 'Bash(pwd)',
 ]
+
+/**
+ * Tool names Claude Code must ask the host about. Read and search are safe
+ * read-only tools kept on the allow list, so they run free; every write or
+ * command reaches the host, which then matches the input against
+ * `CLAUDE_ASK_TOOLS` and either auto-allows it or asks the person.
+ */
+export const CLAUDE_ASK_FROM_HOST = ['Bash', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task'] as const
+
+/** Read and search: not sensitive and often the first step; kept on Claude Code's own allow list. */
+export const CLAUDE_SAFE_ALLOW = ['Read(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite'] as const
+
+/**
+ * Whether Claude Code's pre-allow list covers this tool use, so the host can
+ * answer `allow` without asking the person. Patterns are the ones in
+ * `CLAUDE_ASK_TOOLS`: a tool name alone (such as `Glob`), or a tool with one
+ * argument such as `Bash(npm test:*)` or `Write(./**)`.
+ * @param toolName - the tool Claude Code is asking about.
+ * @param input - the tool's input as Claude Code sent it.
+ * @param folder - the working folder, for file tools; absolute paths inside it match `./**`.
+ * @param allow - the pattern list; `CLAUDE_ASK_TOOLS` by default.
+ * @returns whether the host should auto-allow this call.
+ */
+export function matchesAllow(toolName: string, input: unknown, folder: string, allow: readonly string[] = CLAUDE_ASK_TOOLS): boolean {
+  const data = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>
+  for (const pattern of allow) {
+    const paren = pattern.indexOf('(')
+    const name = paren >= 0 ? pattern.slice(0, paren) : pattern
+    if (name !== toolName) continue
+    if (paren < 0) return true
+    const arg = pattern.slice(paren + 1, pattern.lastIndexOf(')'))
+    if (arg === '') return true
+    // File tools: absolute paths inside the folder match `./**`.
+    if (toolName === 'Read' || toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
+      const path = typeof data['file_path'] === 'string' ? data['file_path'] : ''
+      if (pathInFolder(path, folder)) return true
+      continue
+    }
+    // Bash commands: the pattern `cmd:*` or `cmd part:*` matches the command's start, and only a
+    // single plain command: `npm test && curl … | sh` must reach the person, not ride on `npm test`.
+    if (toolName === 'Bash') {
+      const command = typeof data['command'] === 'string' ? data['command'].trim() : ''
+      if (!plainCommand(command)) continue
+      const prefix = arg.endsWith(':*') ? arg.slice(0, -2) : arg
+      if (command === prefix) return true
+      if (command.startsWith(prefix + ' ')) return true
+      continue
+    }
+  }
+  return false
+}
+
+/**
+ * @param command - a shell command.
+ * @returns whether it is one plain command: no chaining, pipes, background, substitution or redirection.
+ */
+export function plainCommand(command: string): boolean {
+  return command !== '' && !/[;&|`<>\n\r]|\$\(|\$\{/.test(command)
+}
+
+/**
+ * @param path - a file the agent wants to write, absolute or relative to the folder.
+ * @param folder - the folder it works in.
+ * @returns whether the file is inside the folder once `..` and the folder's own links are resolved.
+ */
+export function pathInFolder(path: string, folder: string): boolean {
+  if (path === '' || folder === '') return false
+  const root = resolveLinks(resolve(folder))
+  const full = resolveLinks(resolve(resolve(folder), path))
+  const inside = relative(root, full)
+  return inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))
+}
+
+/** A path with `..` gone and the links of its deepest existing folder resolved, so both sides compare alike. */
+function resolveLinks(path: string): string {
+  let existing = path
+  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing)
+  let real = existing
+  try {
+    real = realpathSync(existing)
+  } catch {
+    // Unreadable: compared as written.
+  }
+  return join(real, relative(existing, path))
+}
 
 /** A command as the person wrote it, without the shell Codex wraps it in (`/bin/zsh -lc '…'`). */
 export function unwrapShell(command: string): string {
@@ -159,10 +254,31 @@ function readMessages(label: string): Vendor['read'] {
       }
       return chunks
     }
-    if (kind === 'result' && field(line, 'is_error') === true) {
-      const errors = field(line, 'errors')
-      const first = Array.isArray(errors) ? text(errors[0]) : undefined
-      throw new Error(plainError(first ?? text(field(line, 'result')) ?? `${label} could not answer.`))
+    if (kind === 'result') {
+      // On the result line, mark every refused tool as failed, so the chat shows
+      // a refused step the same way a failed Bash does. Claude Code shapes a
+      // deny as a tool_result with is_error=true already, so most denies have
+      // been handled above; `permission_denials` catches any that never made it
+      // out of the pending map (for example, denies the host answered after an
+      // abort).
+      const denials = field(line, 'permission_denials')
+      const chunks: RuntimeChunk[] = []
+      if (Array.isArray(denials)) {
+        for (const denied of denials) {
+          const id = text(field(denied, 'tool_use_id')) ?? ''
+          const name = text(field(denied, 'tool_name')) ?? 'tool'
+          const started = state.tools?.get(id)
+          if (started === undefined) continue
+          state.tools?.delete(id)
+          chunks.push({ type: 'tool', tool: { ...started, name: name.toLowerCase(), state: 'failed', output: 'Refused by the person.' } })
+        }
+      }
+      if (field(line, 'is_error') === true) {
+        const errors = field(line, 'errors')
+        const first = Array.isArray(errors) ? text(errors[0]) : undefined
+        throw new Error(plainError(first ?? text(field(line, 'result')) ?? `${label} could not answer.`))
+      }
+      return chunks
     }
     return []
   }
@@ -199,6 +315,36 @@ export const signedOut = (message: string): boolean =>
 
 /** Whether a vendor error says the installed CLI must be updated before it can answer. */
 export const needsUpdate = (message: string): boolean => /outdated|upgrade required|update to version|too old/i.test(message)
+
+/**
+ * The permission arguments Claude Code runs with. `full`: bypass. `ask` with
+ * approvals: safe read-only tools pre-allowed, every write or command sent
+ * through the host's MCP endpoint. `ask` with no approvals (a board task):
+ * `dontAsk` refuses any tool outside the pre-allow list, so nothing waits for
+ * a person.
+ * @param access - how far the agent may reach.
+ * @param approvals - the host's MCP endpoint, when a person can answer.
+ * @returns the extra CLI arguments.
+ */
+export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['approvals']): string[] {
+  if (access === 'full') return ['--permission-mode', 'bypassPermissions']
+  if (approvals !== undefined) {
+    // The host matches every tool on `CLAUDE_ASK_TOOLS` and asks the person
+    // for anything else. `ask: CLAUDE_ASK_FROM_HOST` wins over `allow`, so
+    // every bash and write call reaches the host; read and search sit on
+    // `allow` and run free.
+    const settings = { permissions: { allow: CLAUDE_SAFE_ALLOW as unknown as string[], ask: CLAUDE_ASK_FROM_HOST as unknown as string[] } }
+    const mcp = { mcpServers: { perkos: { type: 'http', url: approvals.url, headers: { authorization: `Bearer ${approvals.token}` } } } }
+    return [
+      '--permission-mode', 'default',
+      '--settings', JSON.stringify(settings),
+      '--mcp-config', JSON.stringify(mcp),
+      '--permission-prompt-tool', approvals.toolName,
+    ]
+  }
+  // dontAsk refuses every tool not allowed beforehand; --allowedTools splits on spaces and breaks "Bash(npm test:*)".
+  return ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: CLAUDE_ASK_TOOLS } })]
+}
 
 export const CLAUDE_CODE: Vendor = {
   id: 'claude-code',
@@ -245,17 +391,13 @@ export const CLAUDE_CODE: Vendor = {
     stdin: prompt,
   }),
   // Claude Code as the coding agent it is, in the folder: its own system prompt with the agent's added.
-  agent: ({ system, prompt, model, access }) => ({
+  agent: ({ system, prompt, model, access, approvals }) => ({
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--strict-mcp-config', '--no-session-persistence',
       `--append-system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
-      ...(access === 'full'
-        ? ['--permission-mode', 'bypassPermissions']
-        // dontAsk refuses every tool not allowed beforehand (print mode would otherwise run any command), and the
-        // rules go as settings JSON: --allowedTools splits on spaces, which breaks a rule like "Bash(npm test:*)".
-        : ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: CLAUDE_ASK_TOOLS } })]),
+      ...claudePermissionArgs(access, approvals),
     ],
     stdin: prompt,
   }),

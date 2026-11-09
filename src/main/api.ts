@@ -198,7 +198,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return folder
     },
     'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
-    'chats.answer': (approvalId, allow) => ctx.engine.answer(text(approvalId, 'approval'), allow === true),
+    'chats.answer': (approvalId, allow) => ctx.chats.answer(text(approvalId, 'approval'), allow === true),
     'chats.live': () => ctx.live.list(),
     'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
     'chats.setAccess': (botId, access) => ctx.chats.setAccess(text(botId, 'agent'), access === 'full' ? 'full' : 'ask'),

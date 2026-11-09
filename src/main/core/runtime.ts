@@ -3,7 +3,7 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, Bot, ChatMessage, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeStatus, ToolView } from '../../shared/contract'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
@@ -13,6 +13,12 @@ export type RuntimeChunk =
   | { type: 'usage'; prompt: number; output: number; route?: string }
   /** A tool the agent used while working in a folder; the same id comes again when it ends. */
   | { type: 'tool'; tool: ToolView }
+  /**
+   * A permission the runtime's own coding agent (such as Claude Code) is asking about.
+   * The approval starts in `asking` and comes again with a settled state. On `asking`
+   * the chunk carries an `answer` closure chats routes to from the API.
+   */
+  | { type: 'approval'; approval: ApprovalView; answer?: (allow: boolean) => void }
 
 export interface RuntimeChatRequest {
   bot: Bot
@@ -25,7 +31,15 @@ export interface RuntimeChatRequest {
    * Work in this folder with the agent's own tools, as far as `access` lets it.
    * Only runtimes with `worksInFolders` read it; others only talk.
    */
-  workspace?: { folder: string; access: AccessMode }
+  workspace?: {
+    folder: string
+    access: AccessMode
+    /**
+     * True when a person is on this turn to answer approvals (a chat); false
+     * for background runs (board tasks), which keep the vendor's own refuse.
+     */
+    live?: boolean
+  }
 }
 
 /**
