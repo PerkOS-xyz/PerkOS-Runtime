@@ -162,7 +162,18 @@ class SubscriptionRuntime implements BotRuntime {
     return account
   }
 
+  /** The card, with what a console with no window needs to say: installed, signed in, connected, and how to sign in. */
   async status(): Promise<RuntimeStatus> {
+    const status = await this.card()
+    const installed = status.state !== 'unavailable'
+    const account = installed ? this.cached?.account : undefined
+    const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
+    const login = `${this.vendor.binary} ${this.vendor.loginArgs.join(' ')}`
+    return { ...status, cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
+  }
+
+  /** What the subscription's card in Settings shows. */
+  private async card(): Promise<RuntimeStatus> {
     const { vendor } = this
     const base = { id: vendor.id, label: vendor.label, where: vendor.where, local: false, subscription: true, models: [] as string[], defaultModel: '' }
     const binary = findCli(vendor.binary)

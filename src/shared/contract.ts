@@ -309,6 +309,8 @@ export interface RuntimeStatus {
   defaultModel: string
   actions: RuntimeAction[]
   progress?: { label: string; percent?: number }
+  /** For a subscription: its CLI's state, the vendor's login command, and the last connection test. */
+  cli?: { installed: boolean; signedIn: boolean; connected: boolean; login: string; tested?: { ok: boolean; text: string } }
 }
 
 /** A group on the Connections screen. Free providers come first; subscriptions and agents follow. */
