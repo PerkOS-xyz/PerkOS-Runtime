@@ -111,7 +111,7 @@ describe('the lead of a project', () => {
     await expect.poll(() => ctx.projects.task(second.id)?.agentId, { timeout: 8000 }).toBe(codex.id)
     const escalation = ctx.coordinator.messages(project.id).find(each => each.taskId === second.id)
     expect(escalation).toMatchObject({ to: 'lead', ok: true })
-    expect(escalation?.answer).toMatch(/^Sparky gave it to Codex on .+: Codex knows the booking code\.$/)
+    expect(escalation?.answer).toMatch(/^Sparky gave Send the confirmation email to Codex on .+: Codex knows the booking code\.$/)
     expect(asked.find(each => each.agent === 'Sparky')?.prompt).toContain('Last error: The model is down.')
     // Given to Codex, it starts fresh there and the scheduler takes it.
     await expect.poll(() => ctx.projects.task(second.id)?.status, { timeout: 5000 }).toBe('Review')

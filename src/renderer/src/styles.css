@@ -765,6 +765,14 @@ button { cursor: pointer; }
 .parent-chip button { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
 .parent-chip button:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
 .parent-chip svg { width: 12px; height: 12px; }
+/* What the lead's Sparky needs from the person, above the columns: amber, like everything waiting for them. */
+.lead-notes { margin: 16px 24px 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); }
+.lead-notes header { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; font-weight: 650; color: var(--warn); }
+.lead-notes ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lead-notes li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.lead-notes li[data-decided='true'] { color: var(--text-muted); font-size: 12.5px; }
+.lead-note-text { flex: 1; min-width: 200px; line-height: 1.45; }
+.board-lead { margin-left: 8px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); white-space: nowrap; }
 .conflict-box { margin: 4px 0 14px; padding: 10px 12px 12px; border-radius: 12px; border: 1px dashed rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.05); display: flex; flex-direction: column; gap: 8px; }
 .conflict-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ember-soft); }
 .conflict-head svg { width: 14px; height: 14px; flex: none; }

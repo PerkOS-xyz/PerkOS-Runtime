@@ -251,7 +251,7 @@ export class Coordinator extends Service {
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId))
       if (found !== undefined) {
         this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name })
-        const answer = `Sparky gave it to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
+        const answer = `Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
         this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer })
         return
       }
