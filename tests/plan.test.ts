@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { RosterNode } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
@@ -82,6 +83,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir })
   await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
   await ctx.plugin(Plans)
   ctx.effect(() => ctx.runtimes.add(fake))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')

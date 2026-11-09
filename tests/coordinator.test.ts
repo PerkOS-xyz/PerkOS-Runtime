@@ -1,0 +1,165 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createApi } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Coordinator, readDecision } from '../src/main/core/coordinator'
+import { fileBox } from '../src/main/core/file-box'
+import { Nodes } from '../src/main/core/nodes'
+import { OplogSync } from '../src/main/core/oplog-sync'
+import { Orgs } from '../src/main/core/orgs'
+import { Plans } from '../src/main/core/plan'
+import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler } from '../src/main/core/scheduler'
+import { Secrets } from '../src/main/core/secrets'
+import { Work } from '../src/main/core/work'
+import { RemoteAccess } from '../src/main/remote'
+import { sharedData } from './shared-data'
+
+const folders: string[] = []
+const machines: Array<{ ctx: Context; remote?: RemoteAccess }> = []
+afterEach(async () => {
+  for (const each of machines.splice(0)) {
+    await each.remote?.dispose()
+    await each.ctx.fiber.dispose()
+  }
+  for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+/** How each fake agent answers: by the agent's name, from the prompt. */
+let answers: Record<string, (prompt: string) => string>
+const asked: Array<{ agent: string; prompt: string }> = []
+
+const fake: BotRuntime = {
+  id: 'fake',
+  status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+  async *chat(request) {
+    const prompt = request.messages.at(-1)?.content ?? ''
+    asked.push({ agent: request.bot.name, prompt })
+    const answer = answers[request.bot.name]?.(prompt) ?? 'Done.'
+    if (answer.startsWith('throw:')) throw new Error(answer.slice('throw:'.length))
+    yield { type: 'text', delta: answer }
+  },
+}
+
+let nextPort = 4950 + Math.floor(Math.random() * 300)
+
+async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lead-'))
+  folders.push(dataDir)
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  await ctx.plugin(Plans)
+  await ctx.plugin(Scheduler)
+  await ctx.plugin(OplogSync)
+  ctx.effect(() => ctx.runtimes.add(fake))
+  const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
+  if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
+  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: nextPort++ }
+  if (serve) {
+    made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
+    await made.remote.enable()
+  }
+  machines.push(made)
+  return made
+}
+
+const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
+
+describe('Sparky\'s decision about a failing task', () => {
+  it('reads a reassignment or a question, and nothing else', () => {
+    expect(readDecision('Sure: {"action":"reassign","agent":"Codex","computer":"Mac Studio","note":"Codex knows the API."}')).toEqual({ action: 'reassign', agent: 'Codex', computer: 'Mac Studio', note: 'Codex knows the API.' })
+    expect(readDecision('{"action":"ask","question":"Which payment provider?"}')).toEqual({ action: 'ask', question: 'Which payment provider?' })
+    expect(readDecision('{"action":"reassign"}')).toBeUndefined()
+    expect(readDecision('I would retry.')).toBeUndefined()
+  })
+})
+
+describe('the lead of a project', () => {
+  it('sends a failing task to the person when nobody leads, and to the lead, who gives it to another agent, once it does', async () => {
+    const { ctx } = await machine()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const codex = ctx.bots.create({ ...agent, name: 'Codex', role: 'backend developer' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    answers = { Claude: () => 'throw:The model is down.', Sparky: () => '{"action":"reassign","agent":"Codex","computer":"","note":"Codex knows the booking code."}', Codex: () => 'Booking API added.' }
+
+    // Nobody leads: the person hears about it.
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'Add the booking API', agentId: claude.id })
+    ctx.projects.setAutoRun(project.id, true)
+    await expect.poll(() => ctx.coordinator.messages(project.id).length, { timeout: 5000 }).toBe(1)
+    expect(ctx.coordinator.messages(project.id)[0]).toMatchObject({ kind: 'escalation', to: 'person', taskId: first.id, text: expect.stringContaining('The model is down.') })
+
+    // This computer leads now (as when it plans): the next failure goes to the lead, whose Sparky hands it to Codex.
+    expect(ctx.coordinator.take(project.id).holder).toBe(ctx.nodes.self().id)
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id })
+    await expect.poll(() => ctx.projects.task(second.id)?.agentId, { timeout: 8000 }).toBe(codex.id)
+    const escalation = ctx.coordinator.messages(project.id).find(each => each.taskId === second.id)
+    expect(escalation).toMatchObject({ to: 'lead', ok: true })
+    expect(escalation?.answer).toMatch(/^Sparky gave it to Codex on .+: Codex knows the booking code\.$/)
+    expect(asked.find(each => each.agent === 'Sparky')?.prompt).toContain('Last error: The model is down.')
+    // Given to Codex, it starts fresh there and the scheduler takes it.
+    await expect.poll(() => ctx.projects.task(second.id)?.status, { timeout: 5000 }).toBe('Review')
+    expect(ctx.projects.task(second.id)).toMatchObject({ agentName: 'Codex', result: 'Booking API added.' })
+    expect(ctx.projects.task(second.id)?.failures).toBeUndefined()
+  })
+
+  it('asks the person when only they can unblock a task, and the person settles it', async () => {
+    const { ctx } = await machine()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    answers = { Claude: () => 'throw:No payment key.', Sparky: () => '{"action":"ask","question":"Which payment provider should bookings use?"}' }
+    ctx.coordinator.take(project.id)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Take deposits', agentId: claude.id })
+    ctx.projects.setAutoRun(project.id, true)
+    await expect.poll(() => ctx.coordinator.messages(project.id).some(each => each.kind === 'question'), { timeout: 8000 }).toBe(true)
+    const question = ctx.coordinator.messages(project.id).find(each => each.kind === 'question')
+    expect(question).toMatchObject({ to: 'person', taskId: task.id, text: 'Which payment provider should bookings use?' })
+    expect(ctx.coordinator.messages(project.id).find(each => each.kind === 'escalation')).toMatchObject({ ok: true, answer: 'Sparky asked you about it.' })
+    // It stays with the person: nothing escalates again for the same failures.
+    expect(ctx.coordinator.messages(project.id).filter(each => each.kind === 'escalation')).toHaveLength(1)
+    ctx.coordinator.done(project.id, question?.id ?? '')
+    expect(ctx.coordinator.messages(project.id).find(each => each.id === question?.id)?.ok).toBe(true)
+  })
+
+  it('has the lead plan when another computer asks for a plan and can reach it', async () => {
+    const studio = await machine(true)
+    const laptop = await machine()
+    const code = studio.remote?.pair().pairing?.code ?? ''
+    const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, code)
+    for (let i = 0; i < 200 && laptop.ctx.nodes.list()[0]?.state !== 'online'; i++) await new Promise(resolve => setTimeout(resolve, 15))
+    const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Cafe site' })
+    studio.ctx.projects.adopt({ id: project.id, name: project.name })
+    answers = { Sparky: prompt => (prompt.includes('Plan the work') ? '{"tasks":[{"key":"a","name":"Design the booking page"}]}' : 'Done.') }
+    // The studio leads the project; its lead reaches the laptop.
+    studio.ctx.coordinator.take(project.id)
+    await laptop.ctx.oplogSync.sync(node.id)
+    expect(laptop.ctx.coordinator.lead(project.id)?.holder).toBe(studio.ctx.nodes.self().id)
+    expect(laptop.ctx.coordinator.route(project.id)).toBe(node.id)
+
+    const before = asked.length
+    const window = createApi(laptop.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+    const plan = await window['plans.draft']?.(project.id) as { id: string; byName: string }
+    expect(plan.byName).toBe(studio.ctx.nodes.self().name)
+    // One Sparky planned it, the lead's.
+    expect(asked.slice(before).filter(each => each.agent === 'Sparky')).toHaveLength(1)
+    await laptop.ctx.oplogSync.sync(node.id)
+    expect(laptop.ctx.plans.get(project.id)?.id).toBe(plan.id)
+    expect(studio.ctx.coordinator.lead(project.id)?.holder).toBe(studio.ctx.nodes.self().id)
+  }, 20_000)
+})

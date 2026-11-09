@@ -19,6 +19,7 @@ import { field } from './json'
 import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
+import type {} from './coordinator'
 import type {} from './roster'
 import type {} from './work'
 
@@ -83,18 +84,31 @@ export function cleanPlanTasks(tasks: readonly unknown[]): PlanTask[] {
   return kept
 }
 
+/** A computer and the agents on it that may take a project's tasks, as Sparky reads them. */
+export interface TeamComputer {
+  name: string
+  online: boolean
+  busy: number
+  agents: Array<{ name: string; role: string }>
+}
+
+/** @returns the computers and their agents, one block each, for a prompt to Sparky. */
+export function describeComputers(computers: readonly TeamComputer[]): string {
+  return `The computers and their agents, as "name: role":\n${computers.map(computer => `${short(computer.name)} (${computer.online ? 'online' : 'offline'}, ${computer.busy} ${computer.busy === 1 ? 'task' : 'tasks'} running):\n${computer.agents.map(agent => `- ${agent.name}: ${agent.role || 'generalist'}`).join('\n') || '- no agents'}`).join('\n')}`
+}
+
 /**
  * The prompt Sparky drafts a plan from.
  * @param input - the project, its business, the board's task names, and every computer's agents for that business.
  * @returns the prompt.
  */
-export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: Array<{ name: string; online: boolean; busy: number; agents: Array<{ name: string; role: string }> }> }): string {
+export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: TeamComputer[] }): string {
   const { project, business, board, computers } = input
   return [
     `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
     project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
     board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
-    `The computers and their agents, as "name: role":\n${computers.map(computer => `${short(computer.name)} (${computer.online ? 'online' : 'offline'}, ${computer.busy} ${computer.busy === 1 ? 'task' : 'tasks'} running):\n${computer.agents.map(agent => `- ${agent.name}: ${agent.role || 'generalist'}`).join('\n') || '- no agents'}`).join('\n')}`,
+    describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that move the project toward its goal without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
     'Reply with JSON only, no other text, in this form:',
     '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","after":[],"agent":"agent name","computer":"computer name"}]}',
@@ -145,7 +159,7 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
 }
 
 export class Plans extends Service {
-  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'db']
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'db', 'coordinator']
 
   constructor(ctx: Context) {
     super(ctx, 'plans')
@@ -202,16 +216,17 @@ export class Plans extends Service {
    * @param signal - aborts the request.
    * @returns the plan.
    */
-  async draft(projectId: string, signal?: AbortSignal): Promise<ProjectPlan> {
+  async draft(projectId: string, options: { signal?: AbortSignal; forwarded?: boolean } = {}): Promise<ProjectPlan> {
     const project = this.project(projectId)
+    // The lead plans: asked here, the request goes to it when this computer can reach it.
+    const lead = this.ctx.coordinator.route(projectId, options.forwarded === true)
+    if (lead !== undefined) return await this.ctx.nodes.call(lead, 'plans.draft', [projectId]) as ProjectPlan
+    this.ctx.coordinator.take(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self()
-    const online = new Set([self.id, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    // The agents of the project's business, and those who work for every business, on each computer; Sparky coordinates.
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))) }))
-    const computers = roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents }))
+    const { roster, computers } = this.ctx.coordinator.team(project)
     const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status }))
-    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers }), signal)
+    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers }), options.signal)
     const tasks = readDraft(reply, roster, self.id)
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, byName: self.name, createdAt: Date.now() })

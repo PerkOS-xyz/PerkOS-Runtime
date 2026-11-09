@@ -13,6 +13,7 @@ import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitWorkDiff } from './core/git'
 import type {} from './core/knowledge-sync'
+import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
@@ -226,7 +227,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.
     'plans.get': projectId => ctx.plans.get(text(projectId, 'project')),
-    'plans.draft': projectId => ctx.plans.draft(text(projectId, 'project')),
+    // Asked by a linked computer, it is planned here: a request goes to the lead once, never around.
+    'plans.draft': projectId => ctx.plans.draft(text(projectId, 'project'), { forwarded: host.peer !== undefined }),
+    'coordination.get': projectId => ({ ...(ctx.coordinator.lead(text(projectId, 'project')) === undefined ? {} : { lead: ctx.coordinator.lead(text(projectId, 'project')) }), messages: ctx.coordinator.messages(text(projectId, 'project')) }),
+    'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),

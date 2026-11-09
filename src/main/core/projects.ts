@@ -326,6 +326,8 @@ export class Projects extends Service {
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan(patch),
       ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
+      // Given to someone else, a task the last computer stopped trying starts fresh.
+      ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
     })
     return this.task(id) as Task
   }
@@ -395,6 +397,21 @@ export class Projects extends Service {
       ...(decision.status === undefined ? {} : { status: decision.status }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
+    return this.task(id) as Task
+  }
+
+  /**
+   * Give a task to an agent on a computer, as the lead decided: the leader's
+   * hand, from the agents every computer announced. The task starts fresh
+   * there, so that computer's scheduler takes it.
+   * @param id - the task.
+   * @param to - the computer and the agent.
+   * @returns the task.
+   */
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string }): Task {
+    const current = this.task(id)
+    if (current === undefined) throw new Error('That task no longer exists.')
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, status: 'Backlog', dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 
