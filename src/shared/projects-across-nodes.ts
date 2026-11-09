@@ -18,6 +18,8 @@ export interface NodeChip {
   state: 'waiting' | 'working' | 'idle'
   /** The node is not reachable now; the chip shows dimmed. Never true for this computer. */
   offline: boolean
+  /** Where the project's agents work on that node; none until it chooses a folder there. */
+  folder?: string
 }
 
 /** A thread with where it lives, so a click goes to the right node. */
@@ -103,6 +105,7 @@ export function joinProjectOverviews(input: {
       name: source.name,
       state: chipState,
       offline: source.offline,
+      ...(overview.folder === undefined ? {} : { folder: overview.folder }),
     })
     joined.waiting = joined.waiting || waitingHere
     joined.working = joined.working || workingHere
@@ -153,4 +156,26 @@ export function joinProjectOverviews(input: {
 export function adoptableNodes(project: JoinedProject, every: Array<{ nodeId: string; nodeName: string; offline: boolean }>): Array<{ nodeId: string; nodeName: string; offline: boolean }> {
   const already = new Set(project.nodes.filter(chip => chip.nodeId !== undefined).map(chip => chip.nodeId))
   return every.filter(node => !already.has(node.nodeId))
+}
+
+/**
+ * A folder written from the home folder, so another computer reads it under its own home:
+ * `/Users/ana/Projects/site` becomes `~/Projects/site`, which a Mac, a Linux box or a
+ * Windows PC with the same layout finds in its own home.
+ * @param folder - a full path on this computer.
+ * @param home - this computer's home folder.
+ * @returns the path from `~`, or undefined when the folder is not inside the home folder.
+ */
+export function homeRelative(folder: string | undefined, home: string | undefined): string | undefined {
+  if (folder === undefined || home === undefined) return undefined
+  const parts = (path: string): string[] => path.split(/[\\/]+/).filter(part => part !== '')
+  const base = parts(home)
+  const inside = parts(folder)
+  if (base.length === 0 || inside.length < base.length) return undefined
+  // Windows paths compare without case; others exactly.
+  const windows = /^[a-z]:$/i.test(base[0] ?? '')
+  const same = (a: string, b: string): boolean => (windows ? a.toLowerCase() === b.toLowerCase() : a === b)
+  if (!base.every((part, index) => same(part, inside[index] ?? ''))) return undefined
+  const rest = inside.slice(base.length)
+  return rest.length === 0 ? '~' : `~/${rest.join('/')}`
 }
