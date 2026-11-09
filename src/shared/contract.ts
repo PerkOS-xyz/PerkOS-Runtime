@@ -87,8 +87,8 @@ export interface TaskConflict {
   other: unknown
 }
 
-/** Where the run of a task is, on the computer that does it. */
-export type DispatchState = 'queued' | 'working'
+/** Where the run of a task is, on the computer that does it; `awaiting_merge` once its approved work is a pull request. */
+export type DispatchState = 'queued' | 'working' | 'awaiting_merge'
 
 /**
  * One card on a project's board, optionally assigned to one of the business's
@@ -676,8 +676,14 @@ export interface PerkosApi {
     /** Have the assigned agent do the task; the work arrives in Review. */
     start(id: string): Promise<void>
     stop(id: string): Promise<void>
-    /** Accept the work in Review: the task moves to Done. */
+    /**
+     * Accept the work in Review. Work in a repository is committed, pushed and
+     * opened as a pull request, and the task moves to Done once it is merged;
+     * other work moves to Done at once.
+     */
     approve(id: string): Promise<Task>
+    /** What the task's branch changed since it started, as a diff; empty for work outside a repository. */
+    diff(id: string): Promise<string>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */

@@ -3,8 +3,10 @@
  * planning them. A started task goes to In progress, its agent works on it
  * one task at a time, and the finished work waits in Review until the person
  * approves it or sends it back with a note. Nothing reaches Done without the
- * person's OK. Sparky's plan is only a proposal; the window adds the tasks the
- * person accepts.
+ * person's OK. Work in a repository goes through the project's checks before
+ * Review; approving it opens a pull request, and the task is Done once that
+ * pull request is merged. Sparky's plan is only a proposal; the window adds
+ * the tasks the person accepts.
  */
 import { statSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -12,8 +14,9 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
-import { gitStatus, worktreeAdd } from './git'
+import { gitStatus, worktreeAdd, worktreeRemove } from './git'
 import { runChecks } from './proof'
+import { checksOf, githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
 import { readJson, writeJson } from './store'
@@ -30,6 +33,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** How often streamed work is pushed to the window. */
 const PROGRESS_MS = 400
+/** How often the pull requests of approved work are looked at. */
+const MERGE_MS = 2 * 60_000
 /** The most tasks one plan proposes. */
 const PLAN_LIMIT = 8
 const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -99,6 +104,10 @@ export function readPlan(reply: string, team: readonly Bot[]): PlannedTask[] {
 export interface WorkConfig {
   /** The app's data folder; the tasks being worked are noted in `<dataDir>/work.json`. */
   dataDir: string
+  /** Where pull requests open; the GitHub CLI on this computer when absent. */
+  pullRequests?: PullRequests
+  /** How often approved work's pull requests are looked at. */
+  mergeCheckMs?: number
 }
 
 export class Work extends Service {
@@ -109,14 +118,22 @@ export class Work extends Service {
   private readonly dataDir: string
   /** Tasks the last session was working on when the app closed. */
   private readonly unfinished: string[]
+  private readonly pullRequests: PullRequests
   private lastPush = 0
+  private checking: Promise<number> | undefined
 
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
     this.dataDir = config.dataDir
     this.journal = join(config.dataDir, 'work.json')
+    this.pullRequests = config.pullRequests ?? githubPullRequests
     const noted = readJson(this.journal, [])
     this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
+    ctx.effect(() => {
+      const timer = setInterval(() => void this.checkMerges().catch(() => undefined), config.mergeCheckMs ?? MERGE_MS)
+      timer.unref()
+      return () => clearInterval(timer)
+    })
   }
 
   /**
@@ -179,16 +196,71 @@ export class Work extends Service {
   }
 
   /**
-   * Accept the work: the task moves to Done and keeps its result.
+   * Accept the work. Work in a task's worktree is committed, pushed and opened
+   * as a pull request, and the task waits in Review until it is merged; other
+   * work moves to Done at once and keeps its result.
    * @param taskId - the task.
    * @returns the task.
    */
-  approve(taskId: string): Task {
-    // The person's decision, from any computer: the owner keeps the run, the person the verdict.
-    const task = this.ctx.projects.decide(taskId, { status: 'Done', feedback: null })
-    // Approved work becomes what the project knows.
+  async approve(taskId: string): Promise<Task> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    const worktree = task.worktree
+    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }))
+    if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
+    const shipped = await shipTask(worktree, task, this.pullRequests)
+    const checks = checksOf(task.proof)
+    if (shipped.kind === 'pr') {
+      return this.ctx.projects.record(taskId, {
+        pr: shipped.pr.url, dispatchState: 'awaiting_merge', feedback: null, error: null,
+        proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
+      })
+    }
+    return this.done(this.ctx.projects.record(taskId, {
+      status: 'Done', feedback: null, error: null,
+      ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
+    }))
+  }
+
+  /** Approved work becomes what the project knows. */
+  private done(task: Task): Task {
     this.ctx.get('knowledge')?.tryLearn(task)
     return task
+  }
+
+  /**
+   * Look at the pull requests of approved work this computer did. A merged
+   * one makes its task Done and takes its worktree away; a closed one sends
+   * the task back to the person's review.
+   * @returns how many tasks became Done.
+   */
+  async checkMerges(): Promise<number> {
+    // One look at a time; a look asked for during one shares it.
+    this.checking ??= this.lookAtMerges().finally(() => { this.checking = undefined })
+    return this.checking
+  }
+
+  private async lookAtMerges(): Promise<number> {
+    let merged = 0
+    for (const project of this.ctx.projects.list()) {
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined || !this.ctx.projects.owns(task)) continue
+        const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
+        if (folder === undefined) continue
+        const pr = await this.pullRequests.view(folder, task.pr).catch(() => undefined)
+        if (pr?.state === 'MERGED') {
+          this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, proof: [...(task.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
+          merged += 1
+          // The work is in the base branch now: its working copy goes; the branch stays.
+          if (project.folder !== undefined && task.worktree !== undefined) {
+            await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
+          }
+        } else if (pr?.state === 'CLOSED') {
+          this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
+        }
+      }
+    }
+    return merged
   }
 
   /**

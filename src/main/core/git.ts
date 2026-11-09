@@ -7,8 +7,8 @@
  */
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
@@ -133,14 +133,15 @@ async function baseBranch(folder: string): Promise<string | undefined> {
 /**
  * @param folder - a project's folder.
  * @param path - one file, or every change when absent.
- * @returns the diff against the last commit, new files included, shortened when it is long.
+ * @param from - the commit to compare with; the last one when absent.
+ * @returns the diff against that commit, new files included, shortened when it is long.
  */
-export async function gitDiff(folder: string, path?: string): Promise<string> {
+export async function gitDiff(folder: string, path?: string, from = 'HEAD'): Promise<string> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
   const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
-  const tracked = await git(folder, hasHead ? ['diff', 'HEAD', '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  const tracked = await git(folder, hasHead ? ['diff', from, '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
   let text = tracked.stdout
   for (const file of untracked) {
     // A new file shows as all added lines.
@@ -241,6 +242,66 @@ export async function gitPullRequest(folder: string): Promise<GitPullRequest | u
   ensureFolder(folder)
   const result = await run(ghBinary(), ['pr', 'view', '--json', 'number,url,state,title'], folder, NETWORK_MS)
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
+}
+
+/**
+ * @param folder - a project's folder or a task's worktree.
+ * @param ref - a pull request's number or address.
+ * @returns that pull request as GitHub has it now, or undefined when gh cannot read it.
+ */
+export async function gitPullRequestAt(folder: string, ref: string): Promise<GitPullRequest | undefined> {
+  ensureFolder(folder)
+  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title'], folder, NETWORK_MS)
+  return result.code === 0 ? readPullRequest(result.stdout) : undefined
+}
+
+/**
+ * Where a task's branch started: the base recorded when its worktree was made,
+ * or origin's default branch.
+ * @param folder - a task's worktree.
+ * @returns the commit the branch's work is measured from, or undefined.
+ */
+async function workBase(folder: string): Promise<string | undefined> {
+  const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
+  const stored = branch === '' ? '' : (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
+  const base = stored !== '' ? stored : `origin/${(await baseBranch(folder)) ?? 'main'}`
+  const merge = await git(folder, ['merge-base', 'HEAD', base])
+  return merge.code === 0 && merge.stdout.trim() !== '' ? merge.stdout.trim() : undefined
+}
+
+/**
+ * @param folder - a task's worktree.
+ * @returns everything its branch changed since it started, committed or not, new files included.
+ */
+export async function gitWorkDiff(folder: string): Promise<string> {
+  ensureFolder(folder)
+  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+}
+
+/**
+ * @param folder - a task's worktree.
+ * @returns how many commits its branch has that its base does not.
+ */
+export async function gitCommitsAhead(folder: string): Promise<number> {
+  ensureFolder(folder)
+  const base = await workBase(folder)
+  const count = await git(folder, ['rev-list', '--count', base === undefined ? 'HEAD' : `${base}..HEAD`])
+  return count.code === 0 ? Number(count.stdout.trim()) || 0 : 0
+}
+
+/**
+ * Keep a path out of every commit of a repository, without changing its `.gitignore`.
+ * @param folder - the repository or one of its worktrees.
+ * @param pattern - such as `.perkos/`.
+ */
+export async function gitExclude(folder: string, pattern: string): Promise<void> {
+  const where = await git(folder, ['rev-parse', '--git-path', 'info/exclude'])
+  if (where.code !== 0) throw failure(where, 'Git could not find where this repository keeps its ignores.')
+  const file = isAbsolute(where.stdout.trim()) ? where.stdout.trim() : join(folder, where.stdout.trim())
+  const current = await readFile(file, 'utf8').catch(() => '')
+  if (current.split('\n').some(line => line.trim() === pattern)) return
+  await mkdir(dirname(file), { recursive: true })
+  await appendFile(file, `${current === '' || current.endsWith('\n') ? '' : '\n'}${pattern}\n`)
 }
 
 /**
