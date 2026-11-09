@@ -504,6 +504,16 @@ export type CoreEvent =
   // A linked computer came back after more happened than it keeps: reload what shows from it.
   | { type: 'node/reset'; nodeId: string }
 
+/** How a device chooses a folder on the computer that owns it. */
+export interface FolderInfo {
+  /** True for the computer's own window, which has the native folder picker; other devices type a path. */
+  picker: boolean
+  /** The computer's home folder. */
+  home: string
+  /** A full path to show as an example in the path field. */
+  example: string
+}
+
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   bots: {
@@ -534,6 +544,8 @@ export interface PerkosApi {
     plan(id: string): Promise<PlannedTask[]>
     /** Ask the person for the folder the project's agents work in. Undefined when they cancel. Only on the computer itself. */
     pickFolder(id: string): Promise<string | undefined>
+    /** Set the project's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
+    setFolderPath(id: string, path: string): Promise<string>
     /** Stop working in a folder: the project's agents only talk again. */
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
@@ -614,6 +626,8 @@ export interface PerkosApi {
     folder(botId: string): Promise<string | undefined>
     /** Ask the person for a folder and let the agent work in it. Undefined when they cancel. */
     pickFolder(botId: string): Promise<string | undefined>
+    /** Set the agent's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
+    setFolderPath(botId: string, path: string): Promise<string>
     /** Stop working in a folder; the agent only chats again. */
     clearFolder(botId: string): Promise<void>
     /** The turns running now, to draw after a reload or a reconnect. */
@@ -671,9 +685,15 @@ export interface PerkosApi {
     /** Show the scope's folder in the file manager. Only on the computer itself. */
     open(scopeId: string): Promise<void>
   }
-  /** A real terminal on this computer, for the person, in the agent's folder (or the home folder). */
+  /** How this device chooses folders on the computer. */
+  folders: {
+    info(): Promise<FolderInfo>
+  }
+  /** A real terminal on this computer, for the person, in the agent's or project's folder (or the home folder). */
   terminal: {
     open(botId: string, cols: number, rows: number): Promise<string>
+    /** In the project's folder, or the home folder while it has none. */
+    openProject(projectId: string, cols: number, rows: number): Promise<string>
     write(terminalId: string, data: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): Promise<void>
     close(terminalId: string): Promise<void>

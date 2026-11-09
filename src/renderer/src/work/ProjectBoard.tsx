@@ -1,7 +1,9 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { BookOpen, FolderOpen, GitBranch, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, X } from 'lucide-react'
+import { BookOpen, FolderOpen, GitBranch, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
 import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { chooseFolder, FolderPathField } from '../chat/FolderPath'
+import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { GitPanel } from './GitPanel'
 import { STATUSES, TaskDialog } from './Dialogs'
@@ -55,6 +57,9 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
   const [error, setError] = useState<string | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
   const [git, setGit] = useState<GitStatus | undefined>()
+  const [terminal, setTerminal] = useState(false)
+  // Another project's board starts without a terminal.
+  useEffect(() => setTerminal(false), [project.id])
   // The repository's branch and changes, for the Git button; read again when the window comes back.
   const readGit = useCallback((): void => {
     if (project.folder === undefined) {
@@ -103,6 +108,9 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
           <ProjectFolder project={project} onError={setError} />
         </div>
         <div className="head-actions">
+          <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed">
+            <SquareTerminal size={14} aria-hidden="true" /> Terminal
+          </button>
           <button type="button" className="ghost" onClick={onEdit}>Edit</button>
           {git?.repo === true && (
             <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}>
@@ -190,6 +198,7 @@ export function ProjectBoard({ project, tasks, agents, work, chat, chatHidden = 
             })}
           </div>
             )}
+          {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
       </div>
       {dialog !== undefined && (
@@ -215,7 +224,21 @@ function ProjectFolder({ project, onError }: { project: Project; onError: (text:
   const name = project.folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const access = project.access ?? 'ask'
   const fail = (failure: unknown): void => onError(failure instanceof Error ? failure.message : String(failure))
-  const pick = (): void => void window.perkos.projects.pickFolder(project.id).catch(fail)
+  // The path field's example, while the person types a folder on a device with no picker.
+  const [typing, setTyping] = useState<string | undefined>()
+  useEffect(() => setTyping(undefined), [project.id])
+  const pick = (): void => void chooseFolder(async () => { await window.perkos.projects.pickFolder(project.id) }, setTyping).catch(fail)
+  const typeFolder = async (path: string): Promise<void> => {
+    await window.perkos.projects.setFolderPath(project.id, path)
+    setTyping(undefined)
+  }
+  if (typing !== undefined) {
+    return (
+      <div className="project-folder">
+        <FolderPathField example={typing} current={project.folder} onChoose={typeFolder} onCancel={() => setTyping(undefined)} />
+      </div>
+    )
+  }
   return (
     <div className="project-folder">
       <div className="folder-chip" data-set={project.folder !== undefined} title={project.folder ?? 'The project\'s agents only talk until it has a folder'}>

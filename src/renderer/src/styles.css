@@ -1067,6 +1067,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .folder-clear { display: grid; place-items: center; width: 20px; height: 20px; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
 .folder-clear:hover { background: var(--surface-hover); color: var(--text); }
 .folder-link:disabled, .folder-clear:disabled { opacity: 0.4; cursor: default; }
+/* A folder typed by its path, on a device with no folder picker. */
+.folder-path { display: flex; flex-direction: column; gap: 4px; max-width: min(460px, 100%); }
+.folder-path .folder-chip { width: 100%; }
+.folder-path input { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); font-family: var(--font-mono); font-size: 12px; outline: none; }
+.folder-path input::placeholder { color: var(--text-faint); }
+.folder-path-problem { margin: 0; font-size: 12px; }
+.project-folder .folder-path .folder-chip { margin-top: 0; }
 
 .tool-trail {
   list-style: none;
@@ -1192,6 +1199,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .terminal-host .xterm { height: 100%; }
 .terminal-host .xterm-viewport { background: transparent !important; }
 .composer:has(+ *), .terminal-panel + .composer { padding-top: 12px; }
+/* A project's terminal, docked under its board. */
+.board-area > .terminal-panel { margin: 0 24px 16px; }
 
 @media (prefers-reduced-motion: reduce) {
   .terminal-panel { animation: none; }
@@ -1315,7 +1324,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .msg-row, .msg { max-width: 100%; }
   .composer { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
   .rail ~ .frame .composer { padding-bottom: 10px; }
-  .terminal-panel { margin: 0 10px; height: 42dvh; }
+  .terminal-panel, .board-area > .terminal-panel { margin: 0 10px; height: 42dvh; }
+  .board-area > .terminal-panel { margin-bottom: 10px; }
 
   .stage.home { grid-template-columns: minmax(0, 1fr); }
   .home-map { display: none; }

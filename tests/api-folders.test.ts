@@ -1,0 +1,152 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { type ApiHost, createApi, type Handler } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Terminals } from '../src/main/core/terminals'
+
+let dataDir: string
+let site: string
+let ctx: Context
+
+/** Another device: no folder picker, as `remote.ts` builds it. */
+const device: ApiHost = {
+  local: false,
+  pickFolder: async () => {
+    throw new Error('Choose a folder on the computer itself.')
+  },
+  openExternal: async () => undefined,
+}
+
+/** The computer's own window, with a picker that returns the given folder. */
+const windowHost = (picked: string): ApiHost => ({ local: true, pickFolder: async () => picked, openExternal: async () => undefined })
+
+/** Call a handler by name, awaiting what it returns. */
+async function call(handlers: Record<string, Handler>, name: string, ...args: unknown[]): Promise<unknown> {
+  const handler = handlers[name]
+  if (handler === undefined) throw new Error(`No handler ${name}`)
+  return await handler(...args)
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-api-folders-'))
+  site = join(dataDir, 'cafe-site')
+  mkdirSync(site)
+  writeFileSync(join(dataDir, 'notes.txt'), 'not a folder')
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Terminals)
+})
+
+afterEach(async () => {
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+describe('folders by their path', () => {
+  it('tells the window whether it has the folder picker, with the home folder for the example', async () => {
+    const here = createApi(ctx, windowHost(site))
+    const there = createApi(ctx, device)
+    expect(await call(here.handlers, 'folders.info')).toMatchObject({ picker: true, home: homedir() })
+    const info = await call(there.handlers, 'folders.info') as { picker: boolean; example: string }
+    expect(info.picker).toBe(false)
+    expect(info.example.startsWith(homedir())).toBe(true)
+  })
+
+  it('sets a project\'s folder from a typed path on another device', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, device)
+    await expect(call(handlers, 'projects.pickFolder', project.id)).rejects.toThrow('Choose a folder on the computer itself.')
+    expect(await call(handlers, 'projects.setFolderPath', project.id, `${site}/`)).toBe(site)
+    expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+
+  it('refuses a project path that is not a folder there, and keeps the folder it had', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    const { handlers } = createApi(ctx, device)
+    await expect(call(handlers, 'projects.setFolderPath', project.id, 'cafe-site')).rejects.toThrow(/full path from the top/)
+    await expect(call(handlers, 'projects.setFolderPath', project.id, join(dataDir, 'gone'))).rejects.toThrow(/There is no folder at/)
+    await expect(call(handlers, 'projects.setFolderPath', project.id, join(dataDir, 'notes.txt'))).rejects.toThrow(/is a file, not a folder/)
+    await expect(call(handlers, 'projects.setFolderPath', 'missing', site)).rejects.toThrow('That project no longer exists.')
+    await expect(call(handlers, 'projects.setFolderPath', project.id, 42)).rejects.toThrow('folder must be text.')
+    expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+
+  it('sets an agent chat\'s folder from a typed path', async () => {
+    const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const { handlers } = createApi(ctx, device)
+    await expect(call(handlers, 'chats.pickFolder', bot.id)).rejects.toThrow('Choose a folder on the computer itself.')
+    expect(await call(handlers, 'chats.setFolderPath', bot.id, site)).toBe(site)
+    expect(ctx.chats.folder(bot.id)).toBe(site)
+    await expect(call(handlers, 'chats.setFolderPath', bot.id, join(dataDir, 'notes.txt'))).rejects.toThrow(/is a file, not a folder/)
+    expect(ctx.chats.folder(bot.id)).toBe(site)
+  })
+
+  it('keeps the native picker in the computer\'s own window', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.pickFolder', project.id)).toBe(site)
+    expect(ctx.projects.project(project.id)?.folder).toBe(site)
+  })
+})
+
+describe('a project\'s terminal', () => {
+  /** Run a command in the terminal and collect what it prints until the shell ends. */
+  async function run(id: string, command: string): Promise<string> {
+    let output = ''
+    let ended = false
+    ctx.on('terminal/data', (terminalId, data) => {
+      if (terminalId === id) output += data
+    })
+    ctx.on('terminal/exit', terminalId => {
+      if (terminalId === id) ended = true
+    })
+    ctx.terminals.write(id, `${command}; exit\r`)
+    for (let i = 0; i < 400 && !ended; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    return output
+  }
+
+  it.skipIf(process.platform === 'win32')('opens in the project\'s folder', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    const { handlers } = createApi(ctx, device)
+    const id = await call(handlers, 'terminal.openProject', project.id, 80, 24) as string
+    expect(await run(id, 'echo "here:$(basename "$PWD")"')).toContain('here:cafe-site')
+  })
+
+  it.skipIf(process.platform === 'win32')('opens in the home folder while the project has none', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const { handlers } = createApi(ctx, device)
+    const id = await call(handlers, 'terminal.openProject', project.id, 80, 24) as string
+    expect(await run(id, 'echo "home:$([ "$PWD" = "$HOME" ] && echo yes)"')).toContain('home:yes')
+  })
+
+  it('refuses a project that no longer exists', async () => {
+    const { handlers } = createApi(ctx, device)
+    await expect(call(handlers, 'terminal.openProject', 'missing', 80, 24)).rejects.toThrow('That project no longer exists.')
+  })
+
+  it.skipIf(process.platform === 'win32')('ends with the session that opened it', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const api = createApi(ctx, device)
+    const id = await call(api.handlers, 'terminal.openProject', project.id, 80, 24) as string
+    let ended = false
+    ctx.on('terminal/exit', terminalId => {
+      if (terminalId === id) ended = true
+    })
+    api.dispose()
+    for (let i = 0; i < 400 && !ended; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    expect(ended).toBe(true)
+  })
+})
