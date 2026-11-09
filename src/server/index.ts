@@ -3,7 +3,8 @@
  * person reaches from their other devices (a Mac mini at home, a Linux box).
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
- * press Enter for a new code.
+ * press Enter for a new code. Typed commands (`help`, `status`, `connect`,
+ * `disconnect`, `test`) manage the subscriptions, see `console.ts`.
  *
  *   npm run build && npm run serve
  *
@@ -17,6 +18,7 @@ import { join, resolve } from 'node:path'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
+import { parseCommand, runCommand } from './console'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
 const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
@@ -48,9 +50,18 @@ const showCode = (): void => {
   if (status.urls.length === 0) console.log(`  (no network found; http://127.0.0.1:${port} works on this computer)`)
   console.log(`Pairing code: ${status.pairing?.code ?? ''}  (works once, for 10 minutes; press Enter for a new one)`)
   console.log(`Data: ${dataDir}`)
+  console.log('Type help to manage subscriptions (Claude Code, Codex, Grok) from here.')
 }
 showCode()
-createInterface({ input: process.stdin }).on('line', showCode)
+
+// An empty line prints a new code; anything else is a subscription command, run by the person at this computer.
+createInterface({ input: process.stdin }).on('line', line => {
+  const command = parseCommand(line)
+  if (command.name === 'code') return showCode()
+  runCommand(command, ctx.runtimes, text => console.log(text)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error))
+  })
+})
 
 const stop = async (): Promise<void> => {
   await remote.dispose()
