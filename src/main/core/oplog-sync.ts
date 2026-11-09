@@ -1,0 +1,162 @@
+/**
+ * The `oplogSync` service: the shared log of each scope stays the same on
+ * every node that shares it. Over each link it holds, this node syncs the
+ * global scope and every project both nodes have (one project id, adopted on
+ * each): first it takes what the other node has and this one has not, then it
+ * sends what the other lacks. A change sent twice lands once, so a sync that
+ * stops halfway starts over safely.
+ *
+ * It runs when a link opens and every few minutes for every shared scope, and
+ * for one scope when it changes here or on the other node. What arrives from
+ * one node is sent on to the others in the next sync.
+ */
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { NodeView, Project } from '../../shared/contract'
+import type {} from './nodes'
+import { type ApplyReport, cleanVector, MAX_BATCH } from './oplog'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    oplogSync: OplogSync
+  }
+}
+
+/** How often every online link syncs, besides the changes that start one at once. */
+const EVERY_MS = 5 * 60_000
+/** How long a burst of changes settles before a sync starts. */
+const SETTLE_MS = 800
+/** Most batches each way in one sync of one scope. */
+const MAX_ROUNDS = 50
+
+/** What a sync of one scope with one node did. */
+export interface OplogSyncReport {
+  scope: string
+  pulled: ApplyReport
+  pushed: ApplyReport
+}
+
+const none = (): ApplyReport => ({ applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 })
+
+function add(total: ApplyReport, value: unknown): void {
+  if (typeof value !== 'object' || value === null) return
+  const report = value as Partial<Record<keyof ApplyReport, unknown>>
+  for (const key of Object.keys(total) as Array<keyof ApplyReport>) {
+    const count = report[key]
+    if (typeof count === 'number' && Number.isFinite(count)) total[key] += count
+  }
+}
+
+/** The scopes this node keeps a shared log for. */
+export function isSharedScope(scope: string, projects: { project(id: string): Project | undefined }): boolean {
+  if (scope === 'global') return true
+  return scope.startsWith('project:') && projects.project(scope.slice('project:'.length)) !== undefined
+}
+
+export class OplogSync extends Service {
+  static readonly inject = ['oplog', 'nodes', 'projects']
+
+  private readonly running = new Map<string, Promise<OplogSyncReport[]>>()
+  private readonly timers = new Map<string, NodeJS.Timeout>()
+  /** Per node, the scopes waiting for a sync; `all` for every shared scope. */
+  private readonly pending = new Map<string, Set<string> | 'all'>()
+  private online = new Set<string>()
+
+  constructor(ctx: Context) {
+    super(ctx, 'oplogSync')
+    ctx.on('nodes/changed', nodes => this.watch(nodes))
+    ctx.on('nodes/event', (nodeId, event) => {
+      if (event.type === 'oplog') this.schedule(nodeId, SETTLE_MS, event.scope)
+    })
+    ctx.on('oplog/changed', scope => {
+      for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS, scope)
+    })
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        for (const nodeId of this.online) this.schedule(nodeId, 0)
+      }, EVERY_MS)
+      timer.unref()
+      return () => {
+        clearInterval(timer)
+        for (const waiting of this.timers.values()) clearTimeout(waiting)
+        this.timers.clear()
+      }
+    })
+  }
+
+  /** A link that just opened syncs at once. */
+  private watch(nodes: NodeView[]): void {
+    const now = new Set(nodes.filter(node => node.state === 'online').map(node => node.id))
+    for (const nodeId of now) if (!this.online.has(nodeId)) this.schedule(nodeId, 0)
+    this.online = now
+  }
+
+  private schedule(nodeId: string, delay: number, scope?: string): void {
+    const before = this.pending.get(nodeId)
+    if (scope === undefined || before === 'all') this.pending.set(nodeId, 'all')
+    else this.pending.set(nodeId, new Set([...(before ?? []), scope]))
+    const waiting = this.timers.get(nodeId)
+    if (waiting !== undefined) clearTimeout(waiting)
+    const timer = setTimeout(() => {
+      this.timers.delete(nodeId)
+      const scopes = this.pending.get(nodeId)
+      this.pending.delete(nodeId)
+      void this.sync(nodeId, scopes === 'all' || scopes === undefined ? undefined : [...scopes]).catch(() => undefined)
+    }, delay)
+    timer.unref()
+    this.timers.set(nodeId, timer)
+  }
+
+  /**
+   * Sync the shared log with one linked node.
+   * @param nodeId - a linked node, online.
+   * @param only - these scopes, when they are shared; every shared scope when absent.
+   * @returns what happened in each scope.
+   */
+  async sync(nodeId: string, only?: string[]): Promise<OplogSyncReport[]> {
+    // One sync per node at a time; a sync asked for during one runs right after it, so it sees every change.
+    const before = this.running.get(nodeId) ?? Promise.resolve([])
+    const run = before.catch(() => []).then(async () => this.syncNode(nodeId, only))
+    this.running.set(nodeId, run)
+    void run.catch(() => undefined).finally(() => {
+      if (this.running.get(nodeId) === run) this.running.delete(nodeId)
+    })
+    return run
+  }
+
+  private async syncNode(nodeId: string, only?: string[]): Promise<OplogSyncReport[]> {
+    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', []) as Project[]
+    const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
+    const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
+    const reports: OplogSyncReport[] = []
+    for (const scope of scopes) {
+      if (only !== undefined && !only.includes(scope)) continue
+      reports.push(await this.syncScope(nodeId, scope))
+    }
+    return reports
+  }
+
+  private async syncScope(nodeId: string, scope: string): Promise<OplogSyncReport> {
+    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args)
+    const report: OplogSyncReport = { scope, pulled: none(), pushed: none() }
+    // Take first: what arrives here and the other node lacks goes back in the same sync.
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      const ops = await call('oplog.since', [scope, this.ctx.oplog.vector(scope), MAX_BATCH])
+      const list = Array.isArray(ops) ? ops : []
+      const taken = this.ctx.oplog.apply(scope, list)
+      add(report.pulled, taken)
+      if (list.length < MAX_BATCH || taken.applied === 0) break
+    }
+    let vector = cleanVector(await call('oplog.vector', [scope]))
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)
+      if (ops.length === 0) break
+      const answer = await call('oplog.apply', [scope, ops]) as { report?: unknown; vector?: unknown } | undefined
+      add(report.pushed, answer?.report)
+      const next = cleanVector(answer?.vector)
+      const moved = Object.entries(next).some(([node, seq]) => seq > (vector[node] ?? 0))
+      vector = next
+      if (ops.length < MAX_BATCH || !moved) break
+    }
+    return report
+  }
+}

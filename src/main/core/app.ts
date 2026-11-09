@@ -30,6 +30,7 @@ import { KnowledgeSync } from './knowledge-sync'
 import { Db } from './db'
 import { Nodes } from './nodes'
 import { Oplog } from './oplog'
+import { OplogSync } from './oplog-sync'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
@@ -70,6 +71,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(Db, { dataDir: options.dataDir })
   await ctx.plugin(Oplog)
+  await ctx.plugin(OplogSync)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)
