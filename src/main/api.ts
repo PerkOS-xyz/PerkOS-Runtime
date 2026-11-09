@@ -4,8 +4,10 @@
  * Every argument that arrives is checked here; what only the computer itself
  * can do (a folder picker, opening a browser) comes from the host.
  */
+import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
+import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus } from './core/git'
@@ -107,6 +109,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (project.folder === undefined) throw new Error('This project has no folder yet. Choose one with Work in a folder.')
     return project.folder
   }
+  /** Start a terminal tied to this client, so it ends with the client's session. */
+  const openTerminal = (cwd: string | undefined, cols: unknown, rows: unknown): string => {
+    const id = ctx.terminals.open(cwd, Number(cols), Number(rows))
+    opened.add(id)
+    return id
+  }
   const handlers: Record<string, Handler> = {
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
@@ -148,6 +156,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (folder === undefined) return undefined
       ctx.projects.setFolder(projectId, folder)
       return folder
+    },
+    // A device with no folder picker types the folder's path; it is checked here, on the computer that owns it.
+    'projects.setFolderPath': (id, path) => {
+      const projectId = text(id, 'project')
+      if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
+      return ctx.projects.setFolder(projectId, checkFolderPath(text(path, 'folder'))).folder
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
@@ -204,15 +218,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       await ctx.chats.setFolder(chatId, folder)
       return folder
     },
+    'chats.setFolderPath': async (botId, path) => {
+      const folder = checkFolderPath(text(path, 'folder'))
+      await ctx.chats.setFolder(text(botId, 'agent'), folder)
+      return folder
+    },
     'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
     'chats.answer': (approvalId, allow) => ctx.chats.answer(text(approvalId, 'approval'), allow === true),
     'chats.live': () => ctx.live.list(),
     'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
     'chats.setAccess': (botId, access) => ctx.chats.setAccess(text(botId, 'agent'), access === 'full' ? 'full' : 'ask'),
-    'terminal.open': (botId, cols, rows) => {
-      const id = ctx.terminals.open(ctx.chats.folder(text(botId, 'agent')), Number(cols), Number(rows))
-      opened.add(id)
-      return id
+    'terminal.open': (botId, cols, rows) => openTerminal(ctx.chats.folder(text(botId, 'agent')), cols, rows),
+    // In the project's folder, or the home folder while it has none.
+    'terminal.openProject': (id, cols, rows) => {
+      const project = ctx.projects.project(text(id, 'project'))
+      if (project === undefined) throw new Error('That project no longer exists.')
+      return openTerminal(project.folder, cols, rows)
     },
     'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
     'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
@@ -239,6 +260,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
       await host.openFolder(ctx.knowledge.path(text(scopeId, 'scope')))
     },
+    // How this client chooses folders: the native picker on the computer itself, a typed path elsewhere.
+    'folders.info': () => ({ picker: host.local, home: homedir(), example: folderExample() }),
     'nodes.self': () => ctx.nodes.self(),
     'nodes.list': () => ctx.nodes.list(),
     'nodes.link': (address, code) => {

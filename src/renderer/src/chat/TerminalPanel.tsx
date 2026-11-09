@@ -29,12 +29,23 @@ const THEME = {
   brightWhite: '#ffffff',
 }
 
+/** Whose folder a terminal opens in: an agent's chat, or a project. */
+export type TerminalTarget = { botId: string } | { projectId: string }
+
+/** @returns the call that opens the target's terminal on the computer. */
+function opener(target: TerminalTarget): (cols: number, rows: number) => Promise<string> {
+  return 'projectId' in target
+    ? (cols, rows) => window.perkos.terminal.openProject(target.projectId, cols, rows)
+    : (cols, rows) => window.perkos.terminal.open(target.botId, cols, rows)
+}
+
 /**
- * A real terminal on this computer, in the agent's folder (or the home
- * folder), for what the person does themselves: a sign-in, a password, a
- * look around. The shell ends when the panel closes.
+ * A real terminal on this computer, in the agent's or project's folder (or
+ * the home folder), for what the person does themselves: a sign-in, a build,
+ * a look at what agents changed. The shell ends when the panel closes.
  */
-export function TerminalPanel({ botId, place, onClose }: { botId: string; place: string; onClose: () => void }) {
+export function TerminalPanel({ target, place, onClose }: { target: TerminalTarget; place: string; onClose: () => void }) {
+  const targetKey = 'projectId' in target ? `project:${target.projectId}` : `agent:${target.botId}`
   const host = useRef<HTMLDivElement>(null)
   const [ended, setEnded] = useState(false)
 
@@ -70,7 +81,7 @@ export function TerminalPanel({ botId, place, onClose }: { botId: string; place:
       if (id === undefined) waiting.push(data)
       else void window.perkos.terminal.write(id, data)
     })
-    void window.perkos.terminal.open(botId, term.cols, term.rows).then(opened => {
+    void opener(target)(term.cols, term.rows).then(opened => {
       if (closed) {
         void window.perkos.terminal.close(opened)
         return
@@ -92,7 +103,9 @@ export function TerminalPanel({ botId, place, onClose }: { botId: string; place:
       if (id !== undefined) void window.perkos.terminal.close(id)
       term.dispose()
     }
-  }, [botId])
+    // The target is read once per key; a new object for the same agent or project keeps the shell.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetKey])
 
   return (
     <section className="terminal-panel" aria-label="Terminal">

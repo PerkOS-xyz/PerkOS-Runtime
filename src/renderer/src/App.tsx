@@ -7,6 +7,7 @@ import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation, type LiveTurn } from './chat/Conversation'
+import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { TerminalPanel } from './chat/TerminalPanel'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
@@ -580,10 +581,13 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   const [folder, setFolder] = useState<string | undefined>()
   const [access, setAccess] = useState<AccessMode>('ask')
   const [terminal, setTerminal] = useState(false)
+  // The path field's example, while the person types a folder on a device with no picker.
+  const [typing, setTyping] = useState<string | undefined>()
   useEffect(() => {
     setFolder(undefined)
     setAccess('ask')
     setTerminal(false)
+    setTyping(undefined)
     void window.perkos.chats.folder(bot.id).then(setFolder)
     void window.perkos.chats.access(bot.id).then(setAccess)
   }, [bot.id])
@@ -594,9 +598,17 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const working = runtime?.tools === true && folder !== undefined
   const pickFolder = (): void => {
-    window.perkos.chats.pickFolder(bot.id).then(picked => {
-      if (picked !== undefined) setFolder(picked)
-    }).catch((error: unknown) => onNotice(reason(error)))
+    chooseFolder(
+      async () => {
+        const picked = await window.perkos.chats.pickFolder(bot.id)
+        if (picked !== undefined) setFolder(picked)
+      },
+      setTyping,
+    ).catch((error: unknown) => onNotice(reason(error)))
+  }
+  const typeFolder = async (path: string): Promise<void> => {
+    setFolder(await window.perkos.chats.setFolderPath(bot.id, path))
+    setTyping(undefined)
   }
 
   return (
@@ -608,7 +620,10 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           <div className="source">
             <b>{runtime?.label ?? bot.runtime}</b>{model !== '' ? ` · ${model}` : ''} · {runtime?.where ?? 'Not available'}
           </div>
-          {runtime?.tools === true && (
+          {runtime?.tools === true && typing !== undefined && (
+            <FolderPathField example={typing} current={folder} onChoose={typeFolder} onCancel={() => setTyping(undefined)} />
+          )}
+          {runtime?.tools === true && typing === undefined && (
             <div className="folder-chip" data-set={folder !== undefined}>
               <FolderOpen size={14} aria-hidden="true" />
               {folder === undefined
@@ -658,7 +673,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
         notice={notice}
         placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
         {...(working && access === 'ask' ? { onAllowAll: async () => changeAccess('full') } : {})}
-        dock={terminal ? <TerminalPanel botId={bot.id} place={folder ?? 'Home folder'} onClose={() => setTerminal(false)} /> : undefined}
+        dock={terminal ? <TerminalPanel target={{ botId: bot.id }}place={folder ?? 'Home folder'} onClose={() => setTerminal(false)} /> : undefined}
         onSend={text => {
           onSent({ role: 'user', content: text, at: Date.now() })
           window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))

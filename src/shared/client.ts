@@ -41,6 +41,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       overview: () => call('projects.overview'),
       adopt: shared => call('projects.adopt', shared),
       pickFolder: id => call('projects.pickFolder', id),
+      setFolderPath: (id, path) => call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       git: {
@@ -93,6 +94,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       clear: botId => call('chats.clear', botId),
       folder: botId => call('chats.folder', botId),
       pickFolder: botId => call('chats.pickFolder', botId),
+      setFolderPath: (botId, path) => call('chats.setFolderPath', botId, path),
       clearFolder: botId => call('chats.clearFolder', botId),
       live: () => call('chats.live'),
       answer: (approvalId, allow) => call('chats.answer', approvalId, allow),
@@ -120,6 +122,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       remove: (scopeId, noteId) => call('knowledge.remove', scopeId, noteId),
       open: scopeId => call('knowledge.open', scopeId),
     },
+    folders: {
+      info: () => call('folders.info'),
+    },
     nodes: {
       self: () => call('nodes.self'),
       list: () => call('nodes.list'),
@@ -131,6 +136,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
+      openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),
       resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
       close: terminalId => call('terminal.close', terminalId),

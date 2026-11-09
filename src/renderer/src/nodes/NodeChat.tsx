@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CloudOff, FolderOpen, MonitorSmartphone, X } from 'lucide-react'
-import type { Bot, ChatMessage, CoreEvent, LiveTurnView, NodeView, QueuedMessage, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, FolderInfo, LiveTurnView, NodeView, QueuedMessage, RuntimeStatus } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { AnswerText, Conversation, type LiveTurn } from '../chat/Conversation'
+import { FolderPathField } from '../chat/FolderPath'
 import { ago } from './useNodes'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -88,6 +89,17 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
     window.perkos.nodes.call(node.id, method, args).catch((error: unknown) => setNotice(reason(error)))
   }
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
+  // There is no folder picker for another computer: the person types the path, and that computer checks it.
+  const [typing, setTyping] = useState<string | undefined>()
+  useEffect(() => setTyping(undefined), [node.id, bot.id])
+  const startTyping = (): void => {
+    window.perkos.nodes.call<FolderInfo>(node.id, 'folders.info').then(info => setTyping(info.example), (error: unknown) => setNotice(reason(error)))
+  }
+  const typeFolder = async (path: string): Promise<void> => {
+    setFolder(await window.perkos.nodes.call<string>(node.id, 'chats.setFolderPath', [bot.id, path]))
+    setTyping(undefined)
+  }
+  const canChoose = online && runtime?.tools === true && live === undefined
 
   return (
     <main className="stage node-chat">
@@ -98,11 +110,21 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
           <div className="source">
             <b>{runtime?.label ?? bot.runtime}</b>{model !== '' ? ` · ${model}` : ''} · <span className="node-chat-where"><MonitorSmartphone size={13} aria-hidden="true" /> on {node.name}</span>
           </div>
-          {folder !== undefined && (
+          {typing !== undefined && (
+            <FolderPathField example={typing} current={folder} onChoose={typeFolder} onCancel={() => setTyping(undefined)} />
+          )}
+          {typing === undefined && folder !== undefined && (
             <div className="folder-chip" data-set="true" title={`${bot.name} works in ${folder} on ${node.name}`}>
               <FolderOpen size={14} aria-hidden="true" />
               <code>{folderName}</code>
               <span className="node-chat-there">on {node.name}</span>
+              {canChoose && <button type="button" className="folder-link" onClick={startTyping}>Change</button>}
+            </div>
+          )}
+          {typing === undefined && folder === undefined && canChoose && (
+            <div className="folder-chip" data-set="false" title={`The folder ${bot.name} works in on ${node.name}`}>
+              <FolderOpen size={14} aria-hidden="true" />
+              <button type="button" className="folder-link" onClick={startTyping}>Work in a folder</button>
             </div>
           )}
         </div>
