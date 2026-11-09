@@ -281,6 +281,12 @@ function safeId(id: string): string {
   return clean === '' ? 'x' : clean
 }
 
+/** A task's name as a branch-name part: lowercase letters, digits and single dashes, at most 40 characters. */
+export function slugify(name: string): string {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 40).replace(/-+$/, '')
+  return slug === '' ? 'task' : slug
+}
+
 /** The remote's default branch: origin/HEAD, or what the remote itself reports. */
 async function defaultBranch(repoPath: string): Promise<string | undefined> {
   const local = await git(repoPath, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
@@ -295,28 +301,50 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
  * the remote's default branch (or the current HEAD when there is no remote).
  * @param options.repoPath - the project's repository.
  * @param options.dataDir - the app's data folder; worktrees live in `<dataDir>/worktrees/<projectId>/<taskId>`.
- * @returns the worktree's folder, its new branch, and the ref it started from.
+ * A task that already has a branch (`options.branch`, or one that exists under
+ * the name this task would get) gets its worktree back on that branch.
+ * The base is recorded in git config as `branch.<branch>.perkos-base`.
+ * @param options.name - the task's name; the branch is `perkos/<slug of name>-<shortId>`.
+ * @param options.branch - the task's existing branch, when it has one.
+ * @returns the worktree's folder, its branch, and the ref it started from.
  */
-export async function worktreeAdd(options: { repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string }): Promise<{ worktreePath: string; branch: string; baseRef: string }> {
+export async function worktreeAdd(options: { repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string }): Promise<{ worktreePath: string; branch: string; baseRef: string }> {
   const { repoPath } = options
   ensureFolder(repoPath)
   const task = safeId(options.taskId)
-  const branch = `perkos/${task}-${safeId(options.shortId)}`
+  const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
   return serialized(repoPath, async () => {
-    const remotes = await git(repoPath, ['remote'])
-    const hasOrigin = remotes.code === 0 && remotes.stdout.split('\n').some(each => each.trim() === 'origin')
-    let baseRef = 'HEAD'
-    if (hasOrigin) {
-      const fetched = await git(repoPath, ['fetch', '--prune', 'origin'], NETWORK_MS)
-      if (fetched.code !== 0) throw failure(fetched, 'Git could not fetch from origin.')
-      const name = await defaultBranch(repoPath)
-      if (name === undefined) throw new Error('Could not tell which branch is origin\'s default.')
-      baseRef = `origin/${name}`
+    const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
+    const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
+    let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
+    if (baseRef === undefined) {
+      baseRef = 'HEAD'
+      const remotes = await git(repoPath, ['remote'])
+      if (remotes.code === 0 && remotes.stdout.split('\n').some(each => each.trim() === 'origin')) {
+        // An existing branch is not cut again, so it needs no fresh fetch for its tip.
+        const fetched = await git(repoPath, ['fetch', '--prune', 'origin'], NETWORK_MS)
+        if (fetched.code !== 0 && !existing) throw failure(fetched, 'Git could not fetch from origin.')
+        const name = await defaultBranch(repoPath)
+        if (name === undefined && !existing) throw new Error('Could not tell which branch is origin\'s default.')
+        if (name !== undefined) baseRef = `origin/${name}`
+      }
     }
     await mkdir(dirname(worktreePath), { recursive: true })
-    const added = await git(repoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], NETWORK_MS)
-    if (added.code !== 0) throw failure(added, 'Git could not create the worktree.')
+    if (existing) {
+      // The folder is gone but git still lists it; forget it so the branch can be checked out again.
+      await git(repoPath, ['worktree', 'prune'])
+      const added = await git(repoPath, ['worktree', 'add', worktreePath, branch], NETWORK_MS)
+      if (added.code !== 0) throw failure(added, 'Git could not recreate the worktree on its branch.')
+    } else {
+      const added = await git(repoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], NETWORK_MS)
+      if (added.code !== 0) {
+        // It may have made the branch before failing; leave nothing behind.
+        await git(repoPath, ['branch', '-D', branch])
+        throw failure(added, 'Git could not create the worktree.')
+      }
+    }
+    await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
   })
 }

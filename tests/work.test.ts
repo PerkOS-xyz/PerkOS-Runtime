@@ -92,7 +92,9 @@ describe('agents working their tasks', () => {
       const a = ctx.projects.task(first.id)!
       const b = ctx.projects.task(second.id)!
       expect(a.worktree).toBe(join(dataDir, 'worktrees', first.projectId, first.id))
-      expect(a.branch).toBe(`perkos/${first.id}-${first.id.slice(0, 8)}`)
+      expect(a.branch).toBe(`perkos/first-${first.id.slice(0, 8)}`)
+      expect(b.branch).toBe(`perkos/second-${second.id.slice(0, 8)}`)
+      expect(git(repo, 'config', '--get', `branch.${a.branch}.perkos-base`)).toBe('origin/main')
       expect(a.worktree).not.toBe(b.worktree)
       expect(a.branch).not.toBe(b.branch)
       for (const saved of [a, b]) {
@@ -123,6 +125,37 @@ describe('agents working their tasks', () => {
       } finally {
         await reloaded.fiber.dispose()
       }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('recreates a task\'s worktree on its existing branch when the folder was deleted', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    try {
+      const { task } = setup(ctx)
+      const item = task('Fix the menu')
+      ctx.projects.setFolder(item.projectId, repo)
+      ctx.work.start(item.id)
+      await until(() => ctx.projects.task(item.id)?.status === 'Review')
+      const saved = ctx.projects.task(item.id)!
+      expect(saved.branch).toBe(`perkos/fix-the-menu-${item.id.slice(0, 8)}`)
+      rmSync(saved.worktree!, { recursive: true, force: true })
+      ctx.work.sendBack(item.id, 'Again')
+      await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+      const again = ctx.projects.task(item.id)!
+      expect(again.error ?? null).toBeNull()
+      expect(again.branch).toBe(saved.branch)
+      expect(git(again.worktree!, 'branch', '--show-current')).toBe(saved.branch)
     } finally {
       await ctx.fiber.dispose()
     }
