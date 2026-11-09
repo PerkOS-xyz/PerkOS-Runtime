@@ -26,6 +26,7 @@ import { Terminals } from './terminals'
 import { Usage } from './usage'
 import { LiveTurns } from './live'
 import { Knowledge } from './knowledge'
+import { KnowledgeSync } from './knowledge-sync'
 import { Nodes } from './nodes'
 
 export interface CoreOptions {
@@ -64,6 +65,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Work, { dataDir: options.dataDir })
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
+  await ctx.plugin(KnowledgeSync)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)

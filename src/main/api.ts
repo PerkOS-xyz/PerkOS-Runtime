@@ -11,6 +11,7 @@ import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus } from './core/git'
+import type {} from './core/knowledge-sync'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 
@@ -28,6 +29,8 @@ export interface ApiHost {
   pickFolder(current: string | undefined): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
+  /** Set when the client is another computer with PerkOS Agent, linked to this one: its node id. */
+  peer?: string
   /** Show a folder of this computer in the file manager; only the computer's own window can. */
   openFolder?(path: string): Promise<void>
 }
@@ -97,6 +100,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Models, subscriptions and keys are set up by the person at the computer itself, never from another device.
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Agent on the computer itself.')
+  }
+  const linkedOnly = (): void => {
+    if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
@@ -262,6 +268,34 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // How this client chooses folders: the native picker on the computer itself, a typed path elsewhere.
     'folders.info': () => ({ picker: host.local, home: homedir(), example: folderExample() }),
+    // Knowledge sync: only a linked computer (or this computer's own window) may, never a paired phone.
+    'knowledge.sync.hello': () => {
+      linkedOnly()
+      return { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id) }
+    },
+    'knowledge.sync.entries': scopeId => {
+      linkedOnly()
+      return ctx.knowledge.syncEntries(text(scopeId, 'scope')).entries
+    },
+    'knowledge.sync.read': (scopeId, ids) => {
+      linkedOnly()
+      return ctx.knowledge.syncRead(text(scopeId, 'scope'), Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [])
+    },
+    'knowledge.sync.apply': (scopeId, changes) => {
+      linkedOnly()
+      ctx.knowledge.syncApply(text(scopeId, 'scope'), (Array.isArray(changes) ? changes : []).flatMap(change => {
+        const id = field(change, 'id')
+        if (typeof id !== 'string') return []
+        const path = field(change, 'path')
+        const content = field(change, 'content')
+        return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}), ...(field(change, 'deleted') === true ? { deleted: true } : {}) }]
+      }))
+    },
+    'knowledge.sync.now': async () => {
+      linkedOnly()
+      const online = ctx.nodes.list().filter(node => node.state === 'online')
+      return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch(() => []) })))
+    },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.list': () => ctx.nodes.list(),
     'nodes.link': (address, code) => {

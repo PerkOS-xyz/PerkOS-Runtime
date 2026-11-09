@@ -140,8 +140,11 @@ export class RemoteAccess {
   private session(deviceId: string): { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout } {
     let session = this.sessions.get(deviceId)
     if (session === undefined) {
+      // Another computer with PerkOS Agent says which node it is when it links; a phone does not.
+      const nodeId = this.devices().find(device => device.id === deviceId)?.nodeId
       const host: ApiHost = {
         local: false,
+        ...(nodeId === undefined ? {} : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },
