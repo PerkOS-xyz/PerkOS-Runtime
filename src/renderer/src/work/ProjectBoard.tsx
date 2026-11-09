@@ -1,6 +1,8 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
-import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import { shortNodeName } from '../../../shared/projects-across-nodes'
+import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { TerminalPanel } from '../chat/TerminalPanel'
@@ -63,6 +65,18 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
+  // Who leads the project, and what Sparky needs from the person.
+  const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
+  useEffect(() => {
+    window.perkos.coordination.get(project.id).then(setCoordination, () => undefined)
+    return window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'coordination' && event.projectId === project.id) setCoordination({ ...(event.lead === undefined ? {} : { lead: event.lead }), messages: event.messages })
+    })
+  }, [project.id])
+  const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
+  // What the lead decided lately, said once on the board for half a day.
+  const decided = coordination.messages.filter(message => message.kind === 'escalation' && message.to === 'lead' && message.answer?.startsWith('Sparky gave ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 3)
+  const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [terminal, setTerminal] = useState(false)
   // Another project's board starts without a terminal.
@@ -119,6 +133,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
             <span className="board-progress">
               {tasks.length > 0 && <span className="board-progress-bar" aria-hidden="true"><i style={{ width: `${Math.round((done / tasks.length) * 100)}%` }} /></span>}
               {tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done`}
+              {coordination.lead !== undefined && crews.length > 1 && <span className="board-lead" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</span>}
             </span>
           </h1>
           <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>
@@ -146,6 +161,27 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         {showChat && chat}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
+          {(questions.length > 0 || decided.length > 0) && !gitOpen && !knowledge && (
+            <section className="lead-notes" aria-label="Sparky needs you">
+              <header>
+                {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
+                {questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}
+              </header>
+              <ul>
+                {questions.map(message => {
+                  const task = tasks.find(item => item.id === message.taskId)
+                  return (
+                    <li key={message.id}>
+                      <span className="lead-note-text">{message.text}</span>
+                      {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
+                      <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
+                    </li>
+                  )
+                })}
+                {decided.map(message => <li key={message.id} data-decided="true"><span className="lead-note-text">{message.answer}</span></li>)}
+              </ul>
+            </section>
+          )}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : knowledge

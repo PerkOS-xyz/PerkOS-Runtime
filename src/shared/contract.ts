@@ -298,6 +298,35 @@ export interface ProjectPlan {
   createdAt: number
 }
 
+/** Who leads a project now: the computer whose Sparky plans it and decides what to do with a task that keeps failing. */
+export interface ProjectLead {
+  holder: string
+  holderName: string
+  /** The turn ends then unless the lead plans or decides again. */
+  until: number
+}
+
+/**
+ * One message between the computers of a project and the person, as PerkOS
+ * Cloud names them: a computer escalates a task that failed twice to the
+ * lead; the lead's Sparky gives it to another agent, or asks the person.
+ */
+export interface CoordinationMessage {
+  id: string
+  kind: 'escalation' | 'question'
+  from: string
+  fromName: string
+  /** `lead` for whoever leads, `person` for the person. */
+  to: 'lead' | 'person'
+  taskId?: string
+  text: string
+  /** Settled: the lead decided, or the person dealt with it. */
+  ok?: boolean
+  /** What was decided, in one sentence. */
+  answer?: string
+  ts: number
+}
+
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
   nodeId: string
@@ -612,6 +641,7 @@ export type CoreEvent =
   | { type: 'projects'; projects: Project[] }
   | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
+  | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'work'; work: WorkState[] }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
@@ -735,6 +765,12 @@ export interface PerkosApi {
     approve(projectId: string, planId: string, autoRun: boolean): Promise<ProjectPlan>
     /** Drop the plan; nothing is added. */
     discard(projectId: string, planId: string): Promise<void>
+  }
+  /** Who leads a project, and the messages between its computers and the person. */
+  coordination: {
+    get(projectId: string): Promise<{ lead?: ProjectLead; messages: CoordinationMessage[] }>
+    /** The person dealt with a message for them. */
+    done(projectId: string, messageId: string): Promise<void>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>

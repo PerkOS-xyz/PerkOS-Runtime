@@ -69,6 +69,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       approve: (projectId, planId, autoRun) => call('plans.approve', projectId, planId, autoRun),
       discard: (projectId, planId) => call('plans.discard', projectId, planId),
     },
+    coordination: {
+      get: projectId => call('coordination.get', projectId),
+      done: (projectId, messageId) => call('coordination.done', projectId, messageId),
+    },
     tasks: {
       list: projectId => call('tasks.list', projectId),
       create: draft => call('tasks.create', draft),
