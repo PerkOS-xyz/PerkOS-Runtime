@@ -83,6 +83,9 @@ export interface Task {
   error?: string
   /** The person's note when they sent the work back. */
   feedback?: string
+  /** The branch and working copy kept for this task's runs. */
+  branch?: string
+  worktree?: string
   createdAt: number
   updatedAt: number
 }

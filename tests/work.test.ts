@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -29,6 +30,7 @@ afterEach(() => {
 /** A runtime whose answers the test sets through `reply`. */
 const fake: BotRuntime = {
   id: 'fake',
+  worksInFolders: true,
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
   async *chat(request) {
     for await (const delta of reply(request)) yield { type: 'text', delta }
@@ -59,6 +61,94 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
 }
 
 describe('agents working their tasks', () => {
+  it('isolates concurrent tasks and reuses a saved worktree when sent back', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    try {
+      const { task } = setup(ctx)
+      const first = task('First')
+      const other = ctx.bots.create({ name: 'Other', role: '', runtime: 'fake', model: '', instructions: '' })
+      const second = ctx.projects.createTask({ projectId: first.projectId, name: 'Second', agentId: other.id })
+      ctx.projects.setFolder(first.projectId, repo)
+      ctx.projects.setAccess(first.projectId, 'full')
+      const requests: RuntimeChatRequest[] = []
+      const releases: (() => void)[] = []
+      reply = async function* (request) {
+        requests.push(request)
+        await new Promise<void>(resolve => releases.push(resolve))
+        yield 'Finished'
+      }
+      ctx.work.start(first.id)
+      ctx.work.start(second.id)
+      await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(2)
+      const a = ctx.projects.task(first.id)!
+      const b = ctx.projects.task(second.id)!
+      expect(a.worktree).toBe(join(dataDir, 'worktrees', first.projectId, first.id))
+      expect(a.branch).toBe(`perkos/${first.id}-${first.id.slice(0, 8)}`)
+      expect(a.worktree).not.toBe(b.worktree)
+      expect(a.branch).not.toBe(b.branch)
+      for (const saved of [a, b]) {
+        expect(git(saved.worktree!, 'branch', '--show-current')).toBe(saved.branch)
+        const request = requests.find(item => item.workspace?.folder === saved.worktree)
+        expect(request?.workspace?.access).toBe('full')
+        expect(request?.messages.at(-1)?.content).toContain(saved.worktree)
+      }
+      writeFileSync(join(a.worktree!, 'shared.txt'), 'first task change')
+      expect(readFileSync(join(b.worktree!, 'shared.txt'), 'utf8')).toBe('original')
+      expect(readFileSync(join(repo, 'shared.txt'), 'utf8')).toBe('original')
+      releases.forEach(release => release())
+      await until(() => ctx.work.states().length === 0)
+      expect(existsSync(a.worktree!)).toBe(true)
+      const reloaded = await core()
+      try {
+        expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
+        reloaded.work.sendBack(a.id, 'Keep going')
+        await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(3)
+        expect(requests[2]?.workspace?.folder).toBe(a.worktree)
+        expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
+        releases[2]!()
+        await until(() => reloaded.work.states().length === 0)
+        const approved = reloaded.work.approve(a.id)
+        expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(existsSync(a.worktree!)).toBe(true)
+        expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
+      } finally {
+        await reloaded.fiber.dispose()
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps a non-repository project in its existing folder', async () => {
+    const ctx = await core()
+    try {
+      const { task } = setup(ctx)
+      const item = task('Ordinary folder')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      let folder: string | undefined
+      reply = async function* (request) {
+        folder = request.workspace?.folder
+        yield 'Finished'
+      }
+      ctx.work.start(item.id)
+      await until(() => ctx.work.states().length === 0)
+      expect(folder).toBe(dataDir)
+      expect(ctx.projects.task(item.id)?.branch).toBeUndefined()
+      expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('moves a started task to In progress, streams the work, and waits in Review until the person approves', async () => {
     const ctx = await core()
     const { task } = setup(ctx)
