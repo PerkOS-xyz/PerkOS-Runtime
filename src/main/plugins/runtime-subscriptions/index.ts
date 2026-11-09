@@ -6,15 +6,18 @@
  * vendor's tokens.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import type { ApprovalView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
 import { computerName } from '../../core/computer'
+import { describeTool } from '../../engine/tools'
 import { readJson, writeJson } from '../../core/store'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
-import { type Account, type LoginPrompt, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
+import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
+import { type Account, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -49,6 +52,45 @@ export function promptOf(request: Pick<RuntimeChatRequest, 'bot' | 'messages'>):
 }
 
 const isText = (value: unknown): value is string => typeof value === 'string'
+
+/** The pieces one Claude Code turn with live approvals carries. */
+interface Approvals {
+  server: Awaited<ReturnType<typeof startApprovalsServer>>
+  queue: ChunkQueue
+  pending: Map<string, { request: ApprovalRequest; view: ApprovalView; resolve: (answer: ApprovalAnswer) => void }>
+}
+
+/** A one-producer, one-consumer queue of chunks; `close()` releases the reader. */
+class ChunkQueue {
+  private readonly items: RuntimeChunk[] = []
+  private waiter: ((value: RuntimeChunk | undefined) => void) | undefined
+  private closed = false
+
+  push(chunk: RuntimeChunk): void {
+    if (this.closed) return
+    if (this.waiter !== undefined) {
+      const resolve = this.waiter
+      this.waiter = undefined
+      resolve(chunk)
+      return
+    }
+    this.items.push(chunk)
+  }
+
+  close(): void {
+    this.closed = true
+    if (this.waiter === undefined) return
+    const resolve = this.waiter
+    this.waiter = undefined
+    resolve(undefined)
+  }
+
+  async take(): Promise<RuntimeChunk | undefined> {
+    if (this.items.length > 0) return this.items.shift()
+    if (this.closed) return undefined
+    return new Promise(resolve => { this.waiter = resolve })
+  }
+}
 
 function realFolder(folder: string): string {
   try {
@@ -373,14 +415,20 @@ class SubscriptionRuntime implements BotRuntime {
     // In a folder, the vendor's own agent works there with its tools; otherwise it only talks, from an empty workspace.
     const working = request.workspace !== undefined && this.vendor.agent !== undefined ? request.workspace : undefined
     const cwd = working?.folder ?? this.workspace
-    const { args, stdin } = working !== undefined && this.vendor.agent !== undefined
-      ? this.vendor.agent({ system, prompt: promptOf(request), model: request.model, cwd, access: working.access })
-      : this.vendor.chat({ system, prompt: promptOf(request), model: request.model, cwd })
-    // The folder as the agent reports paths in it: the real path (on macOS /var is /private/var).
     const state: ReadState = { streamed: false, ...(working === undefined ? {} : { folder: realFolder(working.folder) }) }
+    // Live approvals: Claude Code reaches a loopback MCP endpoint for anything outside its allow list.
+    const live = working?.live === true && working.access === 'ask' && this.vendor.id === CLAUDE_CODE.id
+    const approvals = live && working !== undefined ? await this.startApprovals(state.folder ?? working.folder, request.signal) : undefined
+    const { args, stdin } = working !== undefined && this.vendor.agent !== undefined
+      ? this.vendor.agent({ system, prompt: promptOf(request), model: request.model, cwd, access: working.access, ...(approvals === undefined ? {} : { approvals: { url: approvals.server.url, token: approvals.server.token, toolName: approvals.server.toolName } }) })
+      : this.vendor.chat({ system, prompt: promptOf(request), model: request.model, cwd })
     try {
-      for await (const line of cliLines(binary, args, { cwd, signal: request.signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
-        yield* this.vendor.read(line, state)
+      if (approvals === undefined) {
+        for await (const line of cliLines(binary, args, { cwd, signal: request.signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
+          yield* this.vendor.read(line, state)
+        }
+      } else {
+        yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals)
       }
       if (this.lapsed) {
         this.lapsed = false
@@ -402,6 +450,93 @@ class SubscriptionRuntime implements BotRuntime {
         this.onChange()
       }
       throw error
+    } finally {
+      await approvals?.server.stop()
+    }
+  }
+
+  /**
+   * Start the loopback MCP endpoint for one Claude Code turn. The endpoint
+   * auto-allows anything that matches `CLAUDE_ASK_TOOLS`; everything else is
+   * put on a queue as an `approval` chunk the chat can emit, and the person's
+   * Allow or Refuse unblocks it.
+   */
+  private async startApprovals(folder: string, signal: AbortSignal): Promise<Approvals> {
+    const queue = new ChunkQueue()
+    const pending = new Map<string, {
+      request: ApprovalRequest
+      view: ApprovalView
+      resolve: (answer: ApprovalAnswer) => void
+    }>()
+    const server = await startApprovalsServer({
+      onApproval: async request => {
+        // The host's own allow list runs free, so a person is not asked for an `ls` or an edit inside the folder.
+        if (matchesAllow(request.toolName, request.input, folder)) {
+          return { behavior: 'allow', updatedInput: request.input }
+        }
+        if (signal.aborted) return { behavior: 'deny', message: 'The turn stopped before this could be answered.' }
+        const view: ApprovalView = {
+          id: randomUUID(),
+          tool: request.toolName.toLowerCase(),
+          reason: describeTool(request.toolName.toLowerCase(), JSON.stringify(request.input), folder),
+          state: 'asking',
+        }
+        return new Promise<ApprovalAnswer>(resolve => {
+          pending.set(view.id, { request, view, resolve })
+          queue.push({
+            type: 'approval',
+            approval: view,
+            answer: allow => {
+              const entry = pending.get(view.id)
+              if (entry === undefined) return
+              pending.delete(view.id)
+              const settled: ApprovalView = { ...view, state: allow ? 'allowed' : 'refused' }
+              queue.push({ type: 'approval', approval: settled })
+              entry.resolve(allow
+                ? { behavior: 'allow', updatedInput: entry.request.input }
+                : { behavior: 'deny', message: 'The person on this chat refused this tool.' })
+            },
+          })
+        })
+      },
+    })
+    return { server, queue, pending }
+  }
+
+  /** Pump the CLI's output into one queue alongside approval chunks. */
+  private async *pumpWithApprovals(binary: string, args: string[], cwd: string, stdin: string | undefined, signal: AbortSignal, state: ReadState, approvals: Approvals): AsyncGenerator<RuntimeChunk> {
+    const { queue, pending } = approvals
+    const withdrawPending = (): void => {
+      for (const [, entry] of pending) {
+        queue.push({ type: 'approval', approval: { ...entry.view, state: 'withdrawn' } })
+        entry.resolve({ behavior: 'deny', message: 'The turn stopped before this could be answered.' })
+      }
+      pending.clear()
+    }
+    // Pump the CLI's lines into the queue in the background; the generator reads from the queue.
+    let cliError: Error | undefined
+    const cliTask = (async () => {
+      try {
+        for await (const line of cliLines(binary, args, { cwd, signal, ...(stdin === undefined ? {} : { input: stdin }) })) {
+          for (const chunk of this.vendor.read(line, state)) queue.push(chunk)
+        }
+      } catch (error) {
+        cliError = error instanceof Error ? error : new Error(String(error))
+      } finally {
+        withdrawPending()
+        queue.close()
+      }
+    })()
+    try {
+      for (;;) {
+        const next = await queue.take()
+        if (next === undefined) break
+        yield next
+      }
+      await cliTask
+      if (cliError !== undefined) throw cliError
+    } finally {
+      withdrawPending()
     }
   }
 }
