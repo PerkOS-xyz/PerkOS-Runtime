@@ -20,7 +20,7 @@ export interface Crew {
  * @returns the computer that does the task, or undefined when nobody does yet.
  */
 export function crewOf(crews: readonly Crew[], task: Pick<Task, 'ownerNode' | 'agentId'>): Crew | undefined {
-  if (task.agentId === undefined) return undefined
+  if ((task.agentId ?? '') === '' && (task.ownerNode ?? '') === '') return undefined
   return task.ownerNode === undefined ? crews.find(crew => crew.local) : crews.find(crew => crew.nodeId === task.ownerNode)
 }
 
@@ -45,7 +45,7 @@ export function ownerShort(crews: readonly Crew[], task: Pick<Task, 'ownerNode' 
  * for this one, a screen and a short name for a linked one.
  */
 export function ComputerChip({ crews, task }: { crews: readonly Crew[]; task: Task }) {
-  if (task.agentId === undefined) return null
+  if (task.agentId === undefined && task.ownerNode === undefined) return null
   const crew = crewOf(crews, task)
   const local = crew?.local === true
   const name = ownerShort(crews, task) ?? 'Another computer'

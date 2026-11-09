@@ -11,7 +11,10 @@
  * computer yet are for the person, or the leader, to give one.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Task, TaskPriority } from '../../shared/contract'
+import type { TaskPriority } from '../../shared/contract'
+import { waitingFor } from '../../shared/tasks'
+
+export { waitingFor }
 import type {} from './nodes'
 import type {} from './projects'
 import type {} from './work'
@@ -27,18 +30,6 @@ const SETTLE_MS = 300
 /** A look every so often, besides the changes that start one. */
 const EVERY_MS = 60_000
 const RANK: Record<TaskPriority, number> = { High: 0, Medium: 1, Low: 2 }
-
-/**
- * @param board - a project's board.
- * @returns for each task, the tasks it waits for that are not Done yet. A task deleted since does not hold anything up.
- */
-export function waitingFor(board: readonly Task[]): Map<string, Task[]> {
-  const byId = new Map(board.map(task => [task.id, task]))
-  return new Map(board.map(task => [task.id, (task.parents ?? []).flatMap(id => {
-    const parent = byId.get(id)
-    return parent === undefined || parent.status === 'Done' ? [] : [parent]
-  })]))
-}
 
 export class Scheduler extends Service {
   static readonly inject = ['projects', 'work', 'nodes']

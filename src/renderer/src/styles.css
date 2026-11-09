@@ -753,6 +753,18 @@ button { cursor: pointer; }
 .task-diff { max-height: 280px; margin: 0 0 12px; }
 .review-actions.merge-wait > span { display: inline-flex; align-items: center; gap: 7px; }
 .review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
+.board-card-waits { font-family: var(--font-mono); font-size: 10.5px; line-height: 1.4; color: var(--text-faint); }
+.board-card-waits::before { content: '◷ '; }
+/* Run on its own: lit like the board's other live states while it is on. */
+.auto-run[aria-pressed='true'] { color: var(--ember-soft); border-color: rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.08); }
+.auto-run[aria-pressed='true'] svg { fill: currentColor; }
+.task-parents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.task-parents select { flex: 1; min-width: 160px; }
+.parent-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); font-size: 12.5px; }
+.parent-chip[data-done='true'] { color: var(--ok); border-color: rgba(127, 214, 163, 0.35); }
+.parent-chip button { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
+.parent-chip button:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.parent-chip svg { width: 12px; height: 12px; }
 .conflict-box { margin: 4px 0 14px; padding: 10px 12px 12px; border-radius: 12px; border: 1px dashed rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.05); display: flex; flex-direction: column; gap: 8px; }
 .conflict-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ember-soft); }
 .conflict-head svg { width: 14px; height: 14px; flex: none; }

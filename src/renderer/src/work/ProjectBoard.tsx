@@ -1,11 +1,12 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
+import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
 import type { Bot, GitStatus, Project, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { checksOf, pullNumber } from '../../../shared/proof'
+import { waitingFor } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { GitPanel } from './GitPanel'
 import { STATUSES, TaskDialog } from './Dialogs'
@@ -85,7 +86,16 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   }, [work.length, readGit])
   const done = tasks.filter(task => task.status === 'Done').length
   // Ready: assigned, not running anywhere, and on a computer that is reachable now.
-  const ready = tasks.filter(task => task.status === 'Backlog' && task.agentId !== undefined && task.dispatchState === undefined && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
+  const waiting = waitingFor(tasks)
+  // Ready: given to an agent or a computer, not running anywhere, waiting for nothing, and on a computer that is reachable now.
+  const ready = tasks.filter(task => task.status === 'Backlog' && (task.agentId !== undefined || task.ownerNode !== undefined)
+    && (task.dispatchState === undefined || task.dispatchState === 'held' || task.dispatchState === 'failed')
+    && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
+  const autoRun = project.autoRun === true
+  const toggleAutoRun = (): void => {
+    setError(undefined)
+    window.perkos.projects.setAutoRun(project.id, !autoRun).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
   const startReady = (): void => {
     setError(undefined)
     for (const task of ready) window.perkos.tasks.start(task.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
@@ -127,7 +137,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           {onToggleKnowledge !== undefined && <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { setGitOpen(false); onToggleKnowledge() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>}
           {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
           <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
-          {ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
+          <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>
+          {!autoRun && ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
           <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>
         </div>
       </header>
@@ -168,6 +179,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
                       const merging = run === undefined && task.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
                       const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
+                      const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
                       return (
                         <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
@@ -199,12 +211,13 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
-                            {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.error}</span>}
+                            {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits">Waits for {blockers.map(each => each.name).join(', ')}</span>}
+                            {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
                             <span className="board-card-foot">
                               <span className="priority" data-priority={task.priority}>{task.priority}</span>
                               {crews.length > 1 && <ComputerChip crews={crews} task={task} />}
                               {agentName === undefined
-                                ? <span className="board-card-agent muted">Nobody yet</span>
+                                ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
                                 : (
                                   <span className="board-card-agent">
                                     <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
@@ -230,6 +243,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <TaskDialog
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
+          tasks={tasks}
           projectId={project.id}
           crews={crews}
           {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
