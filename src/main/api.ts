@@ -12,6 +12,8 @@ import { field } from './core/json'
 import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus } from './core/git'
 import type {} from './core/knowledge-sync'
+import { cleanVector } from './core/oplog'
+import { isSharedScope } from './core/oplog-sync'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 
@@ -103,6 +105,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   }
   const linkedOnly = (): void => {
     if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
+  }
+  const sharedScope = (value: unknown): string => {
+    if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync shared data.')
+    const scope = text(value, 'scope')
+    if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
+    return scope
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
@@ -295,6 +303,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linkedOnly()
       const online = ctx.nodes.list().filter(node => node.state === 'online')
       return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch(() => []) })))
+    },
+    // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
+    // and only for the global scope and the projects this computer has.
+    'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
+    'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
+    'oplog.apply': (scope, ops) => {
+      const shared = sharedScope(scope)
+      return { report: ctx.oplog.apply(shared, Array.isArray(ops) ? ops : []), vector: ctx.oplog.vector(shared) }
     },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.list': () => ctx.nodes.list(),

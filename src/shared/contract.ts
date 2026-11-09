@@ -530,6 +530,8 @@ export type CoreEvent =
   | { type: 'nodes'; nodes: NodeView[] }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
+  | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
