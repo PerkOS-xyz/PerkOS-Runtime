@@ -105,8 +105,12 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
       ctx.projects.setFolder(project.id, folder)
       expect(() => ctx.projects.setAllowed(project.id, ['npm test && rm -rf ~'])).toThrow(/not one plain command/)
+      // The window hears of the new list, as of any change to the board's settings.
+      const told: Array<string[] | undefined> = []
+      ctx.on('projects/changed', projects => told.push(projects.find(each => each.id === project.id)?.allow))
       expect(ctx.projects.setAllowed(project.id, ['npm run e2e', ' npm  run e2e ', 'make preview']).allow).toEqual(['npm run e2e', 'make preview'])
       expect(ctx.oplog.get(`project:${project.id}`, 'project', project.id)?.['allow']).toEqual(['npm run e2e', 'make preview'])
+      expect(told.at(-1)).toEqual(['npm run e2e', 'make preview'])
 
       const own = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
       ctx.work.start(own.id)
