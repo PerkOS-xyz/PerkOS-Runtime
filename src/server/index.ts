@@ -41,11 +41,11 @@ await remote.start()
 const showCode = (): void => {
   const status = remote.pair()
   if (status.problem !== undefined) {
-    console.error(`PerkOS Agent could not open port ${port}: ${status.problem}`)
+    console.error(`PerkOS Runtime could not open port ${port}: ${status.problem}`)
     return
   }
   console.log('')
-  console.log('PerkOS Agent is running. Open it on your phone or another computer:')
+  console.log('PerkOS Runtime is running. Open it on your phone or another computer:')
   for (const url of status.urls) console.log(`  ${url}`)
   if (status.urls.length === 0) console.log(`  (no network found; http://127.0.0.1:${port} works on this computer)`)
   console.log(`Pairing code: ${status.pairing?.code ?? ''}  (works once, for 10 minutes; press Enter for a new one)`)

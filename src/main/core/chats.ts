@@ -122,7 +122,7 @@ export class Chats extends Service {
       const shared = typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>)['shared'] === true
       const message: ChatMessage = {
         role: 'assistant',
-        content: `Stopped before the answer finished: PerkOS Agent closed on ${computerName()}. Send your message again to continue.`,
+        content: `Stopped before the answer finished: PerkOS Runtime closed on ${computerName()}. Send your message again to continue.`,
         at: Date.now(),
         partial: true,
         ...(shared && typeof botId === 'string' ? { botId } : {}),
@@ -436,7 +436,7 @@ export class Chats extends Service {
     ].join('\n')
     const access = turn.access
     const persona = [
-      `You are ${bot.name}, an agent in PerkOS Agent. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
+      `You are ${bot.name}, an agent in PerkOS Runtime. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
       access === 'full'
         ? 'You have full access to this computer: run any command the task needs, inside or outside the folder, without asking. Be careful with anything that cannot be undone.'
         : 'Inside the folder you can run any command. A command that writes outside it needs the person\'s approval: request it with a short reason.',

@@ -166,7 +166,7 @@ export class Work extends Service {
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
       const agent = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: `PerkOS Agent closed while ${agent?.name ?? 'the agent'} was working on it. Start it again.` })
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: null, error: `PerkOS Runtime closed while ${agent?.name ?? 'the agent'} was working on it. Start it again.` })
       moved += 1
     }
     this.note()
@@ -522,7 +522,7 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
-        persona: [`You are ${agent.name}, an agent in PerkOS Agent, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n'),
+        persona: [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n'),
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
         earlier: '',
