@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -12,7 +12,7 @@ import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { sharedData } from './shared-data'
 import { ActivityStore } from '../src/renderer/src/work/activity-store'
-import { cardActivity } from '../src/shared/activity'
+import { ActivityThrottle, cardActivity } from '../src/shared/activity'
 import type { CoreEvent } from '../src/shared/contract'
 
 const machines: Array<{ ctx: Context; dir: string; remote?: RemoteAccess }> = []
@@ -50,8 +50,8 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
       yield { type: 'text', delta: 'Finished.' }
     },
   }))
-  const emits: number[] = []; const ages: number[] = []
-  source.ctx.on('work/activity', (_id, text, age) => { if (text !== undefined) { emits.push(Date.now()); ages.push(age) } })
+  const ages: number[] = []
+  source.ctx.on('work/activity', (_id, text, age) => { if (text !== undefined) { ages.push(age) } })
   const store = new ActivityStore(); const events: CoreEvent[] = []; const arrivals: number[] = []
   target.ctx.on('nodes/event', (nodeId, event) => { events.push(event); if (event.type === 'activity' && event.text !== undefined) arrivals.push(Date.now()); store.handle({ type: 'node/event', nodeId, event }) })
   await laptop.ctx.nodes.link(`127.0.0.1:${home.remote.status().port}`, home.remote.pair().pairing!.code)
@@ -60,7 +60,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
   source.ctx.emit('work/activity', 'clock-skew', 'Reading clock.ts', skewedNow - (skewedNow - 1000))
   await until(() => store.get('clock-skew') !== undefined)
   expect(Math.abs(store.get('clock-skew')!.at - (Date.now() - 1000))).toBeLessThan(250)
-  emits.length = 0; ages.length = 0; arrivals.length = 0
+  ages.length = 0; arrivals.length = 0
   const agent = source.ctx.bots.create({ name: 'Builder', role: '', runtime: 'activity-test', model: '', instructions: '' })
   const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Activity' })
   source.ctx.projects.setFolder(project.id, source.dir)
@@ -77,7 +77,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
     expect(view().text).toBe('Running npm test')
     resume(); await until(() => store.get(task.id)?.text === 'Thinking...')
     expect(arrivals.length).toBeGreaterThanOrEqual(3)
-    for (let i = 1; i < emits.length; i++) expect(emits[i]! - emits[i - 1]!).toBeGreaterThanOrEqual(1000)
+    // Exact sender timing is checked with fake timers below; network arrivals include scheduling jitter.
     expect(ages.some(age => age > 100 && age < 5000)).toBe(true)
     expect(arrivals.at(-1)! - arrivals[0]!).toBeGreaterThan(500)
     await new Promise(resolve => setTimeout(resolve, 250))
@@ -129,4 +129,47 @@ it('regression negative age is clamped to zero', async () => {
   const at = (events[0] as { at: number }).at
   expect(at).toBeGreaterThanOrEqual(before)
   expect(at).toBeLessThanOrEqual(Date.now())
+})
+
+it('sender emits at most once per second per task and delivers the newest pending activity', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(10_000)
+  const send = vi.fn()
+  const throttle = new ActivityThrottle(send)
+  const update = (id: string, text: string) => throttle.update(id, { text, at: Date.now() })
+  try {
+    update('a', 'first')
+    vi.advanceTimersByTime(100)
+    update('a', 'superseded')
+    update('b', 'independent')
+    vi.advanceTimersByTime(400)
+    update('a', 'newest')
+    update('b', 'pending')
+    vi.advanceTimersByTime(499)
+    expect(send.mock.calls).toEqual([
+      ['a', { text: 'first', at: 10_000 }],
+      ['b', { text: 'independent', at: 10_100 }],
+    ])
+    vi.advanceTimersByTime(1)
+    expect(send.mock.calls).toEqual([
+      ['a', { text: 'first', at: 10_000 }],
+      ['b', { text: 'independent', at: 10_100 }],
+      ['a', { text: 'newest', at: 10_500 }],
+    ])
+    update('a', 'next second')
+    vi.advanceTimersByTime(99)
+    expect(send).toHaveBeenCalledTimes(3)
+    vi.advanceTimersByTime(1)
+    expect(send).toHaveBeenLastCalledWith('b', { text: 'pending', at: 10_500 })
+    vi.advanceTimersByTime(899)
+    expect(send).toHaveBeenCalledTimes(4)
+    vi.advanceTimersByTime(1)
+    expect(send).toHaveBeenCalledTimes(5)
+    expect(send).toHaveBeenLastCalledWith('a', { text: 'next second', at: 11_000 })
+    vi.advanceTimersByTime(2000)
+    expect(send).toHaveBeenCalledTimes(5)
+  } finally {
+    throttle.dispose()
+    vi.useRealTimers()
+  }
 })
