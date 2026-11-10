@@ -1784,3 +1784,5 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .git-sync-step button { flex: 1; justify-content: center; }
 .git-pr { border-color: rgba(127, 214, 163, 0.35); }
 @media (max-width: 900px) { .git-body { grid-template-columns: 1fr; } }
+
+.plan-warning { color: var(--warn); font-size: 12.5px; overflow-wrap: anywhere; }

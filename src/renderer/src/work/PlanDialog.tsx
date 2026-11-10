@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import type { Bot, CoreEvent, PlanTask, Project, ProjectPlan } from '../../../shared/contract'
+import { planFileOverlaps } from '../../../shared/plans'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -82,6 +83,7 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
     window.perkos.plans.discard(project.id, plan.id).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const tasks = plan?.state === 'plan_proposed' ? plan.tasks : []
+  const overlaps = planFileOverlaps(tasks)
   const done = plan !== undefined && plan.state !== 'plan_proposed'
 
   return (
@@ -106,6 +108,12 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
             <p className="dialog-lead">
               {tasks.length === 0 ? 'Sparky has nothing to add right now.' : `Drafted by Sparky on ${shortNodeName(plan.byName)}. Change who does what, drop what you do not want, then add it to the board. Every computer on the project sees this plan.`}
             </p>
+            {overlaps.length > 0 && (
+              <div className="plan-warning" role="alert">
+                <p>These tasks list the same files. Review their dependencies before starting overlapping work.</p>
+                <ul>{overlaps.map(overlap => <li key={overlap.file}><code>{overlap.file}</code>: {overlap.tasks.map(task => task.name).join(', ')}</li>)}</ul>
+              </div>
+            )}
             <ol className="plan-list">
               {tasks.map((task, index) => {
                 const crew = crews.find(each => each.nodeId === task.ownerNode)
@@ -118,6 +126,7 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
                     <span className="plan-text">
                       <span className="plan-name">{task.name}</span>
                       {task.prompt !== '' && <span className="plan-prompt">{task.prompt}</span>}
+                      {(task.files?.length ?? 0) > 0 && <span className="plan-prompt"><b>Files</b> {task.files?.join(', ')}</span>}
                       {task.acceptance !== '' && <span className="plan-done"><b>Done when</b> {task.acceptance}</span>}
                       {after.length > 0 && <span className="plan-after">After {after.map(each => `${tasks.indexOf(each) + 1}. ${each.name}`).join(', ')}</span>}
                     </span>

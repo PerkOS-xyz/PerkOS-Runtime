@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
+import { planFileOverlaps } from '../src/shared/plans'
 import type { RosterNode } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -49,12 +50,38 @@ describe('reading Sparky\'s draft', () => {
     expect(() => readDraft('No plan today.', roster, 'laptop')).toThrow(/could not be read/)
   })
 
+  it('cleans draft file lists and finds files shared by distinct tasks', () => {
+    const tasks = readDraft(JSON.stringify({ tasks: [
+      { key: 'a', name: 'First', files: [' src/shared.ts ', 'src/shared.ts', '', 42, 'src/first.ts'] },
+      { key: 'b', name: 'Second', files: ['src/shared.ts'], after: ['a'] },
+      { key: 'c', name: 'Legacy' },
+      { key: 'd', name: 'Malformed', files: 'src/shared.ts' },
+    ] }), roster, 'laptop')
+    expect(tasks[0]?.files).toEqual(['src/shared.ts', 'src/first.ts'])
+    expect(tasks[2]?.files).toEqual([])
+    expect(tasks[3]?.files).toEqual([])
+    expect(planFileOverlaps(tasks)).toEqual([{ file: 'src/shared.ts', tasks: tasks.slice(0, 2) }])
+    expect(planFileOverlaps(tasks.slice(1))).toEqual([])
+    expect(planFileOverlaps([{ ...tasks[0]!, files: ['src/shared.ts', 'src/shared.ts'] }])).toEqual([])
+    expect(planFileOverlaps([{ ...tasks[0]!, files: undefined }])).toEqual([])
+    expect(cleanPlanTasks(tasks)[0]?.files).toEqual(tasks[0]?.files)
+  })
+
   it('keeps ten tasks at most, each once, waiting only for tasks before it', () => {
     const many = Array.from({ length: 14 }, (_, index) => ({ id: `t${index}`, name: `Task ${index}`, deps: [`t${index + 1}`, `t${index - 1}`] }))
     const kept = cleanPlanTasks([...many, { id: 't0', name: 'Again' }, { id: '', name: 'No id' }, 'text'])
     expect(kept).toHaveLength(10)
     expect(kept[0]?.deps).toEqual([])
     expect(kept[3]?.deps).toEqual(['t2'])
+  })
+
+  it('drops copied file placeholders without losing real paths or creating overlaps', () => {
+    const tasks = readDraft(JSON.stringify({ tasks: [
+      { key: 'a', name: 'First', files: [' path of each file the task changes ', 'src/example.ts'] },
+      { key: 'b', name: 'Second', files: ['path of each file the task changes'] },
+    ] }), roster, 'laptop')
+    expect(tasks.map(task => task.files)).toEqual([['src/example.ts'], []])
+    expect(planFileOverlaps(tasks)).toEqual([])
   })
 })
 
@@ -109,7 +136,7 @@ describe('a project\'s shared plan', () => {
     expect(ctx.roster.list().map(node => node.name)).toEqual([ctx.nodes.self().name, 'Julio’s Kitchen Mac'])
 
     draftReply = JSON.stringify({ tasks: [
-      { key: 'a', name: 'Design the booking page', agent: 'Claude', acceptance: 'A guest can pick a table.' },
+      { key: 'a', name: 'Design the booking page', files: ['src/booking.tsx'], agent: 'Claude', acceptance: 'A guest can pick a table.' },
       { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Kitchen Mac', after: ['a'], priority: 'High' },
       { key: 'c', name: 'Write the menu copy', agent: 'Claude' },
     ] })
@@ -122,6 +149,8 @@ describe('a project\'s shared plan', () => {
     // What the person asked is what Sparky plans.
     expect(prompts.at(-1)).toContain('The person asks you to plan this, and only this:\nTake bookings for groups of up to six.')
     expect(prompts.at(-1)).toContain('new tasks that do what the person asks')
+    expect(prompts.at(-1)).toContain('repository-relative files')
+    expect(prompts.at(-1)).toContain('\"files\":[\"path of each file the task changes\"]')
     expect(ctx.plans.get(project.id)?.id).toBe(plan.id)
     expect(events).toContain('plan_proposed')
     // Sparky saw both computers, their load, and only the agents of the project's business, without the coordinators.
@@ -136,6 +165,7 @@ describe('a project\'s shared plan', () => {
     // The person drops the copy task and approves; the board gets the rest, with what each waits for.
     const edited = ctx.plans.update(project.id, plan.id, plan.tasks.filter(task => task.id !== copy?.id))
     expect(edited.tasks).toHaveLength(2)
+    expect(edited.tasks[0]?.files).toEqual(['src/booking.tsx'])
     const approved = ctx.plans.approve(project.id, plan.id, true)
     expect(approved.state).toBe('materialized')
     expect(ctx.plans.get(project.id)).toBeUndefined()
