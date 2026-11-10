@@ -91,7 +91,7 @@ export function RemoteGate({ children }: { children: ReactNode }) {
         ? (
           <form className="gate-card" onSubmit={submit}>
             <h1>Pair this device</h1>
-            <p>On your computer, open PerkOS Agent, then Settings, under Devices, and choose Pair a device. Type the code it shows.</p>
+            <p>On your computer, open PerkOS Runtime, then Settings, under Devices, and choose Pair a device. Type the code it shows.</p>
             <label className="gate-code">
               <span>Code</span>
               <input inputMode="numeric" autoComplete="one-time-code" maxLength={7} placeholder="000000" value={code} onChange={event => setCode(event.target.value)} autoFocus />
