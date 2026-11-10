@@ -25,6 +25,8 @@ import type { RemoteAccess } from './remote'
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   local: boolean
+  /** Send a system notice on the desktop host. */
+  testNotice?(): void
   /** Remote access, for the computer's own window. */
   remote?: RemoteAccess
   /**
@@ -159,6 +161,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return id
   }
   const handlers: Record<string, Handler> = {
+    'notices.test': () => {
+      if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
+      console.info('[notice] Test requested')
+      host.testNotice()
+    },
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),

@@ -21,14 +21,23 @@ function show(window: BrowserWindow, title: string, approval: ApprovalView): voi
   if (!Notification.isSupported() || announced.has(approval.id)) return
   announced.add(approval.id)
   if (announced.size > 500) announced.delete(announced.values().next().value as string)
-  const notice = new Notification({ title, body: approval.reason === '' ? approval.tool : `${approval.tool}: ${approval.reason}`.slice(0, 240) })
+  showNotice(window, title, approval.reason === '' ? approval.tool : `${approval.tool}: ${approval.reason}`.slice(0, 240))
+}
+
+/** Show and log a notice, including an explicit test while Settings is focused. */
+export function showNotice(window: BrowserWindow, title: string, body: string): void {
+  if (!Notification.isSupported()) throw new Error('System notices are not supported on this computer.')
+  if (window.isDestroyed()) throw new Error('The app window has closed.')
+  const notice = new Notification({ title, body })
   notice.on('click', () => {
     if (window.isDestroyed()) return
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
   })
+  notice.on('failed', (_event, error) => console.error('[notice] Failed', { title, error }))
   notice.show()
+  console.info('[notice] Shown', { title, body })
 }
 
 /**
@@ -44,14 +53,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const tell = (notices: Notice[]): void => {
     if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return
     for (const each of notices) {
-      const notice = new Notification({ title: each.title, body: each.body })
-      notice.on('click', () => {
-        if (window.isDestroyed()) return
-        if (window.isMinimized()) window.restore()
-        window.show()
-        window.focus()
-      })
-      notice.show()
+      showNotice(window, each.title, each.body)
     }
   }
   const look = (projectId: string): { name: string; self: string; hub: boolean; seeding: boolean } | undefined => {

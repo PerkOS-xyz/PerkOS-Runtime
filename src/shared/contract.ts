@@ -687,6 +687,8 @@ export interface FolderInfo {
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
+  /** System notice diagnostics on this computer. */
+  notices: { test(): Promise<void> }
   bots: {
     list(): Promise<Bot[]>
     create(draft: BotDraft): Promise<Bot>

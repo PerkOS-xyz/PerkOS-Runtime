@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CoordinationMessage, Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -126,6 +126,68 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       expect(ctx.home.projects().find(each => each.projectId === project.id)?.waiting).toBe(1)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+})
+
+
+describe('test notice API', () => {
+  it('routes the client request to the desktop host and rejects other devices', async () => {
+    const { createApi } = await import('../src/main/api')
+    const { buildApi } = await import('../src/shared/client')
+    const ctx = new Context()
+    const testNotice = vi.fn()
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const host = { local: true, testNotice, pickFolder: async () => undefined, openExternal: async () => {} }
+    const desktop = createApi(ctx, host)
+    const remote = createApi(ctx, { ...host, local: false })
+    const headless = createApi(ctx, { local: true, pickFolder: host.pickFolder, openExternal: host.openExternal })
+    try {
+      const api = buildApi(async <T>(name: string, ...args: unknown[]) => desktop.handlers[name]!(...args) as T, () => () => {})
+      await api.notices.test()
+      expect(testNotice).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith('[notice] Test requested')
+      expect(() => remote.handlers['notices.test']!()).toThrow(/desktop app/)
+      expect(() => headless.handlers['notices.test']!()).toThrow(/desktop app/)
+      expect(testNotice).toHaveBeenCalledTimes(1)
+    } finally {
+      log.mockRestore()
+      desktop.dispose()
+      remote.dispose()
+      headless.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
+
+describe('system notice delivery', () => {
+  it('logs each submitted notice and restores the window when clicked', async () => {
+    const callbacks = new Map<string, (...args: unknown[]) => void>()
+    const show = vi.fn()
+    vi.doMock('electron', () => ({ Notification: class {
+      static isSupported() { return true }
+      on(name: string, callback: (...args: unknown[]) => void) { callbacks.set(name, callback) }
+      show = show
+    } }))
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { showNotice } = await import('../src/main/notify')
+      const window = { isDestroyed: () => false, isMinimized: () => true, restore: vi.fn(), show: vi.fn(), focus: vi.fn() }
+      showNotice(window as unknown as import('electron').BrowserWindow, 'Test', 'Hello')
+      expect(show).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith('[notice] Shown', { title: 'Test', body: 'Hello' })
+      callbacks.get('click')!()
+      expect(window.restore).toHaveBeenCalledOnce()
+      expect(window.show).toHaveBeenCalledOnce()
+      expect(window.focus).toHaveBeenCalledOnce()
+      callbacks.get('failed')!(undefined, 'Permission denied')
+      expect(error).toHaveBeenCalledWith('[notice] Failed', { title: 'Test', error: 'Permission denied' })
+    } finally {
+      log.mockRestore()
+      error.mockRestore()
+      vi.doUnmock('electron')
     }
   })
 })
