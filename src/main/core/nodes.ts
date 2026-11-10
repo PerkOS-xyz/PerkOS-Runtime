@@ -103,6 +103,9 @@ export class Nodes extends Service {
 
   constructor(ctx: Context, private readonly config: NodesConfig) {
     super(ctx, 'nodes')
+    ctx.on('work/activity', (taskId, text, ageMs) => {
+      for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
+    })
     this.file = join(config.dataDir, 'nodes.json')
     this.dir = join(config.dataDir, 'nodes')
     const nodeFile = join(config.dataDir, 'node.json')
@@ -382,7 +385,11 @@ export class Nodes extends Service {
     const link = new NodeLink(url, token, {
       state: open => {
         this.save(this.linked().map(each => (each.id === nodeId ? { ...each, lastSeenAt: Date.now() } : each)))
+        this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
+          for (const run of this.ctx.get('work')?.states() ?? []) {
+            if (run.activityAt !== undefined) link.activity({ type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
+          }
           this.problems.delete(nodeId)
           void this.refresh(nodeId)
           void this.flush(nodeId)
@@ -417,7 +424,16 @@ export class Nodes extends Service {
     }
   }
 
+  receiveActivity(nodeId: string, value: unknown): void {
+    if (value === null || typeof value !== 'object') return
+    const e = value as Record<string, unknown>
+    if (e['type'] !== 'activity' || typeof e['taskId'] !== 'string' || typeof e['ageMs'] !== 'number' || !Number.isFinite(e['ageMs'])) return
+    if (e['text'] !== undefined && typeof e['text'] !== 'string') return
+    this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId: e['taskId'], at: Date.now() - Math.max(0, e['ageMs']), ...(typeof e['text'] === 'string' ? { text: e['text'].slice(0, 120) } : {}) })
+  }
+
   private receive(nodeId: string, event: CoreEvent): void {
+    if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
     if (event.type === 'bots') this.remember(nodeId, cache => { cache.bots = event.bots })
     if (event.type === 'runtimes') this.remember(nodeId, cache => { cache.runtimes = event.runtimes })

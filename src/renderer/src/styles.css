@@ -1787,6 +1787,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 .plan-warning { color: var(--warn); font-size: 12.5px; overflow-wrap: anywhere; }
 
+/* The latest action on In progress cards. */
+.board-card-current { color: var(--text-muted); -webkit-line-clamp: 2; overflow-wrap: anywhere; word-break: normal; }
+.board-card-activity-tail { white-space: nowrap; }
+.board-card-current[data-moving="true"] { background: linear-gradient(100deg, var(--text-muted) 25%, var(--text) 50%, var(--text-muted) 75%); background-size: 250% 100%; background-clip: text; -webkit-text-fill-color: transparent; animation: card-activity-shimmer 2.8s linear infinite; }
+@keyframes card-activity-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+.board-card[data-working="true"]:has(.board-card-current[data-quiet="true"]) { animation: none; }
+@media (prefers-reduced-motion: reduce) { .board-card-current[data-moving="true"] { animation: none; background: none; -webkit-text-fill-color: currentColor; } }
 .board-card[data-reviewing="true"] { border-color: var(--ember-soft); background: var(--surface-hover); }
 .board-card[data-reviewing="true"] .board-card-review { color: var(--ember-soft); border-color: var(--ember-soft); background: var(--surface); }
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }

@@ -1,3 +1,4 @@
+import { activityStore } from './work/activity-store'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
@@ -145,6 +146,7 @@ export function App() {
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
+      activityStore.handle(event)
       switch (event.type) {
         case 'bots':
           setBots(event.bots)
