@@ -279,6 +279,8 @@ export interface PlanTask {
   /** What must be true for the work to count as done. */
   acceptance: string
   priority: TaskPriority
+  /** Repository-relative files this task expects to change. */
+  files?: string[]
   /** Plan tasks this one starts after. */
   deps: string[]
   /** The computer that does it, and its agent; with no agent, Sparky there picks one. */

@@ -51,6 +51,7 @@ function readPlanTask(value: unknown): PlanTask | undefined {
   if (id === '' || name === '') return undefined
   const priority = field(value, 'priority')
   const deps = field(value, 'deps')
+  const files = field(value, 'files')
   const optional: Partial<PlanTask> = {}
   for (const key of ['ownerNode', 'ownerName', 'agentId', 'agentName'] as const) {
     const each = text(field(value, key), 200)
@@ -63,6 +64,7 @@ function readPlanTask(value: unknown): PlanTask | undefined {
     acceptance: text(field(value, 'acceptance'), 4000),
     priority: PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
     deps: Array.isArray(deps) ? deps.filter((each): each is string => typeof each === 'string') : [],
+    files: Array.isArray(files) ? [...new Set(files.map(file => text(file, 1000)).filter(Boolean))] : [],
     ...optional,
   }
 }
@@ -112,8 +114,9 @@ export function planPrompt(input: { project: Project; business: string; board: A
     board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
     describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
+    'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
     'Reply with JSON only, no other text, in this form:',
-    '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","after":[],"agent":"agent name","computer":"computer name"}]}',
+    '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"after":[],"agent":"agent name","computer":"computer name"}]}',
   ].filter(part => part !== '').join('\n\n')
 }
 
@@ -153,11 +156,13 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
       acceptance: text(field(item, 'acceptance'), 4000),
       priority: field(item, 'priority'),
       after: field(item, 'after'),
+      files: field(item, 'files'),
       ...(owner === undefined ? {} : { ownerNode: owner.nodeId, ownerName: owner.name }),
       ...(found === undefined ? {} : { agentId: found.agent.id, agentName: found.agent.name }),
     }
   })
   return cleanPlanTasks(tasks.map(({ after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
+    .map(task => ({ ...task, files: task.files?.filter(file => !same(file, 'path of each file the task changes')) }))
 }
 
 export class Plans extends Service {
