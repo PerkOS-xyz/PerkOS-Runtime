@@ -44,7 +44,7 @@ interface Device {
   tokenHash: string
   pairedAt: number
   lastSeenAt?: number
-  /** Set for another computer with PerkOS Agent: its node id, so linking it again replaces the old link. */
+  /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
 }
 
@@ -140,7 +140,7 @@ export class RemoteAccess {
   private session(deviceId: string): { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout } {
     let session = this.sessions.get(deviceId)
     if (session === undefined) {
-      // Another computer with PerkOS Agent says which node it is when it links; a phone does not.
+      // Another computer with PerkOS Runtime says which node it is when it links; a phone does not.
       const nodeId = this.devices().find(device => device.id === deviceId)?.nodeId
       const host: ApiHost = {
         local: false,
@@ -441,7 +441,7 @@ export class RemoteAccess {
       const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown }
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
-      // Another computer with PerkOS Agent says which node it is.
+      // Another computer with PerkOS Runtime says which node it is.
       const nodeId = typeof parsed.node === 'object' && parsed.node !== null ? (parsed.node as Record<string, unknown>)['id'] : undefined
       if (typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId)) node = { id: nodeId, name: name === '' ? 'A computer' : name }
     } catch {

@@ -1,6 +1,6 @@
-# Engine spike: DeepSeek Harness's kernel inside PerkOS Agent
+# Engine spike: DeepSeek Harness's kernel inside PerkOS Runtime
 
-Result of the spike in [HARNESS.md](HARNESS.md): dsh's agent kernel (npm `@deepseek-ai/dsh-*` `0.2.2-rc.1`, pinned exactly) runs inside PerkOS Agent and passes all six gates, on the built-in local model and on a free provider. The recommendation stands: build the engine on dsh's kernel, behind our own contract.
+Result of the spike in [HARNESS.md](HARNESS.md): dsh's agent kernel (npm `@deepseek-ai/dsh-*` `0.2.2-rc.1`, pinned exactly) runs inside PerkOS Runtime and passes all six gates, on the built-in local model and on a free provider. The recommendation stands: build the engine on dsh's kernel, behind our own contract.
 
 Date: 2026-11-08, macOS (Apple silicon), Electron 45.0.0 with Node 24.22.0.
 

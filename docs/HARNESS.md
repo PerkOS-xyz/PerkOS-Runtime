@@ -1,6 +1,6 @@
-# PerkOS Agent as a harness
+# PerkOS Runtime as a harness
 
-PerkOS Agent should be a real agent harness: an agent that works in the person's folders with tools, permissions, memory and other agents, on any model they have, from a small model on their own computer to their own Claude Code or Codex. This note says where the app is today, what a harness needs, what to take from DeepSeek Harness (dsh) and opencode, where PerkOS Agent goes beyond both, and the order to build it in.
+PerkOS Runtime should be a real agent harness: an agent that works in the person's folders with tools, permissions, memory and other agents, on any model they have, from a small model on their own computer to their own Claude Code or Codex. This note says where the app is today, what a harness needs, what to take from DeepSeek Harness (dsh) and opencode, where PerkOS Runtime goes beyond both, and the order to build it in.
 
 Sources: dsh at `PerkOS-Harness` (HEAD `d2181008ec`, npm `0.2.2-rc.1`) and opencode at `Tools/opencode` (2.2.5, HEAD `188eee3`, the v2 rewrite on Effect 4), both MIT and both read in full on 2026-11-07.
 
@@ -17,7 +17,7 @@ What is already right: Cordis plugins (the same framework as dsh), local models 
 
 ## What a real harness has
 
-| Capability | dsh | opencode | PerkOS Agent |
+| Capability | dsh | opencode | PerkOS Runtime |
 |---|---|---|---|
 | Agent loop: steps until no tool calls, tools in parallel, cancel keeps the partial answer, crash closes open calls | Yes (`ReactLoopAgent`), steer and follow-up, no step cap | Yes, eager parallel tools, step cap, output-limit continuation | Take dsh's loop, add a step cap and doom-loop detection |
 | Coding tools: read, write, edit, apply_patch, shell with background jobs, glob, grep, web fetch and search, todo, ask, skill | Yes; web search is DeepSeek only | Yes; several search providers | Both sets; search through the person's own provider or a free one |
@@ -34,9 +34,9 @@ What is already right: Cordis plugins (the same framework as dsh), local models 
 | Teams | Shared task board, experimental | No | The PerkOS board, with a review gate and Sparky |
 | Headless | SDK over stdio and ACP | HTTP server, SDK, ACP | ACP, so PerkOS Cloud and a CLI drive the same engine |
 
-## Where PerkOS Agent goes beyond both
+## Where PerkOS Runtime goes beyond both
 
-1. **Small local models do real work.** Neither harness handles models without native tool calling, and dsh sends about 8k to 13k tokens of tool schemas every step. PerkOS Agent gets a slim tool profile for small windows, a text tool-call fallback (the model writes a tool call as a fenced block and the engine parses it), opencode's tool-input repair, and compaction limits that fit a 64k window.
+1. **Small local models do real work.** Neither harness handles models without native tool calling, and dsh sends about 8k to 13k tokens of tool schemas every step. PerkOS Runtime gets a slim tool profile for small windows, a text tool-call fallback (the model writes a tool call as a fenced block and the engine parses it), opencode's tool-input repair, and compaction limits that fit a 64k window.
 2. **The person's own agents become teammates.** Claude Code, Codex, Grok, Hermes and OpenClaw run as delegates with their tools on, in the task's folder, and stream back into the same events, always through the person's own CLI and login. dsh's delegates return only a final answer.
 3. **Rules the person sets once.** "Always allow `npm test` in this project" is kept, per project and per agent, and any shell command is checked part by part.
 4. **Memory.** The local knowledge base (encrypted notes and the graph) feeds each turn's context. Neither harness has long-term memory.
@@ -67,7 +67,7 @@ What is already right: Cordis plugins (the same framework as dsh), local models 
 **Recommendation.** Embed dsh's kernel in the main process, pinned to exact versions, behind a small PerkOS `engine` contract, and add PerkOS plugins on top for what dsh lacks. If the spike below fails its gate, build our own kernel on the same contract by porting opencode's pure TypeScript pieces.
 
 Why dsh's kernel:
-- It is already Cordis. dsh's own test kit mounts the loop, sessions, tools and model layer with plain `ctx.plugin`, which is how PerkOS Agent mounts its services (`src/main/core/app.ts`).
+- It is already Cordis. dsh's own test kit mounts the loop, sessions, tools and model layer with plain `ctx.plugin`, which is how PerkOS Runtime mounts its services (`src/main/core/app.ts`).
 - Every `@deepseek-ai/dsh-*` package is public on npm, ESM, and needs Node 24.9 or later; Electron 45 has 24.22.
 - The hard parts are done and tested: crash-safe turns, the session log, compaction that keeps the provider cache, spill, and the sandbox on macOS, Linux and Windows.
 
@@ -88,7 +88,7 @@ Not taken from dsh: its telemetry plugins (never mounted), its DeepSeek web sear
 
 ## Spike (gate before anything else)
 
-On a throwaway branch, mount dsh's kernel inside PerkOS Agent and pass all of these:
+On a throwaway branch, mount dsh's kernel inside PerkOS Runtime and pass all of these:
 1. It loads in the Electron main process (or a `utilityProcess`) with pinned versions and Cordis 4.1, and the existing app still runs.
 2. One turn with read, edit and shell on the built-in Qwen3.5 4B and on a free provider (Kilo, no key) finishes a small coding task in a scratch folder.
 3. With a slim tool profile, the fixed cost per step is under 4k tokens.

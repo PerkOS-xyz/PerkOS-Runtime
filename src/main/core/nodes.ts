@@ -41,7 +41,7 @@ export interface NodesConfig {
   link?: LinkOptions
 }
 
-/** The port PerkOS Agent serves other devices on. */
+/** The port PerkOS Runtime serves other devices on. */
 const DEFAULT_PORT = 3170
 /** The most messages of one chat kept to show while its computer is unreachable. */
 const CACHED_MESSAGES = 200

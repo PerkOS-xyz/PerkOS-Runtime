@@ -35,7 +35,7 @@ export interface ApiHost {
   pickFolder(current: string | undefined): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
-  /** Set when the client is another computer with PerkOS Agent, linked to this one: its node id. */
+  /** Set when the client is another computer with PerkOS Runtime, linked to this one: its node id. */
   peer?: string
   /** Show a folder of this computer in the file manager; only the computer's own window can. */
   openFolder?(path: string): Promise<void>
