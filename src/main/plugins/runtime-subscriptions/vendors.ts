@@ -197,6 +197,8 @@ export interface Vendor {
   chat(input: ChatInput): { args: string[]; stdin?: string }
   /** Arguments for one turn of the vendor's own agent in a folder, when it has one. */
   agent?(input: AgentInput): { args: string[]; stdin?: string }
+  /** Normalize vendor-specific terminal errors, including stderr-only refusals. */
+  failure?(message: string): string
   /** Chunks for one printed line. Throws the vendor's own error text when the answer failed. */
   read(line: unknown, state: ReadState): RuntimeChunk[]
 }
@@ -514,6 +516,12 @@ export const CODEX: Vendor = {
   },
 }
 
+/** Grok ends headless execution on refusal and reports it only on stderr. */
+export function grokFailure(message: string): string {
+  const denied = /permission required: Execute `([^`]+)` was not run, as a headless run cannot ask for approval/.exec(message)
+  return denied === null ? message : `Denied: ${denied[1]}`
+}
+
 export const GROK: Vendor = {
   id: 'grok',
   label: 'Grok',
@@ -543,6 +551,22 @@ export const GROK: Vendor = {
       ...(model === '' ? [] : ['-m', model]),
     ],
   }),
+  // Keep Grok's coding system prompt and tool loop; only chat disables tools.
+  agent: ({ system, prompt, model, cwd, access }) => {
+    // CLI 1.0.77 merges personal Claude permission grants even with Claude
+    // compatibility disabled. dontAsk cannot enforce the board's allow list.
+    if (access !== 'full') throw new Error('Grok Ask first is unavailable: Grok CLI loads personal Claude permission rules and cannot isolate the task allow list. Use Full access only for trusted tasks.')
+    return {
+      args: [
+        `--single=${prompt}`, '--cwd', cwd,
+        '--output-format', 'streaming-messages-json', '--include-partial-messages',
+        `--rules=${system}`,
+        ...(model === '' ? [] : ['-m', model]),
+        '--permission-mode', 'bypassPermissions',
+      ],
+    }
+  },
+  failure: grokFailure,
   read: readMessages('Grok'),
 }
 
