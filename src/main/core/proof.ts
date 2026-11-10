@@ -64,14 +64,16 @@ function readList(value: unknown): Check[] | undefined {
  * @param projectRoot - the project's folder, read when the worktree has no `perkos.json`.
  * @returns the checks, maybe none.
  */
-export async function readChecks(folder: string, projectRoot?: string): Promise<Check[]> {
-  const config = await readJsonFile(join(folder, 'perkos.json')) ?? (projectRoot === undefined ? undefined : await readJsonFile(join(projectRoot, 'perkos.json')))
+export async function readChecks(folder: string, projectRoot?: string, source?: (name: string) => Promise<string | undefined>): Promise<Check[]> {
+  const read = async (name: string): Promise<unknown> => source ? JSON.parse(await source(name) ?? 'null') : readJsonFile(join(folder, name))
+  const config = await read('perkos.json') ?? (projectRoot === undefined ? undefined : await readJsonFile(join(projectRoot, 'perkos.json')))
   const listed = typeof config === 'object' && config !== null ? readList((config as Record<string, unknown>)['checks']) : undefined
   if (listed !== undefined) return listed
-  const pkg = await readJsonFile(join(folder, 'package.json'))
+  const pkg = await read('package.json')
   const scripts = typeof pkg === 'object' && pkg !== null ? (pkg as Record<string, unknown>)['scripts'] : undefined
   if (typeof scripts !== 'object' || scripts === null) return []
-  const runner = existsSync(join(folder, 'pnpm-lock.yaml')) ? 'pnpm' : existsSync(join(folder, 'yarn.lock')) ? 'yarn' : existsSync(join(folder, 'bun.lockb')) || existsSync(join(folder, 'bun.lock')) ? 'bun run' : 'npm run'
+  const hasFile = async (name: string) => source ? (await source(name)) !== undefined : existsSync(join(folder, name))
+  const runner = await hasFile('pnpm-lock.yaml') ? 'pnpm' : await hasFile('yarn.lock') ? 'yarn' : await hasFile('bun.lockb') || await hasFile('bun.lock') ? 'bun run' : 'npm run'
   const has = (name: string): boolean => typeof (scripts as Record<string, unknown>)[name] === 'string'
   return [
     ...(has('typecheck') ? [{ label: 'Typecheck', command: `${runner} typecheck` }] : []),
@@ -95,10 +97,10 @@ function noteOf(output: string): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void }): Promise<TaskProof[]> {
   const { folder, projectRoot, full, signal, onCheck } = options
   const proof: TaskProof[] = []
-  for (const check of await readChecks(folder, projectRoot)) {
+  for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
     if (!full && !isSafeCheck(check.command)) {
       proof.push({ status: 'skipped', label: check.label, command: check.command, note: 'Not run: in Ask first only build and test commands run on their own. Give the project Full access to run it.', at: Date.now() })
       continue

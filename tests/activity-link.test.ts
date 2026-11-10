@@ -24,7 +24,7 @@ async function machine() {
   const ctx = new Context()
   const m: (typeof machines)[number] = { ctx, dir }; machines.push(m)
   await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
-  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir }); await ctx.plugin(Work, { dataDir: dir })
+  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir }); await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir: dir })
   return m
 }
 const until = async (check: () => boolean) => expect.poll(check, { timeout: 8000, interval: 20 }).toBe(true)

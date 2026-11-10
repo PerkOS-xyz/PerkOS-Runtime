@@ -1,0 +1,188 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import * as setup from '../src/main/core/worktree-setup'
+import { mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import type { Project, ReviewRecord, Task } from '../src/shared/contract'
+let dir: string, repo: string, origin: string, base: string, head: string
+let merged: boolean
+let response: (route: string, value: any) => any
+let approved: () => boolean
+let project: Project, task: Task, review: ReviewRecord
+const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+function write(path: string, text: string) { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), text) }
+function commit() { sh(repo, 'add', '-A'); sh(repo, 'commit', '-qm', 'Change'); head = sh(repo, 'rev-parse', 'HEAD') }
+function advance(path: string, text: string) {
+  sh(repo, 'switch', '-q', 'main'); write(path, text); commit(); base = head
+  sh(repo, 'push', '-q', 'origin', 'main'); sh(repo, 'switch', '-q', 'task'); head = sh(repo, 'rev-parse', 'HEAD')
+}
+const github = async (args: string[]) => {
+  const route = args.find(a => a.startsWith('repos/'))!
+  if (args.includes('PUT')) { expect(args).toContain('merge_method=merge'); expect(args).toContain(`sha=${head}`); if (merged) return JSON.stringify({ merged: false }); merged = true; return JSON.stringify({ merged: true }) }
+  if (route.endsWith('/git/ref/heads/main')) return JSON.stringify(response(route, { object: { sha: base } }))
+  if (route.endsWith('/pulls/1')) return JSON.stringify(response(route, { state: merged ? 'closed' : 'open', number: 1, head: { ref: 'task', sha: head, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } }))
+  return JSON.stringify({ default_branch: 'main' })
+}
+const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved) }
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
+  sh(dir, 'init', '-q', '--bare', '-b', 'main', origin); sh(dir, 'clone', '-q', origin, repo)
+  sh(repo, 'config', 'user.name', 'Test'); sh(repo, 'config', 'user.email', 'test@example.com')
+  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); base = head
+  sh(repo, 'push', '-qu', 'origin', 'main'); sh(repo, 'switch', '-qc', 'task'); write('feature', 'new\n'); commit()
+  merged = false; response = (_route, value) => value; approved = () => true
+  project = { id: 'p', orgId: 'o', name: 'P', goal: '', review: 'reviewer', access: 'full', createdAt: 1, updatedAt: 1 }
+  task = { id: 't', projectId: 'p', name: 'T', prompt: '', agentId: 'author', ownerNode: 'owner', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 1 }
+  review = { id: 'r', projectId: 'p', taskId: 't', round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: 'other', nodeName: 'Other', state: 'approved', note: '', createdAt: 1, finishedAt: 2, source: '', prompt: '' }
+})
+afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }) })
+it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
+it('checks fail only after merging the default branch', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(require(\'fs\').existsSync(\'break-check\') ? 1 : 0)"'] }))
+  execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
+  advance('break-check', 'yes'); expect(await run()).toContain('Waiting for you: checks:'); expect(merged).toBe(false)
+})
+it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Waiting for you: conflict'); expect(merged).toBe(false) })
+it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Waiting for you: sensitive path:'); expect(merged).toBe(false) })
+it('too large', async () => { write('large', 'line\n'.repeat(601)); commit(); expect(await run()).toContain('Waiting for you: size:'); expect(merged).toBe(false) })
+it('secret', async () => { write('credentials', 'api_key = "' + 'sk-' + 'a'.repeat(48) + '"\n'); commit(); expect(await run()).toContain('Waiting for you: secret scan:'); expect(merged).toBe(false) })
+it('person project never merges', async () => { project.review = 'person'; expect(await run()).toContain('Waiting for you: person review required'); expect(merged).toBe(false) })
+it('two computers do not both merge', async () => { const results = await Promise.all([run('other'), run()]); expect(results[0]).toContain('only the owner computer'); expect(results[1]).toContain('Merged by PerkOS Runtime'); expect(merged).toBe(true) })
+
+it('rejects content changed after review', async () => {
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  write('late', 'late'); commit()
+  expect(await run()).toContain('changed after review'); expect(merged).toBe(false)
+})
+it('rejects branch rewriting check configuration', async () => {
+  write('perkos.json', JSON.stringify({ checks: [] })); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+it('requires at least one default branch check', async () => {
+  advance('perkos.json', JSON.stringify({ checks: [] }))
+  expect(await run()).toContain('no project checks'); expect(merged).toBe(false)
+})
+it('uses checks from default branch even with custom sensitive paths', async () => {
+  project.mergeSensitivePaths = []
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(1)"'] }))
+  sh(repo, 'merge', '-q', 'main')
+  write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+it('matches sensitive paths without regard to case', async () => {
+  write('.GitHub/workflows/x.yml', 'changed'); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+it.each(['state', 'finishedAt'])('requires approval %s', async field => {
+  if (field === 'state') review.state = 'reviewing'
+  else delete review.finishedAt
+  expect(await run()).toContain('reviewer approval missing'); expect(merged).toBe(false)
+})
+it('counts deleted lines', async () => {
+  advance('large', 'line\n'.repeat(601))
+  sh(repo, 'merge', '-q', 'main'); sh(repo, 'rm', 'large'); commit()
+  expect(await run()).toContain('size:'); expect(merged).toBe(false)
+})
+it('allows exactly 600 lines', async () => {
+  write('large', 'line\n'.repeat(599)); commit()
+  expect(await run()).toContain('Merged by'); expect(merged).toBe(true)
+})
+it('rejects binary changes', async () => {
+  write('binary', '\0binary'); commit()
+  expect(await run()).toContain('binary change'); expect(merged).toBe(false)
+})
+it('detects renaming out of a sensitive directory', async () => {
+  advance('.github/workflows/x.yml', 'same\n')
+  sh(repo, 'merge', '-q', 'main'); sh(repo, 'mv', '.github/workflows/x.yml', 'safe'); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+
+it.each(['number', 'state', 'head ref', 'head repo', 'base repo', 'base ref', 'head sha'])('pins PR identity: %s', async kind => {
+  response = (route, value) => {
+    if (!route.endsWith('/pulls/1')) return value
+    if (kind === 'number') value.number = 2
+    if (kind === 'state') value.state = 'closed'
+    if (kind === 'head ref') value.head.ref = 'other'
+    if (kind === 'head repo') value.head.repo.full_name = 'other/repo'
+    if (kind === 'base repo') value.base.repo.full_name = 'other/repo'
+    if (kind === 'base ref') value.base.ref = 'other'
+    if (kind === 'head sha') value.head.sha = base
+    return value
+  }
+  expect(await run()).toContain('Waiting for you:'); expect(merged).toBe(false)
+})
+it('requires GitHub merged flag', async () => {
+  const result = await mergeReviewedTask(repo, project, { ...task, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }, review, 'owner', async args => args.includes('PUT') ? '{"merged":false}' : github(args))
+  expect(result).toContain('GitHub refused'); expect(merged).toBe(false)
+})
+it('rechecks person decision after checks', async () => {
+  approved = () => false
+  expect(await run()).toContain('task or project changed'); expect(merged).toBe(false)
+})
+it('rechecks the default branch after checks', async () => {
+  response = (route, value) => route.includes('/git/ref/') ? { object: { sha: 'moved' } } : value
+  expect(await run()).toContain('default branch changed'); expect(merged).toBe(false)
+})
+it('requires setup permission', async () => {
+  vi.spyOn(setup, 'runWorktreeSetup').mockResolvedValue('skipped')
+  expect(await run()).toContain('dependency setup needs permission'); expect(merged).toBe(false)
+})
+it('rejects checks modifying tracked files', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "require(\'fs\').writeFileSync(\'readme\', \'changed\')"'] }))
+  expect(await run()).toContain('checks changed tracked files'); expect(merged).toBe(false)
+})
+it('rejects task branch movement during checks', async () => {
+  const command = 'git -C ' + JSON.stringify(repo) + ' commit --allow-empty -qm moved'
+  advance('perkos.json', JSON.stringify({ checks: [command] }))
+  expect(await run()).toContain('task branch changed'); expect(merged).toBe(false)
+})
+it('captures staged and untracked reviewed content without changing the index', async () => {
+  const before = sh(repo, 'write-tree')
+  write('untracked', 'new'); write('feature', 'edited')
+  const tree = await reviewedTree(repo)
+  expect(tree).not.toBe(sh(repo, 'rev-parse', 'HEAD^{tree}'))
+  expect(sh(repo, 'write-tree')).toBe(before)
+  commit(); expect(tree).toBe(sh(repo, 'rev-parse', 'HEAD^{tree}'))
+})
+it('rejects package script rewrites', async () => {
+  advance('package.json', JSON.stringify({ scripts: { test: 'node -e "process.exit(1)"' } }))
+  sh(repo, 'merge', '-q', 'main')
+  write('package.json', JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } })); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+it('requires a check to pass instead of being skipped', async () => {
+  project.access = 'ask'
+  expect(await run()).toContain('checks:'); expect(merged).toBe(false)
+})
+
+it('rejects 601 changed lines at the default boundary', async () => {
+  write('large', 'line\n'.repeat(600)); commit()
+  expect(await run()).toContain('size: 601'); expect(merged).toBe(false)
+})
+it('rejects a missing reviewed tree', async () => {
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github)).toContain('changed after review')
+  expect(merged).toBe(false)
+})
+it('rejects one long line the reviewer could not see', async () => {
+  write('long', 'x'.repeat(40_000)); commit()
+  expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
+})
+it('rejects owner recorded truncated evidence even with a short diff', async () => {
+  task.reviewDiffCut = true
+  expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
+})
+it.each(['package.json', 'perkos.json'])('always protects check commands in %s', async path => {
+  project.mergeSensitivePaths = []
+  write(path, '{}'); commit()
+  expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
+})
+it('prunes stale worktree registrations before adding validation worktree', async () => {
+  const stale = join(dir, 'stale')
+  sh(repo, 'worktree', 'add', '--detach', stale, base)
+  rmSync(stale, { recursive: true })
+  expect(await run()).toContain('Merged by')
+  expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
+})

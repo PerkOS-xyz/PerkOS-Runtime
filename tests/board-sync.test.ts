@@ -44,7 +44,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
   await ctx.plugin(OplogSync)
   ctx.effect(() => ctx.runtimes.add(fake))
   const made: Machine = { ctx, port: nextPort++ }

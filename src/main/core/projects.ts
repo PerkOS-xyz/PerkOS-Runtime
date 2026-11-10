@@ -61,6 +61,8 @@ export type WorkRecord = Partial<{
   reviewRounds: number | null
   reviewNotice: string | null
   reviewAttempt: string | null
+  reviewDiffCut: boolean | null
+  reviewTree: string | null
   reviewedBy: string | null
   reviewedOn: string | null
   reviewedAt: number | null
@@ -118,7 +120,7 @@ export class Projects extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -153,7 +155,28 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+  }
+
+  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines'> {
+    const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
+    const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
+    return { mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults, mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : 600 }
+  }
+
+  private seedMergePolicy(id: string): void {
+    if (this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['mergeSensitivePaths'] === undefined) {
+      const policy = this.mergePolicy(id)
+      if (this.items.find(item => item.id === id)?.name === 'PerkOS Runtime') policy.mergeSensitivePaths!.push('src/main/core/git.ts', 'src/main/core/ship.ts', 'src/main/core/agent-env.ts', 'src/main/core/secrets.ts', 'src/main/plugins/runtime-subscriptions/vendors.ts', 'src/main/plugins/runtime-subscriptions/github.ts')
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, policy)
+    }
+  }
+
+  setMergePolicy(id: string, paths: string[], maxLines: number): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    if (!Number.isSafeInteger(maxLines) || maxLines < 0) throw new Error('Changed lines must be a nonnegative integer.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean), mergeMaxLines: maxLines })
+    return this.project(id)!
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -217,6 +240,7 @@ export class Projects extends Service {
     const project: Project = { id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
     this.saveProjects()
+    this.seedMergePolicy(project.id)
     return this.setReview(project.id, 'reviewer')
   }
 
@@ -454,7 +478,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt'] as const) {
+    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

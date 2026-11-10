@@ -9,6 +9,7 @@
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
+import { REVIEW_DIFF_LIMIT } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -19,9 +20,10 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
-import { gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
+import { hostGithub, gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks } from './proof'
 import { checksOf } from '../../shared/proof'
+import { mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
@@ -130,6 +132,8 @@ export function pickByName<T extends { name: string }>(reply: string, candidates
 export interface WorkConfig {
   /** The app's data folder; the tasks being worked are noted in `<dataDir>/work.json`. */
   dataDir: string
+  /** Host GitHub API; injectable so tests never use the person's login. */
+  github?: typeof hostGithub
   /** Where pull requests open; the GitHub CLI on this computer when absent. */
   pullRequests?: PullRequests
   /** How often approved work's pull requests are looked at. */
@@ -146,6 +150,8 @@ export class Work extends Service {
   private readonly unfinished: string[]
   private readonly pullRequests: PullRequests
   private readonly activity = new ActivityThrottle((taskId, value) => this.ctx.emit('work/activity', taskId, value?.text, value === undefined ? 0 : Date.now() - value.at))
+  private readonly merging = new Set<string>()
+  private readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   private lastPush = 0
   private checking: Promise<number> | undefined
@@ -158,6 +164,7 @@ export class Work extends Service {
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     this.dataDir = config.dataDir
     this.journal = join(config.dataDir, 'work.json')
+    this.github = config.github ?? hostGithub
     this.pullRequests = config.pullRequests ?? githubPullRequests
     const noted = readJson(this.journal, [])
     this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
@@ -218,7 +225,7 @@ export class Work extends Service {
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null })
+    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
     this.note()
     this.push(true)
@@ -255,12 +262,12 @@ export class Work extends Service {
    * @param taskId - the task.
    * @returns the task.
    */
-  async approve(taskId: string): Promise<Task> {
+  async approve(taskId: string, reviewer = false): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
-    this.ctx.projects.decide(taskId, {})
+    if (!reviewer) this.ctx.projects.decide(taskId, {})
     const worktree = task.worktree
-    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }))
+    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return reviewer ? task : this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }))
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(() => '')
     const shipped = await shipTask(worktree, task, this.pullRequests, consult)
@@ -271,6 +278,7 @@ export class Work extends Service {
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       })
     }
+    if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
@@ -432,6 +440,24 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Reviewer did not finish before the deadline. The person needs to review this task.' })
         } else if (record.state === 'approved' && record.finishedAt !== undefined) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewedBy: record.agentName, reviewedOn: record.nodeName, reviewedAt: record.finishedAt ?? Date.now(), reviewNotice: null })
+          // Consume the attempt before any asynchronous work: only its owner ships it once.
+          if (!task.worktree || !task.pushRepo || this.merging.has(task.id)) continue
+          this.merging.add(task.id)
+          void (async () => { try {
+            const shipped = await this.approve(task.id, true)
+            if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge') {
+              const source = reviewSource(shipped)
+              const notice = await mergeReviewedTask(shipped.worktree, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
+                const current = this.ctx.projects.task(task.id)
+                const settings = this.ctx.projects.project(project.id)
+                return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current) && reviewSource(current) === source && current.reviewedAt === record.finishedAt && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
+              })
+              this.ctx.projects.record(task.id, { reviewNotice: notice })
+            }
+          } catch (error) {
+            this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
+          } finally { this.merging.delete(task.id) } })()
+
         } else if (record.state === 'sent back' && record.finishedAt !== undefined) {
           const rounds = (task.reviewRounds ?? 0) + 1
           this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
@@ -476,7 +502,9 @@ export class Work extends Service {
         .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
+      const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
+      if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       const prompt = reviewPrompt(task, diff)
       const fresh = this.ctx.projects.task(task.id)
       if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
@@ -484,7 +512,7 @@ export class Work extends Service {
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
-      this.ctx.projects.record(task.id, { reviewAttempt: id })
+      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewTree: tree ?? null, reviewDiffCut: prompt.includes('The diff was cut to fit the review limit;') })
       this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, state: 'queued', note: '', createdAt: Date.now() })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
@@ -518,7 +546,7 @@ export class Work extends Service {
   sendBack(taskId: string, note: string): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
-    this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null })
+    this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null })
     this.start(taskId)
   }
 
@@ -763,7 +791,7 @@ export function reviewSource(task: Task): string {
 
 /** Bound serialized evidence to fit one shared log field, explicitly reporting cuts. */
 export function reviewPrompt(task: Task, diff: string): string {
-  const evidence = { name: task.name, prompt: task.prompt, acceptance: task.acceptance, result: task.result?.slice(0, 12_000), proof: JSON.stringify(task.proof ?? []).slice(0, 8_000), diff: diff.slice(0, 30_000) }
+  const evidence = { name: task.name, prompt: task.prompt, acceptance: task.acceptance, result: task.result?.slice(0, 12_000), proof: JSON.stringify(task.proof ?? []).slice(0, 8_000), diff: diff.slice(0, REVIEW_DIFF_LIMIT) }
   while (JSON.stringify(JSON.stringify(evidence)).length > 55_000) {
     for (const key of ['diff', 'result', 'proof', 'prompt', 'acceptance'] as const) {
       const value = evidence[key]
