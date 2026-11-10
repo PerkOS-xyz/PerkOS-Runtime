@@ -26,6 +26,20 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
   onProfile: (profile: Profile) => void
   onRunSetup: () => void
 }) {
+  const [noticeStatus, setNoticeStatus] = useState('')
+  const [sendingNotice, setSendingNotice] = useState(false)
+  const testNotice = async (): Promise<void> => {
+    setSendingNotice(true)
+    setNoticeStatus('')
+    try {
+      await window.perkos.notices.test()
+      setNoticeStatus('Test notice sent. If it does not appear, check system notification settings.')
+    } catch (error) {
+      setNoticeStatus(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSendingNotice(false)
+    }
+  }
   const ready = runtimes.filter(runtime => runtime.state === 'ready').length
   // While the models show, a sign-in finished in a terminal or the browser reaches its card by itself.
   const waiting = runtimes.some(runtime => runtime.subscription === true && runtime.state !== 'ready' && runtime.state !== 'unavailable')
@@ -43,6 +57,11 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
           <div className="source">{ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`} · everything stays on this computer</div>
         </div>
       </header>
+      <div className="profile-actions" style={{ padding: '0 32px' }}>
+        <span className="hint">Check desktop notification delivery.</span>
+        <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
+        {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
+      </div>
       <nav className="settings-tabs" aria-label="Settings">
         {TABS.map(({ id, label, Icon }) => (
           <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>

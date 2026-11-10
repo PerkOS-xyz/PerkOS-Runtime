@@ -7,6 +7,7 @@ import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi } from './api'
 import { forwardEvents } from './events'
+import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 
 export const EVENT_CHANNEL = 'perkos:event'
@@ -21,6 +22,7 @@ export const EVENT_CHANNEL = 'perkos:event'
 export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess): () => void {
   const api = createApi(ctx, {
     local: true,
+    testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
       const picked = await dialog.showOpenDialog(window, {
