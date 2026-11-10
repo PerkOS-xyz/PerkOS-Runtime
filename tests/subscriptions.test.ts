@@ -96,7 +96,19 @@ echo '{"type":"turn.completed","usage":{}}'`)
     const ctx = await core([as(CODEX, 'fake-codex'), as(GROK, 'fake-grok')])
     expect((await ctx.runtimes.get('codex')?.status())?.detail).toContain('Signed in with ChatGPT.')
     expect(await answer(ctx, 'codex')).toBe('From Codex')
-    expect(readFileSync(join(dir, 'fake-codex.args'), 'utf8').split('\n')).toEqual(expect.arrayContaining(['exec', '--json', '--sandbox', 'read-only', '-']))
+    expect(readFileSync(join(dir, 'fake-codex.args'), 'utf8').split('\n')).toEqual(expect.arrayContaining([
+      'exec', '--json', '--ignore-user-config', '--ignore-rules',
+      '-c', 'features.apps=false',
+      '-c', 'features.plugins=false',
+      '-c', 'features.browser_use=false',
+      '-c', 'features.browser_use_external=false',
+      '-c', 'features.in_app_browser=false',
+      '-c', 'features.computer_use=false',
+      '-c', 'features.hooks=false',
+      '-c', 'features.remote_plugin=false',
+      '-c', 'features.skill_mcp_dependency_install=false',
+      '--sandbox', 'read-only', '-',
+    ]))
 
     const grok = await ctx.runtimes.get('grok')?.status()
     expect(grok?.state).toBe('needs-setup')
