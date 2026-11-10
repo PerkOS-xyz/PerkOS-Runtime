@@ -251,7 +251,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}</span>}
+                            {run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
                             {merging !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(merging)} · waiting for merge</span>}
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>

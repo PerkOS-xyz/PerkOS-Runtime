@@ -1,4 +1,4 @@
-import { REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { REVIEW_DIFF_LIMIT, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -57,7 +57,11 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const ancestor = await command(['merge-base', base, head])
     const reviewDiff = await git(folder, ['diff', ancestor, head])
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
-    if (reviewDiff.stdout.length > REVIEW_DIFF_LIMIT) wait('diff too large for the reviewer')
+    // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
+    const requested = review.diffLimit
+    const diffLimit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= REVIEW_MERGE_DIFF_CAP
+      ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
+    if (reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) wait(`sensitive path: ${path}`)
     const stats = await command(['diff', '--numstat', ancestor, head])

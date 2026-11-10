@@ -1,4 +1,5 @@
-import { reviewCardLine } from '../src/shared/review'
+import { diffBudget, diffSize, reviewCardLine } from '../src/shared/review'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -798,12 +799,13 @@ it('reviewer shipping without an origin keeps the branch in Review', async () =>
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
 
-it('records truncation of a long review diff on the owner task', async () => {
+it('waits for a person on a long review diff', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(40_000))
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
-  await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for m')
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(true)
 })
 it('refuses content changed during evidence collection', async () => {
@@ -853,4 +855,94 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   else ctx.work.sendBack(t.id, 'Person correction')
   expect(valid()).toBe(false)
   release('Waiting for you: task or project changed during checks')
+})
+
+it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
+  expect(diffBudget(window)).toBe(expected)
+})
+it('bounds the complete review prompt to the model budget', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const prompt = reviewPrompt({ ...t, name: 'n'.repeat(8000) }, '\\"\n'.repeat(10000), 8192)
+  expect(prompt.length).toBeLessThanOrEqual(4096)
+  expect(prompt).toContain('The diff was cut')
+})
+it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: window, maxTokens: 1000 })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n+x\n-y\n' + 'x'.repeat(12000))
+  answer = () => new Promise(() => {})
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  if (window === 8192) {
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for m')
+    expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  } else {
+    await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+    expect(ctx.projects.reviews(t.projectId)[0]!.prompt).toContain('x'.repeat(12000))
+  }
+  expect(ctx.projects.task(t.id)?.reviewDiffSize).toBe('1 file, +1/-1 lines')
+  expect(diffSize('diff --git a/a b/a\n+++ b/a\n--- a/a\n+x\n-y')).toBe('1 file, +1/-1 lines')
+})
+
+it('uses singular line for one changed line', () => {
+  expect(diffSize('diff --git a/a b/a\n+x')).toBe('1 file, +1/-0 line')
+})
+
+it('reviewer computer stops an oversized prompt before the model and shows the reason on the card', async () => {
+  const a = await machine(); const b = await machine()
+  const { task: t, project } = task(a); reviewer(b)
+  b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 2048, maxTokens: 1000 })
+  b.projects.adopt(project)
+  a.oplog.apply('global', b.oplog.since('global', {}))
+  vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
+  a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000) })
+  await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
+  const scope = `project:${project.id}`
+  expect(a.projects.reviews(project.id)[0]!.prompt.length).toBeGreaterThan(1024)
+  b.oplog.apply(scope, a.oplog.since(scope, {}))
+  await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
+  expect(asked).toHaveLength(0)
+  a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
+  await settled(a, t.id)
+  const fresh = a.projects.task(t.id)!
+  expect(reviewCardLine(project.review, fresh)).toBe('Waiting for you: diff too large for m')
+  expect(fresh.reviewRounds).toBeUndefined()
+})
+
+
+it('a 131072-token reviewer approves a 40,000-char diff and the host merges it', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
+  const folder = machines.at(-1)!.dir
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  const origin = join(folder, 'origin')
+  sh('init', '-q', '--bare', '-b', 'main', origin)
+  sh('init', '-q', '-b', 'main')
+  sh('config', 'user.name', 'Test'); sh('config', 'user.email', 'test@example.com')
+  writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  sh('add', 'perkos.json'); sh('commit', '-qm', 'Base')
+  const base = sh('rev-parse', 'HEAD')
+  sh('remote', 'add', 'origin', origin); sh('push', '-q', 'origin', 'main')
+  sh('switch', '-qc', 'task')
+  writeFileSync(join(folder, 'large'), 'x'.repeat(40_000))
+  sh('add', 'large'); sh('commit', '-qm', 'Change')
+  const head = sh('rev-parse', 'HEAD'), tree = sh('rev-parse', 'HEAD^{tree}')
+  const diff = sh('diff', base, head)
+  expect(diff.length).toBeGreaterThan(40_000)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: folder })
+  await settled(ctx, t.id)
+  const record = ctx.projects.reviews(project.id)[0]!
+  expect(record.state).toBe('approved')
+  expect(record.prompt).toContain('x'.repeat(40_000))
+  expect(record.diffLimit).toBe(60_000)
+  const github = vi.fn(async (args: string[]) => {
+    if (args.includes('PUT')) return JSON.stringify({ merged: true })
+    const route = args.find(a => a.startsWith('repos/'))!
+    if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: base } })
+    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: 'open', head: { ref: 'task', sha: head, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+    return JSON.stringify({ default_branch: 'main' })
+  })
+  const result = await mergePolicy.mergeReviewedTask(folder, { ...project, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
+  expect(result).toContain('Merged by PerkOS Runtime')
+  expect(github.mock.calls.some(([args]) => args.includes('PUT'))).toBe(true)
 })

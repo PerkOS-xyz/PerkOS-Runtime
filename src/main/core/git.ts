@@ -333,7 +333,8 @@ const shouldSkipForPrompt = (filePath: string): boolean => {
  * @returns a bounded diff context for a model call: a stat summary plus a bounded
  * excerpt per changed file, skipping lockfiles, binaries, .env* and secret-looking content.
  */
-export async function gitWorkDiffContext(folder: string, expired: () => boolean = () => false): Promise<string> {
+export async function gitWorkDiffContext(folder: string, expired: () => boolean = () => false, budget?: number): Promise<string> {
+  budget = Math.min(3000, budget ?? 3000)
   ensureFolder(folder)
   if (expired()) return ''
   const base = await workBase(folder)
@@ -345,9 +346,10 @@ export async function gitWorkDiffContext(folder: string, expired: () => boolean 
     const lines = statResult.stdout.trimEnd().split('\n')
     const summary = lines.pop() ?? ''
     const kept: string[] = []
+    if (summary.length > Math.min(1000, budget)) return ''
     let size = summary.length
     for (const line of lines) {
-      if (size + line.length + 1 > 1000) break
+      if (size + line.length + 1 > Math.min(1000, budget)) break
       kept.push(line); size += line.length + 1
     }
     return [...kept, summary].join('\n')
@@ -381,12 +383,12 @@ export async function gitWorkDiffContext(folder: string, expired: () => boolean 
   }
   const diff = diffs.join('\n')
   if (looksSecret(diff) || /sk_(?:live|test)_|npm_[A-Za-z0-9]+|:\/\/[^\s/:]+:[^\s@]+@|(?:password|secret|token|api[_-]?key)[\w-]*[\s"']*[:=]\s*[^\s]+/i.test(diff)) return stat
-  const perFile = Math.max(300, Math.floor(3000 / textFiles.length))
+  const perFile = Math.max(1, Math.floor(budget / textFiles.length))
   const parts: string[] = stat !== '' ? [stat] : []
   for (const fileDiff of diff.split(/(?=^diff --git )/m).filter(part => part.trim() !== '').slice(0, 10)) {
     parts.push(fileDiff.slice(0, perFile))
   }
-  return parts.join('\n')
+  return parts.join('\n').slice(0, budget)
 }
 
 /**

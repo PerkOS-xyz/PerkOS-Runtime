@@ -1,3 +1,4 @@
+import { diffBudget } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -80,7 +81,8 @@ it.each([1, 2, 10, 12])('bounds excerpts for %i files', async count => {
   const context = await gitWorkDiffContext(repo)
   const excerpts = context.slice(context.indexOf('diff --git')).split('\ndiff --git')
   expect(excerpts).toHaveLength(Math.min(count, 10))
-  excerpts.forEach((excerpt, i) => expect(excerpt.length + (i ? 10 : 0)).toBe(Math.max(300, Math.floor(3000 / count))))
+  expect(context.length).toBeLessThanOrEqual(3000)
+  excerpts.forEach((excerpt, i) => expect(excerpt.length + (i ? 10 : 0)).toBeLessThanOrEqual(Math.floor(3000 / count)))
 })
 
 it('checks a secret straddling the excerpt cut', async () => {
@@ -127,4 +129,22 @@ it('stops between diff steps after expiry', async () => {
   const context = await gitWorkDiffContext(repo, () => ++steps >= 4)
   expect(context).not.toContain('SAFE_EXCERPT')
   expect(steps).toBe(4)
+})
+
+it('bounds PR excerpts using the reading model budget', async () => {
+  put('large.txt', 'a'.repeat(8000) + '\n')
+  git('add', '-A'); git('commit', '-qm', 'Fixture')
+  const small = await gitWorkDiffContext(repo, () => false, diffBudget(2048))
+  const large = await gitWorkDiffContext(repo, () => false, diffBudget(131072))
+  expect(small.length).toBeLessThanOrEqual(1024)
+  expect(large.length).toBeLessThanOrEqual(3000)
+})
+
+it('bounds a small model stat at complete lines', async () => {
+  for (let i = 0; i < 20; i++) put(`long-file-name-${i}.lock`, 'private\n')
+  git('add', '-A'); git('commit', '-qm', 'Fixture')
+  const context = await gitWorkDiffContext(repo, () => false, 150)
+  expect(context.length).toBeLessThanOrEqual(150)
+  expect(context.split('\n').slice(0, -1).every(line => /\|\s+1 \+$/.test(line))).toBe(true)
+  expect(context).toMatch(/20 files changed, 20 insertions\(\+\)$/)
 })
