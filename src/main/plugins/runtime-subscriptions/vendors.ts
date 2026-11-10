@@ -421,6 +421,8 @@ export const CLAUDE_CODE: Vendor = {
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--strict-mcp-config', '--no-session-persistence',
+      // Load only Runtime's explicit --settings, never user, project or local rules.
+      '--setting-sources', '',
       `--append-system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
       ...claudePermissionArgs(access, approvals, allow),
