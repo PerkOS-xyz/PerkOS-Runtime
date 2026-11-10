@@ -637,3 +637,10 @@ export function readLogin(output: string, hosts: readonly string[]): LoginPrompt
   const code = fromUrl ?? /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/.exec(plain)?.[1]
   return { ...(url === undefined ? {} : { url }), ...(code === undefined ? {} : { code }) }
 }
+
+/** Review requires a vendor's documented empty tool set. Codex has no such mode. */
+export function reviewArgs(vendor: Vendor, input: ChatInput): { args: string[]; stdin?: string } {
+  if (vendor.id !== 'claude-code' && vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)
+  return vendor.chat(input)
+}
+export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)

@@ -274,6 +274,13 @@ export class OpLog {
     return Object.fromEntries(rows.map(row => [row.node, Number(row.seq)]))
   }
 
+  /** Read fields from the designated writer rather than the merged value. */
+  authored(scope: string, entity: string, entityId: string, node: string): Record<string, unknown> {
+    const rows = this.database.prepare('SELECT * FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ORDER BY seq')
+      .all(scope, entity, entityId, node) as unknown as OpRow[]
+    return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
+  }
+
   /**
    * The changes in a scope that a node with `vector` has not seen, in clock order.
    * @param scope - `global` or `project:<id>`.
@@ -429,6 +436,10 @@ export class Oplog extends Service {
 
   vector(scope: string): Vector {
     return this.log.vector(scope)
+  }
+
+  authored(scope: string, entity: string, entityId: string, node: string): Record<string, unknown> {
+    return this.log.authored(scope, entity, entityId, node)
   }
 
   since(scope: string, vector: Vector, limit?: number): Op[] {

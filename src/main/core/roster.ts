@@ -26,7 +26,7 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof item !== 'object' || item === null) return []
     const raw = item as Record<string, unknown>
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
-    return [{ id: raw['id'], name: raw['name'], role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
+    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
   }) : []
   return { nodeId, name: fields['name'], agents, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
@@ -49,7 +49,7 @@ export class Roster extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const agents = this.ctx.bots.list().map(bot => {
       const business = bot.orgId === undefined ? undefined : orgs.get(bot.orgId)
-      return { id: bot.id, name: bot.name, role: bot.role, ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
+      return { id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
     })
     this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, busy: this.ctx.work.states().length })
   }

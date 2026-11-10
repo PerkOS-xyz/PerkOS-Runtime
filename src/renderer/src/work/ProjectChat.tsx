@@ -35,6 +35,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   const busy = (botId: string): boolean => answering(botId) || work.some(run => run.agentId === botId && run.state === 'working')
   const own = agent === undefined ? [] : tasks.filter(task => task.agentId === agent.id)
   const withTask = members.map(bot => ({ bot, task: tasks.find(task => task.agentId === bot.id && task.status !== 'Done') })).find(item => item.task !== undefined)
+  const reviewing = agent === undefined ? [] : tasks.filter(task => task.reviews?.some(review => review.agentId === agent.id && review.id === task.reviewAttempt))
   const who = agent ?? sparky
 
   return (
@@ -72,6 +73,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
         )}
       </header>
 
+      {reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
       {who === undefined
         ? <p className="room-missing">Sparky coordinates the project chat. Add an agent named Sparky, or talk to one of the team above.</p>
         : (

@@ -65,11 +65,38 @@ export interface Project {
    * the build and test ones, such as `npm run e2e`; shared by every computer.
    */
   allow?: string[]
+  review?: 'person' | 'reviewer'
   createdAt: number
   updatedAt: number
 }
 
 /** Board columns, as PerkOS Cloud names them. */
+/** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
+export interface ReviewRecord {
+  id: string
+  projectId: string
+  /** Reviewed task and ordinal in its history. */
+  taskId: string
+  round: number
+  /** Reviewer identity and the computer that executes this round. */
+  agentId: string
+  agentName: string
+  nodeId: string
+  nodeName: string
+  /** Progress and verdict, written only by the reviewing computer. */
+  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'failed'
+  /** Feedback, or the actual failure reason for the person. */
+  note: string
+  /** Queue, start and completion times in milliseconds since the epoch. */
+  createdAt: number
+  startedAt?: number
+  finishedAt?: number
+  /** Fingerprint of source task fields; a changed task invalidates the verdict. */
+  source: string
+  /** Bounded evidence supplied by the owner computer. */
+  prompt: string
+}
+
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 
 export type TaskPriority = 'High' | 'Medium' | 'Low'
@@ -134,6 +161,20 @@ export interface Task {
   pr?: string
   /** Runs in a row that failed. */
   failures?: number
+  /** Shared review rounds, written by the reviewing computer, displayed on this task. */
+  reviews?: ReviewRecord[]
+  /** Number of reviewer send-backs; approvals do not consume a round. */
+  reviewRounds?: number
+  /** Why a person is needed. */
+  reviewNotice?: string
+  /** Deterministic id of the pending review record. */
+  reviewAttempt?: string
+  /** Display name of the approving reviewer. */
+  reviewedBy?: string
+  /** Computer that ran the approving review. */
+  reviewedOn?: string
+  /** Approval time in Unix milliseconds. */
+  reviewedAt?: number
   /** Fields changed on two computers at once, waiting for the person. */
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
@@ -341,7 +382,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; business?: string; sparky?: boolean }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean }>
   /** Tasks its agents work on now or wait to. */
   busy: number
 }
@@ -734,6 +775,7 @@ export interface PerkosApi {
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
+    setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a

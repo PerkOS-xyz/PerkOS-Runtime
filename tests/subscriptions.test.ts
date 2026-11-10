@@ -303,3 +303,18 @@ describe('where vendor CLIs are found', () => {
     expect(binaryDirs('/home/me', 'linux').some(dir => dir.includes('ChatGPT.app'))).toBe(false)
   })
 })
+
+it('subscription executes reviewOnly with review arguments rather than ordinary chat', async () => {
+  fakeCli('fake-grok', `echo '{"type":"result","subtype":"success","result":"VERDICT: approve"}'`)
+  const ctx = await core([as(GROK, 'fake-grok')])
+  try {
+    const runtime = ctx.runtimes.get('grok')!
+    for await (const _chunk of runtime.chat({
+      bot: { ...bot, runtime: 'grok' }, model: '', signal: new AbortController().signal,
+      messages: [{ role: 'user', content: 'Review this', at: 0 }], reviewOnly: true,
+      workspace: { folder: dir, access: 'full' },
+    })) { /* Drain the actual adapter. */ }
+    const args = readFileSync(join(dir, 'fake-grok.args'), 'utf8').split('\n')
+    expect(args).toEqual(expect.arrayContaining(['--tools', '', '--max-turns', '1']))
+  } finally { await ctx.fiber.dispose() }
+})

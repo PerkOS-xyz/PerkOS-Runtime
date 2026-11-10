@@ -81,9 +81,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr'] as const) {
+  for (const key of ['agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
+  }
+  for (const key of ['reviewRounds', 'reviewedAt'] as const) {
+    if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
   return {
