@@ -111,7 +111,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const opened = new Set<string>()
   // Models, subscriptions and keys are set up by the person at the computer itself, never from another device.
   const onThisComputer = (): void => {
-    if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Agent on the computer itself.')
+    if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Runtime on the computer itself.')
   }
   const linkedOnly = (): void => {
     if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
@@ -124,7 +124,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
-    if (!host.local) throw new Error('Link and unlink computers in PerkOS Agent on the computer itself.')
+    if (!host.local) throw new Error('Link and unlink computers in PerkOS Runtime on the computer itself.')
   }
   /**
    * Do something with a task's run on the computer that does it: here, or on

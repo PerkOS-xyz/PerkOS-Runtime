@@ -205,12 +205,12 @@ export class Nodes extends Service {
         signal: AbortSignal.timeout(15_000),
       })
     } catch {
-      throw new Error(`Could not reach ${url}. Check that PerkOS Agent is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
+      throw new Error(`Could not reach ${url}. Check that PerkOS Runtime is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
     }
     const body = await response.json().catch(() => ({})) as { token?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
     if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
     const id = body.node?.id
-    if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Agent. Update it, then link again.')
+    if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
     if (id === this.identity.id) throw new Error('That is this computer.')
     const name = typeof body.node?.name === 'string' && body.node.name.trim() !== '' ? body.node.name.trim().slice(0, 60) : 'A computer'
     await this.ctx.secrets.set(`node/${id}`, body.token)

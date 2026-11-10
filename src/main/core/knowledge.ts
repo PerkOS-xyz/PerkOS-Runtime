@@ -210,7 +210,7 @@ export class Knowledge extends Service {
           '',
           'What Sparky and your agents know across every business: you, your businesses, the people and tools you work with, and what the team learned.',
           '',
-          'Each note is a Markdown file: edit them in PerkOS Agent, or in any text editor.',
+          'Each note is a Markdown file: edit them in PerkOS Runtime, or in any text editor.',
           '',
         ].join('\n'),
       }

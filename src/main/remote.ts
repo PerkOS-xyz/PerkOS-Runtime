@@ -402,7 +402,7 @@ export class RemoteAccess {
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     if (!nearby(request.socket.remoteAddress)) {
-      response.writeHead(403).end('Only devices on this network can reach PerkOS Agent.')
+      response.writeHead(403).end('Only devices on this network can reach PerkOS Runtime.')
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
@@ -480,7 +480,7 @@ export class RemoteAccess {
     const root = resolve(this.options.webRoot)
     const index = join(root, 'index.html')
     if (!existsSync(index)) {
-      response.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('PerkOS Agent has no built window to serve yet. Run `npm run build` on the computer.')
+      response.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('PerkOS Runtime has no built window to serve yet. Run `npm run build` on the computer.')
       return
     }
     let decoded = '/'

@@ -41,11 +41,11 @@ export class EngineCredentials extends CredentialProvider {
   }
 
   async set(): Promise<void> {
-    throw new Error('Keys are managed in PerkOS Agent settings.')
+    throw new Error('Keys are managed in PerkOS Runtime settings.')
   }
 
   async unset(): Promise<void> {
-    throw new Error('Keys are managed in PerkOS Agent settings.')
+    throw new Error('Keys are managed in PerkOS Runtime settings.')
   }
 
   async readRecord(_key: CredentialKey): Promise<CredentialRecord | undefined> {
@@ -61,7 +61,7 @@ export class EngineCredentials extends CredentialProvider {
   }
 
   async modifyRecord(): Promise<CredentialRecord | undefined> {
-    throw new Error('Sign-ins are managed in PerkOS Agent settings.')
+    throw new Error('Sign-ins are managed in PerkOS Runtime settings.')
   }
 
   async deleteRecord(): Promise<void> {
