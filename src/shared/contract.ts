@@ -97,6 +97,8 @@ export interface ReviewRecord {
   source: string
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
+  /** Owner-selected reader budget; retained for the host merge gate. */
+  diffLimit?: number
 }
 
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
@@ -171,9 +173,11 @@ export interface Task {
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
-  /** Display name of the approving reviewer. */
+  /** Captured diff size displayed while waiting for review. */
+  reviewDiffSize?: string
   reviewDiffCut?: boolean
   reviewTree?: string
+  /** Display name of the approving reviewer. */
   reviewedBy?: string
   /** Computer that ran the approving review. */
   reviewedOn?: string

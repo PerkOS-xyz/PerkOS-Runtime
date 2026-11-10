@@ -68,7 +68,7 @@ export function prBodyPrompt(name: string, prompt: string, diff: string): string
     'Write one or two plain sentences that say what changes for the person who uses the app. Reply with the sentences only, nothing else.',
     `Task: ${name}`,
     ...(prompt.trim() !== '' ? [`Context: ${prompt.slice(0, 400)}`] : []),
-    ...(diff.trim() !== '' ? [`Diff:\n${diff}`] : []),
+    ...(diff.trim() !== '' ? [`Diff excerpt:\n${diff}`] : []),
     'Rules: at most 600 characters; no "Assumption"; no first person; no names of people; no product or tool names except Claude Code, Codex, Grok, GitHub and git; plain words.',
   ].join('\n\n')
 }
@@ -122,7 +122,7 @@ export async function pullRequestText(
  * @param consult - calls a model for the PR body; falls back to the task name when absent or when it fails.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>): Promise<Shipped> {
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number): Promise<Shipped> {
   // The app's own notes in the worktree (its setup's log) never go into the work.
   await gitExclude(folder, '.perkos/')
   let status = await gitStatus(folder)
@@ -134,7 +134,7 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (!task.branch) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
   const [{ title, body }] = await Promise.all([
-    pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired), consult }),
+    pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired, diffLimit), consult }),
     gitPush(folder, { github: task.pushRepo, branch: task.branch }),
   ])
   return { kind: 'pr', pr: await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }) }

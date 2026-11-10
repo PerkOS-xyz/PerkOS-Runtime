@@ -186,3 +186,11 @@ it('prunes stale worktree registrations before adding validation worktree', asyn
   expect(await run()).toContain('Merged by')
   expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
 })
+
+it.each([1e9, -1, NaN, '60000', undefined, 1.5, Infinity, 60000])('bounds untrusted review diffLimit %s on the host', async limit => {
+  review.diffLimit = limit as number
+  write('large', 'x'.repeat(40000) + '\n'); commit()
+  const result = await run()
+  expect(result).toContain(limit === 60000 ? 'Merged by' : 'diff too large for the reviewer')
+  expect(merged).toBe(limit === 60000)
+})

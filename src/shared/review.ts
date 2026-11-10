@@ -1,6 +1,14 @@
 import type { Project, ReviewRecord, Task } from './contract'
 
-export const REVIEW_DIFF_LIMIT = 30_000
+/** Conservative chars: reserve half the tokens for instructions, evidence and reply.
+ * One char per token also allows for dense code and escaped JSON. */
+export function diffBudget(contextWindow?: number, fallback = 30_000): number {
+  return contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
+    ? Math.floor(contextWindow / 2) : fallback
+}
+
+export const REVIEW_DIFF_LIMIT = diffBudget()
+export const REVIEW_MERGE_DIFF_CAP = 60_000
 
 /** Shared wording for the review card; person projects retain their original line. */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: ReviewRecord): string {
@@ -9,4 +17,13 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Re
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'}`
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
   return task.reviewNotice ?? 'Waiting for you'
+}
+
+/** Count unified diff headers and changed lines, excluding file headers. */
+export function diffSize(diff: string): string {
+  const lines = diff.split('\n')
+  const files = lines.filter(line => line.startsWith('diff --git ')).length
+  const added = lines.filter(line => line.startsWith('+') && !line.startsWith('+++')).length
+  const removed = lines.filter(line => line.startsWith('-') && !line.startsWith('---')).length
+  return `${files} ${files === 1 ? 'file' : 'files'}, +${added}/-${removed} ${added + removed === 1 ? 'line' : 'lines'}`
 }
