@@ -86,7 +86,7 @@ export function DevicesSection() {
             ? <button type="button" className="primary devices-pair" onClick={() => run(window.perkos.remote.pair)} disabled={status.urls.length === 0}>Pair a device</button>
             : (
               <div className="devices-code">
-                {qr !== undefined && <img src={qr} alt="Scan to open PerkOS Agent with this code" width={180} height={180} />}
+                {qr !== undefined && <img src={qr} alt="Scan to open PerkOS Runtime with this code" width={180} height={180} />}
                 <div>
                   <span>Scan it with your phone, or open the address and type this code</span>
                   <strong>{pairing.code.slice(0, 3)} {pairing.code.slice(3)}</strong>

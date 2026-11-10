@@ -66,7 +66,7 @@ export function NodesView({ nodes, teams, onChat }: {
 function AgentList({ node, bots, team, onChat }: { node: NodeView; bots: Bot[]; team: NodeTeam | undefined; onChat: (nodeId: string, botId: string) => void }) {
   if (team === undefined) return <p className="computer-empty">Loading its agents…</p>
   if (bots.length === 0) {
-    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Create them there, in PerkOS Agent.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
+    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Create them there, in PerkOS Runtime.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
   }
   return (
     <ul className="overview-grid computer-agents">
@@ -133,7 +133,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
         <h2 id="link-title">{first ? 'Use your other computers from here' : 'Link a node'}</h2>
         <p>Each computer runs its own agents, with the subscriptions signed in there and its own folders. Linked, you use them from this window; they keep working on their computer while this one is offline, and what you write waits here until it can go.</p>
         <ol>
-          <li>On the other computer, open PerkOS Agent, then Settings, Devices.</li>
+          <li>On the other computer, open PerkOS Runtime, then Settings, Devices.</li>
           <li>Choose <b>Turn on</b>, then <b>Pair a device</b>.</li>
           <li>Type the address and the code it shows here.</li>
         </ol>
