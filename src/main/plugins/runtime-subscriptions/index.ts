@@ -449,6 +449,8 @@ class SubscriptionRuntime implements BotRuntime {
         this.outdated = message
         this.onChange()
       }
+      const failure = this.vendor.failure?.(message)
+      if (failure !== undefined && failure !== message) throw new Error(failure)
       throw error
     } finally {
       await approvals?.server.stop()

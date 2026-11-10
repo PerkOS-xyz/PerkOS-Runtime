@@ -222,3 +222,29 @@ Use the person's unmodified vendor CLI and login. Never read, persist or forward
 Implementation order: extract the existing Claude/Codex/Grok metadata and readers behind this contract; add structured results and capability gating; implement Codex app-server live approvals; then add a shared ACP transport and onboard the remaining agents one at a time. Preserve existing public APIs during migration. Existing Codex behavior remains recorded above as a gap, not silently certified by this design.
 
 Before enabling each mode, record binary/version/platform/transport and pass fixtures for: tool-free chat; successful edit/build in the task root; allowed command and token-boundary mismatch; chained-command rejection; outside-root and symlink denial; inherited settings/MCP/subagent coverage; live allow/deny/timeout; board denial without hanging; parallel tools and approvals; denial followed by zero exit; partial frames and duplicate snapshots; crash/EOF; cancellation and late replies; revoked login; and resume under changed policy. Include a real installed-vendor smoke test because parsers alone cannot prove enforcement. Until these pass, expose the capability's reason as unsupported.
+
+## Grok CLI 1.0.77 implementation probe (2026-11-09)
+
+The native headless adapter uses `--single`, `--cwd`, `-m`,
+`--output-format streaming-messages-json`, `--include-partial-messages`, and
+`--rules` to preserve Grok's coding prompt. Full access maps to
+`--permission-mode bypassPermissions`. Chat remains tool-free and one turn.
+
+Ask first is refused before process launch. The installed permissions guide
+(22), configuration guide (05), and config reference (26) provide no supported
+permission-source isolation switch: permission rules merge, and the Claude
+compatibility `rules` switch controls instruction directories, not permissions.
+`grok inspect --json` reports 441 rules from `~/.claude/settings.json`, including
+with `GROK_CLAUDE_RULES_ENABLED=false`, `GROK_CLAUDE_HOOKS_ENABLED=false`, and
+`GROK_CLAUDE_MCPS_ENABLED=false`. Config overlays cannot set permission policy.
+No Grok allow rules are emitted while this mode is gated; in particular Claude's
+unsupported `MultiEdit` rule is never passed to Grok. Future Ask-first support
+requires demonstrated source isolation and a Grok-specific tool allow list.
+
+Headless refusals on stderr become a failed run with `Denied: command`, rather
+than relying on Claude's permission_denials. CLI help and agent help were
+checked locally. A scratch Full-access run with grok-4.7 reached the CLI but
+failed before inference with FS_PERMISSION_DENIED creating its session under
+this execution sandbox. Reviewer Ask-first repo/PR acceptance remains
+unavailable until source isolation is supported and verified; this is the
+explicit safe fallback, not a certified Ask-first implementation.
