@@ -25,7 +25,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env['PATH'] = PATH
-  rmSync(dir, { recursive: true, force: true })
+  // A stand-in CLI may still be writing its .args/.stdin files while the directory goes away (ENOTEMPTY): retry.
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
 
 /** A stand-in CLI on PATH: a shell script that records its arguments and stdin. */
