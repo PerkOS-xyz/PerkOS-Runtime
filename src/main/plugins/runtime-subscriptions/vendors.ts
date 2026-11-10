@@ -39,7 +39,7 @@ export interface AgentInput extends ChatInput {
    * absent (a board task), the vendor refuses anything outside the allow list
    * without asking.
    */
-  approvals?: { url: string; token: string; toolName: string }
+  approvals?: { url: string; token: string; toolName: string; github?: { url: string } }
   /** Commands the person also allows in Ask first, such as `npm run e2e`. */
   allow?: readonly string[]
 }
@@ -94,6 +94,20 @@ export const CLAUDE_SAFE_ALLOW = ['Read(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite
  */
 export function matchesAllow(toolName: string, input: unknown, folder: string, allow: readonly string[] = CLAUDE_ASK_TOOLS): boolean {
   const data = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>
+  const gitPath = (path: string) => path.replace(/^[A-Za-z]:/, '').split(/[\\/]/).some(part => /^(?:\.git|git~1)$/i.test(part.split(':')[0]!.replace(/[ .]+$/, '')))
+  if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName) && [data['file_path'], data['notebook_path']].some(path => typeof path === 'string' && (gitPath(path) || gitPath(resolveLinks(resolve(folder, path)))))) return false
+  if (toolName === 'Bash' && typeof data.command === 'string') {
+    const command = data.command.trim()
+    if (/^git\s+(?:log|show|diff|branch)(?:\s|$)/.test(command)) {
+      if (/['"\\${}*?\[\]~()]/.test(command)) return false
+      const tokens = command.split(/\s+/).slice(2)
+      if (tokens.some(token => token.startsWith('=') || token === '--no-index' || token === '--output' || token.startsWith('--output=') || isAbsolute(token) || /^[A-Za-z]:[\\/]/.test(token) || (!token.startsWith('-') && !pathInFolder(token, folder)))) return false
+    }
+    if (/^git\s+branch\b/.test(command)) {
+      const args = command.split(/\s+/).slice(2)
+      if (args.some(arg => !['--list', '-l', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '--show-current', '--no-color', '--color=never'].includes(arg))) return false
+    }
+  }
   for (const pattern of allow) {
     const paren = pattern.indexOf('(')
     const name = paren >= 0 ? pattern.slice(0, paren) : pattern
@@ -360,8 +374,8 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
     // for anything else. `ask: CLAUDE_ASK_FROM_HOST` wins over `allow`, so
     // every bash and write call reaches the host; read and search sit on
     // `allow` and run free.
-    const settings = { permissions: { allow: CLAUDE_SAFE_ALLOW as unknown as string[], ask: CLAUDE_ASK_FROM_HOST as unknown as string[] } }
-    const mcp = { mcpServers: { perkos: { type: 'http', url: approvals.url, headers: { authorization: `Bearer ${approvals.token}` } } } }
+    const settings = { permissions: { allow: [...CLAUDE_SAFE_ALLOW, ...(approvals.github ? ['mcp__perkos_github__github_status', 'mcp__perkos_github__pr_status', 'mcp__perkos_github__pr_threads'] : [])], ask: CLAUDE_ASK_FROM_HOST as unknown as string[] } }
+    const mcp = { mcpServers: { ...(approvals.github ? { perkos_github: { type: 'http', url: approvals.github.url, headers: { authorization: 'Bearer ${PERKOS_GITHUB_MCP_BEARER}' } } } : {}), perkos: { type: 'http', url: approvals.url, headers: { authorization: approvals.github ? 'Bearer ${PERKOS_APPROVAL_MCP_BEARER}' : `Bearer ${approvals.token}` } } } }
     return [
       '--permission-mode', 'default',
       '--settings', JSON.stringify(settings),

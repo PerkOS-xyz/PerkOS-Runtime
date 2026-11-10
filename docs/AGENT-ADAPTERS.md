@@ -248,3 +248,55 @@ failed before inference with FS_PERMISSION_DENIED creating its session under
 this execution sandbox. Reviewer Ask-first repo/PR acceptance remains
 unavailable until source isolation is supported and verified; this is the
 explicit safe fallback, not a certified Ask-first implementation.
+
+## Host GitHub MCP (Claude live Ask first)
+
+Live Claude Ask-first turns in an attached GitHub worktree receive a separate
+`perkos_github` HTTP MCP alongside approvals. Board tasks, tool-free chats and
+Full access do not. Non-GitHub/detached worktrees continue without these tools.
+The main process owns `gh api --hostname github.com --method GET` and the person's
+GitHub login; the agent receives only a random per-run loopback capability via
+`PERKOS_GITHUB_MCP_BEARER`. MCP config contains environment placeholders, not the
+GitHub bearer (or, in this mode, the approval bearer).
+
+`github_status`, `pr_status` and `pr_threads` take empty objects. The host stores
+canonical folder, raw origin (including non-GitHub origins), repository, attached
+branch, canonical git common directory and raw base per chat,
+and checks them before and after reads, across turns. Task worktrees use the
+host-recorded push repository and branch (and PR number when available); their
+common directory comes from the project folder. A changed identity disables
+GitHub tools with a visible notice while the chat continues. Clearing or changing
+the chat folder deletes its pin; pins from other canonical folders are ignored.
+Snapshots use the hardened git wrapper; git environment overrides, hooks and
+fsmonitor are disabled. Snapshots use the C locale and `safe.bareRepository=explicit`, require the canonical folder to be the worktree root, and accept only its `.git` directory or gitfile target. Bare directories and repository subfolders are treated as no repository. Write/Edit paths containing a `.git` segment always
+require the person, including the worktree gitlink file.
+
+The main process runs gh from the OS temporary directory. Repository comparisons
+ignore case. PR selection matches head repository/ref and recorded base (or
+recorded PR number); remote base prefixes are stripped only for comparison.
+Without a base or PR, the host snapshots the repository default branch. Missing
+PRs return an explicit reason. Selection accepts PRs by the host login or OWNER/MEMBER/COLLABORATOR,
+and refuses ambiguous candidates. Local commits need not be pushed: status
+includes localSha, prHeadSha and headMatchesLocal; PR tools include
+headMatchesLocal and still return review data. Identity drift, gh failures and oversized responses
+produce distinct errors. gh projects fields and trusted authors with `--jq`
+before its 16 MiB output buffer; section failures leave other sections readable. There are no write, merge or caller-selected repo tools.
+
+The endpoint checks bearer, exact loopback Host and optional same-origin Origin.
+Requests are bounded to 16 KiB. Returned text requires OWNER, MEMBER or
+COLLABORATOR association, strips HTML comments and Unicode default-ignorable and bidi controls,
+and escapes delimiters before the 12,000-character per-text cap. Thread sections
+each have a 15,000-character serialized budget, retaining newest fetched items
+first and shortening an item to fit before omitting older items. The JSON envelope remains valid, with `truncated` and
+per-section omitted counts and `more` flags for full pages. PR titles have a 6,000-character cap; PR status also flags truncated title/body text. Items identify issue_comment, review (with state),
+or review_comment (with path/line). Conversation comments fetch the oldest 100 (ascending ID), with `more` indicating a full page. Review comments request newest-created entries first; reviews are fetched in endpoint order. Within each output section, items are sorted by creation time descending, then ID descending. Reads cover one page of up to 100 entries of each
+section, without claiming complete pagination or resolved-thread state.
+Shutdown aborts in-flight host subprocesses and closes the endpoint.
+
+Verification: `tests/github-mcp.test.ts` covers tool reads, identity drift,
+author filtering, delimiter escape, authentication, Host/Origin and mode/config
+isolation. `scripts/verify-github-mcp.ts` runs installed Claude with the same
+adapter and environment path, denies any tool that reaches the approval prompt (read-only tools stay pre-allowed), fails on Bash, asserts all three transcript
+tool names and checks process arguments, failing the script if `ps` cannot run.
+
+GitHub startup stays silent for non-GitHub folders and first detached HEADs. A pin taken without a GitHub repository or branch uses the “GitHub tools are off: this chat started before the folder had a GitHub repo or branch. Clear the chat to turn them on.” notice if one later appears. Stopped or cleared startup shows no notice. When a pinned folder currently has no GitHub repo or attached branch, show “GitHub tools are off: this folder has no GitHub repo or branch right now.” without Clear advice. Task chats (`options.task` set) check these rows in order on every turn: (1) a failed project-folder git read, including a missing or non-git folder, shows the task mismatch notice; (2) a worktree common directory different from the project's shows the task mismatch notice; (3) no GitHub repo or attached branch in either startup snapshot shows the “right now” notice, including on a brand-new chat, keeps the pin, and lets tools return automatically; (4) a folder repo or branch different from the task destination shows the task mismatch notice; (5) a matching task destination with a saved pin differing in base, origin URL, common directory, or saved repo/branch shows the normal drift notice with “Clear the chat to turn them on.”, since Clear rebuilds the pin from the task; (6) everything matching starts the tools. The task mismatch notice is “GitHub tools are off: this folder no longer matches its task's GitHub repo and branch.” and never advises Clear. The normal drift notice is “GitHub tools are off: this folder's GitHub repo, branch or base changed since this chat started. Clear the chat to turn them on.” A worktree without `options.task` (no pushRepo) is refused silently if its project git read fails or its common directory differs from its project. Otherwise it follows normal-chat behavior: startup without a GitHub repo stays silent; once a GitHub pin is saved, a missing repo or branch shows the “right now” notice. A task chat whose saved pin has an empty repo or branch shows the “started before” notice once both startup snapshots have the task repo and branch. Host GitHub failures report “GitHub tools are off: GitHub could not be reached.” Failed git snapshots save no pin. Stop cancels startup reads; Clear and project-folder changes invalidate delayed pin writes. Only origin-prefixed recorded bases select a base; other values use the repository default branch.

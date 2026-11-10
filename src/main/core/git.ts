@@ -27,10 +27,11 @@ interface Run {
   stderr: string
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv): Promise<Run> {
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Run> {
   return new Promise(resolve => {
     execFile(binary, args, {
       cwd,
+      signal,
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
       // Never stop to ask for a password in a terminal nobody sees.
@@ -46,16 +47,18 @@ function gitBinary(): string {
   return findCli('git') ?? 'git'
 }
 
-async function git(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
+export async function git(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
   // Fetching the project's origin remains a host operation.
   if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return run(gitBinary(), args, folder, timeoutMs)
   const isolated = agentEnvironment()
   for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
+  isolated.env.LC_ALL = 'C'
+  isolated.env.LANG = 'C'
   try {
     // Read filter names as data, then override every executable driver before touching files.
-    const config = await run(gitBinary(), ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], folder, timeoutMs, isolated.env)
+    const config = await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', 'config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], folder, timeoutMs, isolated.env, signal)
     const overrides = config.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
-    return await run(gitBinary(), ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args)], folder, timeoutMs, isolated.env)
+    return await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args)], folder, timeoutMs, isolated.env, signal)
   } finally { isolated.dispose() }
 }
 
