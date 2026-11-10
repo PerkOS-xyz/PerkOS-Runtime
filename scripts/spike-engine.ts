@@ -49,7 +49,7 @@ function passes(folder: string): boolean {
 async function main(): Promise<void> {
   const { route: model, stop } = await route()
   const results: Record<string, string> = {}
-  const persona = 'You are Scout, a coding agent in PerkOS Agent. Work in the person\'s folder.'
+  const persona = 'You are Scout, a coding agent in PerkOS Runtime. Work in the person\'s folder.'
   const signal = new AbortController().signal
   const asked: string[] = []
   const ask = async (request: { tool: string; reason: string }): Promise<boolean> => {
