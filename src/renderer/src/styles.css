@@ -1798,3 +1798,29 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .board-card[data-reviewing="true"] .board-card-review { color: var(--ember-soft); border-color: var(--ember-soft); background: var(--surface); }
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .review-select select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
+
+/* Two short project rows; secondary controls live in a native, light-dismiss popover. */
+.stage-head.project-head { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 16px; }
+.project-head-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
+.project-head .project-control { flex: none; min-width: 0; white-space: nowrap; }
+.project-head .project-control-title { flex: 1 1 120px; min-width: 64px; }
+.project-head .board-name { display: block; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-head .board-progress { padding: 3px 6px; font-size: 10px; }
+.project-head .board-progress-bar { display: none; }
+.project-head-row button, .project-settings .ghost { white-space: nowrap; padding: 5px 8px; font-size: 12px; }
+.project-head .icon-label { gap: 4px; }
+.project-head .icon-label svg { width: 13px; height: 13px; flex: none; }
+.project-head .project-control-description { flex: 1 1 0; overflow: hidden; }
+.project-head .board-goal { margin: 0; }
+.project-settings { position: fixed; inset: auto; top: anchor(bottom); right: anchor(right); width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 144px); box-sizing: border-box; margin: 6px 0 0; padding: 16px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-raised); color: var(--text); }
+.project-settings:popover-open { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.project-settings-heading { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.project-settings .project-control-folderAndPermissions, .project-settings .project-control-checkoutBranch, .project-settings .project-control-lead { flex: 1 0 100%; white-space: normal; }
+.project-settings .project-folder { margin: 0; gap: 12px; }
+.project-settings .folder-chip { max-width: 100%; box-sizing: border-box; }
+.project-settings .folder-chip code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-settings .access-switch { flex: none; white-space: nowrap; }
+.project-settings .allowed { flex-basis: 100%; }
+.project-settings .allowed-chip { max-width: 100%; }
+.project-settings .allowed-chip code, .project-settings .project-checkout { overflow-wrap: anywhere; white-space: normal; }
+.project-settings .project-checkout { margin: 0; }

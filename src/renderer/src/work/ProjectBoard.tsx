@@ -1,8 +1,8 @@
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { reviewCardLine } from '../../../shared/review'
-import { type ReactNode, useCallback, useEffect, useState } from 'react'
-import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
+import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { BookOpen, FolderOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -13,8 +13,9 @@ import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { checksOf, pullNumber } from '../../../shared/proof'
 import { waitingFor } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
-import { GitPanel } from './GitPanel'
+import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
 import { STATUSES, TaskDialog } from './Dialogs'
+import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
 
 /** Whether the project chat is hidden, remembered on this computer. */
@@ -67,7 +68,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
-  const [gitOpen, setGitOpen] = useState(false)
+  const settingsId = useId()
+  const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
+  const settingsRef = useRef<HTMLElement>(null)
+  const closeSettings = (): void => settingsRef.current?.hidePopover()
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
   useEffect(() => {
@@ -81,10 +85,11 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const decided = coordination.messages.filter(message => message.kind === 'escalation' && message.to === 'lead' && message.answer?.startsWith('Sparky gave ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 3)
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
+  const [gitOpen, setGitOpen] = useState(false)
   const [terminal, setTerminal] = useState(false)
   // Another project's board starts without a terminal.
   useEffect(() => setTerminal(false), [project.id])
-  // The repository's branch and changes, for the Git button; read again when the window comes back.
+  // This computer's checkout branch, shown as context in Project settings.
   const readGit = useCallback((): void => {
     if (project.folder === undefined) {
       setGit(undefined)
@@ -126,39 +131,36 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     window.perkos.tasks.update(taskId, { status }).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
 
+  const layout = projectHeaderLayout({ chat: chat !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 })
+  const controls: Record<ProjectHeaderControl, ReactNode> = {
+    title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
+    progress: <span className="board-progress">{tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done`}</span>,
+    task: <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>,
+    plan: <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
+    autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
+    description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
+    chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
+    folderAndPermissions: <ProjectFolder project={project} onError={setError} />,
+    changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
+    checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
+    terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => { closeSettings(); setTerminal(open => !open) }} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
+    knowledge: <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { closeSettings(); setGitOpen(false); onToggleKnowledge?.() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>,
+    edit: <button type="button" className="ghost" onClick={() => { closeSettings(); onEdit() }}>Edit</button>,
+    startReady: <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>,
+    lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
+  }
+  const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
+
   return (
     <main className="stage board">
-      <header className="stage-head">
-        <span className="head-tile"><SquareKanban aria-hidden="true" /></span>
-        <div className="board-title">
-          <h1>
-            <span className="board-name">{project.name}</span>
-            <span className="board-progress">
-              {tasks.length > 0 && <span className="board-progress-bar" aria-hidden="true"><i style={{ width: `${Math.round((done / tasks.length) * 100)}%` }} /></span>}
-              {tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done`}
-              {coordination.lead !== undefined && crews.length > 1 && <span className="board-lead" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</span>}
-            </span>
-          </h1>
-          <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>
-          <ProjectFolder project={project} onError={setError} />
-        </div>
-        <div className="head-actions">
-          <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed">
-            <SquareTerminal size={14} aria-hidden="true" /> Terminal
-          </button>
-          <button type="button" className="ghost" onClick={onEdit}>Edit</button>
-          {git?.repo === true && (
-            <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}>
-              <GitBranch aria-hidden="true" />{gitOpen ? 'Board' : (git.branch ?? 'Git')}{!gitOpen && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}
-            </button>
-          )}
-          {onToggleKnowledge !== undefined && <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { setGitOpen(false); onToggleKnowledge() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>}
-          {chat !== undefined && <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>}
-          <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>
-          <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>
-          {!autoRun && ready.length > 0 && <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>}
-          <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>
-        </div>
+      <header className="stage-head project-head">
+        <div className="project-head-row project-head-primary">{renderControls(layout.row1)}</div>
+        <div className="project-head-row project-head-secondary">{renderControls(layout.row2)}</div>
+        <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
+          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
+          {renderControls(layout.settings)}
+        </section>
       </header>
       <div className="workspace" data-chat={showChat}>
         {showChat && chat}
