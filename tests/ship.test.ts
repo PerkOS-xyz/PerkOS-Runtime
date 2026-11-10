@@ -39,8 +39,19 @@ describe('the texts of shipped work', () => {
       prompt: 'Eight dishes.',
       result: '## Summary\n**Added** `menu.md` with eight dishes. Then checked the prices.\n- more',
       proof: [{ status: 'passed', label: 'Tests', command: 'npm test', at: 1 }, { status: 'failed', label: 'Lint', at: 1 }, { status: 'passed', label: 'Pull request #3', at: 1 }],
-    })).toEqual({ title: 'Write the menu', body: 'Summary\n\nChecks: Tests passed, Lint failed.' })
-    expect(pullRequestText({ name: 'Write the menu', prompt: 'Eight dishes. Short ones.' }).body).toBe('Eight dishes.')
+    })).toEqual({ title: 'Write the menu', body: 'Added menu.md with eight dishes. Then checked the prices.\n\nChecks: Tests passed, Lint failed.' })
+    expect(pullRequestText({ name: 'Write the menu', prompt: 'Eight dishes. Short ones. Third one.' }).body).toBe('Eight dishes. Short ones.')
+  })
+
+  it('takes the summary from the end of a result, after its progress lines', () => {
+    const body = (result: string): string => pullRequestText({ name: 'T', prompt: 'Do it.', result }).body
+    expect(body("I'll check X.\n\nNow let me look at Y.\n\nAdded X. Tests pass.")).toBe('Added X. Tests pass.')
+    expect(body('Looking around.\n\nAdded X. Tests pass. Nothing left.')).toBe('Added X. Tests pass.')
+    expect(body('Working.\n\n## Summary\nChanged ship.ts. Added tests.\n\nMore detail here.')).toBe('Changed ship.ts. Added tests.')
+    expect(body('## Done\nShipped it.\n\n## Notes\nOther.')).toBe('Shipped it.')
+    expect(body('Working.\n\n3 files changed. All pass.')).toBe('3 files changed. All pass.')
+    expect(body('Working.\n\n```\nnpm test\n```\n\nFixed the bug.\n\n```\n7 passed\n```\n\n| a | b |\n|---|---|')).toBe('Fixed the bug.')
+    expect(body('')).toBe('Do it.')
   })
 })
 
@@ -81,7 +92,9 @@ describe('approving work done in a repository', () => {
       status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
       async *chat(request) {
         if (write !== undefined && request.workspace !== undefined) writeFileSync(join(request.workspace.folder, 'menu.txt'), write)
-        yield { type: 'text', delta: 'Added menu.txt with the dishes. Prices are in dollars.' }
+        yield { type: 'text', delta: "I'll write the menu." }
+        yield { type: 'tool', tool: { id: 't1', name: 'write', title: 'menu.txt', state: 'done' } }
+        yield { type: 'text', delta: 'Added menu.txt with the dishes. Prices are in dollars. Third one.' }
       },
     }
     const dataDir = join(dir, 'data')
@@ -117,7 +130,7 @@ describe('approving work done in a repository', () => {
       const approved = await ctx.work.approve(menu)
       expect(approved).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/perkos-test/cafe/pull/1' })
       expect(approved.proof?.map(each => each.label)).toEqual(['Tests', 'Pull request #1'])
-      expect(opened[0]).toEqual({ folder: worktree, title: 'Write the menu', body: 'Added menu.txt with the dishes.\n\nChecks: Tests passed.' })
+      expect(opened[0]).toEqual({ folder: worktree, title: 'Write the menu', body: 'Added menu.txt with the dishes. Prices are in dollars.\n\nChecks: Tests passed.' })
       // The branch is on the origin with one commit by the computer's own git user, without the app's notes.
       const branch = approved.branch ?? ''
       expect(git(origin, 'log', '--format=%s|%an', `main..${branch}`)).toBe('Write the menu|Cafe Owner')

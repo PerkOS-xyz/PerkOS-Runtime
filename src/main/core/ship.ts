@@ -2,7 +2,7 @@
  * Shipping a task's work once the person approves it, in one step: commit
  * what its agent changed in the task's worktree, push the branch, and open a
  * pull request to the base branch, or reuse the one already open. The texts
- * come from the task: its name, the first sentence of the work, the checks.
+ * come from the task: its name, the work's final summary (one or two sentences), the checks.
  * The commit is the computer's own git user's; nothing is added to it.
  */
 import type { GitPullRequest, Task } from '../../shared/contract'
@@ -34,12 +34,34 @@ export function commitMessage(task: Pick<Task, 'name'>): string {
   return cut.slice(0, cut.lastIndexOf(' ') > 40 ? cut.lastIndexOf(' ') : 72).trimEnd()
 }
 
-/** The first sentence of a text, without Markdown marks. */
-function firstSentence(text: string): string {
-  const line = text.split('\n').map(each => each.replace(/^[\s#>*\-+\d.)]+/, '').replace(/[*_`]/g, '').trim()).find(each => each !== '') ?? ''
-  const end = /[.!?](\s|$)/.exec(line)
-  const sentence = end === null ? line : line.slice(0, end.index + 1)
-  return sentence.length > 300 ? `${sentence.slice(0, 297).trimEnd()}…` : sentence
+/** One line of Markdown without its list or quote mark or its emphasis marks. */
+function plain(line: string): string {
+  return line.replace(/^\s*(?:>\s*)*(?:[-*+]\s+|\d+[.)]\s+)?/, '').replace(/[*_`]/g, '').trim()
+}
+
+/**
+ * The final summary of an agent's result. A result holds every piece of text
+ * the agent wrote, progress first and the summary last. Code blocks and table
+ * rows are dropped; then the section under the last "Summary" or "Done"
+ * heading is taken if there is one, otherwise the last paragraph; of it, the
+ * first one or two sentences.
+ */
+function summaryOf(text: string): string {
+  const lines = text.replace(/```[\s\S]*?(```|$)/g, '\n').split('\n').filter(each => !/^\s*\|/.test(each))
+  const isHeading = (each: string): boolean => /^\s*#+\s/.test(each)
+  const named = lines.map((each, at) => (isHeading(each) && /^(summary|done)\b/i.test(each.replace(/^\s*#+\s*/, '').replace(/[*_`]/g, '').trim()) ? at : -1)).filter(at => at >= 0)
+  let section = lines
+  if (named.length > 0) {
+    const from = named[named.length - 1]! + 1
+    const next = lines.findIndex((each, at) => at >= from && isHeading(each))
+    section = lines.slice(from, next < 0 ? undefined : next)
+  }
+  const paragraphs = section.filter(each => !isHeading(each)).join('\n').split(/\n\s*\n/)
+    .map(para => para.split('\n').map(plain).filter(each => each !== '').join(' '))
+    .filter(each => each !== '')
+  const flat = (named.length > 0 ? paragraphs[0] : paragraphs[paragraphs.length - 1]) ?? ''
+  const sentences = flat.match(/.+?[.!?]+(?=\s|$)/g)?.slice(0, 2).map(each => each.trim()).join(' ') ?? flat
+  return sentences.length > 400 ? `${sentences.slice(0, 397).trimEnd()}…` : sentences
 }
 
 /**
@@ -47,7 +69,7 @@ function firstSentence(text: string): string {
  * @returns the pull request's title, and a short description: what the work did and how its checks went.
  */
 export function pullRequestText(task: Pick<Task, 'name' | 'prompt' | 'result' | 'proof'>): { title: string; body: string } {
-  const summary = firstSentence(task.result ?? '') || firstSentence(task.prompt)
+  const summary = summaryOf(task.result ?? '') || summaryOf(task.prompt)
   const checks = checksOf(task.proof)
   const line = checks.length === 0 ? '' : `Checks: ${checks.map(each => `${each.label} ${each.status}`).join(', ')}.`
   return { title: commitMessage(task), body: [summary, line].filter(part => part !== '').join('\n\n') }
