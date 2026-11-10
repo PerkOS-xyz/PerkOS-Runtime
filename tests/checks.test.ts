@@ -63,7 +63,7 @@ describe('startup checks', () => {
     expect(done['team']?.detail).toBe('2 agents, 1 business and 1 project.')
     expect(done['work']).toMatchObject({ state: 'warn', detail: '1 task the app closed on went back to Backlog, ready to start again.' })
     expect(done['free']?.detail).toBe('None connected yet. Kilo Gateway works with no key.')
-    expect(ctx.projects.task(menu.id)).toMatchObject({ status: 'Backlog', error: 'PerkOS Agent closed while Scout was working on it. Start it again.' })
+    expect(ctx.projects.task(menu.id)).toMatchObject({ status: 'Backlog', error: 'PerkOS Runtime closed while Scout was working on it. Start it again.' })
     expect(ctx.projects.task(drag.id)?.status).toBe('In progress')
     expect(seen.some(checks => checks.some(check => check.state === 'running'))).toBe(true)
     await ctx.fiber.dispose()
