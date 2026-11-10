@@ -22,6 +22,8 @@ export type RuntimeChunk =
 
 export interface RuntimeChatRequest {
   bot: Bot
+  /** A review must have no executable tools. */
+  reviewOnly?: boolean
   /** The model to use, already resolved from the bot or the runtime default. */
   model: string
   /** Earlier turns plus the new user message, oldest first. */

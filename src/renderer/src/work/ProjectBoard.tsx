@@ -1,3 +1,4 @@
+import { reviewCardLine } from '../../../shared/review'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
@@ -208,6 +209,9 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   </header>
                   <ul className="board-cards">
                     {column.map((task, index) => {
+                      const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
+                      const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
+                      const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
                       const agent = agentOf(crews, task)
                       const agentName = agent?.name ?? task.agentName
                       const run = work.find(item => item.taskId === task.id)
@@ -222,6 +226,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           <button
                             type="button"
                             className="board-card"
+                            data-reviewing={pendingReview !== undefined}
                             data-working={run?.state === 'working' || away === 'working'}
                             data-conflict={task.conflicts !== undefined}
                             draggable
@@ -241,7 +246,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {run === undefined && away === undefined && merging === undefined && task.status === 'Review' && task.result !== undefined && <span className="board-card-review">Ready for your review</span>}
+                            {run === undefined && away === undefined && merging === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}</span>}
                             {merging !== undefined && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(merging)} · waiting for merge</span>}
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
@@ -258,6 +263,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 : (
                                   <span className="board-card-agent">
                                     <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
+                                    {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
                                     {agentName}
                                   </span>
                                 )}
@@ -341,6 +347,9 @@ function ProjectFolder({ project, onError }: { project: Project; onError: (text:
           </button>
         </div>
       )}
+      <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
+        <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
+      </select></label>
       {project.folder !== undefined && access === 'ask' && <AllowedCommands project={project} onError={onError} />}
     </div>
   )

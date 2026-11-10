@@ -353,6 +353,14 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onClose
             <pre className="work-text">{task.result}</pre>
           </div>
         )}
+        {(task?.reviews?.length ?? 0) > 0 && <section aria-label="Review rounds">
+          <h3>Review rounds</h3>
+          {task?.reviews?.map(review => <div key={review.id}>
+            <p>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString()}</p>
+            {review.note !== '' && <pre className="work-text">{review.note}</pre>}
+            {(review.state === 'queued' || review.state === 'reviewing') && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>}
+          </div>)}
+        </section>}
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList proof={task.proof} />}
         {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}

@@ -48,7 +48,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
             const busy = run !== undefined || live.has(agent.id)
             const model = agent.model !== '' ? agent.model : runtime?.defaultModel ?? ''
             const doing = run !== undefined
-              ? `Working on ${load?.current ?? 'a task'}`
+              ? run.activity?.startsWith('Reviewing ') === true ? run.activity : `Working on ${load?.current ?? 'a task'}`
               : live.has(agent.id) ? 'Answering in a chat'
               : load?.current !== undefined ? `In progress: ${load.current}`
               : (load?.review ?? 0) > 0 ? `${load?.review} waiting for your review`

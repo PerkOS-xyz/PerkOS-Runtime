@@ -1786,3 +1786,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 @media (max-width: 900px) { .git-body { grid-template-columns: 1fr; } }
 
 .plan-warning { color: var(--warn); font-size: 12.5px; overflow-wrap: anywhere; }
+
+.board-card[data-reviewing="true"] { border-color: var(--ember-soft); background: var(--surface-hover); }
+.board-card[data-reviewing="true"] .board-card-review { color: var(--ember-soft); border-color: var(--ember-soft); background: var(--surface); }
+.review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.review-select select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }

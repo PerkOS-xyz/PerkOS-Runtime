@@ -164,6 +164,10 @@ export class Coordinator extends Service {
     return id
   }
 
+  reviewEscalation(task: Task, note: string): void {
+    this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text: `${task.name} stopped after 3 reviewer rounds: ${note}` })
+  }
+
   /**
    * The person dealt with a message for them.
    * @param projectId - the project.

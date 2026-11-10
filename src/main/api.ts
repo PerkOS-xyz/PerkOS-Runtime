@@ -225,6 +225,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
     'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
+    'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
       ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
@@ -253,8 +254,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.work': () => ctx.work.states(),
     // The run happens on the computer whose agent does the task.
     'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId)),
-    'tasks.stop': id => onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
-    'tasks.sendBack': (id, note) => onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'))),
+    'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
+      ? ctx.work.stop(text(id, 'task'))
+      : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
+    'tasks.sendBack': (id, note) => {
+      ctx.projects.decide(text(id, 'task'), {})
+      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note')))
+    },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
       ? ctx.work.approve(text(id, 'task'))
