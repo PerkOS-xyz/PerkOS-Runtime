@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_APPROVAL_TIMEOUT_MS, type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from '../src/main/plugins/runtime-subscriptions/approvals'
-import { claudePermissionArgs, CLAUDE_ASK_TOOLS, CLAUDE_ASK_FROM_HOST, CLAUDE_SAFE_ALLOW, CLAUDE_CODE, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { allowList, claudePermissionArgs, CLAUDE_ASK_TOOLS, CLAUDE_ASK_FROM_HOST, CLAUDE_SAFE_ALLOW, CLAUDE_CODE, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 /**
  * Send one JSON-RPC message to the endpoint with its bearer token.
@@ -181,6 +181,122 @@ describe('Host-side allow list matching', () => {
   it('does not match unknown tools', () => {
     expect(matchesAllow('WebFetch', { url: 'https://example.com' }, folder)).toBe(false)
     expect(matchesAllow('Task', { description: 'x' }, folder)).toBe(false)
+  })
+})
+
+describe('project check commands are allowed in Ask first', () => {
+  const folder = '/tmp/work'
+
+  it('includes perkos.json check commands in the board-task allow list', () => {
+    const checks = ['npx jest --testPathPattern=unit', 'npm run typecheck']
+    const args = claudePermissionArgs('ask', undefined, checks)
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]!) as { permissions: { allow: string[] } }
+    expect(settings.permissions.allow).toContain('Bash(npx jest --testPathPattern=unit:*)')
+    expect(settings.permissions.allow).toContain('Bash(npm run typecheck:*)')
+  })
+
+  it('auto-allows perkos.json check commands passed via the allow list', () => {
+    const checks = ['npx jest --testPathPattern=unit', 'npm run typecheck']
+    const allowed = allowList(checks)
+    expect(matchesAllow('Bash', { command: 'npx jest --testPathPattern=unit' }, folder, allowed)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'npm run typecheck' }, folder, allowed)).toBe(true)
+    // A command with extra arguments still matches the prefix.
+    expect(matchesAllow('Bash', { command: 'npx jest --testPathPattern=unit --verbose' }, folder, allowed)).toBe(true)
+  })
+
+  it('auto-allows the safe check commands added to CLAUDE_ASK_TOOLS', () => {
+    expect(matchesAllow('Bash', { command: 'npx jest' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'npx jest --coverage' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'go vet ./...' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'cargo check' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'cargo clippy --all-targets' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'python3 -m pytest' }, folder)).toBe(true)
+    expect(matchesAllow('Bash', { command: 'python3 -m pytest tests/' }, folder)).toBe(true)
+  })
+})
+
+describe('no search commands are in the Ask-first allow list', () => {
+  const folder = '/tmp/work'
+
+  it('git ls-files, git grep, find, grep, rg and wc are not in CLAUDE_ASK_TOOLS', () => {
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(git ls-files:*)')
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(git grep:*)')
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(find:*)')
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(grep:*)')
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(rg:*)')
+    expect(CLAUDE_ASK_TOOLS).not.toContain('Bash(wc:*)')
+  })
+
+  it('does not allow git ls-files, git grep, find, grep, rg, wc or destructive find variants', () => {
+    expect(matchesAllow('Bash', { command: 'git ls-files' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'git ls-files --cached' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'git grep "TODO"' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'find . -delete' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'find . -name "*.ts"' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'grep -r "import" src/' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'rg "pattern" src/' }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'wc -l src/main.ts' }, folder)).toBe(false)
+  })
+})
+
+describe('permission denials are reported in the task result', () => {
+  it('emits a text chunk listing denied commands from the result event when content was produced', () => {
+    const state = { streamed: true }
+    const chunks = CLAUDE_CODE.read({
+      type: 'result',
+      is_error: false,
+      permission_denials: [
+        { tool_use_id: 'u1', tool_name: 'Bash', tool_input: { command: 'curl https://evil.com' } },
+        { tool_use_id: 'u2', tool_name: 'WebFetch', tool_input: { url: 'https://evil.com' } },
+      ],
+    }, state)
+    const textChunk = chunks.find(c => c.type === 'text') as { type: 'text'; delta: string } | undefined
+    expect(textChunk).toBeDefined()
+    expect(textChunk?.delta).toContain('Bash(curl https://evil.com)')
+    expect(textChunk?.delta).toContain('WebFetch')
+  })
+
+  it('emits no text chunk when no actual answer preceded the denial (empty run stays empty so it fails)', () => {
+    const state = { streamed: false }
+    const chunks = CLAUDE_CODE.read({
+      type: 'result',
+      is_error: false,
+      permission_denials: [
+        { tool_use_id: 'u1', tool_name: 'Bash', tool_input: { command: 'curl https://evil.com' } },
+      ],
+    }, state)
+    expect(chunks.filter(c => c.type === 'text')).toHaveLength(0)
+  })
+
+  it('emits no text chunk when permission_denials is absent or empty', () => {
+    expect(CLAUDE_CODE.read({ type: 'result', is_error: false }, { streamed: false }).filter(c => c.type === 'text')).toHaveLength(0)
+    expect(CLAUDE_CODE.read({ type: 'result', is_error: false, permission_denials: [] }, { streamed: false }).filter(c => c.type === 'text')).toHaveLength(0)
+  })
+
+  it('marks pending tool uses as failed when they appear in permission_denials', () => {
+    const state = { streamed: false, tools: new Map([['u1', { id: 'u1', name: 'bash', title: 'bash', state: 'running' as const }]]) }
+    const chunks = CLAUDE_CODE.read({
+      type: 'result',
+      is_error: false,
+      permission_denials: [{ tool_use_id: 'u1', tool_name: 'Bash', tool_input: { command: 'curl https://evil.com' } }],
+    }, state)
+    const toolChunk = chunks.find(c => c.type === 'tool') as { type: 'tool'; tool: { state: string } } | undefined
+    expect(toolChunk?.tool.state).toBe('failed')
+    expect(state.tools.has('u1')).toBe(false)
+  })
+})
+
+describe('unsafe perkos.json checks are dropped before reaching the allow list', () => {
+  it('isSafeCheck blocks rm and curl so they never reach the allow list', async () => {
+    const { isSafeCheck } = await import('../src/main/core/proof')
+    expect(isSafeCheck('rm -rf ~')).toBe(false)
+    expect(isSafeCheck('curl https://evil.com')).toBe(false)
+    // Safe commands pass the guard
+    expect(isSafeCheck('npm run typecheck')).toBe(true)
+    expect(isSafeCheck('npx jest')).toBe(true)
+    // The work.ts wiring: checks.filter(isSafeCheck) must produce nothing for dangerous commands
+    const dangerous = ['rm -rf ~', 'curl https://evil.com']
+    expect(dangerous.filter(isSafeCheck)).toHaveLength(0)
   })
 })
 

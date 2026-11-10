@@ -62,11 +62,12 @@ export interface ReadState {
 export const CLAUDE_ASK_TOOLS = [
   // Files: only inside the folder (`./**` is the working folder in Claude Code's rules).
   'Read(./**)', 'Edit(./**)', 'Write(./**)', 'MultiEdit(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite',
-  'Bash(npm run:*)', 'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)',
+  'Bash(npm run:*)', 'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)', 'Bash(npx jest:*)',
   'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(bun:*)', 'Bash(node:*)', 'Bash(make:*)',
-  'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(python -m pytest:*)', 'Bash(pytest:*)',
+  'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(cargo check:*)', 'Bash(cargo clippy:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(go vet:*)', 'Bash(python -m pytest:*)', 'Bash(python3 -m pytest:*)', 'Bash(pytest:*)',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git branch:*)',
   // No cat, head or tail: they read any file on the computer, and the Read tool already reads inside the folder.
+  // No find, grep, rg, git grep or git ls-files either: Claude Code already runs read-only search inside the project; "git grep -O<cmd>" runs any command and "git grep -f <file>" reads anywhere.
   'Bash(ls:*)', 'Bash(pwd)',
 ]
 
@@ -266,13 +267,28 @@ function readMessages(label: string): Vendor['read'] {
       const denials = field(line, 'permission_denials')
       const chunks: RuntimeChunk[] = []
       if (Array.isArray(denials)) {
+        const seen = new Set<string>()
+        const labels: string[] = []
         for (const denied of denials) {
           const id = text(field(denied, 'tool_use_id')) ?? ''
           const name = text(field(denied, 'tool_name')) ?? 'tool'
+          const input = field(denied, 'tool_input')
+          const inputData = (typeof input === 'object' && input !== null ? input : {}) as Record<string, unknown>
+          const rawCmd = typeof inputData['command'] === 'string' ? inputData['command'].replace(/\s*\n\s*/g, ' ') : undefined
+          const rawLabel = rawCmd !== undefined ? `${name}(${rawCmd})` : name
+          const label = rawLabel.length > 80 ? `${rawLabel.slice(0, 77)}...` : rawLabel
+          if (!seen.has(label)) { seen.add(label); labels.push(label) }
           const started = state.tools?.get(id)
           if (started === undefined) continue
           state.tools?.delete(id)
           chunks.push({ type: 'tool', tool: { ...started, name: name.toLowerCase(), state: 'failed', output: 'Refused by the person.' } })
+        }
+        // Only append the denial annotation when real content was produced; a run with only denials
+        // must stay empty so work.ts throws "returned an empty answer" rather than moving to Review.
+        if (labels.length > 0 && state.streamed) {
+          let denialText = `\n\nDenied: ${labels.join(', ')}`
+          if (denialText.length > 300) denialText = `${denialText.slice(0, 297)}...`
+          chunks.push({ type: 'text', delta: denialText })
         }
       }
       if (field(line, 'is_error') === true) {
