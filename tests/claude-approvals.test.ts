@@ -115,6 +115,23 @@ describe('Claude Code live approvals MCP endpoint', () => {
 })
 
 describe('Claude Code permission arguments', () => {
+  it.each([
+    { access: 'ask' as const, approvals: undefined },
+    { access: 'ask' as const, approvals: { url: 'http://127.0.0.1:1/mcp', token: 't', toolName: 'mcp__perkos__approval_prompt' } },
+    { access: 'full' as const, approvals: undefined },
+  ])('excludes user, project and local settings for agent runs: %j', ({ access, approvals }) => {
+    const { args } = CLAUDE_CODE.agent!({ system: 'You are X', prompt: 'Hi', model: '', cwd: '/tmp/x', access, approvals })
+    const index = args.indexOf('--setting-sources')
+    expect(index).toBeGreaterThan(-1)
+    expect(args[index + 1]).toBe('')
+    expect(args.filter(arg => arg === '--setting-sources')).toHaveLength(1)
+  })
+
+  it('keeps chat runs tool-free', () => {
+    const { args } = CLAUDE_CODE.chat({ system: 'You are X', prompt: 'Hi', model: '', cwd: '/tmp/x' })
+    expect(args[args.indexOf('--tools') + 1]).toBe('')
+  })
+
   it('bypasses in full access, no MCP and no settings', () => {
     const args = claudePermissionArgs('full', undefined)
     expect(args).toEqual(['--permission-mode', 'bypassPermissions'])
