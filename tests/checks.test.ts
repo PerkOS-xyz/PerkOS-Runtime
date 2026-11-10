@@ -35,7 +35,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
   await ctx.plugin(Checks)
   return ctx
 }

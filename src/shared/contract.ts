@@ -65,6 +65,8 @@ export interface Project {
    * the build and test ones, such as `npm run e2e`; shared by every computer.
    */
   allow?: string[]
+  mergeSensitivePaths?: string[]
+  mergeMaxLines?: number
   review?: 'person' | 'reviewer'
   createdAt: number
   updatedAt: number
@@ -170,6 +172,8 @@ export interface Task {
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
   /** Display name of the approving reviewer. */
+  reviewDiffCut?: boolean
+  reviewTree?: string
   reviewedBy?: string
   /** Computer that ran the approving review. */
   reviewedOn?: string
@@ -779,6 +783,7 @@ export interface PerkosApi {
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
+    setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**

@@ -1,0 +1,105 @@
+import { REVIEW_DIFF_LIMIT } from '../../shared/review'
+/** One-shot host policy. A verdict is input, never permission to bypass a gate. */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, matchesGlob } from 'node:path'
+import type { Project, ReviewRecord, Task } from '../../shared/contract'
+import { agentEnvironment } from './agent-env'
+import { git, hostGithub } from './git'
+import { looksSecret } from './knowledge/note'
+import { readChecks, runChecks } from './proof'
+import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
+
+export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
+
+/** Capture all content, including untracked files, without changing the real index. */
+export async function reviewedTree(folder: string): Promise<string> {
+  const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
+  const isolated = agentEnvironment()
+  try {
+    for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
+    const filters = await git(folder, ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'])
+    const overrides = filters.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
+    const run = async (args: string[]) => (await promisify(execFile)('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd: folder, env: { ...isolated.env, GIT_INDEX_FILE: join(temporary, 'index') } })).stdout.trim()
+    await run(['read-tree', 'HEAD'])
+    await run(['add', '-A'])
+    return await run(['write-tree'])
+  } finally { isolated.dispose(); await rm(temporary, { recursive: true, force: true }) }
+}
+
+export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true): Promise<string> {
+  const wait = (gate: string): never => { throw new Error(gate) }
+  const command = async (args: string[], cwd = folder): Promise<string> => {
+    const result = await git(cwd, args)
+    if (result.code !== 0) wait(`${args[0]}: ${result.stderr.split('\n')[0]}`)
+    return result.stdout.trim()
+  }
+  let temporary: string | undefined
+  try {
+    if (task.ownerNode !== nodeId) wait('only the owner computer may merge')
+    if (review.state !== 'approved' || review.finishedAt === undefined) wait('reviewer approval missing')
+    if (project.review !== 'reviewer') wait('person review required')
+    if (task.reviewDiffCut) wait('diff too large for the reviewer')
+    if (review.agentId === task.agentId) wait('reviewer is the author')
+    if (!task.pushRepo || !task.branch || !task.pr) wait('no GitHub destination')
+    const repo = task.pushRepo!
+    const pr = JSON.parse(await github(['api', `repos/${repo}/pulls/${task.pr!.split('/').pop()}`]))
+    if (pr.number !== Number(task.pr!.split('/').pop()) || pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    await command(['fetch', 'origin'])
+    const baseName = JSON.parse(await github(['api', `repos/${repo}`])).default_branch as string
+    if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
+    const base = await command(['rev-parse', `refs/remotes/origin/${baseName}`])
+    const head = await command(['rev-parse', 'HEAD'])
+    if (head !== pr.head.sha) wait('pull request head changed')
+    if (!task.reviewTree || await command(['rev-parse', head + '^{tree}']) !== task.reviewTree) wait('changed after review')
+    const ancestor = await command(['merge-base', base, head])
+    const reviewDiff = await git(folder, ['diff', ancestor, head])
+    if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
+    if (reviewDiff.stdout.length > REVIEW_DIFF_LIMIT) wait('diff too large for the reviewer')
+    const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
+    for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) wait(`sensitive path: ${path}`)
+    const stats = await command(['diff', '--numstat', ancestor, head])
+    let lines = 0
+    for (const line of stats.split('\n').filter(Boolean)) {
+      const [added, removed] = line.split('\t')
+      if (added === '-' || removed === '-') wait('size: binary change cannot be counted')
+      lines += Number(added) + Number(removed)
+    }
+    if (lines > (project.mergeMaxLines ?? 600)) wait(`size: ${lines} changed lines exceeds ${project.mergeMaxLines ?? 600}`)
+    const diff = await command(['diff', '--unified=0', ancestor, head])
+    if (looksSecret(diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1)).join('\n'))) wait('secret scan: added lines contain a possible secret')
+    const checksToRun = await readChecks(folder, undefined, async name => {
+      const result = await git(folder, ['show', base + ':' + name])
+      return result.code === 0 ? result.stdout : undefined
+    })
+    if (checksToRun.length === 0) wait('checks: no project checks configured')
+    await command(['worktree', 'prune'])
+    temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
+    await command(['worktree', 'add', '--detach', temporary, base])
+    const merged = await git(temporary, ['merge', '--no-commit', '--no-ff', head])
+    if (merged.code !== 0) wait('conflict with the default branch')
+    const tree = await command(['write-tree'], temporary)
+    const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
+    if (setup === 'skipped') wait('checks: dependency setup needs permission')
+    const checks = await runChecks({ folder: temporary, checks: checksToRun, full: project.access === 'full' })
+    if (checks.some(check => check.status !== 'passed')) wait(`checks: ${checks.filter(c => c.status !== 'passed').map(c => c.label).join(', ')}`)
+    if ((await git(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
+    // Never merge a different head, or knowingly merge against a newer base.
+    const current = JSON.parse(await github(['api', `repos/${repo}/git/ref/heads/${baseName}`]))
+    if (!stillApproved()) wait('task or project changed during checks')
+    if (await command(['rev-parse', 'HEAD']) !== head) wait('task branch changed during checks')
+    if (current.object.sha !== base) wait('default branch changed during checks')
+    const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
+    if (result.merged !== true) wait('GitHub refused the merge')
+    return `Merged by PerkOS Runtime after ${review.agentName}'s review`
+  } catch (error) {
+    return `Waiting for you: ${error instanceof Error ? error.message : String(error)}`
+  } finally {
+    if (temporary) {
+      await git(folder, ['worktree', 'remove', '--force', temporary])
+      await rm(temporary, { recursive: true, force: true })
+    }
+  }
+}

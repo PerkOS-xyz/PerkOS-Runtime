@@ -46,6 +46,12 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
   const { projectId, projectName, tasks, self, hub, told, seeding } = input
   const notices: Notice[] = []
   for (const task of tasks) {
+    if (task.reviewNotice?.startsWith('Waiting for you:') || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) {
+      const notice = task.reviewNotice
+      const automaticKey = `merge:${task.id}:${notice}`
+      if ((hub || task.ownerNode === self) && told.first(automaticKey, seeding)) notices.push({ key: automaticKey, projectId, title: task.name, body: notice })
+      continue
+    }
     const key = `review:${task.id}`
     const ready = task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined
     if (!ready) {
