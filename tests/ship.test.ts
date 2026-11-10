@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GitPullRequest } from '../src/shared/contract'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -16,6 +16,8 @@ import { commitMessage, type PullRequests, pullRequestText } from '../src/main/c
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
 
+import { scratchPush } from './scratch-push'
+
 let dir: string
 
 beforeEach(() => {
@@ -23,6 +25,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -69,6 +72,9 @@ describe('approving work done in a repository', () => {
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
+    scratchPush(dir, origin)
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/perkos-test/cafe.git')
+    git(repo, 'config', 'url.' + origin + '.insteadOf', 'https://github.com/perkos-test/cafe.git')
 
     const opened: Array<{ folder: string; title: string; body: string }> = []
     const states = new Map<string, string>()

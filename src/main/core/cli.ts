@@ -3,6 +3,7 @@
  * they installed and signed in to them. The app only starts the vendor's
  * binary; it never reads or copies the vendor's login.
  */
+import { agentEnvironment } from './agent-env'
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, fstatSync, constants, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -115,7 +116,8 @@ function preferredNodeBin(cwd: string): string | undefined {
 /** Agent work prefers the user Node; maintenance keeps the CLI runtime first. */
 function envFor(binary: string, cwd?: string): NodeJS.ProcessEnv {
   const nodeBin = cwd === undefined ? dirname(binary) : preferredNodeBin(cwd)
-  return { ...process.env, PATH: [nodeBin, process.env['PATH'] ?? '', ...binaryDirs(), dirname(binary)].filter(Boolean).join(delimiter), NO_COLOR: '1' }
+  const env = { ...process.env }
+  return { ...env, PATH: [nodeBin, process.env['PATH'] ?? '', ...binaryDirs(), dirname(binary)].filter(Boolean).join(delimiter), NO_COLOR: '1' }
 }
 
 /** Use a Node script's sibling runtime without putting it first on child commands' PATH. */
@@ -174,37 +176,40 @@ export async function runCli(binary: string, args: readonly string[], timeoutMs 
  * @returns parsed lines; lines that are not JSON come back as strings.
  */
 export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string }): AsyncGenerator<unknown> {
-  const invocation = commandFor(binary, args)
-  const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: envFor(binary, options.cwd), stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
-  if (options.input !== undefined && child.stdin !== null) {
-    // A CLI that exits before reading its input closes the pipe; its exit code says why.
-    child.stdin.on('error', () => undefined)
-    child.stdin.end(options.input)
-  }
-  const { stdout, stderr: errors } = child
-  // Both are pipes by the stdio option above; the check only narrows the type.
-  if (stdout === null || errors === null) throw new Error('The command has no output to read.')
-  let stderr = ''
-  errors.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000) })
-  const exited = new Promise<number | null>(resolve => {
-    child.on('error', () => resolve(null))
-    child.on('close', code => resolve(code))
-  })
-  let buffer = ''
-  for await (const chunk of stdout) {
-    buffer += (chunk as Buffer).toString('utf8')
-    let newline = buffer.indexOf('\n')
-    while (newline >= 0) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (line !== '') yield parse(line)
-      newline = buffer.indexOf('\n')
+  const isolated = agentEnvironment(envFor(binary, options.cwd))
+  try {
+    const invocation = commandFor(binary, args)
+    const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: isolated.env, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
+    if (options.input !== undefined && child.stdin !== null) {
+      // A CLI that exits before reading its input closes the pipe; its exit code says why.
+      child.stdin.on('error', () => undefined)
+      child.stdin.end(options.input)
     }
-  }
-  if (buffer.trim() !== '') yield parse(buffer.trim())
-  const code = await exited
-  if (options.signal.aborted) return
-  if (code !== 0) throw new Error(lastLine(stderr) ?? `The command stopped with code ${code ?? 'unknown'}.`)
+    const { stdout, stderr: errors } = child
+    // Both are pipes by the stdio option above; the check only narrows the type.
+    if (stdout === null || errors === null) throw new Error('The command has no output to read.')
+    let stderr = ''
+    errors.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4000) })
+    const exited = new Promise<number | null>(resolve => {
+      child.on('error', () => resolve(null))
+      child.on('close', code => resolve(code))
+    })
+    let buffer = ''
+    for await (const chunk of stdout) {
+      buffer += (chunk as Buffer).toString('utf8')
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        if (line !== '') yield parse(line)
+        newline = buffer.indexOf('\n')
+      }
+    }
+    if (buffer.trim() !== '') yield parse(buffer.trim())
+    const code = await exited
+    if (options.signal.aborted) return
+    if (code !== 0) throw new Error(lastLine(stderr) ?? `The command stopped with code ${code ?? 'unknown'}.`)
+  } finally { isolated.dispose() }
 }
 
 function parse(line: string): unknown {

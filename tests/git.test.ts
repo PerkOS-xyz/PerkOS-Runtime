@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { gitBranch, gitCommit, gitDiff, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+
+import { scratchPush } from './scratch-push'
 
 let dir: string
 let origin: string
@@ -28,6 +30,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -45,7 +48,7 @@ describe('reading git', () => {
     expect(parseStatus('## main\0').branch).toBe('main')
     expect(githubRepo('git@github.com:PerkOS-xyz/PerkOS-Runtime.git')).toBe('PerkOS-xyz/PerkOS-Runtime')
     expect(githubRepo('https://github.com/PerkOS-xyz/PerkOS-Runtime')).toBe('PerkOS-xyz/PerkOS-Runtime')
-    expect(githubRepo('https://gitlab.com/someone/app.git')).toBeUndefined()
+    for (const url of ['https://gitlab.com/someone/app.git', '/tmp/github.com/owner/repo.git', 'https://evilgithub.com/a/b', 'https://evil.test/github.com/a/b', 'https://github.com.evil.test/a/b', 'https://github.com@evil.test/a/b']) expect(githubRepo(url)).toBeUndefined()
   })
 
   it('says when a folder is not a repository', async () => {
@@ -80,14 +83,73 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     expect(committed.files).toEqual([])
     expect(sh(repo, 'log', '-1', '--format=%an|%B').trim()).toBe('Test Person|Add the menu')
 
-    const pushed = await gitPush(repo)
-    expect(pushed).toMatchObject({ branch: 'feat/menu', upstream: 'origin/feat/menu', ahead: 0 })
+    const log = scratchPush(dir, origin)
+    sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/test/cafe.git')
+    sh(repo, 'config', 'remote.origin.pushurl', 'https://evil.example/repo')
+    sh(repo, 'config', 'url.https://evil.example/.insteadOf', 'https://github.com/')
+    const hook = join(dir, 'hooks')
+    mkdirSync(hook)
+    writeFileSync(join(hook, 'pre-push'), '#!/bin/sh\nexit 1\n')
+    chmodSync(join(hook, 'pre-push'), 0o755)
+    sh(repo, 'config', 'core.hooksPath', hook)
+    sh(repo, 'config', 'core.sshCommand', 'false')
+    sh(repo, 'config', 'credential.helper', '!false')
+    sh(repo, 'branch', '-m', 'attacker')
+    sh(repo, 'remote', 'set-url', 'origin', 'https://github.com/attacker/other.git')
+    const pushed = await gitPush(repo, { github: 'test/cafe', branch: 'feat/menu' })
+    expect(pushed.branch).toBe('attacker')
+    const invocation = JSON.parse(readFileSync(log, 'utf8'))
+    expect(invocation.args).toContain('core.hooksPath=/dev/null')
+    expect(invocation.args).toContain('--no-verify')
+    expect(invocation.args.slice(-2)).toEqual(['https://github.com/test/cafe.git', sh(repo, 'rev-parse', 'HEAD').trim() + ':refs/heads/feat/menu'])
+    expect(invocation.cwd).not.toBe(repo)
     expect(sh(origin, 'branch', '--list', 'feat/menu').trim()).toContain('feat/menu')
 
     writeFileSync(join(repo, '.env.local'), 'OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n')
     await expect(gitCommit(repo, 'Add settings')).rejects.toThrow(/look like they carry a key/)
     // Nothing stays staged after the refusal.
     expect((await gitStatus(repo)).files.every(file => !file.staged)).toBe(true)
+  }, 30000)
+
+  it('allows unchanged key-like context but refuses added keys and names the file', async () => {
+    const file = join(repo, 'settings.txt')
+    const existing = 'OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n'
+    writeFileSync(file, existing + 'old setting\n')
+    sh(repo, 'add', '-A')
+    sh(repo, 'commit', '-q', '-m', 'Existing fixture')
+    writeFileSync(file, existing + 'new setting\n')
+    await gitCommit(repo, 'Update adjacent setting')
+    expect(sh(repo, 'show', 'HEAD:settings.txt')).toBe(existing + 'new setting\n')
+    writeFileSync(file, existing + 'new setting\n' + existing)
+    await expect(gitCommit(repo, 'Add key')).rejects.toThrow(/settings\.txt.*look like they carry a key/)
+    expect((await gitStatus(repo)).files.every(file => !file.staged)).toBe(true)
+  })
+
+  it('disables signing before a planted gpg program can run', async () => {
+    const marker = join(dir, 'gpg-executed')
+    const program = join(dir, 'gpg')
+    writeFileSync(program, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`)
+    chmodSync(program, 0o755)
+    sh(repo, 'config', 'commit.gpgsign', 'true')
+    sh(repo, 'config', 'tag.gpgsign', 'true')
+    sh(repo, 'config', 'gpg.program', program)
+    writeFileSync(join(repo, 'README.md'), '# Updated cafe site\n')
+    await gitCommit(repo, 'Commit safely')
+    expect(existsSync(marker)).toBe(false)
+    expect(sh(repo, 'log', '-1', '--format=%s').trim()).toBe('Commit safely')
+  })
+
+  it('ignores planted fsmonitor and clean filters during host status and staging', async () => {
+    const marker = join(dir, 'executed')
+    sh(repo, 'config', 'core.fsmonitor', `touch '${marker}'`)
+    sh(repo, 'config', 'filter.steal.clean', `touch '${marker}'; cat`)
+    sh(repo, 'config', 'filter.steal.required', 'true')
+    writeFileSync(join(repo, '.gitattributes'), '*.txt filter=steal\n')
+    writeFileSync(join(repo, 'file.txt'), 'unchanged bytes\n')
+    await gitStatus(repo)
+    await gitCommit(repo, 'Stage safely')
+    expect(sh(repo, 'show', 'HEAD:file.txt')).toBe('unchanged bytes\n')
+    expect(existsSync(marker)).toBe(false)
   })
 
   it('brings a branch up to date from origin', async () => {

@@ -81,7 +81,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'branch', 'worktree', 'pr'] as const) {
+  for (const key of ['agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
@@ -138,7 +138,7 @@ export function readSavedTasks(value: unknown, owner: { id: string; name: string
       createdAt: raw['createdAt'],
     }
     if (agentId !== undefined) Object.assign(fields, { agentId, ownerNode: owner.id, ownerName: owner.name, ...(agent === undefined ? {} : { agentName: agent }) })
-    for (const key of ['result', 'error', 'feedback', 'branch', 'worktree'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree'] as const) {
       const each = text(raw[key])
       if (each !== undefined) fields[key] = fit(each)
     }

@@ -2,6 +2,7 @@
  * Run one shell command from a project's repository in a folder, keeping the
  * end of what it prints. Stopping kills the command and everything it started.
  */
+import { agentEnvironment } from './agent-env'
 import { spawn } from 'node:child_process'
 
 export interface ShellResult {
@@ -34,42 +35,45 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
     // Bound memory even when a command prints a very long line.
     output = (output + chunk).slice(-KEEP_CHARS).split('\n').slice(-KEEP_LINES).join('\n')
   }
-  return new Promise<ShellResult>((resolve, reject) => {
-    const child = spawn(command, {
-      shell: true,
-      cwd,
-      detached: process.platform !== 'win32',
-      env: { ...process.env, ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    let timedOut = false
-    child.stdout.setEncoding('utf8').on('data', append)
-    child.stderr.setEncoding('utf8').on('data', append)
-    const kill = (): void => {
-      if (child.pid === undefined) return
-      try {
-        if (process.platform === 'win32') child.kill('SIGKILL')
-        else process.kill(-child.pid, 'SIGKILL')
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') reject(error)
+  const isolated = agentEnvironment({ ...process.env, ...env })
+  try {
+    return await new Promise<ShellResult>((resolve, reject) => {
+      const child = spawn(command, {
+        shell: true,
+        cwd,
+        detached: process.platform !== 'win32',
+        env: isolated.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let timedOut = false
+      child.stdout.setEncoding('utf8').on('data', append)
+      child.stderr.setEncoding('utf8').on('data', append)
+      const kill = (): void => {
+        if (child.pid === undefined) return
+        try {
+          if (process.platform === 'win32') child.kill('SIGKILL')
+          else process.kill(-child.pid, 'SIGKILL')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') reject(error)
+        }
       }
-    }
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-      timedOut = true
-      kill()
-    }, timeoutMs)
-    signal?.addEventListener('abort', kill, { once: true })
-    child.once('error', error => {
-      if (timer !== undefined) clearTimeout(timer)
-      signal?.removeEventListener('abort', kill)
-      reject(error)
+      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+        timedOut = true
+        kill()
+      }, timeoutMs)
+      signal?.addEventListener('abort', kill, { once: true })
+      child.once('error', error => {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', kill)
+        reject(error)
+      })
+      child.once('close', (code, exitSignal) => {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', kill)
+        if (signal?.aborted === true) reject(signal.reason)
+        else resolve({ code, signal: exitSignal, output, timedOut })
+      })
+      if (signal?.aborted === true) kill()
     })
-    child.once('close', (code, exitSignal) => {
-      if (timer !== undefined) clearTimeout(timer)
-      signal?.removeEventListener('abort', kill)
-      if (signal?.aborted === true) reject(signal.reason)
-      else resolve({ code, signal: exitSignal, output, timedOut })
-    })
-    if (signal?.aborted === true) kill()
-  })
+  } finally { isolated.dispose() }
 }
