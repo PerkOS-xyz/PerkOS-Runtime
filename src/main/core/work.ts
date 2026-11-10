@@ -15,7 +15,7 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { gitExclude, gitStatus, worktreeAdd, worktreeRemove } from './git'
-import { runChecks } from './proof'
+import { isSafeCheck, readChecks, runChecks } from './proof'
 import { checksOf } from '../../shared/proof'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -437,7 +437,11 @@ export class Work extends Service {
         await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command) })
         worktree = folder
       }
-      const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(project.allow === undefined ? {} : { allow: project.allow }) }
+      // Read the project's check commands so the agent can run them in Ask first without prompts.
+      const checks = folder !== undefined ? await readChecks(folder, project.folder).catch(() => []) : []
+      const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
+      const extraAllow = [...(project.allow ?? []), ...checkCmds]
+      const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
         run.state.text += delta
         this.push(false)
