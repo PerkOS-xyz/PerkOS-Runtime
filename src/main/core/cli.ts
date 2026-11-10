@@ -4,9 +4,10 @@
  * binary; it never reads or copies the vendor's login.
  */
 import { spawn } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readSync, fstatSync, constants, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
+import { rcompare, satisfies, valid } from 'semver'
 
 /**
  * Folders a CLI installer or a Node version manager usually puts binaries in.
@@ -60,9 +61,82 @@ export function findCli(name: string, env: NodeJS.ProcessEnv = process.env): str
   return undefined
 }
 
-/** The environment a CLI runs with: its own folder first on PATH, so a Node-based CLI finds its Node. */
-function envFor(binary: string): NodeJS.ProcessEnv {
-  return { ...process.env, PATH: [dirname(binary), process.env['PATH'] ?? ''].filter(Boolean).join(delimiter), NO_COLOR: '1' }
+/** Missing or unreadable preferences fall through to the next available runtime. */
+function readPreference(path: string): string | undefined {
+  let fd: number | undefined
+  try {
+    // Nonblocking open also prevents a FIFO from hanging before the file check.
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK)
+    if (!fstatSync(fd).isFile()) return undefined
+    const buffer = Buffer.alloc(4097)
+    const length = readSync(fd, buffer, 0, buffer.length, 0)
+    if (length > 4096) return undefined
+    return buffer.toString('utf8', 0, length).trim()
+  } catch { return undefined }
+  finally { if (fd !== undefined) closeSync(fd) }
+}
+
+/** Resolve nvm aliases and version ranges against installed, usable versions. */
+function preferredNodeBin(cwd: string): string | undefined {
+  const nvm = join(homedir(), '.nvm')
+  const root = join(nvm, 'versions', 'node')
+  let versions: string[]
+  try {
+    versions = readdirSync(root).filter(version => valid(version) && existsSync(join(root, version, 'bin', 'node'))).sort(rcompare)
+  } catch { return undefined }
+  const resolve = (preference: string | undefined, seen = new Set<string>()): string | undefined => {
+    if (preference === 'system') return 'system'
+    if (!preference || seen.has(preference)) return undefined
+    seen.add(preference)
+    // Alias names are relative to nvm's alias directory, including lts/*.
+    if (!preference.includes('..') && !preference.startsWith('/')) {
+      const alias = readPreference(join(nvm, 'alias', preference))
+      if (alias) return resolve(alias, seen)
+    }
+    if (preference === 'node' || preference === 'stable' || preference === '*') return versions[0]
+    return versions.find(version => satisfies(version, preference))
+  }
+  let selected = resolve(readPreference(join(nvm, 'alias', 'default')))
+  // Walk up from the command's working folder, as project tools do.
+  for (let folder = cwd; !selected; folder = dirname(folder)) {
+    selected = resolve(readPreference(join(folder, '.nvmrc'))?.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && !line.startsWith('#')))
+    if (!selected) {
+      try {
+        const pkg = JSON.parse(readPreference(join(folder, 'package.json')) ?? '{}') as { engines?: { node?: string } }
+        selected = resolve(pkg.engines?.node)
+      } catch { /* Invalid project metadata does not prevent launching the agent. */ }
+    }
+    if (folder === dirname(folder)) break
+  }
+  const version = selected ?? versions[0]
+  return version && version !== 'system' ? join(root, version, 'bin') : undefined
+}
+
+/** Agent work prefers the user Node; maintenance keeps the CLI runtime first. */
+function envFor(binary: string, cwd?: string): NodeJS.ProcessEnv {
+  const nodeBin = cwd === undefined ? dirname(binary) : preferredNodeBin(cwd)
+  return { ...process.env, PATH: [nodeBin, process.env['PATH'] ?? '', ...binaryDirs(), dirname(binary)].filter(Boolean).join(delimiter), NO_COLOR: '1' }
+}
+
+/** Use a Node script's sibling runtime without putting it first on child commands' PATH. */
+function commandFor(binary: string, args: readonly string[]): { command: string; args: readonly string[] } {
+  const node = join(dirname(binary), process.platform === 'win32' ? 'node.exe' : 'node')
+  if (existsSync(node)) {
+    let fd: number | undefined
+    try {
+      fd = openSync(binary, 'r')
+      const header = Buffer.alloc(256)
+      const length = readSync(fd, header, 0, header.length, 0)
+      if (/^#![^\r\n]*\bnode(?:[ \t]*)(?:\r?\n|$)/.test(header.toString('utf8', 0, length))) {
+        return { command: node, args: [binary, ...args] }
+      }
+    } catch {
+      // Let spawn report missing or unreadable commands as before.
+    } finally {
+      if (fd !== undefined) closeSync(fd)
+    }
+  }
+  return { command: binary, args }
 }
 
 export interface CliResult {
@@ -80,7 +154,8 @@ export interface CliResult {
  */
 export async function runCli(binary: string, args: readonly string[], timeoutMs = 15_000): Promise<CliResult> {
   return new Promise(resolve => {
-    const child = spawn(binary, args, { env: envFor(binary), stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(timeoutMs) })
+    const invocation = commandFor(binary, args)
+    const child = spawn(invocation.command, invocation.args, { env: envFor(binary), stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(timeoutMs) })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
@@ -99,7 +174,8 @@ export async function runCli(binary: string, args: readonly string[], timeoutMs 
  * @returns parsed lines; lines that are not JSON come back as strings.
  */
 export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string }): AsyncGenerator<unknown> {
-  const child = spawn(binary, args, { cwd: options.cwd, env: envFor(binary), stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
+  const invocation = commandFor(binary, args)
+  const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: envFor(binary, options.cwd), stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
   if (options.input !== undefined && child.stdin !== null) {
     // A CLI that exits before reading its input closes the pipe; its exit code says why.
     child.stdin.on('error', () => undefined)
