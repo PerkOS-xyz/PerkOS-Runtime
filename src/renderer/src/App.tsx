@@ -480,6 +480,9 @@ export function App() {
         {/* A project's work can live on several of the person's computers; this list joins them, per project id. */}
         <RailProjects
           projects={allProjects}
+          openProjectId={inProject ? project.id : view === 'remote-project-chat' ? remoteChat?.projectId : undefined}
+          onAllProjects={() => setView('projects')}
+          onBoard={item => openProject(item.projectId, item.orgId)}
           nodes={nodes}
           onOpenLocal={openLocalThread}
           onOpenRemote={openRemoteThread}
