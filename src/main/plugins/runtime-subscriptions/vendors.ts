@@ -433,6 +433,25 @@ export const CLAUDE_CODE: Vendor = {
   read: readMessages('Claude Code'),
 }
 
+// Disables plug-in features Codex loads from outside config.toml even when
+// --ignore-user-config is set: apps, plugins, browser-use, computer-use, hooks,
+// and remote plugin install. Use -c (not --disable) so an unknown name is
+// silently ignored rather than aborting on a CLI update that drops a flag.
+// memories is off by default. Skills in ~/.codex/skills (text, read-only) and
+// Codex's built-in skills (imagegen, openai-docs, skill-creator, skill-installer)
+// cannot be turned off without copying CODEX_HOME, which would break auth.
+const CODEX_FEATURE_FLAGS: string[] = [
+  '-c', 'features.apps=false',
+  '-c', 'features.plugins=false',
+  '-c', 'features.browser_use=false',
+  '-c', 'features.browser_use_external=false',
+  '-c', 'features.in_app_browser=false',
+  '-c', 'features.computer_use=false',
+  '-c', 'features.hooks=false',
+  '-c', 'features.remote_plugin=false',
+  '-c', 'features.skill_mcp_dependency_install=false',
+]
+
 export const CODEX: Vendor = {
   id: 'codex',
   label: 'Codex',
@@ -457,7 +476,10 @@ export const CODEX: Vendor = {
   },
   chat: ({ system, prompt, model, cwd }) => ({
     args: [
-      'exec', '--json', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-C', cwd,
+      'exec', '--json', '--skip-git-repo-check', '--ephemeral',
+      '--ignore-user-config', '--ignore-rules',
+      ...CODEX_FEATURE_FLAGS,
+      '--sandbox', 'read-only', '-C', cwd,
       ...(model === '' ? [] : ['-m', model]),
       '-',
     ],
@@ -467,7 +489,10 @@ export const CODEX: Vendor = {
   // Codex as the coding agent it is: in "Ask first" it writes only inside the folder (with the network, for installs).
   agent: ({ system, prompt, model, cwd, access }) => ({
     args: [
-      'exec', '--json', '--skip-git-repo-check', '--ephemeral', '-C', cwd,
+      'exec', '--json', '--skip-git-repo-check', '--ephemeral',
+      '--ignore-user-config', '--ignore-rules',
+      ...CODEX_FEATURE_FLAGS,
+      '-C', cwd,
       ...(access === 'full'
         ? ['--dangerously-bypass-approvals-and-sandbox']
         : ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true', '-c', 'approval_policy="never"']),
