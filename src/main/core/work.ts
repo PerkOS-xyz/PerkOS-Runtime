@@ -262,7 +262,8 @@ export class Work extends Service {
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }))
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
-    const shipped = await shipTask(worktree, task, this.pullRequests)
+    const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(() => '')
+    const shipped = await shipTask(worktree, task, this.pullRequests, consult)
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
       return this.ctx.projects.record(taskId, {

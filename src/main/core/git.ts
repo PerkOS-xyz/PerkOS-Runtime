@@ -318,6 +318,77 @@ export async function gitWorkDiff(folder: string): Promise<string> {
   return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
 }
 
+/** Files that must not be sent to a model: lockfiles, binaries, .env*, keys and certificates. */
+const shouldSkipForPrompt = (filePath: string): boolean => {
+  const name = filePath.split('/').pop() ?? filePath
+  if (/^(?:\.npmrc|\.pypirc|\.netrc|secrets\..*|credentials.*|id_.*)$/i.test(name) || /\.min\.[^/]+$/i.test(name)) return true
+  if (/^(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|composer\.lock|go\.sum|poetry\.lock|bun\.lockb)$/.test(name)) return true
+  if (/\.(lock|sum|snap|lockb|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|eot|pdf|zip|gz|tar|dmg|app|exe|bin|so|dll|dylib)$/i.test(filePath)) return true
+  if (/(^|\/)\.env[^/]*/i.test(filePath) || /\.(pem|key|p12|pfx|p8|der|crt|cer)$/i.test(filePath)) return true
+  return false
+}
+
+/**
+ * @param folder - a task's worktree.
+ * @returns a bounded diff context for a model call: a stat summary plus a bounded
+ * excerpt per changed file, skipping lockfiles, binaries, .env* and secret-looking content.
+ */
+export async function gitWorkDiffContext(folder: string, expired: () => boolean = () => false): Promise<string> {
+  ensureFolder(folder)
+  if (expired()) return ''
+  const base = await workBase(folder)
+  if (expired()) return ''
+  const baseArg = base ?? 'HEAD'
+
+  const statResult = await git(folder, ['diff', '--stat', baseArg])
+  const stat = statResult.code === 0 ? (() => {
+    const lines = statResult.stdout.trimEnd().split('\n')
+    const summary = lines.pop() ?? ''
+    const kept: string[] = []
+    let size = summary.length
+    for (const line of lines) {
+      if (size + line.length + 1 > 1000) break
+      kept.push(line); size += line.length + 1
+    }
+    return [...kept, summary].join('\n')
+  })() : ''
+
+  if (expired()) return stat
+  const namesResult = await git(folder, ['diff', '--name-only', '-z', baseArg])
+  if (expired() || namesResult.code !== 0) return stat
+  const trackedFiles = namesResult.code === 0 ? namesResult.stdout.split('\0').filter(f => f !== '') : []
+  const status = await gitStatus(folder)
+  if (expired()) return stat
+  const untrackedFiles = status.files.filter(f => f.status === 'untracked').map(f => f.path)
+  const textFiles = [...new Set([...trackedFiles, ...untrackedFiles])].filter(p => !shouldSkipForPrompt(p))
+
+  if (textFiles.length === 0 || textFiles.length > 50) return stat
+
+  // Scan the complete bounded output once before cutting any excerpts.
+  const tracked = textFiles.filter(file => trackedFiles.includes(file))
+  const diffs: string[] = []
+  if (tracked.length > 0) {
+    if (expired()) return stat
+    const result = await git(folder, ['diff', baseArg, '--', ...tracked.map(file => ':(literal)' + file)])
+    if (expired() || result.code !== 0) return stat
+    diffs.push(result.stdout)
+  }
+  for (const file of textFiles.filter(file => !trackedFiles.includes(file))) {
+    if (expired()) return stat
+    const result = await git(folder, ['diff', '--no-index', '--', '/dev/null', file])
+    if (expired() || (result.code !== 0 && result.code !== 1)) return stat
+    diffs.push(result.stdout)
+  }
+  const diff = diffs.join('\n')
+  if (looksSecret(diff) || /sk_(?:live|test)_|npm_[A-Za-z0-9]+|:\/\/[^\s/:]+:[^\s@]+@|(?:password|secret|token|api[_-]?key)[\w-]*[\s"']*[:=]\s*[^\s]+/i.test(diff)) return stat
+  const perFile = Math.max(300, Math.floor(3000 / textFiles.length))
+  const parts: string[] = stat !== '' ? [stat] : []
+  for (const fileDiff of diff.split(/(?=^diff --git )/m).filter(part => part.trim() !== '').slice(0, 10)) {
+    parts.push(fileDiff.slice(0, perFile))
+  }
+  return parts.join('\n')
+}
+
 /**
  * @param folder - a task's worktree.
  * @returns how many commits its branch has that its base does not.
