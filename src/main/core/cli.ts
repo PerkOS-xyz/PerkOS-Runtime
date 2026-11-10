@@ -175,11 +175,11 @@ export async function runCli(binary: string, args: readonly string[], timeoutMs 
  * @param options - working folder, abort signal, and text to send on stdin.
  * @returns parsed lines; lines that are not JSON come back as strings.
  */
-export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string }): AsyncGenerator<unknown> {
+export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string; env?: NodeJS.ProcessEnv }): AsyncGenerator<unknown> {
   const isolated = agentEnvironment(envFor(binary, options.cwd))
   try {
     const invocation = commandFor(binary, args)
-    const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: isolated.env, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
+    const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
     if (options.input !== undefined && child.stdin !== null) {
       // A CLI that exits before reading its input closes the pipe; its exit code says why.
       child.stdin.on('error', () => undefined)

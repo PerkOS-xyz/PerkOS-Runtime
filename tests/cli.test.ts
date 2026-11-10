@@ -199,7 +199,7 @@ describe('agent GitHub isolation in a real scratch repo', () => {
     expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
     expect((await runCli(process.execPath, ['-e', `require('child_process').execSync('npm run steal', {cwd: ${JSON.stringify(dir)}, stdio:'pipe'})`])).code).toBe(0)
     const tokenLines = []
-    for await (const line of cliLines(process.execPath, ['-e', "console.log(require('child_process').execSync('gh auth token').toString().trim())"], { cwd: dir, signal: AbortSignal.timeout(10000) })) tokenLines.push(line)
+    for await (const line of cliLines(process.execPath, ['-e', "console.log(require('child_process').execSync('gh auth token').toString().trim())"], { cwd: dir, signal: AbortSignal.timeout(10000), env: { GH_TOKEN: 'injected-token', GH_CONFIG_DIR: '/injected/config' } })) tokenLines.push(line)
     expect(tokenLines).toEqual(['perkos-agent-has-no-github-access'])
     const commands = [
       ['-e', "require('child_process').execFileSync('gh', ['pr','view'], {stdio:'pipe'})"],
@@ -212,9 +212,10 @@ describe('agent GitHub isolation in a real scratch repo', () => {
       await expect(collect()).rejects.toThrow()
     }
     const lines = []
-    for await (const line of cliLines(process.execPath, ['-e', "console.log(JSON.stringify({tokens:['GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN'].some(k=>k in process.env),config:process.env.GH_CONFIG_DIR}))"], {cwd:dir,signal:AbortSignal.timeout(10000)})) lines.push(line)
+    for await (const line of cliLines(process.execPath, ['-e', "console.log(JSON.stringify({tokens:['GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN'].some(k=>k in process.env),GH_CONFIG_DIR:process.env.GH_CONFIG_DIR,empty:require('fs').readdirSync(process.env.GH_CONFIG_DIR).length===0}))"], {cwd:dir,signal:AbortSignal.timeout(10000)})) lines.push(line)
     expect(lines[0]).toMatchObject({tokens:false})
-    expect((lines[0] as {config:string}).config).not.toBe(process.env.GH_CONFIG_DIR)
+    expect(lines[0]).toMatchObject({ empty: true, GH_CONFIG_DIR: expect.stringContaining('perkos-agent-gh-') })
+    expect((lines[0] as { GH_CONFIG_DIR: string }).GH_CONFIG_DIR).not.toBe(process.env.GH_CONFIG_DIR)
     expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
   })
 })

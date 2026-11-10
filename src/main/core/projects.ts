@@ -7,8 +7,8 @@
  * business.
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync, renameSync, statSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
+import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, Project, Task, TaskDraft, TaskProof, TaskStatus } from '../../shared/contract'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
@@ -253,6 +253,11 @@ export class Projects extends Service {
    */
   setFolder(id: string, folder: string | undefined): Project {
     if (folder !== undefined && (!isAbsolute(folder) || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true)) throw new Error('That folder does not exist.')
+    this.ctx.get('chats')?.resetProjectGitHubPins(id)
+    const chats = join(dirname(this.projectsFile), 'chats')
+    if (existsSync(chats)) for (const file of readdirSync(chats)) {
+      if ((file === `project-${id}.github.json` || file.startsWith(`project-${id}-`) && file.endsWith('.github.json'))) rmSync(join(chats, file), { force: true })
+    }
     return this.change(id, current => {
       const { folder: _old, ...rest } = current
       return folder === undefined ? rest : { ...rest, folder }

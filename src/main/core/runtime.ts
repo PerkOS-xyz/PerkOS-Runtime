@@ -32,6 +32,7 @@ export interface RuntimeChatRequest {
    * Only runtimes with `worksInFolders` read it; others only talk.
    */
   workspace?: {
+    github?: { projectFolder?: string; identity?: import('../plugins/runtime-subscriptions/github').GitHubIdentity; task?: { repo: string; branch: string; pr?: number }; record: (identity: import('../plugins/runtime-subscriptions/github').GitHubIdentity) => void }
     folder: string
     access: AccessMode
     /**

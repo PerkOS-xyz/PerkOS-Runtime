@@ -7,7 +7,7 @@
  * agents speak: the first one answers, then the ones it hands over to.
  */
 import { randomUUID } from 'node:crypto'
-import { readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
@@ -92,6 +92,7 @@ export class Chats extends Service {
   private readonly accessFile: string
   /** The turns running now, noted so a turn the app closed on can be told apart at the next start. */
   private readonly runningFile: string
+  private readonly githubEpochs = new Map<string, number>()
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
   /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
@@ -188,6 +189,7 @@ export class Chats extends Service {
     if (folder !== undefined && (!isAbsolute(folder) || !statSync(folder, { throwIfNoEntry: false })?.isDirectory())) {
       throw new Error('That folder does not exist.')
     }
+    this.invalidateGitHub(chatId)
     const { [chatId]: _previous, ...rest } = this.folders()
     writeJson(this.foldersFile, folder === undefined ? rest : { ...rest, [chatId]: folder })
     await this.ctx.get('engine')?.forget(chatId)
@@ -206,7 +208,21 @@ export class Chats extends Service {
   clear(chatId: string): void {
     this.stop(chatId)
     rmSync(this.fileOf(chatId), { force: true })
+    this.invalidateGitHub(chatId)
     void this.ctx.get('engine')?.forget(chatId)
+  }
+
+  /** Invalidate delayed startup writes as well as the saved pin. */
+  private invalidateGitHub(chatId: string): void {
+    this.githubEpochs.set(chatId, (this.githubEpochs.get(chatId) ?? 0) + 1)
+    rmSync(join(this.dir, `${chatId}.github.json`), { force: true })
+  }
+
+  /** A project folder change starts a new identity for all of its chats. */
+  resetProjectGitHubPins(projectId: string): void {
+    const prefix = `project-${projectId}`
+    const ids = new Set([...this.githubEpochs.keys(), ...this.running.keys(), ...(existsSync(this.dir) ? readdirSync(this.dir) : []).filter(file => file.endsWith('.github.json')).map(file => file.slice(0, -12))])
+    for (const id of ids) if (id === prefix || id.startsWith(`${prefix}-`)) this.invalidateGitHub(id)
   }
 
   /** @param chatId - conversation whose running turn is stopped. */
@@ -343,7 +359,18 @@ export class Chats extends Service {
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
     const allow = this.folder(chatId) === undefined ? thread.allow?.() : undefined
-    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access, live: true, ...(allow === undefined ? {} : { allow }) } : undefined
+    const githubEpoch = this.githubEpochs.get(chatId) ?? 0
+    this.githubEpochs.set(chatId, githubEpoch)
+    const githubFile = join(this.dir, `${chatId}.github.json`)
+    const identity = readJson(githubFile, undefined) as import('../plugins/runtime-subscriptions/github').GitHubIdentity | undefined
+    const projects = this.ctx.get('projects')
+    const canonical = (path: string | undefined): string | undefined => {
+      try { return path === undefined ? undefined : realpathSync.native(path) } catch { return path }
+    }
+    const task = folder === undefined ? undefined : projects?.list().flatMap(p => projects.board(p.id)).find(t => t.worktree !== undefined && canonical(t.worktree) === canonical(folder))
+    const projectFolder = task ? projects?.list().find(p => projects.board(p.id).some(t => t.id === task.id))?.folder : undefined
+    const github = { identity: identity?.folder === canonical(folder) ? identity : undefined, ...(projectFolder ? { projectFolder } : {}), record: (pin: import('../plugins/runtime-subscriptions/github').GitHubIdentity) => { if (!controller.signal.aborted && this.githubEpochs.get(chatId) === githubEpoch) writeJson(githubFile, pin) }, ...(task?.pushRepo && task.branch ? { task: { repo: task.pushRepo, branch: task.branch, ...(task.pr ? { pr: Number(/\/(\d+)$/.exec(task.pr)?.[1]) || undefined } : {}) } } : {}) }
+    const workspace = folder !== undefined && runtime.worksInFolders === true ? { folder, access, live: true, github, ...(allow === undefined ? {} : { allow }) } : undefined
 
     let answer = ''
     let afterTool = false
@@ -505,7 +532,7 @@ export class Chats extends Service {
    */
   ids(prefix: string): string[] {
     try {
-      return readdirSync(this.dir).filter(file => file.endsWith('.json') && file.startsWith(prefix)).map(file => file.slice(0, -5))
+      return readdirSync(this.dir).filter(file => file.endsWith('.json') && !file.endsWith('.github.json') && file.startsWith(prefix)).map(file => file.slice(0, -5))
     } catch {
       return []
     }

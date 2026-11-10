@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -88,11 +88,80 @@ describe('a project in a folder', () => {
     events.length = 0
     ctx.projectChat.send(project.id, 'Add a menu page.', coderBot.id)
     await until(() => events.some(event => event.type === 'turn/done'))
-    expect(requests.at(-1)?.workspace).toEqual({ folder: repo, access: 'ask', live: true })
+    expect(requests.at(-1)?.workspace).toEqual({ folder: repo, access: 'ask', live: true, github: { identity: undefined, record: expect.any(Function) } })
     expect(events.filter(event => event.type === 'turn/tool')).toHaveLength(2)
     const answer = ctx.chats.history(projectChatId(project.id, coderBot.id)).at(-1)
     expect(answer?.tools).toEqual([{ id: 't1', name: 'bash', title: '$ npm test', state: 'done', output: '12 passed' }])
     expect(answer?.source).toContain('cafe-site')
+  })
+
+  it('records and reuses a chat pin, ignores another folder, and deletes it on clear and folder changes', async () => {
+    const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Pin test' })
+    ctx.projects.setFolder(project.id, repo)
+    const chatId = projectChatId(project.id, bot.id)
+    const send = async () => {
+      const count = requests.length
+      ctx.projectChat.send(project.id, 'hi', bot.id)
+      await until(() => requests.length > count && ctx.chats.history(chatId).at(-1)?.role === 'assistant')
+    }
+    await send()
+    const pin = { repo: 'acme/project', branch: 'work', commonDir: '/host/.git', base: 'origin/main', folder: realpathSync.native(repo), origin: 'https://github.com/acme/project.git' }
+    requests.at(-1)!.workspace!.github!.record(pin)
+    await send()
+    expect(requests.at(-1)!.workspace!.github!.identity).toEqual(pin)
+    requests.at(-1)!.workspace!.github!.record({ ...pin, folder: '/another/folder' })
+    await send()
+    expect(requests.at(-1)!.workspace!.github!.identity).toBeUndefined()
+    requests.at(-1)!.workspace!.github!.record(pin)
+    await ctx.chats.setFolder(chatId, repo)
+    await send()
+    expect(requests.at(-1)!.workspace!.github!.identity).toBeUndefined()
+    requests.at(-1)!.workspace!.github!.record(pin)
+    ctx.projectChat.clear(project.id, bot.id)
+    expect(existsSync(join(dataDir, 'chats', `${chatId}.github.json`))).toBe(false)
+    await send()
+    expect(requests.at(-1)!.workspace!.github!.identity).toBeUndefined()
+  })
+
+  it('deletes project chat pins when its folder changes', () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Pins' })
+    const files = [`project-${project.id}.github.json`, `project-${project.id}-bot.github.json`, 'project-other.github.json']
+    mkdirSync(join(dataDir, 'chats'), { recursive: true })
+    for (const file of files) writeFileSync(join(dataDir, 'chats', file), '{}')
+    ctx.projects.setFolder(project.id, repo)
+    expect(files.map(file => existsSync(join(dataDir, 'chats', file)))).toEqual([false, false, true])
+  })
+
+  it('reuses a pin with differently typed folder case', async () => {
+    const typed = join(dataDir, 'CAFE-SITE')
+    if (!existsSync(typed)) return // Case-sensitive filesystems cannot alias spelling.
+    const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Case' })
+    ctx.projects.setFolder(project.id, typed)
+    const send = async () => { const count = requests.length; ctx.projectChat.send(project.id, 'hi', bot.id); await until(() => requests.length > count) }
+    await send()
+    const pin = { repo: 'acme/project', branch: 'work', base: 'origin/main', commonDir: '/host/.git', folder: realpathSync.native(repo) }
+    requests.at(-1)!.workspace!.github!.record(pin)
+    await until(() => ctx.chats.history(projectChatId(project.id, bot.id)).at(-1)?.role === 'assistant')
+    await send()
+    expect(requests.at(-1)!.workspace!.github!.identity).toEqual(pin)
+  })
+
+  it('does not resurrect a pin when Clear runs during startup', async () => {
+    const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Clear' })
+    ctx.projects.setFolder(project.id, repo)
+    const id = projectChatId(project.id, bot.id)
+    const delayed: BotRuntime = { ...coder, id: 'delayed', async *chat(request) { requests.push(request); await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true })); request.workspace!.github!.record({ repo: 'acme/project', branch: 'work', commonDir: '/host/.git', base: '' }); yield { type: 'text', delta: '' } } }
+    ctx.effect(() => ctx.runtimes.add(delayed))
+    ctx.bots.update(bot.id, { runtime: 'delayed' })
+    ctx.projectChat.send(project.id, 'hi', bot.id)
+    await until(() => requests.length > 0)
+    ctx.projectChat.clear(project.id, bot.id)
+    await until(() => requests.at(-1)!.signal.aborted)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(existsSync(join(dataDir, 'chats', `${id}.github.json`))).toBe(false)
   })
 
   it('has a board task worked in the folder, showing what the agent runs', async () => {
