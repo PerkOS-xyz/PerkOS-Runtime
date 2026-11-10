@@ -131,7 +131,8 @@ export class RemoteAccess {
 
   private publish(event: CoreEvent): void {
     const seq = ++this.seq
-    this.recent.push({ seq, event })
+    // Activity is ephemeral: reconnect snapshots recompute its age at send time.
+    if (event.type !== 'activity') this.recent.push({ seq, event })
     const keep = this.options.recentEvents ?? RECENT_EVENTS
     if (this.recent.length > keep) this.recent.splice(0, this.recent.length - keep)
     for (const listener of this.listeners) listener(seq, event)
@@ -357,6 +358,8 @@ export class RemoteAccess {
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
     writeJson(this.devicesFile, this.devices().map(device => (device.id === deviceId ? { ...device, lastSeenAt: Date.now() } : device)))
     this.changed()
+    const peer = this.devices().find(device => device.id === deviceId)?.nodeId
+    if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const { api } = this.session(deviceId)
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
@@ -373,12 +376,20 @@ export class RemoteAccess {
     } else send({ reset: true, ...hello })
     const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
     this.listeners.add(listener)
+    for (const run of this.ctx.get('work')?.states() ?? []) {
+      if (run.activityAt !== undefined) send({ event: { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt } })
+    }
+
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
         // Not a call: nothing to answer.
+        return
+      }
+      if (peer !== undefined && message.activity !== undefined) {
+        this.ctx.nodes.receiveActivity(peer, message.activity)
         return
       }
       const { id, method, args } = message
@@ -393,6 +404,7 @@ export class RemoteAccess {
         .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
     })
     client.on('close', () => {
+      if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)
       this.release(deviceId)
       this.online.set(deviceId, Math.max((this.online.get(deviceId) ?? 1) - 1, 0))

@@ -200,7 +200,9 @@ export interface WorkState {
   state: 'queued' | 'working'
   /** The answer so far. */
   text: string
-  /** In a project folder: the tool the agent used last, such as "$ npm test". */
+  /** When the agent last moved, including streamed prose. Never refreshed on replay. */
+  activityAt?: number
+  /** Sanitized latest tool action, or Thinking between tools. */
   activity?: string
 }
 
@@ -714,6 +716,8 @@ export type CoreEvent =
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
   | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.
+  | { type: 'activity'; taskId: string; text?: string; at?: number; ageMs?: number }
+  | { type: 'activity/link'; online: boolean }
   | { type: 'node/event'; nodeId: string; event: CoreEvent }
   // A linked computer came back after more happened than it keeps: reload what shows from it.
   | { type: 'node/reset'; nodeId: string }

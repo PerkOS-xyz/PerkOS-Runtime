@@ -1,3 +1,5 @@
+import { boardActivityVisible } from '../../../shared/activity'
+import { CardActivity } from './CardActivity'
 import { reviewCardLine } from '../../../shared/review'
 import { type ReactNode, useCallback, useEffect, useState } from 'react'
 import { BookOpen, FolderOpen, GitBranch, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareKanban, SquareTerminal, X } from 'lucide-react'
@@ -235,12 +237,13 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           >
                             <span className="board-card-name">{task.name}</span>
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
-                            {away !== undefined && (
+                            {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
+                            {task.status !== 'In progress' && away !== undefined && (
                               <span className="board-card-live" role="status">
                                 {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
                               </span>
                             )}
-                            {run !== undefined && (
+                            {task.status !== 'In progress' && run !== undefined && (
                               <span className="board-card-live" role="status">
                                 {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}

@@ -121,6 +121,10 @@ export class NodeLink {
     })
   }
 
+  activity(event: CoreEvent): void {
+    if (this.open) this.socket?.send(JSON.stringify({ activity: event }))
+  }
+
   private target(): string {
     const target = new URL('/ws', this.url)
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'

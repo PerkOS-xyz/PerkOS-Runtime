@@ -9,6 +9,8 @@
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
+import { ActivityThrottle, THINKING } from '../../shared/activity'
+import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -32,6 +34,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A task was queued, started, progressed or finished. */
     'work/changed'(work: WorkState[]): void
+    'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
 
@@ -142,12 +145,14 @@ export class Work extends Service {
   /** Tasks the last session was working on when the app closed. */
   private readonly unfinished: string[]
   private readonly pullRequests: PullRequests
+  private readonly activity = new ActivityThrottle((taskId, value) => this.ctx.emit('work/activity', taskId, value?.text, value === undefined ? 0 : Date.now() - value.at))
   private readonly reviewing = new Set<string>()
   private lastPush = 0
   private checking: Promise<number> | undefined
 
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
+    ctx.effect(() => () => this.activity.dispose())
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     ctx.effect(() => () => { for (const run of this.runs.values()) run.controller.abort() })
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
@@ -551,12 +556,14 @@ export class Work extends Service {
     const run = runs.find(item => item.state.state === 'queued')
     if (run === undefined) return
     run.state.state = 'working'
+    this.movement(run, THINKING)
     // Linked computers that show this board see the task being worked here.
     const task = this.ctx.projects.task(run.state.taskId)
     if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(run.state.taskId, { dispatchState: 'working' })
     this.push(true)
     const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === run.state.taskId)
     void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
+      this.activity.forget(run.state.taskId)
       this.runs.delete(run.state.taskId)
       this.note()
       this.push(true)
@@ -602,10 +609,11 @@ export class Work extends Service {
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
       const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
         run.state.text += delta
+        this.movement(run, run.state.activity ?? THINKING)
         this.push(false)
       }, workspace, activity => {
         // A tool starting or ending is news, not streamed text: the board hears it at once.
-        run.state.activity = activity
+        this.movement(run, activity)
         this.push(true)
       })
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
@@ -639,7 +647,7 @@ export class Work extends Service {
         full: (project.access ?? 'ask') === 'full',
         signal: run.controller.signal,
         onCheck: check => {
-          run.state.activity = `Checking: ${check.command}`
+          this.movement(run, describeActivity({ name: 'check', title: check.command, state: 'running' }))
           this.push(true)
         },
       })
@@ -666,7 +674,7 @@ export class Work extends Service {
     let afterTool = false
     const showTool = (tool: ToolView): void => {
       afterTool = true
-      onActivity?.(`${tool.state === 'running' ? 'Running' : tool.state === 'failed' ? 'Failed' : 'Ran'} ${tool.title}`)
+      onActivity?.(describeActivity(tool))
     }
     // Text after a tool call starts a new paragraph, as in a chat.
     const add = (delta: string): void => {
@@ -689,7 +697,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
-        onStatus: text => onActivity?.(text),
+        onStatus: () => onActivity?.(THINKING),
         onText: add,
         onTool: showTool,
         onApproval: () => undefined,
@@ -715,6 +723,12 @@ export class Work extends Service {
     }
     if (signal.aborted) throw new Error('Stopped.')
     return answer
+  }
+
+  private movement(run: Run, text: string): void {
+    run.state.activity = text
+    run.state.activityAt = Date.now()
+    this.activity.update(run.state.taskId, { text, at: run.state.activityAt })
   }
 
   /** Note the tasks being worked, so a session that closes mid-task can be recovered at the next start. */

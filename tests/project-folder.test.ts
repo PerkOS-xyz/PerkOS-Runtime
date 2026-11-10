@@ -179,7 +179,7 @@ describe('a project in a folder', () => {
     const request = requests.at(-1)
     expect(request?.workspace).toEqual({ folder: repo, access: 'full' })
     expect(request?.messages[0]?.content).toContain(`You work in the project's folder ${repo}.`)
-    expect(activity).toContain('Running $ npm test')
+    expect(activity).toContain('Running npm test')
     expect(ctx.projects.task(task.id)?.result).toBe('Changed the menu page; the tests pass.')
 
     // A folder that is gone stops the task with a sentence, instead of working somewhere else.
