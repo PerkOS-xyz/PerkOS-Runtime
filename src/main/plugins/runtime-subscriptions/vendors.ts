@@ -62,8 +62,7 @@ export interface ReadState {
 export const CLAUDE_ASK_TOOLS = [
   // Files: only inside the folder (`./**` is the working folder in Claude Code's rules).
   'Read(./**)', 'Edit(./**)', 'Write(./**)', 'MultiEdit(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite',
-  'Bash(npm run:*)', 'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)', 'Bash(npx jest:*)',
-  'Bash(pnpm:*)', 'Bash(yarn:*)', 'Bash(bun:*)', 'Bash(node:*)', 'Bash(make:*)',
+  'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)', 'Bash(npx jest:*)',
   'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(cargo check:*)', 'Bash(cargo clippy:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(go vet:*)', 'Bash(python -m pytest:*)', 'Bash(python3 -m pytest:*)', 'Bash(pytest:*)',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git branch:*)',
   // No cat, head or tail: they read any file on the computer, and the Read tool already reads inside the folder.

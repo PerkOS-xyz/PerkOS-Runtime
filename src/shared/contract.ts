@@ -142,6 +142,8 @@ export interface Task {
   error?: string
   /** The person's note when they sent the work back. */
   feedback?: string
+  /** GitHub owner/repo recorded by the host before the task's agent starts. */
+  pushRepo?: string
   /** The branch and working copy kept for this task's runs. */
   branch?: string
   worktree?: string

@@ -7,9 +7,11 @@
  */
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { appendFile, mkdir, readFile, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
+import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 
@@ -25,14 +27,14 @@ interface Run {
   stderr: string
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS): Promise<Run> {
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv): Promise<Run> {
   return new Promise(resolve => {
     execFile(binary, args, {
       cwd,
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
       // Never stop to ask for a password in a terminal nobody sees.
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
+      env: { ...(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
       const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
@@ -45,7 +47,16 @@ function gitBinary(): string {
 }
 
 async function git(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
-  return run(gitBinary(), args, folder, timeoutMs)
+  // Fetching the project's origin remains a host operation.
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return run(gitBinary(), args, folder, timeoutMs)
+  const isolated = agentEnvironment()
+  for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
+  try {
+    // Read filter names as data, then override every executable driver before touching files.
+    const config = await run(gitBinary(), ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], folder, timeoutMs, isolated.env)
+    const overrides = config.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
+    return await run(gitBinary(), ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args)], folder, timeoutMs, isolated.env)
+  } finally { isolated.dispose() }
 }
 
 /** The first useful line of what git or gh printed when it failed. */
@@ -63,8 +74,8 @@ function ensureFolder(folder: string): void {
  * @returns `owner/repo` when it is on GitHub.
  */
 export function githubRepo(url: string): string | undefined {
-  const match = /github\.com[:/]+([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())
-  return match === null ? undefined : `${match[1]}/${match[2]}`
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(url.trim())
+  return match === null || match[2] === '.' || match[2] === '..' ? undefined : `${match[1]}/${match[2]}`
 }
 
 const KIND: Record<string, GitFile['status']> = { M: 'modified', T: 'modified', A: 'added', D: 'deleted', R: 'renamed', C: 'added', U: 'conflict', '?': 'untracked' }
@@ -111,7 +122,7 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
   if (inside.code !== 0 || inside.stdout.trim() !== 'true') return { repo: false, ahead: 0, behind: 0, files: [] }
   const [status, origin, base] = await Promise.all([
     git(folder, ['status', '--porcelain=v1', '-b', '-z', '--untracked-files=all']),
-    git(folder, ['remote', 'get-url', 'origin']),
+    git(folder, ['config', '--get', 'remote.origin.url']),
     baseBranch(folder),
   ])
   if (status.code !== 0) throw failure(status, 'Git could not read this folder.')
@@ -181,10 +192,14 @@ export async function gitCommit(folder: string, message: string): Promise<GitSta
   if (before.files.some(file => file.status === 'conflict')) throw new Error('Some files still have merge conflicts. Resolve them first.')
   const added = await git(folder, ['add', '-A'])
   if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
-  const staged = await git(folder, ['diff', '--cached'])
-  if (looksSecret(staged.stdout)) {
-    await git(folder, ['reset', '-q'])
-    throw new Error('These changes look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.')
+  for (const file of before.files) {
+    const staged = await git(folder, ['diff', '--cached', '--', `:(literal)${file.path}`])
+    if (staged.code !== 0) throw failure(staged, 'Git could not read the staged changes.')
+    const additions = staged.stdout.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
+    if (looksSecret(additions)) {
+      await git(folder, ['reset', '-q'])
+      throw new Error(`These changes in ${file.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+    }
   }
   const result = await git(folder, ['commit', '-q', '-m', text])
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
@@ -192,17 +207,39 @@ export async function gitCommit(folder: string, message: string): Promise<GitSta
 }
 
 /**
- * Push the branch to origin. The base branch (main) is never pushed from here:
+ * Push the exact commit to the canonical GitHub URL with isolated configuration. The base branch (main) is never pushed from here:
  * work goes on a branch and reaches main through a pull request.
  * @param folder - a project's folder.
  */
-export async function gitPush(folder: string): Promise<GitStatus> {
+export async function gitPush(folder: string, destination?: { github: string; branch: string }): Promise<GitStatus> {
   const status = await gitStatus(folder)
+  if (destination) {
+    if (githubRepo(`https://github.com/${destination.github}.git`) !== destination.github || (await git(folder, ['check-ref-format', `refs/heads/${destination.branch}`])).code !== 0) throw new Error('Invalid task push destination.')
+    status.github = destination.github
+    status.branch = destination.branch
+  }
   if (!status.repo) throw new Error('This folder is not a git repository.')
   if (status.branch === undefined) throw new Error('Git is not on a branch here. Start a branch first.')
   if (status.base !== undefined && status.branch === status.base) throw new Error(`This is ${status.base}. Start a branch for the work, then push it and open a pull request.`)
-  const result = await git(folder, ['push', '-u', 'origin', 'HEAD'], NETWORK_MS)
-  if (result.code !== 0) throw failure(result, 'Git could not push. Check that this computer can reach the repository.')
+  if (status.github === undefined) throw new Error('Push needs a github.com repository.')
+  const head = await git(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  const sha = head.stdout.trim()
+  if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(sha)) throw new Error('Git could not resolve the commit to push.')
+  const objects = await git(folder, ['rev-parse', '--git-path', 'objects'])
+  if (objects.code !== 0) throw failure(objects, 'Git could not find the commit objects.')
+  // No repository, global or system config from the writable worktree is loaded.
+  // The host's gh is the only credential helper; URL rewrites and pushurl cannot redirect it.
+  const isolated = await mkdtemp(join(tmpdir(), 'perkos-push-'))
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OBJECT_DIRECTORY: resolve(folder, objects.stdout.trim()) })
+  try {
+    const initialized = await run(gitBinary(), ['-c', 'init.templateDir=', 'init', '--bare', isolated], isolated, LOCAL_MS, env)
+    if (initialized.code !== 0) throw failure(initialized, 'Git could not prepare the push.')
+    const helper = `!"${ghBinary().replaceAll('"', '\\"')}" auth git-credential`
+    const result = await run(gitBinary(), ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', `credential.helper=${helper}`, 'push', '--no-verify', `https://github.com/${status.github}.git`, `${sha}:refs/heads/${status.branch}`], isolated, NETWORK_MS, env)
+    if (result.code !== 0) throw failure(result, 'Git could not push. Check that this computer can reach the repository.')
+  } finally { await rm(isolated, { recursive: true, force: true }) }
   return gitStatus(folder)
 }
 
@@ -312,17 +349,23 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
  * @param body - its description.
  * @returns the pull request, or the one already open for the branch.
  */
-export async function gitOpenPullRequest(folder: string, title: string, body: string): Promise<GitPullRequest> {
+export async function gitOpenPullRequest(folder: string, title: string, body: string, destination?: { github: string; branch: string }): Promise<GitPullRequest> {
   const status = await gitStatus(folder)
+  if (destination) Object.assign(status, destination)
   if (status.github === undefined) throw new Error('This repository has no GitHub origin, so there is nowhere to open a pull request.')
   if (status.branch === undefined || status.branch === status.base) throw new Error('Start a branch for the work first; a pull request goes from a branch to main.')
   if (title.trim() === '') throw new Error('Give the pull request a title.')
-  const existing = await gitPullRequest(folder)
+  const view = async (): Promise<GitPullRequest | undefined> => {
+    if (!destination) return gitPullRequest(folder)
+    const result = await run(ghBinary(), ['pr', 'view', destination.branch, '--repo', destination.github, '--json', 'number,url,state,title'], tmpdir(), NETWORK_MS)
+    return result.code === 0 ? readPullRequest(result.stdout) : undefined
+  }
+  const existing = await view()
   if (existing !== undefined && existing.state === 'OPEN') return existing
-  if (status.upstream === undefined || status.ahead > 0) await gitPush(folder)
-  const result = await run(ghBinary(), ['pr', 'create', '--title', title.trim(), '--body', body.trim(), '--head', status.branch, ...(status.base === undefined ? [] : ['--base', status.base])], folder, NETWORK_MS)
+  if (!destination && (status.upstream === undefined || status.ahead > 0)) await gitPush(folder)
+  const result = await run(ghBinary(), ['pr', 'create', '--repo', status.github, '--title', title.trim(), '--body', body.trim(), '--head', status.branch, ...(status.base === undefined ? [] : ['--base', status.base])], folder, NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub did not open the pull request. Check that gh is signed in (gh auth status).')
-  return (await gitPullRequest(folder)) ?? { number: 0, url: result.stdout.trim().split('\n').pop() ?? '', state: 'OPEN', title: title.trim() }
+  return (await view()) ?? { number: 0, url: result.stdout.trim().split('\n').pop() ?? '', state: 'OPEN', title: title.trim() }
 }
 
 /** Per repository, the tail of the git steps that must not overlap (fetch, worktree add/remove). */

@@ -221,6 +221,11 @@ describe('project check commands are allowed in Ask first', () => {
     expect(matchesAllow('Bash', { command: 'npx jest --testPathPattern=unit --verbose' }, folder, allowed)).toBe(true)
   })
 
+  it('requires approval for runtimes and arbitrary scripts', () => {
+    for (const command of ['node -e 1', 'make evil', 'pnpm exec node -e 1', 'yarn evil', 'bun -e 1', 'npm run steal', 'gh pr view']) expect(matchesAllow('Bash', { command }, folder)).toBe(false)
+    expect(matchesAllow('Bash', { command: 'npm run typecheck' }, folder, allowList(['npm run typecheck']))).toBe(true)
+  })
+
   it('auto-allows the safe check commands added to CLAUDE_ASK_TOOLS', () => {
     expect(matchesAllow('Bash', { command: 'npx jest' }, folder)).toBe(true)
     expect(matchesAllow('Bash', { command: 'npx jest --coverage' }, folder)).toBe(true)

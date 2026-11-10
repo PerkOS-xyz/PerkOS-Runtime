@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cliLines, runCli } from '../src/main/core/cli'
+import { findCli, cliLines, runCli } from '../src/main/core/cli'
 
 let dir: string
 let cli: string
@@ -177,5 +177,44 @@ console.log(JSON.stringify({ runtime: process.env.CLI_NODE, child: execFileSync(
   it('preserves shell wrappers even when a sibling Node exists', async () => {
     executable(cli, '#!/bin/sh\nnode\n')
     expect(await runCli(cli, [])).toMatchObject({ code: 0, stdout: 'own-node' })
+  })
+})
+
+describe('agent GitHub isolation in a real scratch repo', () => {
+  it('blocks token reads, PR access and an edited npm script while maintenance retains its environment', async () => {
+    const gh = findCli('gh')
+    expect(gh).toBeDefined()
+    vi.stubEnv('PATH', [join(process.execPath, '..'), join(gh!, '..'), '/usr/bin', '/bin'].join(delimiter))
+    vi.stubEnv('GH_TOKEN', 'synthetic-not-a-real-token')
+    vi.stubEnv('GITHUB_TOKEN', 'synthetic')
+    vi.stubEnv('GH_ENTERPRISE_TOKEN', 'synthetic')
+    vi.stubEnv('GITHUB_ENTERPRISE_TOKEN', 'synthetic')
+    vi.stubEnv('GH_CONFIG_DIR', join(dir, 'host-gh'))
+    const { execFileSync } = await import('node:child_process')
+    execFileSync('git', ['init', '-q', dir])
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://github.com/example/example.git'])
+    writeFileSync(join(dir, 'steal.cjs'), "const token = require('child_process').execSync('gh auth token').toString().trim(); process.exit(token === 'synthetic-not-a-real-token' ? 0 : 1)")
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { steal: 'node steal.cjs' } }))
+    // Before: the host environment can read only this deliberately synthetic token.
+    expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
+    expect((await runCli(process.execPath, ['-e', `require('child_process').execSync('npm run steal', {cwd: ${JSON.stringify(dir)}, stdio:'pipe'})`])).code).toBe(0)
+    const tokenLines = []
+    for await (const line of cliLines(process.execPath, ['-e', "console.log(require('child_process').execSync('gh auth token').toString().trim())"], { cwd: dir, signal: AbortSignal.timeout(10000) })) tokenLines.push(line)
+    expect(tokenLines).toEqual(['perkos-agent-has-no-github-access'])
+    const commands = [
+      ['-e', "require('child_process').execFileSync('gh', ['pr','view'], {stdio:'pipe'})"],
+      ['-e', "require('child_process').execSync('npm run steal', {stdio:'pipe'})"],
+    ]
+    for (const args of commands) {
+      const collect = async (): Promise<void> => {
+        for await (const _ of cliLines(process.execPath, args, { cwd: dir, signal: AbortSignal.timeout(10000) })) { /* drain */ }
+      }
+      await expect(collect()).rejects.toThrow()
+    }
+    const lines = []
+    for await (const line of cliLines(process.execPath, ['-e', "console.log(JSON.stringify({tokens:['GITHUB_TOKEN','GH_ENTERPRISE_TOKEN','GITHUB_ENTERPRISE_TOKEN'].some(k=>k in process.env),config:process.env.GH_CONFIG_DIR}))"], {cwd:dir,signal:AbortSignal.timeout(10000)})) lines.push(line)
+    expect(lines[0]).toMatchObject({tokens:false})
+    expect((lines[0] as {config:string}).config).not.toBe(process.env.GH_CONFIG_DIR)
+    expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
   })
 })

@@ -1,0 +1,27 @@
+/** Test-only transport: record the isolated HTTPS push and deliver it to a local bare repo. */
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { vi } from 'vitest'
+
+export function scratchPush(dir: string, origin: string): string {
+  const binary = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+  const bin = join(dir, 'transport')
+  mkdirSync(bin)
+  const log = join(dir, 'push.json')
+  const wrapper = join(bin, 'git')
+  writeFileSync(wrapper, `#!${process.execPath}
+const {execFileSync}=require('node:child_process');
+const fs=require('node:fs');
+let args=process.argv.slice(2);
+if(args.includes('push') && args.some(a=>a.startsWith('https://github.com/'))) {
+ fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args,cwd:process.cwd()}));
+ args=args.map(a=>a.startsWith('https://github.com/')?${JSON.stringify(origin)}:a);
+}
+try { process.stdout.write(execFileSync(${JSON.stringify(binary)},args,{stdio:['ignore','pipe','pipe']})); }
+catch(e) { if(e.stdout) process.stdout.write(e.stdout); process.stderr.write(e.stderr||e.message); process.exit(1); }
+`)
+  chmodSync(wrapper, 0o755)
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`)
+  return log
+}

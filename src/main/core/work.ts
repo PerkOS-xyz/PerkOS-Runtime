@@ -426,7 +426,7 @@ export class Work extends Service {
           folder = task.worktree
         } else {
           const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8), name: task.name, ...(task.branch === undefined ? {} : { branch: task.branch }) })
-          this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath })
+          this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath, pushRepo: (await gitStatus(folder)).github })
           folder = added.worktreePath
         }
         // The app's notes in the worktree (its setup's log) never show as the work's changes.

@@ -11,7 +11,7 @@ import { gitCommit, gitCommitsAhead, gitExclude, gitOpenPullRequest, gitPullRequ
 
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
 export interface PullRequests {
-  open(folder: string, title: string, body: string): Promise<GitPullRequest>
+  open(folder: string, title: string, body: string, destination?: { github: string; branch: string }): Promise<GitPullRequest>
   view(folder: string, ref: string): Promise<GitPullRequest | undefined>
 }
 
@@ -82,16 +82,18 @@ export function pullRequestText(task: Pick<Task, 'name' | 'prompt' | 'result' | 
  * @param pullRequests - where pull requests open.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'result' | 'proof'>, pullRequests: PullRequests): Promise<Shipped> {
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'result' | 'proof' | 'branch' | 'pushRepo'>, pullRequests: PullRequests): Promise<Shipped> {
   // The app's own notes in the worktree (its setup's log) never go into the work.
   await gitExclude(folder, '.perkos/')
   let status = await gitStatus(folder)
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
   if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
   if (await gitCommitsAhead(folder) === 0) return { kind: 'nothing' }
-  if (status.github === undefined) return { kind: 'branch', branch: status.branch ?? '' }
+  if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
+  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '' }
   // Pushed first, so a pull request already open gets the new commits too.
-  if (status.upstream === undefined || status.ahead > 0) await gitPush(folder)
+  if (!task.branch) throw new Error('The task has no recorded branch.')
+  await gitPush(folder, { github: task.pushRepo, branch: task.branch })
   const { title, body } = pullRequestText(task)
-  return { kind: 'pr', pr: await pullRequests.open(folder, title, body) }
+  return { kind: 'pr', pr: await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }) }
 }
