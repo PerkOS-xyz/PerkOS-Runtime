@@ -1,5 +1,5 @@
 /**
- * The connection from this computer to a linked computer's PerkOS Agent: the
+ * The connection from this computer to a linked computer's PerkOS Runtime: the
  * same WebSocket and API the person's other devices use, kept up across bad
  * networks. It reconnects with growing pauses, asks for the events it missed,
  * and treats a silent socket as a dead one.

@@ -1,5 +1,5 @@
 /**
- * DeepSeek Harness's agent kernel, running inside PerkOS Agent.
+ * DeepSeek Harness's agent kernel, running inside PerkOS Runtime.
  *
  * Mounts dsh's loop, sessions, tools, sandbox, approvals, compaction and
  * model layer in a Cordis context of its own, with no dsh launcher, profile

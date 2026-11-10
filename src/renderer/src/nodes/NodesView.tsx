@@ -15,7 +15,7 @@ export function nodeLine(node: NodeView): string {
 }
 
 /**
- * Nodes: the person's other computers with PerkOS Agent, linked from this one. Each runs its
+ * Nodes: the person's other computers with PerkOS Runtime, linked from this one. Each runs its
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */

@@ -1,5 +1,5 @@
 /**
- * `perkos serve`: PerkOS Agent's core with no window, for a computer the
+ * `perkos serve`: PerkOS Runtime's core with no window, for a computer the
  * person reaches from their other devices (a Mac mini at home, a Linux box).
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;

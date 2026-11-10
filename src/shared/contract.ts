@@ -542,7 +542,7 @@ export interface DeviceView {
   lastSeenAt?: number
   /** Connected right now. */
   online: boolean
-  /** Another computer with PerkOS Agent, linked to use this computer's agents. */
+  /** Another computer with PerkOS Runtime, linked to use this computer's agents. */
   computer?: boolean
 }
 
@@ -557,7 +557,7 @@ export interface QueuedMessage {
   error?: string
 }
 
-/** Another computer with PerkOS Agent, linked from this one so its agents can be used here. */
+/** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface NodeView {
   id: string
   name: string
@@ -860,7 +860,7 @@ export interface PerkosApi {
     pair(): Promise<RemoteStatus>
     revoke(deviceId: string): Promise<RemoteStatus>
   }
-  /** Other computers with PerkOS Agent, linked from this one to use their agents. Only this computer can link or unlink them. */
+  /** Other computers with PerkOS Runtime, linked from this one to use their agents. Only this computer can link or unlink them. */
   nodes: {
     /** This computer, as linked computers know it. */
     self(): Promise<{ id: string; name: string }>

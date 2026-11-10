@@ -39,7 +39,7 @@ function echoRuntime(delayMs: number): BotRuntime {
   }
 }
 
-/** A computer with PerkOS Agent's core, its agents answering through a slow echo, and remote access on its own port. */
+/** A computer with PerkOS Runtime's core, its agents answering through a slow echo, and remote access on its own port. */
 async function computer(options: { delayMs?: number; serve?: boolean; dataDir?: string } = {}): Promise<Computer> {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'perkos-node-'))
   const ctx = new Context()

@@ -1,10 +1,10 @@
 # PerkOS Runtime architecture
 
-PerkOS Runtime is the PerkOS Agent desktop app: local-first, where a person creates agents (bots) and works with them. A bot runs on a runtime: a local model, the person's own agent CLI signed in with their own subscription, or their own Hermes or OpenClaw agent on this machine or another one. With a PerkOS subscription, bots can also run in PerkOS Cloud.
+PerkOS Runtime is the PerkOS desktop app: local-first, where a person creates agents (bots) and works with them. A bot runs on a runtime: a local model, the person's own agent CLI signed in with their own subscription, or their own Hermes or OpenClaw agent on this machine or another one. With a PerkOS subscription, bots can also run in PerkOS Cloud.
 
 The repository was PerkOS-Bot until 2026-11-08; the earlier PerkOS Runtime is now PerkOS-Runtime-V1. The app keeps `productName: "PerkOS Bot"` in `package.json` because Electron names the data folder after it (`~/Library/Application Support/PerkOS Bot` on macOS); `PerkOS Runtime` is V1's data folder, so the two apps never share data.
 
-How PerkOS Agent becomes a full agent harness (the loop, tools, permissions, sandbox, sessions, compaction and the person's own agents as delegates) is in [HARNESS.md](HARNESS.md).
+How PerkOS Runtime becomes a full agent harness (the loop, tools, permissions, sandbox, sessions, compaction and the person's own agents as delegates) is in [HARNESS.md](HARNESS.md).
 
 ## Principles
 
@@ -78,7 +78,7 @@ Compatible with PerkOS Cloud. The rail shows sections only, never single items: 
 - `knowledge`: a local Obsidian with encryption and a local database, so local bots get better context. Notes are Markdown with frontmatter, `[[links]]`, backlinks and tags, edited inside the app, with scopes for the person, each project and each bot: the day's journal of who said what, remembered facts (editable), and notes shared by all bots. Everything lives in one encrypted SQLite database (SQLCipher-compatible, key held in `safeStorage`), because encrypting notes alone would leave the search index in plain text. The database holds FTS5 for BM25 and local vectors (embeddings from Ollama when present, or a small local model such as all-MiniLM-L6-v2, as PerkOS Floor used). A context engine builds each turn's context from search hits, backlinks, the recent journal and pinned facts, within the model's token budget. Import from and export to a plain Obsidian vault on request. Ported ideas from PerkOS Floor (`kb.ts`, Markdown vault and hybrid search) and Runtime (`packages/vault`, encrypted notes by scope).
 - `knowledge-graph`: a curated map of bots, projects, tasks, decisions, sources and notes, with edges such as mentions, worked on and used. Built without a model, from note frontmatter and turn and task records, as Floor's `/api/kb/graph` did; shown as a Map view.
 - `voice`: continuous voice with Sparky, as PerkOS Runtime does: speech to text and text to speech on this computer first, or the vendor's voice (for example xAI with the person's subscription).
-- `avatars`: bots use the PerkOS App avatar system for Sparky and the other agents, so a bot looks the same in PerkOS Agent, PerkOS App and PerkOS Cloud.
+- `avatars`: bots use the PerkOS App avatar system for Sparky and the other agents, so a bot looks the same in PerkOS Runtime, PerkOS App and PerkOS Cloud.
 
 ## Tasks
 
