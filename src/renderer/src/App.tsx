@@ -1,3 +1,4 @@
+import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
@@ -295,14 +296,16 @@ export function App() {
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
+  const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       short: chip.short,
       name: chip.name,
       local: false,
       offline: chip.offline,
+      updatingTo: nodes.find(node => node.id === chip.nodeId)?.updatingTo,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
     }])),
   ]

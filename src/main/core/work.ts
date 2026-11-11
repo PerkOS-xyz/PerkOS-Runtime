@@ -214,7 +214,7 @@ export class Work extends Service {
   private shipping = 0
 
   computerBusy(): boolean {
-    return this.shipping > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+    return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
   private available(): void {
@@ -281,6 +281,7 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false): Promise<Task> {
+    if (await this.ctx.nodes.updater?.beforeWork()) throw new Error('This computer is updating. Try again after it restarts.')
     this.available()
     this.shipping += 1
     try {
@@ -332,11 +333,11 @@ export class Work extends Service {
    * @returns how many tasks became Done.
    */
   async checkMerges(): Promise<number> {
-    if (this.ctx.nodes.updater?.updating) return 0
+    if (await this.ctx.nodes.updater?.beforeWork()) return 0
     // One look at a time; a look asked for during one shares it.
-    this.checking ??= this.lookAtMerges().finally(() => {
+    this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
-      for (const folder of this.updatedRepositories) void this.ctx.nodes.checkUpdateFor(folder)
+      for (const folder of this.updatedRepositories) await this.ctx.nodes.checkUpdateFor(folder)
       this.updatedRepositories.clear()
     })
     return this.checking
@@ -351,6 +352,7 @@ export class Work extends Service {
   }
 
   private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean): Promise<void> {
+    if (accept && await this.ctx.nodes.updater?.beforeWork()) return
     this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
@@ -577,7 +579,7 @@ export class Work extends Service {
 
   /** Reconcile fresh shared records, then queue this computer's reviewer work. */
   async reviewTasks(): Promise<void> {
-    if (this.ctx.nodes.updater?.updating) return
+    if (await this.ctx.nodes.updater?.beforeWork()) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
@@ -777,6 +779,11 @@ export class Work extends Service {
 
   /** Start the agent's next waiting task when it is free. */
   private next(agentId: string): void {
+    void this.startNext(agentId)
+  }
+
+  private async startNext(agentId: string): Promise<void> {
+    if (await this.ctx.nodes.updater?.beforeWork()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')

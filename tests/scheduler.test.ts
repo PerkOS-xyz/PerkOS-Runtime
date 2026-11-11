@@ -1,3 +1,4 @@
+import { AutoUpdate } from '../src/main/core/auto-update'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -71,6 +72,36 @@ async function core(): Promise<Context> {
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
 describe('a board that runs on its own', () => {
+  it.each(['pending', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
+    const ctx = await core()
+    const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update first' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
+    ctx.projects.setAutoRun(project.id, true)
+    ctx.nodes.updater = new AutoUpdate({
+      root: dataDir, version: 'old', enabled: mode !== 'off', busy: () => true,
+      changed: () => {}, relaunch: () => {},
+      run: async (_cwd, _command, args) => {
+        if (mode === 'off') throw new Error('Disabled updater must not run')
+        if (mode === 'failed') throw new Error('Network unavailable')
+        if (args[0] === 'branch') return 'main'
+        if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
+        if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : 'abcdef123'
+        return ''
+      },
+    })
+    if (mode === 'pending') {
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+      expect(ctx.nodes.updater.status.updatingTo).toBe('abcdef1')
+      // A restarted process has loaded the new version and no pending update.
+      ctx.nodes.updater = undefined
+    }
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    if (mode === 'failed') expect(ctx.nodes.updater?.status.updateError).toContain('Network unavailable')
+    await expect.poll(() => took).toContain('Next task')
+    await ctx.fiber.dispose()
+  })
   it('starts nothing until the person turns it on, then the ready tasks by priority, one at a time per agent', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

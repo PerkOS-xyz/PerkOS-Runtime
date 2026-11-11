@@ -92,6 +92,7 @@ export class Scheduler extends Service {
   }
 
   private async startReady(): Promise<string[]> {
+    if (await this.ctx.nodes.updater?.beforeWork()) return []
     try { await this.ctx.work.reviewTasks() } catch (error) { this.ctx.get('log')?.write('error', 'review.failed', { msg: 'Review reconciliation failed', data: error }) }
     const self = this.ctx.nodes.self().id
     const started: string[] = []
