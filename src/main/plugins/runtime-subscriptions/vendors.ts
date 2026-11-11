@@ -205,6 +205,8 @@ export interface Vendor {
   logoutArgs: string[]
   /** The vendor's own update command, when it has one. */
   updateArgs?: string[]
+  /** Explicit model ids only: unknown models keep the review fallback. */
+  contextWindows?: Readonly<Record<string, number>>
   account(binary: string): Promise<Account>
   /** Arguments for one answer, and the text sent on stdin so a message is never read as a flag. */
   chat(input: ChatInput): { args: string[]; stdin?: string }
@@ -388,6 +390,20 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
 }
 
 export const CLAUDE_CODE: Vendor = {
+  // Claude Code's ordinary window stays 200K, even for models with optional 1M support.
+  contextWindows: {
+    sonnet: 200_000, opus: 200_000, haiku: 200_000,
+    'claude-sonnet-4-5': 200_000, 'claude-sonnet-4-6': 200_000,
+    'claude-sonnet-4-20250514': 200_000, 'claude-sonnet-4-5-20250929': 200_000,
+    'claude-opus-4-1': 200_000, 'claude-opus-4-5': 200_000, 'claude-opus-4-6': 200_000,
+    'claude-opus-4-20250514': 200_000, 'claude-opus-4-1-20250805': 200_000,
+    'claude-opus-4-5-20251101': 200_000,
+    'claude-haiku-4-5': 200_000, 'claude-haiku-4-5-20251001': 200_000,
+    // Only explicit extended-context CLI model ids opt in to 1M.
+    'sonnet[1m]': 1_000_000, 'opus[1m]': 1_000_000,
+    'claude-sonnet-4-5[1m]': 1_000_000, 'claude-sonnet-4-6[1m]': 1_000_000,
+    'claude-opus-4-6[1m]': 1_000_000,
+  },
   id: 'claude-code',
   label: 'Claude Code',
   where: 'Your Claude subscription',
@@ -467,6 +483,16 @@ const CODEX_FEATURE_FLAGS: string[] = [
 ]
 
 export const CODEX: Vendor = {
+  // CLI model catalog windows (rather than larger optional API windows).
+  contextWindows: {
+    'gpt-5': 272_000, 'gpt-5-codex': 272_000,
+    'gpt-5.1': 272_000, 'gpt-5.1-codex': 272_000, 'gpt-5.1-codex-max': 272_000,
+    'gpt-5.1-codex-mini': 272_000, 'gpt-5.2': 272_000, 'gpt-5.2-codex': 272_000,
+    'gpt-5.3-codex': 272_000, 'gpt-5.4': 272_000,
+    'gpt-5.6-sol': 272_000, 'gpt-5.6-terra': 272_000, 'gpt-5.6-luna': 272_000,
+    'gpt-6-sol': 272_000, 'gpt-6-astra': 272_000, 'gpt-6-luna': 272_000,
+    'gpt-6.1-sol': 500_000, 'gpt-6.1-terra': 500_000,
+  },
   id: 'codex',
   label: 'Codex',
   where: 'Your ChatGPT subscription',
@@ -561,6 +587,14 @@ export function grokFailure(message: string): string {
 }
 
 export const GROK: Vendor = {
+  // https://docs.x.ai/developers/models (2026-11-11).
+  contextWindows: {
+    'grok-4.7': 500_000, 'grok-4.6': 200_000, 'grok-4.3': 200_000,
+    'grok-4': 256_000, 'grok-4-0709': 256_000, 'grok-code-fast-1': 256_000,
+    'grok-3': 131_072, 'grok-3-mini': 131_072,
+    'grok-4-fast-reasoning': 2_000_000, 'grok-4-fast-non-reasoning': 2_000_000,
+    'grok-4-1-fast-reasoning': 2_000_000, 'grok-4-1-fast-non-reasoning': 2_000_000,
+  },
   id: 'grok',
   label: 'Grok',
   where: 'Your SuperGrok or X Premium subscription',

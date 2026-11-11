@@ -22,6 +22,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
 import { sharedData } from './shared-data'
+import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
@@ -1103,4 +1104,26 @@ it('gives subscription reviewers 300 seconds and other runtimes 120 seconds', as
   const timer = vi.spyOn(globalThis, 'setTimeout')
   await ctx.work.reviewAnswer(bot.id, 'Review').catch(() => undefined)
   expect(timer.mock.calls.some(call => call[1] === 300_000)).toBe(true)
+})
+
+it('reviews a full 90 KB diff through the Claude Code context window without a route', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  await ctx.plugin(subscriptions, { dataDir: machines.at(-1)!.dir, vendors: [CLAUDE_CODE] })
+  const runtime = ctx.runtimes.get('claude-code')!
+  vi.spyOn(runtime, 'status').mockResolvedValue({ id: runtime.id, label: 'Claude Code', where: 'Test', local: false, state: 'ready', detail: '', models: ['sonnet'], defaultModel: 'sonnet', actions: [] })
+  runtime.chat = async function* (request) {
+    asked.push(request)
+    yield { type: 'text', delta: 'Checked the complete diff.\nVERDICT: approve' }
+  }
+  await ctx.runtimes.refresh()
+  reviewer(ctx, 'Claude reviewer', 'claude-code')
+  const diff = 'diff --git a/a b/a\n+' + 'x'.repeat(90 * 1024)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await settled(ctx, t.id)
+  expect(runtime.route).toBeUndefined()
+  expect(ctx.projects.reviews(t.projectId)[0]?.state, ctx.projects.task(t.id)?.reviewNotice).toBe('approved')
+  expect(asked).toHaveLength(1)
+  expect(asked[0]!.messages[0]!.content).toContain(diff.replaceAll('\n', '\\n'))
+  expect(asked[0]!.messages[0]!.content).toContain('The diff was not cut.')
 })

@@ -318,3 +318,22 @@ it('subscription executes reviewOnly with review arguments rather than ordinary 
     expect(args).toEqual(expect.arrayContaining(['--tools', '', '--max-turns', '1']))
   } finally { await ctx.fiber.dispose() }
 })
+
+it('reports known CLI context windows and leaves unknown models to the fallback', async () => {
+  const ctx = await core([CLAUDE_CODE, GROK, CODEX])
+  try {
+    const claude = ctx.runtimes.get('claude-code')!
+    expect(claude.contextWindow?.('sonnet')).toBe(200_000)
+    expect(claude.contextWindow?.('sonnet[1m]')).toBe(1_000_000)
+    expect(claude.contextWindow?.('claude-sonnet-4-6')).toBe(200_000)
+    expect(ctx.runtimes.get('grok')!.contextWindow?.('grok-4.7')).toBe(500_000)
+    expect(ctx.runtimes.get('grok')!.contextWindow?.('grok-4-1-fast-reasoning')).toBe(2_000_000)
+    expect(ctx.runtimes.get('codex')!.contextWindow?.('gpt-6.1-sol')).toBe(500_000)
+    expect(ctx.runtimes.get('codex')!.contextWindow?.('gpt-5-codex')).toBe(272_000)
+    for (const id of ['claude-code', 'grok', 'codex']) {
+      for (const model of ['unknown-model', 'unknown[1m]', 'toString', '']) {
+        expect(ctx.runtimes.get(id)!.contextWindow?.(model)).toBeUndefined()
+      }
+    }
+  } finally { await ctx.fiber.dispose() }
+})

@@ -80,6 +80,8 @@ export interface ConflictView {
 const MAX_NAME = 200
 /** Largest value of one change, as JSON. */
 export const MAX_VALUE = 64 * 1024
+/** Review evidence can fill a CLI model's reading window; other fields stay small. */
+const valueLimit = (entity: string, field: string): number => entity === 'review' && field === 'prompt' ? 2 * 1024 * 1024 : MAX_VALUE
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
@@ -202,7 +204,7 @@ export class OpLog {
         name(field, 'A field')
         const value = JSON.stringify(raw) as string | undefined
         if (value === undefined) throw new Error(`${field} must be a JSON value.`)
-        if (value.length > MAX_VALUE) throw new Error(`${field} is larger than ${MAX_VALUE / 1024} KB.`)
+        if (value.length > valueLimit(entity, field)) throw new Error(`${field} is larger than ${valueLimit(entity, field) / 1024} KB.`)
         const now = this.current(scope, entity, entityId, field)
         if (!always && now?.value === value) continue
         seq += 1
@@ -303,7 +305,7 @@ export class OpLog {
     if (raw['base'] !== null && !isName(raw['base'])) return undefined
     if (!('value' in raw) || raw['value'] === undefined) return undefined
     const json = JSON.stringify(raw['value']) as string | undefined
-    if (json === undefined || json.length > MAX_VALUE) return undefined
+    if (json === undefined || json.length > valueLimit(raw['entity'], raw['field'])) return undefined
     return {
       json,
       op: {
