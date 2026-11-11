@@ -196,6 +196,31 @@ it('rejects skipped install scripts before activation', async () => {
   expect(f.relaunch).not.toHaveBeenCalled()
 })
 
+it('fetches the Electron binary after a fresh install, before the build, and keeps the current build when that fails', async () => {
+  const f = await setup(true)
+  await f.updater.check()
+  const steps = f.run.mock.calls.filter(call => call[1] !== 'git').map(call => `${call[1]} ${call[2].join(' ').slice(0, 40)}`)
+  expect(steps.slice(0, 3)).toEqual(['npm install', 'node node_modules/electron/install.js', 'npm run build'])
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+
+  const g = await setup(true)
+  const original = g.run.getMockImplementation()!
+  g.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'node' && args[0] === 'node_modules/electron/install.js') throw new Error('download failed')
+    return original(cwd, command, args)
+  })
+  await g.updater.check()
+  expect(await g.git('rev-parse', 'HEAD')).toBe(g.old)
+  expect(g.log).toHaveBeenCalledWith('update.step_failed', expect.objectContaining({ step: 'install Electron' }))
+  expect(g.relaunch).not.toHaveBeenCalled()
+})
+
+it('does not fetch Electron when the dependencies did not change', async () => {
+  const f = await setup(false)
+  await f.updater.check()
+  expect(f.run.mock.calls.some(call => call[1] === 'node' && call[2][0] === 'node_modules/electron/install.js')).toBe(false)
+})
+
 it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 'koffi cannot load'])('keeps current build when validation fails: %s', async reason => {
   const f = await setup(true)
   const original = f.run.getMockImplementation()!
