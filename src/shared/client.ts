@@ -82,6 +82,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       approve: (projectId, planId, autoRun) => call('plans.approve', projectId, planId, autoRun),
       discard: (projectId, planId) => call('plans.discard', projectId, planId),
     },
+    brakes: {
+      get: () => call('brakes.get'),
+      stop: () => call('brakes.stop'),
+      resume: () => call('brakes.resume'),
+    },
     coordination: {
       get: projectId => call('coordination.get', projectId),
       done: (projectId, messageId) => call('coordination.done', projectId, messageId),

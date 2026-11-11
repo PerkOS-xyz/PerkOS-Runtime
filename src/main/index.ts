@@ -115,8 +115,10 @@ async function main(): Promise<void> {
         })
         ctx.nodes.updater = updater
         ctx.nodes.version = updater.status
-        const timer = setInterval(() => void updater.check(), 5 * 60_000)
-        const initial = setTimeout(() => void updater.check(), 120_000)
+        // The emergency stop holds updates too.
+        const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
+        const timer = setInterval(check, 5 * 60_000)
+        const initial = setTimeout(check, 120_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
