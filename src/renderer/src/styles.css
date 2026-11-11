@@ -1278,6 +1278,19 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .agent-card-model > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .room-pick { flex: none; }
 .room-head > div { flex: 1; min-width: 0; }
+/* Merges still open, above the project chat: a small tray that folds and scrolls on its own, never over the messages. */
+.merge-tray { flex: none; margin: 8px 12px 0; border: 1px solid var(--line); border-radius: 12px; background: rgba(27, 21, 18, 0.7); overflow: hidden; }
+.merge-tray-head { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 0; background: transparent; color: var(--text-muted); font-size: 12.5px; text-align: left; }
+.merge-tray-head:hover { color: var(--text); }
+.merge-tray-head > svg { width: 15px; height: 15px; flex: none; color: var(--ember-soft); }
+.merge-tray-head strong { font-weight: 650; color: var(--text); }
+.merge-tray-ready { padding: 1px 7px; border-radius: 999px; background: rgba(242, 192, 99, 0.16); color: var(--warn); font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; }
+.merge-tray-chevron { margin-left: auto; transition: transform 180ms ease; }
+.merge-tray[data-folded='true'] .merge-tray-chevron { transform: rotate(-90deg); }
+.merge-tray-list { max-height: min(28vh, 220px); overflow-y: auto; overscroll-behavior: contain; padding: 0 10px 8px; display: flex; flex-direction: column; }
+.merge-tray-list .merge-approval { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 12.5px; overflow-wrap: anywhere; }
+.merge-tray-list .merge-approval .review-actions { display: flex; gap: 6px; }
+@media (prefers-reduced-motion: reduce) { .merge-tray-chevron { transition: none; } }
 .room-head p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .board-title { flex: 1; min-width: 0; }
