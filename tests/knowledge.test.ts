@@ -1,14 +1,20 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, watch: vi.fn(fs.watch) }
+})
 
 let dataDir: string
 let vault: string
@@ -27,6 +33,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await ctx.fiber.dispose()
+  vi.restoreAllMocks()
   rmSync(dataDir, { recursive: true, force: true })
 })
 
@@ -148,13 +155,20 @@ describe('knowledge scopes', () => {
   })
 
   it('tells the window when a note changes in the folder', async () => {
+    // Drive the OS callback directly: native notifications depend on the host sandbox.
+    let changedOnDisk!: (event: string, path: string) => void
+    vi.mocked(watch).mockImplementationOnce((...args: unknown[]) => {
+      changedOnDisk = args[2] as typeof changedOnDisk
+      return Object.assign(new EventEmitter(), { close: vi.fn(), ref: vi.fn(), unref: vi.fn() }) as FSWatcher
+    })
     ctx.knowledge.write('global', { title: 'Seed', body: 'Starts the folder.' })
     const changed: string[] = []
     ctx.on('knowledge/changed', scopeId => {
       changed.push(scopeId)
     })
-    await new Promise(resolve => setTimeout(resolve, 100))
     writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Written outside the app.\n')
+    changedOnDisk('rename', join('Global', 'From Obsidian.md'))
     await until(() => changed.includes('global'))
+    expect(ctx.knowledge.notes('global').map(note => note.title)).toContain('From Obsidian')
   })
 })

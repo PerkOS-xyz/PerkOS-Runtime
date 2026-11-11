@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -11,6 +11,12 @@ import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
+
+// Keep real PTY coverage while excluding host login-shell startup scripts.
+vi.mock('node-pty', async importOriginal => {
+  const actual = await importOriginal<typeof import('node-pty')>()
+  return { ...actual, spawn: (file: string, _args: string[], options: import('node-pty').IPtyForkOptions) => actual.spawn(file, [], options) }
+})
 
 let dataDir: string
 let site: string
@@ -36,6 +42,8 @@ async function call(handlers: Record<string, Handler>, name: string, ...args: un
 }
 
 beforeEach(async () => {
+  // Keep personal login-shell startup files out of these integration tests.
+  if (process.platform !== 'win32') vi.stubEnv('SHELL', '/bin/sh')
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-api-folders-'))
   site = join(dataDir, 'cafe-site')
   mkdirSync(site)
@@ -52,6 +60,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await ctx.fiber.dispose()
+  vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
 })
 
