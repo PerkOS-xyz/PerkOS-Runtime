@@ -1,5 +1,10 @@
 /** Allocation seeds stay immutable so concurrent repairs converge after oplog replay. */
-export function projectKey(name: string): string {
+export function projectKey(_name: string): string {
+  return 'TASK'
+}
+
+/** The automatic prefix used before TASK became the default. Migration only. */
+export function legacyProjectKey(name: string): string {
   const words = name.match(/[A-Za-z]+/g) ?? []
   return (words.length > 1 ? words.map(word => word[0]).join('') : words[0] ?? 'TASK').slice(0, 4).toUpperCase()
 }
@@ -21,7 +26,7 @@ export function codeAssignments(rows: readonly Row[], key: string): Row[] {
       while (used.has(assigned) || reserved.has(assigned)) assigned++
     }
     used.add(assigned)
-    const code = `${allocation.split('-')[0]}-${assigned}`
+    const code = `${key}-${assigned}`
     if (row.fields.code !== code || row.fields.allocation !== allocation) changes.push({ id: row.id, fields: { allocation, code } })
   }
   return changes

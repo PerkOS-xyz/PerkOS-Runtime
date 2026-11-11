@@ -174,7 +174,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           {renderControls(layout.settings)}
           <button type="button" disabled={readOnly} onClick={() => { closeSettings(); setClosingCycle(true) }}>Close cycle</button>
-          <label>Project key <input aria-label="Project key" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /></label>
+          <label>Task code prefix <input aria-label="Task code prefix" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /><small>Cards show {project.key ?? 'TASK'}-12</small></label>
         </section>
       </header>
       <div className="workspace" data-chat={showChat}>

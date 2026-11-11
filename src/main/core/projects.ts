@@ -17,7 +17,7 @@ import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
 import type {} from './oplog'
-import { codeAssignments, projectKey } from '../../shared/task-codes'
+import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
@@ -305,8 +305,9 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That project no longer exists.')
     if (patch.key !== undefined) {
       const key = patch.key.trim().toUpperCase()
-      if (!/^[A-Z]{1,4}$/.test(key)) throw new Error('Use one to four letters for the project key.')
-      this.ctx.oplog.write(projectScope(id), PROJECT, id, { key })
+      if (!/^[A-Z]{1,4}$/.test(key)) throw new Error('Use one to four letters for the task code prefix.')
+      if (key === 'PR') throw new Error('PR looks like a pull request. Pick another key.')
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { key, taskCodePrefixMigrated: true })
     }
     const next: Project = {
       ...current,
@@ -432,8 +433,12 @@ export class Projects extends Service {
     this.coding = true
     try {
       const scope = projectScope(projectId)
-      const key = this.project(projectId)?.key ?? 'TASK'
-      if (this.ctx.oplog.get(scope, PROJECT, projectId)?.['key'] === undefined) this.ctx.oplog.write(scope, PROJECT, projectId, { key })
+      const saved = this.ctx.oplog.get(scope, PROJECT, projectId)
+      let key = this.project(projectId)!.key ?? 'TASK'
+      if (saved?.['taskCodePrefixMigrated'] !== true) {
+        if (saved?.['key'] === undefined || key === legacyProjectKey(this.project(projectId)!.name)) key = 'TASK'
+        this.ctx.oplog.write(scope, PROJECT, projectId, { key, taskCodePrefixMigrated: true })
+      }
       this.ensureCycles(projectId)
       const rows = this.ctx.oplog.list(scope, TASK)
       this.ctx.db.transaction(() => {
