@@ -8,18 +8,18 @@ it('reserves row one for the title, progress and primary actions', () => {
 })
 
 it('keeps the one-line description, chat toggle and settings trigger in row two', () => {
-  expect(projectHeaderLayout(all).row2).toEqual(['description', 'chat', 'settings'])
-  expect(projectHeaderLayout({ ...all, chat: false }).row2).toEqual(['description', 'settings'])
+  expect(projectHeaderLayout(all).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'edit', 'chat', 'settings'])
+  expect(projectHeaderLayout({ ...all, chat: false }).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'edit', 'settings'])
 })
 
-it('places secondary controls in settings and omits unavailable actions', () => {
-  expect(projectHeaderLayout(all).settings).toEqual(['folderAndPermissions', 'checkoutBranch', 'changes', 'terminal', 'knowledge', 'edit', 'lead'])
-  expect(projectHeaderLayout({ chat: false, knowledge: false, repository: false, startReady: false }).settings).toEqual(['folderAndPermissions', 'terminal', 'edit', 'lead'])
+it('keeps settings context separate from header tools', () => {
+  expect(projectHeaderLayout(all).settings).toEqual(['checkoutBranch', 'lead'])
+  expect(projectHeaderLayout({ chat: false, knowledge: false, repository: false, startReady: false }).settings).toEqual(['lead'])
 })
 
 it('shows Changes only for a repository, alongside the plain checkout branch', () => {
-  expect(projectHeaderLayout(all).settings).toContain('changes')
-  expect(projectHeaderLayout({ ...all, repository: false }).settings).not.toContain('changes')
+  expect(projectHeaderLayout(all).row2).toContain('changes')
+  expect(projectHeaderLayout({ ...all, repository: false }).row2).not.toContain('changes')
 })
 
 it('shows Start ready in row one only when tasks are ready', () => {

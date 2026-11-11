@@ -1,4 +1,4 @@
-import { diffBudget, diffSize, reviewCardLine } from '../src/shared/review'
+import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1033,6 +1033,54 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
 })
 
 
+it('schedules a remote review when the diff exceeds the fallback budget but fits the reviewer window', async () => {
+  // Before the fix: `picked === undefined` for a remote reviewer means `window` is unknown at
+  // scheduling time. The fallback budget is 30_000 chars. reviewDiffWasCut fires on the 40_000-char
+  // diff, the unconditional throw runs, and no review record is ever created.
+  // After the fix: the guard is `reviewDiffWasCut(prompt) && picked !== undefined`, so the
+  // scheduling check is skipped for remote reviewers. The full diff is stored on the record so
+  // the reviewing machine can rebuild the prompt with its actual window.
+  const a = await machine()
+  const b = await machine()
+  const { task: t, project } = task(a)
+  reviewer(b)
+  // B's route is on B's runtime only. A never calls B's route — A uses picked === undefined.
+  // If the route somehow leaked to A (e.g. shared runtime object), window would be 131_072 and
+  // the old unconditional throw would not fire even without the fix. The assertion
+  // reviewDiffWasCut(record.prompt) === true below catches that: a 131_072-token window would
+  // produce a 65_536-char budget under which 40_000 chars is not cut.
+  b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131_072, maxTokens: 1000 })
+  b.projects.adopt(project)
+  a.oplog.apply('global', b.oplog.since('global', {}))
+  vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(40_000))
+  a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-2)!.dir })
+  // The fix: a review record is created instead of an unconditional throw.
+  await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
+  const record = a.projects.reviews(project.id)[0]!
+  // The scheduling-time prompt was built with the 30_000-char fallback (window unknown), so the
+  // diff was cut. This assertion distinguishes the fix from a window leak: if the route were
+  // shared, the prompt would use the 65_536-char budget and would NOT be cut.
+  expect(reviewDiffWasCut(record.prompt)).toBe(true)
+  // The full diff is stored separately so the reviewing machine can rebuild at its actual budget.
+  expect(record.diff).toBe('d'.repeat(40_000))
+  // diffLimit is the cap so the owner merge gate does not reject a diff the reviewer approved.
+  // Before the fix this would have been Math.min(30_000, 60_000) = 30_000.
+  expect(record.diffLimit).toBe(REVIEW_MERGE_DIFF_CAP)
+  // The task is not marked as blocked (reviewDiffCut stays false; the review is pending).
+  expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
+  const scope = `project:${project.id}`
+  b.oplog.apply(scope, a.oplog.since(scope, {}))
+  // B rebuilds with its actual 65_536-char budget. 40_000 chars fits, so the reviewer approves.
+  await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
+  expect(b.projects.reviews(project.id)[0]?.state).toBe('approved')
+  expect(asked[0]?.messages[0]?.content).toContain('d'.repeat(40_000))
+  // Owner applies the verdict.
+  a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
+  await a.work.reviewTasks()
+  await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBeDefined()
+})
+
 it('a 131072-token reviewer approves a 40,000-char diff and the host merges it', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
@@ -1133,17 +1181,34 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
   expect(readVerdict(`${'x'.repeat(2500)}\nVERDICT: approve`)).toEqual({ kind: 'approve', note: `${'x'.repeat(599)}…` })
 })
 
-it('retries an oversized diff only after the app version changes', async () => {
+it('counts each guard-blocked retry for an oversized diff and resets after the app version changes', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+  // Guard firings increment attempts; retryableReview returns false once attempts reaches 3
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
   await ctx.work.reviewTasks()
-  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
+  // Version change resets the counter: the next explicit pass makes a fresh attempt
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
+})
+
+it('when the diff is too large for one reviewer, tries the other reviewer next', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx, 'SmallContext', 'builtin')
+  reviewer(ctx, 'LargeContext', 'ollama')
+  // builtin has a small context window: budget = 4096 chars (8192 / 2)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
+  // ollama has no route: default budget = 30 000 chars
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(5_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('LargeContext')
+  expect(asked).toHaveLength(1)
+  expect(asked[0]!.bot.name).toBe('LargeContext')
 })
 
 it('gives a review that used up its attempts three more after the app version changes', async () => {

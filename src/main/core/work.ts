@@ -21,13 +21,14 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
-import { git, hostGithub, gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
+import { git, hostGithub, gitExclude, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks } from './proof'
 import { checksOf } from '../../shared/proof'
 import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
+import type {} from './brakes'
 import { looksSecret } from './knowledge/note'
 import { readJson, writeJson } from './store'
 
@@ -214,7 +215,7 @@ export class Work extends Service {
   private shipping = 0
 
   computerBusy(): boolean {
-    return this.shipping > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+    return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
   private available(): void {
@@ -232,6 +233,7 @@ export class Work extends Service {
    * @param taskId - the task.
    */
   start(taskId: string): void {
+    if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
     if (this.runs.has(taskId)) return
     const task = this.ctx.projects.task(taskId)
@@ -281,6 +283,8 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false): Promise<Task> {
+    if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
+    if (await this.ctx.nodes.updater?.beforeWork()) throw new Error('This computer is updating. Try again after it restarts.')
     this.available()
     this.shipping += 1
     try {
@@ -332,11 +336,11 @@ export class Work extends Service {
    * @returns how many tasks became Done.
    */
   async checkMerges(): Promise<number> {
-    if (this.ctx.nodes.updater?.updating) return 0
+    if (await this.ctx.nodes.updater?.beforeWork()) return 0
     // One look at a time; a look asked for during one shares it.
-    this.checking ??= this.lookAtMerges().finally(() => {
+    this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
-      for (const folder of this.updatedRepositories) void this.ctx.nodes.checkUpdateFor(folder)
+      for (const folder of this.updatedRepositories) await this.ctx.nodes.checkUpdateFor(folder)
       this.updatedRepositories.clear()
     })
     return this.checking
@@ -351,6 +355,8 @@ export class Work extends Service {
   }
 
   private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean): Promise<void> {
+    if (accept && this.braked()) return
+    if (accept && await this.ctx.nodes.updater?.beforeWork()) return
     this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
@@ -530,7 +536,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -548,11 +554,12 @@ export class Work extends Service {
       if (signal.aborted) throw new Error('Review stopped.')
       const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
       if (!summaryOnly) {
-        if (reviewDiffWasCut(prompt)) throw new Error(`Waiting for you: diff too large for ${picked.model}`)
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
         if (data !== undefined) {
           const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string }
-          prompt = reviewPrompt(evidence, evidence.diff, window, agent.runtime)
+          // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
+          // already-trimmed diff from the prompt (local reviewers with known windows).
+          prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime)
         }
         if (reviewDiffWasCut(prompt)) throw new Error(`Waiting for you: diff too large for ${picked.model}`)
       }
@@ -600,7 +607,7 @@ export class Work extends Service {
   }
 
   private async reviewPass(): Promise<void> {
-    if (this.ctx.nodes.updater?.updating) return
+    if (this.braked() || await this.ctx.nodes.updater?.beforeWork()) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
@@ -703,7 +710,7 @@ export class Work extends Service {
       // Sparky asked for another reviewer: the one that could not judge it goes last.
       const avoid = task.repair?.avoid
       if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
-      if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
+      if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
@@ -721,7 +728,10 @@ export class Work extends Service {
         if (task.reviewNotice === undefined) this.ctx.projects.record(task.id, { reviewNotice: 'Stopped after 3 review attempts. The person needs to review this task.' })
         return
       }
-      if (task.reviewNotice?.startsWith('Waiting for you: diff too large') && previous?.source === key && previous.version === version && previous.reviewer === identity && previous.model === picked?.model && previous.contextWindow === window) return
+      if (task.reviewNotice?.startsWith('Waiting for you: diff too large') && previous?.source === key && previous.version === version && previous.reviewer === identity && previous.model === picked?.model && previous.contextWindow === window) {
+        if (previous.attempts < 3) this.ctx.projects.record(task.id, { reviewRetry: { ...previous, attempts: previous.attempts + 1 } })
+        return
+      }
       this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, model: picked?.model, contextWindow: window } })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const budget = diffBudget(window)
@@ -730,7 +740,10 @@ export class Work extends Service {
       this.ctx.projects.record(task.id, { reviewDiffSize: diffSize(diff) })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const prompt = reviewPrompt(task, diff, window, chosen.agent.runtime)
-      if (reviewDiffWasCut(prompt)) {
+      // For local reviewers the context window is known; fail fast if the diff won't fit.
+      // For remote reviewers (picked === undefined) the window is unknown: store the full
+      // diff so the reviewing machine can size it properly at run time.
+      if (reviewDiffWasCut(prompt) && picked !== undefined) {
         this.ctx.projects.record(task.id, { reviewDiffCut: true })
         source = reviewSource(this.ctx.projects.task(task.id)!)
         throw new Error(`Waiting for you: diff too large for ${model}`)
@@ -741,8 +754,10 @@ export class Work extends Service {
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
-      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: reviewDiffWasCut(prompt) })
-      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now() })
+      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
+      // For remote reviewers (picked === undefined), window is unknown at scheduling time, so use
+      // REVIEW_MERGE_DIFF_CAP as the merge gate limit — the reviewing machine enforces its own budget.
+      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: picked !== undefined ? Math.min(budget, REVIEW_MERGE_DIFF_CAP) : REVIEW_MERGE_DIFF_CAP, state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
@@ -755,7 +770,7 @@ export class Work extends Service {
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
     this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() })
     try {
-      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) })
+      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff)
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -783,6 +798,63 @@ export class Work extends Service {
    * @param taskId - the task.
    * @param note - what to change.
    */
+  /** Set while the emergency stop pauses this computer's work: what the stopped tasks say. */
+  private braking: string | undefined
+
+  /**
+   * The emergency stop on this computer: abort every run and review, and
+   * pause their tasks where they are.
+   * @param reason - what the paused tasks say, so Resume finds them.
+   * @returns how many runs and reviews it stopped.
+   */
+  stopAll(reason: string): number {
+    this.braking = reason
+    let count = 0
+    for (const [id, run] of [...this.runs]) {
+      count += 1
+      const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === id)
+      run.controller.abort()
+      if (review !== undefined) {
+        if (review.state === 'queued' || review.state === 'reviewing') this.ctx.projects.recordReview(review, { state: 'failed', note: reason, finishedAt: Date.now() })
+        if (run.state.state === 'queued') this.runs.delete(id)
+        continue
+      }
+      if (run.state.state === 'queued') {
+        this.runs.delete(id)
+        const task = this.ctx.projects.task(id)
+        if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
+      }
+    }
+    this.note()
+    this.push(true)
+    return count
+  }
+
+  /**
+   * Resume after the emergency stop: the tasks it paused on this computer go
+   * back to wait for their turn.
+   * @returns how many tasks it let go on.
+   */
+  resumePaused(reason: string): number {
+    this.braking = undefined
+    let count = 0
+    for (const project of this.ctx.projects.list()) {
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (!this.ctx.projects.owns(task) || task.dispatchState !== 'held' || task.error !== reason) continue
+        this.ctx.projects.record(task.id, { dispatchState: null, error: null })
+        count += 1
+      }
+    }
+    queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
+    return count
+  }
+
+  /** True while the emergency stop holds: nothing starts on its own. */
+  private braked(): boolean {
+    // Some callers build Work on a bare context; without the service nothing is stopped.
+    return typeof this.ctx.get === 'function' && this.ctx.get('brakes')?.stopped === true
+  }
+
   /**
    * Sparky's way out of a stuck review: forget the last review, its attempts
    * and any approval waiting to merge, and review the task again.
@@ -792,13 +864,28 @@ export class Work extends Service {
    */
   repairReview(taskId: string, repair: TaskRepair): boolean {
     const task = this.ctx.projects.task(taskId)
-    if (task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
+    if (this.braked() || task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
     this.ctx.projects.record(taskId, {
       repair, reviewNotice: null, reviewAttempt: null, reviewRetry: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewDiffCut: null,
       ...(task.dispatchState === 'awaiting_merge' ? { dispatchState: null } : {}),
     })
     queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
     return true
+  }
+
+  /**
+   * Sparky's first way out of conflicts: merge the latest main into the task's
+   * branch on this computer and push it, so the pull request moves on without
+   * the builder. Conflicts are left for the builder, with the files named.
+   * @returns what happened, or `unavailable` when the task has no branch here.
+   */
+  async bringUpToDate(taskId: string): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId)) return { kind: 'unavailable' }
+    const result = await gitMergeBase(task.worktree)
+    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+    this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, data: result })
+    return result
   }
 
   sendBack(taskId: string, note: string): void {
@@ -840,6 +927,11 @@ export class Work extends Service {
 
   /** Start the agent's next waiting task when it is free. */
   private next(agentId: string): void {
+    void this.startNext(agentId)
+  }
+
+  private async startNext(agentId: string): Promise<void> {
+    if (await this.ctx.nodes.updater?.beforeWork()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')
@@ -927,7 +1019,7 @@ export class Work extends Service {
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || !this.ctx.projects.owns(now)) return
       if (stopped) {
-        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: 'Stopped before it was done.' })
+        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
         return
       }
       // Two failed runs in a row: a board that runs on its own stops trying until the person looks.

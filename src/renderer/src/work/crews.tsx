@@ -11,6 +11,7 @@ export interface Crew {
   /** This computer. */
   local: boolean
   offline: boolean
+  updatingTo?: string
   agents: Bot[]
 }
 

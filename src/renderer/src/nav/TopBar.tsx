@@ -1,6 +1,7 @@
 import { Globe, LayoutGrid, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { EmergencyStopButton, useEmergencyStop } from './EmergencyStop'
 import { Crumb } from './Crumb'
 
 /** FNV-1a, so a business keeps its colour. */
@@ -79,6 +80,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
     />
   )
 
+  const brakes = useEmergencyStop()
   return (
     <header className="topbar">
       <nav className="topbar-path" aria-label="Where you are">
@@ -127,6 +129,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
           </>
         )}
       </nav>
+      <EmergencyStopButton state={brakes} />
       {place !== 'home' && sparky !== undefined && (
         <button type="button" className="topbar-sparky" onClick={onSparky} title={place === 'project' ? 'Open the project chat Sparky coordinates' : 'Talk to Sparky on Home'}>
           <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={22} />

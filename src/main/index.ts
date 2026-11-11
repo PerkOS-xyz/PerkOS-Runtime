@@ -5,12 +5,14 @@
  */
 import { AutoUpdate, runUpdateCommand } from './core/auto-update'
 import { readJson, writeJson } from './core/store'
+import { mkdirSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { keepRunning } from './lifecycle'
+import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyWork } from './notify'
 import { startCore } from './core/app'
@@ -39,10 +41,26 @@ function accountName(): string {
 declare const __PERKOS_VERSION__: string
 
 async function main(): Promise<void> {
+  const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
+  mkdirSync(join(dataDir, 'electron'), { recursive: true })
+  app.setPath('userData', join(dataDir, 'electron'))
+  if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
+  const release = acquireInstanceLock(dataDir)
+  if (!release) { app.exit(0); return }
+  process.once('exit', release)
+  let primaryWindow: BrowserWindow | undefined
+  let openRequested = false
+  const showPrimary = (): void => {
+    openRequested = true
+    if (!primaryWindow) return
+    if (primaryWindow.isMinimized()) primaryWindow.restore()
+    primaryWindow.show()
+    primaryWindow.focus()
+  }
+  app.on('second-instance', showPrimary)
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const dataDir = join(app.getPath('userData'), 'data')
   const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
@@ -68,10 +86,11 @@ async function main(): Promise<void> {
       nodeIntegration: false,
     },
   })
+  primaryWindow = window
   const restartFile = join(dataDir, 'update-window.json')
   const restart = readJson(restartFile, {}) as { hidden?: boolean }
   writeJson(restartFile, {})
-  window.once('ready-to-show', () => { if (!restart.hidden) window.show() })
+  window.once('ready-to-show', () => { if (openRequested || !restart.hidden) window.show() })
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
     return { action: 'deny' }
@@ -115,8 +134,10 @@ async function main(): Promise<void> {
         })
         ctx.nodes.updater = updater
         ctx.nodes.version = updater.status
-        const timer = setInterval(() => void updater.check(), 5 * 60_000)
-        const initial = setTimeout(() => void updater.check(), 120_000)
+        // The emergency stop holds updates too.
+        const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
+        const timer = setInterval(check, 5 * 60_000)
+        const initial = setTimeout(check, 120_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }

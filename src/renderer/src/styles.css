@@ -263,7 +263,7 @@ button { cursor: pointer; }
 
 .scrim { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: rgba(6, 4, 3, 0.66); backdrop-filter: blur(6px); animation: rise 200ms ease both; }
 
-.dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 20px; padding: 24px; box-shadow: 0 30px 80px -20px rgba(0, 0, 0, 0.7); }
+.dialog { width: min(700px, calc(100vw - 24px)); max-height: calc(100vh - 32px); overflow-y: auto; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 20px; padding: 24px; box-shadow: 0 30px 80px -20px rgba(0, 0, 0, 0.7); }
 
 .dialog h2 { margin: 0 0 18px; font-size: 22px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 12px; }
 
@@ -1228,6 +1228,26 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .crumb-pop-action svg { width: 15px; height: 15px; color: var(--ember-soft); }
 .crumb-pop-empty { margin: 0; padding: 6px 10px 8px; font-size: 13px; color: var(--text-faint); }
 
+/* The emergency stop: always at hand in the top bar, red, one confirm away. */
+.estop { position: relative; margin-left: auto; -webkit-app-region: no-drag; }
+.estop + .topbar-sparky { margin-left: 8px; }
+.estop-button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; border: 1px solid rgba(255, 122, 107, 0.4); background: rgba(255, 122, 107, 0.08); color: var(--danger); font-size: 12.5px; font-weight: 650; transition: background 140ms ease, border-color 140ms ease; }
+.estop-button:hover, .estop-button[aria-expanded='true'] { background: rgba(255, 122, 107, 0.16); border-color: var(--danger); }
+.estop-button svg { width: 15px; height: 15px; }
+.estop-confirm { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; width: 300px; padding: 14px; border-radius: 14px; border: 1px solid rgba(255, 122, 107, 0.45); background: var(--bg-raised); box-shadow: 0 18px 40px -16px rgba(0, 0, 0, 0.7); animation: rise 200ms cubic-bezier(.2,.8,.2,1) both; }
+.estop-confirm strong { display: block; font-size: 13.5px; color: var(--text); }
+.estop-confirm p { margin: 6px 0 12px; font-size: 12.5px; line-height: 1.5; color: var(--text-muted); }
+.estop-actions { display: flex; gap: 8px; }
+.estop-go { padding: 6px 12px; border-radius: 9px; border: 1px solid var(--danger); background: var(--danger); color: #1b0d0a; font-weight: 700; font-size: 12.5px; }
+.estop-go:hover:not(:disabled) { filter: brightness(1.08); }
+.estop-banner { display: flex; align-items: center; gap: 10px; padding: 9px 16px; border-bottom: 1px solid rgba(255, 122, 107, 0.45); background: repeating-linear-gradient(135deg, rgba(255, 122, 107, 0.16) 0 14px, rgba(255, 122, 107, 0.09) 14px 28px); color: var(--text); font-size: 13px; }
+.estop-banner > svg { width: 18px; height: 18px; flex: none; color: var(--danger); }
+.estop-banner > span { flex: 1; min-width: 0; }
+.estop-banner strong { color: var(--danger); }
+.estop-resume { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--ok); background: rgba(127, 214, 163, 0.14); color: var(--ok); font-weight: 700; font-size: 12.5px; }
+.estop-resume svg { width: 14px; height: 14px; }
+@media (max-width: 720px) { .estop-button { padding: 4px 8px; font-size: 0; gap: 0; } .estop-confirm { position: fixed; left: 12px; right: 12px; top: 56px; width: auto; } }
+@media (prefers-reduced-motion: reduce) { .estop-confirm { animation: none; } }
 .topbar-sparky { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 5px; border-radius: 999px; border: 1px solid rgba(236, 27, 105, 0.3); background: linear-gradient(135deg, rgba(255, 106, 43, 0.08), rgba(236, 27, 105, 0.08)); color: var(--text); font-size: 13px; font-weight: 600; transition: border-color 150ms ease, box-shadow 150ms ease; }
 .topbar-sparky:hover { border-color: rgba(236, 27, 105, 0.6); box-shadow: 0 0 18px -6px rgba(236, 27, 105, 0.7); }
 
@@ -1901,7 +1921,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .review-select { display: flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .review-select select { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; }
 
-/* Two short project rows; secondary controls live in a native, light-dismiss popover. */
+/* Project tools stay in the header. Settings use a native light-dismiss popover. */
 .stage-head.project-head { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 16px; }
 .project-head-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
 .project-head .project-control { flex: none; min-width: 0; white-space: nowrap; }
@@ -1914,8 +1934,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-head .icon-label svg { width: 13px; height: 13px; flex: none; }
 .project-head .project-control-description { flex: 1 1 0; overflow: hidden; }
 .project-head .board-goal { margin: 0; }
-.project-settings { position: fixed; inset: auto; top: anchor(bottom); right: anchor(right); width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 144px); box-sizing: border-box; margin: 6px 0 0; padding: 16px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-raised); color: var(--text); }
-.project-settings:popover-open { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.project-settings { position: fixed; inset: auto; top: anchor(bottom); right: anchor(right); width: min(700px, calc(100vw - 24px)); max-height: calc(100vh - 144px); box-sizing: border-box; margin: 6px 0 0; padding: 16px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-raised); color: var(--text); }
+.project-settings:popover-open { display: block; }
 .project-settings-heading { display: flex; align-items: center; justify-content: space-between; width: 100%; }
 .project-settings .project-control-folderAndPermissions, .project-settings .project-control-checkoutBranch, .project-settings .project-control-lead { flex: 1 0 100%; white-space: normal; }
 .project-settings .project-folder { margin: 0; gap: 12px; }
@@ -1948,4 +1968,37 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .board-cards li { animation: none; }
   .board-arrival-glow { display: none; }
   .board-card:hover { transform: none; }
+}
+
+/* Project settings share a label column and keep feedback beside each control. */
+.project-settings-section { padding: 18px 0; border-top: 1px solid var(--line); }
+.project-settings-heading { margin-bottom: 14px; }
+.project-settings-section h2 { margin: 0 0 16px; font-size: 14px; font-weight: 600; }
+.project-setting { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
+.project-setting > label, .project-merge-limits > summary { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+.project-setting > label { padding-top: 9px; }
+.project-setting-control { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.project-setting-control > small, .project-setting-control > .error-line { grid-column: 1 / -1; }
+.project-setting-control > small { display: block; margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-faint); }
+.project-settings input, .project-settings select, .project-settings textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12px; }
+.project-settings textarea { display: block; line-height: 1.6; resize: vertical; field-sizing: content; }
+.project-settings :is(input, select, textarea, button, summary):focus-visible { outline: 2px solid var(--ember-soft); outline-offset: 2px; }
+.project-settings .folder-chip { display: flex; width: 100%; flex-wrap: wrap; }
+.project-settings .folder-chip code { flex: 1 1 140px; }
+.project-settings .allowed { display: flex; flex-wrap: wrap; gap: 6px; }
+.project-settings .allowed-form { min-width: 0; max-width: 100%; }
+.project-settings .allowed-chip code { overflow-wrap: anywhere; }
+.setting-saved { display: inline-block; align-self: center; margin-left: 8px; color: var(--ok); font-size: 11px; }
+.project-merge-summary { margin: 18px 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.project-merge-limits > summary { cursor: pointer; padding: 6px 0; }
+.project-cycle { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+.project-settings .setting-danger { color: var(--danger); border: 1px solid var(--line-strong); }
+.project-settings-about p { margin: 6px 0; font-size: 11px; color: var(--text-faint); }
+.project-head-secondary { flex-wrap: wrap; }
+@media (max-width: 600px) {
+  .project-setting { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .project-setting > label { padding-top: 0; }
+  .project-settings { max-height: calc(100dvh - 100px); padding: 14px; }
+  .project-head-primary { flex-wrap: wrap; }
+  .project-head .project-control-description { flex-basis: 100%; }
 }

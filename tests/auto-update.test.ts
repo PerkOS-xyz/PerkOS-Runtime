@@ -1,5 +1,5 @@
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
@@ -53,10 +53,82 @@ async function setup(lockChanged = false) {
   const log = vi.fn()
   const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => busy, relaunch, changed: vi.fn(), run, log })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, fail: () => { failBuild = true } }
+  return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
 
 describe('idle source updates', () => {
+  it('reserves the next dispatch while busy, then updates before work even during startup', async () => {
+    const f = await setup()
+    vi.mocked(Date.now).mockRestore()
+    f.busy()
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.updater.status.updatingTo).toBe(f.target.slice(0, 7))
+    expect(f.relaunch).not.toHaveBeenCalled()
+    f.idle()
+    expect(await f.updater.beforeWork()).toBe(true)
+    expect(f.relaunch).toHaveBeenCalledOnce()
+    expect(await f.updater.beforeWork()).toBe(true)
+  })
+  it('allows dispatch after failure without retrying or hiding the failure', async () => {
+    const f = await setup()
+    f.fail()
+    expect(await f.updater.beforeWork()).toBe(false)
+    const calls = f.run.mock.calls.length
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.run.mock.calls).toHaveLength(calls)
+    expect(f.updater.status.updateError).toContain('compiler failed')
+  })
+  it('fetches once across repeated dispatch checks within 60 seconds', async () => {
+    const f = await setup()
+    await f.git('reset', '--hard', f.target)
+    await Promise.all([f.updater.beforeWork(), f.updater.beforeWork()])
+    await f.updater.beforeWork()
+    const fetches = () => f.run.mock.calls.filter(([, command, args]) => command === 'git' && args[0] === 'fetch')
+    expect(fetches()).toHaveLength(1)
+    vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000)
+    await f.updater.beforeWork()
+    expect(fetches()).toHaveLength(2)
+    await f.updater.check(true, true)
+    expect(fetches()).toHaveLength(3)
+  })
+  it('retries a failed update when origin has a newer commit', async () => {
+    const f = await setup()
+    f.fail()
+    await f.updater.beforeWork()
+    const builds = () => f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')
+    expect(builds()).toHaveLength(1)
+    await f.git('checkout', '-b', 'newer', f.target)
+    await writeFile(join(f.root, 'source'), 'newer')
+    await f.git('add', 'source')
+    await f.git('commit', '-m', 'newer')
+    const newer = await f.git('rev-parse', 'HEAD')
+    await f.git('push', 'origin', 'HEAD:main')
+    await f.git('checkout', 'main')
+    vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000)
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(builds()).toHaveLength(2)
+    expect(f.updater.status.updateError).toContain(newer.slice(0, 7))
+  })
+  it('retries the same failed commit after 30 minutes', async () => {
+    const f = await setup()
+    f.fail()
+    await f.updater.beforeWork()
+    const failedAt = Date.now()
+    const builds = () => f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')
+    vi.mocked(Date.now).mockReturnValue(failedAt + 29 * 60_000)
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(builds()).toHaveLength(1)
+    expect(f.updater.status.updateError).toContain('compiler failed')
+    vi.mocked(Date.now).mockReturnValue(failedAt + 30 * 60_000)
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(builds()).toHaveLength(2)
+  })
+  it('allows dispatch without checking when the setting is off', async () => {
+    const f = await setup()
+    f.updater.status.keepLatest = false
+    expect(await f.updater.beforeWork()).toBe(false)
+    expect(f.run).not.toHaveBeenCalled()
+  })
   it('skips running tasks, dirty checkouts, and branches other than main', async () => {
     const f = await setup()
     await writeFile(join(f.root, 'dirty'), 'work')
@@ -137,22 +209,23 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
   expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
 })
 
-it.each([true, false])('watchdog restores and restarts only when startup fails (%s)', async healthy => {
+it.each([[true, false], [false, false], [false, true]])('watchdog recovery: healthy=%s, locked=%s', async (healthy, locked) => {
   let time = 0
   const run = vi.fn()
-  const fs = { access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
+  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
   const child = { unref: vi.fn() }
   const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
   await runInNewContext(script, {
-    require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join } : { execFileSync: run, spawn: run.mockReturnValue(child) },
-    process: { kill: () => { throw Error('exited') } },
+    require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
+    process: { kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
     Date: { now: () => time },
     setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
     fetch: async () => { if (!healthy) throw Error('offline') },
     AbortSignal, console,
   })
-  expect(fs.rename).toHaveBeenCalledTimes(healthy ? 0 : 2)
-  if (!healthy) {
+  if (locked) expect(run).not.toHaveBeenCalled()
+  expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 2)
+  if (!healthy && !locked) {
     expect(time).toBeGreaterThanOrEqual(90000)
     expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
