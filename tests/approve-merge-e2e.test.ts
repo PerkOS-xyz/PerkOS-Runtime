@@ -1,0 +1,124 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { hostGithub } from '../src/main/core/git'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { sharedData } from './shared-data'
+import { scratchPush } from './scratch-push'
+
+let dir: string
+let ctx: Context | undefined
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+afterEach(async () => {
+  await ctx?.fiber.dispose()
+  ctx = undefined
+  vi.unstubAllEnvs()
+  if (dir) rmSync(dir, { recursive: true, force: true })
+})
+
+it.each([false, true])('Approve through the window merges only the approved commit (late push: %s)', async latePush => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-approve-merge-'))
+  // Keep validation worktrees, agent environments and git configuration inside this fixture.
+  vi.stubEnv('TMPDIR', dir)
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null')
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
+  git(dir, 'clone', '-q', origin, repo)
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  git(repo, 'add', '.')
+  git(repo, 'commit', '-qm', 'Initial')
+  git(repo, 'push', '-qu', 'origin', 'main')
+  const base = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'worktree', 'add', '-qb', 'task', worktree)
+  writeFileSync(join(worktree, 'feature.txt'), 'A feature\n')
+  scratchPush(dir, origin)
+  const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
+  // Read the remote head, so a late real push changes the API response too.
+  writeFileSync(join(dir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+const head = execFileSync('git', ['--git-dir', ${JSON.stringify(origin)}, 'rev-parse', 'refs/heads/task'], {encoding:'utf8'}).trim();
+const route = args[1] === '--method' ? args[3] : args[1];
+let value;
+if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
+  fs.writeFileSync(${JSON.stringify(merged)}, head); value = {merged:true};
+} else if (args.length === 2 && args[0] === 'api') {
+  if (route === 'repos/a/b') value = {default_branch:'main'};
+  else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:fs.existsSync(${JSON.stringify(merged)}) ? 'closed' : 'open', merged:fs.existsSync(${JSON.stringify(merged)}), mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
+  else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:'feature.txt',patch:'@@ -0,0 +1 @@\\n+A feature'}];
+  else if (route === 'repos/a/b/commits/' + head + '/check-runs?per_page=100') value = {total_count:1,check_runs:[{name:'Tests',conclusion:'success'}]};
+  else if (route === 'repos/a/b/commits/' + head + '/status') value = {total_count:1,state:'success',statuses:[{context:'Tests',state:'success'}]};
+  else if (route === 'repos/a/b/git/ref/heads/main') value = {object:{sha:${JSON.stringify(base)}}};
+}
+if (value === undefined) process.exit(9);
+console.log(JSON.stringify(value));
+`)
+  chmodSync(join(dir, 'gh'), 0o755)
+  vi.stubEnv('PATH', `${dir}:${process.env.PATH}`)
+  // Seed the existing PR's branch; Approve must commit and push the unfinished file.
+  git(worktree, 'push', '-qu', 'origin', 'task')
+  const readPr = async () => {
+    const pr = JSON.parse(await hostGithub(['api', 'repos/a/b/pulls/1']))
+    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN' }
+  }
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge test' })
+  ctx.projects.setFolder(project.id, repo)
+  ctx.projects.setAccess(project.id, 'full')
+  ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature', agentId: merger.id })
+  ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b' })
+  const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+  await window['tasks.approve']!(task.id)
+  const approvedHead = git(worktree, 'rev-parse', 'HEAD')
+  expect(approvedHead).not.toBe(base)
+  expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(approvedHead)
+  expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+  if (latePush) {
+    writeFileSync(join(worktree, 'late.txt'), 'Late change\n')
+    git(worktree, 'add', '.')
+    git(worktree, 'commit', '-qm', 'Late change')
+    git(worktree, 'push', '-q', 'origin', 'task')
+  }
+  // checkMerges invokes the real private prepareMerge and summary policy.
+  await ctx.work.checkMerges()
+  const card = ctx.projects.task(task.id)!.mergeRequest!
+  if (latePush) {
+    expect(card).toMatchObject({ state: 'blocked', reason: 'The pull request changed after you approved it. Review it again.' })
+    await window['tasks.mergeDecision']!(task.id, card.id, true)
+    await ctx.work.checkMerges()
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked', reason: card.reason } })
+  } else {
+    expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
+    await window['tasks.mergeDecision']!(task.id, card.id, true)
+    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
+    expect(existsSync(worktree)).toBe(false)
+  }
+  const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  expect(requests.every(args => args[0] === 'api')).toBe(true)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush)
+}, 30_000)
