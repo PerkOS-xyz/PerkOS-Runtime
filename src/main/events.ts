@@ -38,6 +38,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => send({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
+    ctx.on('brakes/changed', brakes => send({ type: 'brakes', brakes })),
     ctx.on('coordination/changed', (projectId, lead, messages) => send({ type: 'coordination', projectId, ...(lead === undefined ? {} : { lead }), messages })),
   ]
   return () => {

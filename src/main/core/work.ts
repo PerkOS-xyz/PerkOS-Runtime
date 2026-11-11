@@ -28,6 +28,7 @@ import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, review
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
+import type {} from './brakes'
 import { looksSecret } from './knowledge/note'
 import { readJson, writeJson } from './store'
 
@@ -232,6 +233,7 @@ export class Work extends Service {
    * @param taskId - the task.
    */
   start(taskId: string): void {
+    if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
     if (this.runs.has(taskId)) return
     const task = this.ctx.projects.task(taskId)
@@ -281,6 +283,7 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false): Promise<Task> {
+    if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
     this.shipping += 1
     try {
@@ -351,6 +354,7 @@ export class Work extends Service {
   }
 
   private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean): Promise<void> {
+    if (accept && this.braked()) return
     this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
@@ -601,7 +605,7 @@ export class Work extends Service {
   }
 
   private async reviewPass(): Promise<void> {
-    if (this.ctx.nodes.updater?.updating) return
+    if (this.ctx.nodes.updater?.updating || this.braked()) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
@@ -784,6 +788,63 @@ export class Work extends Service {
    * @param taskId - the task.
    * @param note - what to change.
    */
+  /** Set while the emergency stop pauses this computer's work: what the stopped tasks say. */
+  private braking: string | undefined
+
+  /**
+   * The emergency stop on this computer: abort every run and review, and
+   * pause their tasks where they are.
+   * @param reason - what the paused tasks say, so Resume finds them.
+   * @returns how many runs and reviews it stopped.
+   */
+  stopAll(reason: string): number {
+    this.braking = reason
+    let count = 0
+    for (const [id, run] of [...this.runs]) {
+      count += 1
+      const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === id)
+      run.controller.abort()
+      if (review !== undefined) {
+        if (review.state === 'queued' || review.state === 'reviewing') this.ctx.projects.recordReview(review, { state: 'failed', note: reason, finishedAt: Date.now() })
+        if (run.state.state === 'queued') this.runs.delete(id)
+        continue
+      }
+      if (run.state.state === 'queued') {
+        this.runs.delete(id)
+        const task = this.ctx.projects.task(id)
+        if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: reason })
+      }
+    }
+    this.note()
+    this.push(true)
+    return count
+  }
+
+  /**
+   * Resume after the emergency stop: the tasks it paused on this computer go
+   * back to wait for their turn.
+   * @returns how many tasks it let go on.
+   */
+  resumePaused(reason: string): number {
+    this.braking = undefined
+    let count = 0
+    for (const project of this.ctx.projects.list()) {
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (!this.ctx.projects.owns(task) || task.dispatchState !== 'held' || task.error !== reason) continue
+        this.ctx.projects.record(task.id, { dispatchState: null, error: null })
+        count += 1
+      }
+    }
+    queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
+    return count
+  }
+
+  /** True while the emergency stop holds: nothing starts on its own. */
+  private braked(): boolean {
+    // Some callers build Work on a bare context; without the service nothing is stopped.
+    return typeof this.ctx.get === 'function' && this.ctx.get('brakes')?.stopped === true
+  }
+
   /**
    * Sparky's way out of a stuck review: forget the last review, its attempts
    * and any approval waiting to merge, and review the task again.
@@ -793,7 +854,7 @@ export class Work extends Service {
    */
   repairReview(taskId: string, repair: TaskRepair): boolean {
     const task = this.ctx.projects.task(taskId)
-    if (task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
+    if (this.braked() || task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
     this.ctx.projects.record(taskId, {
       repair, reviewNotice: null, reviewAttempt: null, reviewRetry: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewDiffCut: null,
       ...(task.dispatchState === 'awaiting_merge' ? { dispatchState: null } : {}),
@@ -928,7 +989,7 @@ export class Work extends Service {
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || !this.ctx.projects.owns(now)) return
       if (stopped) {
-        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: 'Stopped before it was done.' })
+        this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
         return
       }
       // Two failed runs in a row: a board that runs on its own stops trying until the person looks.

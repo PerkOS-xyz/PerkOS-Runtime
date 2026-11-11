@@ -1,4 +1,5 @@
 import { activityStore } from './work/activity-store'
+import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
@@ -292,6 +293,7 @@ export function App() {
 
   // The agents of the open business, and Sparky, who works for all of them.
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
+  const brakes = useEmergencyStop()
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
@@ -508,6 +510,7 @@ export function App() {
       </nav>
 
       <div className="frame">
+        <EmergencyStopBanner state={brakes} />
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}

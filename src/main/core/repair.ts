@@ -104,6 +104,7 @@ export class Repair extends Service {
   }
 
   private look(): void {
+    if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
       if (project.selfRepair === false) continue

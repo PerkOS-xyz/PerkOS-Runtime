@@ -32,6 +32,7 @@ import { Nodes } from './nodes'
 import { Oplog } from './oplog'
 import { OplogSync } from './oplog-sync'
 import { Coordinator } from './coordinator'
+import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
 import { Plans } from './plan'
@@ -69,6 +70,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
   await ctx.plugin(Oplog)
+  await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
