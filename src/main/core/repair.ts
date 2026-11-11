@@ -21,6 +21,7 @@ import { projectChatId } from '../../shared/chats'
 import { mergeMainNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
+import { ASKED } from '../../shared/sparky-notes'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './chats'
@@ -107,6 +108,8 @@ export class Repair extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
+      // Questions whose cause ended are settled here too, for the ones no board change announces.
+      this.ctx.get('coordinator')?.settle(project.id)
       if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
@@ -230,7 +233,7 @@ export class Repair extends Service {
     // One open question per task: the person already has one about it.
     const open = coordinator.messages(task.projectId).some(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
     if (!open) coordinator.ask(task, text, action, detail)
-    this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: 'Sparky asked you about it.' } })
+    this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: ASKED } })
     this.ctx.get('log')?.write('info', 'repair.asked', { projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: `${label(task)}: ${text}` })
   }
 

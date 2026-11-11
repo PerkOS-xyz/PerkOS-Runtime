@@ -447,6 +447,8 @@ export interface CoordinationMessage {
   action?: CoordinationAction
   /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */
   detail?: string
+  /** Asked while the task sat in Review: it settles itself once the task leaves Review. */
+  review?: boolean
   ts: number
 }
 

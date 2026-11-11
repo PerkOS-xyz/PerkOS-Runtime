@@ -69,3 +69,49 @@ export function plainNote(text: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
+
+type Asked = Pick<CoordinationMessage, 'kind' | 'to' | 'ok' | 'taskId' | 'action' | 'text' | 'review'>
+type Known = Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents'>
+
+const named = (task: Pick<Task, 'code' | 'name'>): string => task.code ?? task.name
+
+/**
+ * Why a question about a task no longer needs the person: the task is done or
+ * gone, the wait it asked about ended, or the task left the Review it was
+ * stuck in. Questions about a computer are not judged here.
+ * @param message - a message in the project.
+ * @param find - the project's task with that id, in any cycle.
+ * @returns what to answer it with, or undefined while it still needs the person.
+ */
+export function settledBy(message: Asked, find: (taskId: string) => Known | undefined): string | undefined {
+  if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId === undefined) return undefined
+  const task = find(message.taskId)
+  if (task === undefined) return 'The task was deleted.'
+  if (task.status === 'Done') return `${named(task)} is done.`
+  if (message.action?.kind === 'drop-wait') {
+    const parentId = message.action.parentId
+    if (!(task.parents ?? []).includes(parentId)) return `${named(task)} no longer waits for it.`
+    const parent = find(parentId)
+    if (parent === undefined) return 'The task it waited for was deleted.'
+    if (parent.status === 'Done') return `${named(parent)} is done, so ${named(task)} can start.`
+    return parent.status === 'Review' ? undefined : `${named(parent)} is no longer stuck in Review.`
+  }
+  // Messages written before `review` existed: these two kinds are only asked in Review.
+  const inReview = message.review === true || message.action?.kind === 'review-again' || noticeKind(message) === 'rounds'
+  return inReview && task.status !== 'Review' ? `${named(task)} left Review.` : undefined
+}
+
+/** What a card says once Sparky asked the person about its task. */
+export const ASKED = 'Sparky asked you about it.'
+
+/**
+ * Sparky's line on a card. "Asked you" shows only while that question is open:
+ * answered or settled, the card stops pointing at a question that is gone.
+ * @param task - the card's task.
+ * @param open - the project's open questions for the person.
+ */
+export function repairLine(task: Pick<Task, 'id' | 'status' | 'repair'>, open: ReadonlyArray<Pick<CoordinationMessage, 'taskId'>>): string | undefined {
+  const note = task.repair?.note ?? ''
+  if (note === '' || task.status === 'Done') return undefined
+  return note === ASKED && !open.some(message => message.taskId === task.id) ? undefined : note
+}
