@@ -1,0 +1,93 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ProjectSettings, reviewMergeSummary } from '../src/renderer/src/work/ProjectSettings'
+import { CloseCycleConfirm } from '../src/renderer/src/work/CloseCycleConfirm'
+
+let root, container, api, close
+const project = { id: 'p', key: 'TASK', folder: '/work', review: 'person', mergeSensitivePaths: ['a/**', 'b/**', 'c/**', 'd/**', 'e/**'], mergeMaxLines: 600 }
+const crews = [{ nodeId: 'mac', short: 'Mac Studio · fba0101', agents: [{ id: 'codex', name: 'Codex' }] }]
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  container = document.createElement('div')
+  root = createRoot(container)
+  close = vi.fn()
+  api = Object.fromEntries(['setAccess', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+})
+afterEach(() => { act(() => root.unmount()); vi.useRealTimers() })
+async function render(props = {}) { await act(async () => root.render(<ProjectSettings project={project} crews={crews} readOnly={false} onCloseCycle={close} {...props} />)) }
+function field(label) { const element = [...container.querySelectorAll('label')].find(item => item.textContent === label); return container.querySelector(`[id="${element.htmlFor}"]`) }
+async function change(element, value, blur = false) {
+  await act(async () => {
+    const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, value)
+    element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }))
+    if (blur) element.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+  })
+}
+async function click(text) { await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === text).click()) }
+
+it.each([
+  ['person', false, 'Agents work, you review, Codex on Mac Studio asks you to merge.'],
+  ['person', true, 'Agents work, you review, Codex on Mac Studio merges on its own.'],
+  ['reviewer', false, 'Agents work, the Reviewer agent reviews, Codex on Mac Studio asks you to merge.'],
+  ['reviewer', true, 'Agents work, the Reviewer agent reviews, Codex on Mac Studio merges on its own.'],
+])('summarizes %s review and automatic merging %s', (review, automatic, expected) => {
+  expect(reviewMergeSummary(review, automatic, 'Codex on Mac Studio')).toBe(expected)
+  expect(reviewMergeSummary(review, automatic)).toContain('you merge on GitHub.')
+})
+it('groups controls, shows every sensitive glob and removes versions from the merger', async () => {
+  await render()
+  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Workspace', 'Review and merge', 'Board'])
+  expect(field('Sensitive paths').rows).toBe(5)
+  expect(field('Who merges').textContent).toContain('Codex on Mac Studio')
+  expect(field('Who merges').textContent).not.toContain('fba0101')
+  expect(container.querySelector('details').open).toBe(false)
+})
+it('saves settings through their existing APIs and confirms before closing a cycle', async () => {
+  await render()
+  await change(field('Access'), 'full')
+  expect(api.setAccess).toHaveBeenCalledWith('p', 'full')
+  await change(field('Review'), 'reviewer')
+  expect(api.setReview).toHaveBeenCalledWith('p', 'reviewer')
+  await change(field('Who merges'), 'mac:codex')
+  expect(api.setMerger).toHaveBeenCalledWith('p', { nodeId: 'mac', agentId: 'codex', name: 'Codex on Mac Studio' })
+  await change(field('After you approve'), 'auto')
+  expect(api.setMergeAfterApproval).toHaveBeenCalledWith('p', true)
+  await change(field('Sensitive paths'), 'private/**\n.env', true)
+  expect(api.setMergePolicy).toHaveBeenCalledWith('p', ['private/**', '.env'], 600)
+  await change(field('Maximum changed lines'), '900', true)
+  expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 900)
+  await change(field('Task code prefix'), 'WORK', true)
+  expect(api.update).toHaveBeenCalledWith('p', { key: 'WORK' })
+  await click('+ Allow a command')
+  await change(container.querySelector('input[aria-label="Command to allow"]'), 'npm run e2e')
+  await act(async () => container.querySelector('.allowed-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(api.setAllowed).toHaveBeenCalledWith('p', ['npm run e2e'])
+  await click('Change')
+  expect(api.pickFolder).toHaveBeenCalledWith('p')
+  await act(async () => container.querySelector('[aria-label="Stop working in this folder"]').click())
+  expect(api.clearFolder).toHaveBeenCalledWith('p')
+  await click('Close cycle')
+  expect(close).toHaveBeenCalledOnce()
+  const confirm = vi.fn()
+  await act(async () => root.render(<CloseCycleConfirm number={1} onConfirm={confirm} onCancel={() => {}} />))
+  expect(confirm).not.toHaveBeenCalled()
+  expect(container.querySelector('dialog').open).toBe(true)
+  await click('Close cycle')
+  expect(confirm).toHaveBeenCalledOnce()
+})
+it('shows brief Saved feedback and errors under the affected control', async () => {
+  vi.useFakeTimers()
+  await render()
+  await change(field('Review'), 'reviewer')
+  expect(field('Review').parentElement.textContent).toContain('Saved')
+  await act(async () => vi.advanceTimersByTime(2300))
+  expect(container.textContent).not.toContain('Saved')
+  api.setAccess.mockRejectedValueOnce(new Error('Access could not be saved'))
+  await change(field('Access'), 'full')
+  expect(field('Access').parentElement.querySelector('[role="alert"]').textContent).toBe('Access could not be saved')
+})
