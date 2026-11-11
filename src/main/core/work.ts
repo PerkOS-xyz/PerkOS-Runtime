@@ -24,6 +24,7 @@ import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { git, hostGithub, gitExclude, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks } from './proof'
 import { checksOf } from '../../shared/proof'
+import { mergeMainNote } from '../../shared/review-exits'
 import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -77,7 +78,7 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     input.knowledge ?? '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
-      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
+      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. To bring in the latest main, run git merge origin/main; never copy files from main. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].filter(line => line !== '').join('\n\n')
 }
 
@@ -714,6 +715,16 @@ export class Work extends Service {
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
+      // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
+      // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
+      if (task.worktree !== undefined && task.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
+        const current = await this.bringUpToDate(task.id).catch(() => ({ kind: 'unavailable' as const }))
+        if (current.kind === 'conflicts') {
+          this.ctx.get('log')?.write('info', 'review.merge_conflicts', { taskId: task.id, taskCode: task.code, projectId: project.id, data: { files: current.files } })
+          this.sendBack(task.id, mergeMainNote(current.files))
+          return
+        }
+      }
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
@@ -971,8 +982,9 @@ export class Work extends Service {
           this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath, pushRepo: (await gitStatus(folder)).github })
           folder = added.worktreePath
         }
-        // The app's notes in the worktree (its setup's log) never show as the work's changes.
+        // The app's notes in the worktree (its setup's log) and the agents' proof files never show as the work's changes.
         await gitExclude(folder, '.perkos/')
+        await gitExclude(folder, 'proof/')
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder

@@ -10,7 +10,8 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource } from '../src/main/core/work'
+import { Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { reviewExit } from '../src/shared/review-exits'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -1272,4 +1273,33 @@ it('reviews a full 90 KB diff through the Claude Code context window without a r
   await ctx.work.reviewTasks()
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+})
+
+it('brings an open pull request up to date with main before reviewing it, and sends conflicts back without a reviewer', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'] })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', branch: 'task' })
+  // The real send back moves the task out of Review; this stand-in leaves it, so later passes may send again.
+  await expect.poll(() => sendBack.mock.calls.length).toBeGreaterThan(0)
+  expect(bring).toHaveBeenCalledWith(t.id)
+  expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
+  expect(asked).toHaveLength(0)
+})
+
+it('reviews an open pull request once main is merged into it', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const r = reviewer(ctx)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'merged' })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', branch: 'task' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+})
+
+it('tells builders where proof goes and how to bring in main, and treats a reviewer size limit as another reviewer', async () => {
+  const ctx = await machine(); const { task: t, author, project } = task(ctx)
+  const prompt = workPrompt({ project, business: 'Cafe', task: t, agent: author, folder: '/work' })
+  expect(prompt).toContain('Keep logs, screenshots and other proof in .perkos/proof/')
+  expect(prompt).toContain('run git merge origin/main; never copy files from main')
+  expect(reviewExit('diff is larger than 64 KB.')).toMatchObject({ kind: 'another reviewer' })
 })

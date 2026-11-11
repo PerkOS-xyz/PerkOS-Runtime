@@ -53,7 +53,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
-  { match: /diff too large for /, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
+  { match: /diff too large for |is larger than \d+\s?KB/i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
