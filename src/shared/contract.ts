@@ -108,6 +108,8 @@ export interface ReviewRecord {
   prompt: string
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
+  diff?: string
 }
 
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
