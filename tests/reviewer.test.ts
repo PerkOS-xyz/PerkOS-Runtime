@@ -23,6 +23,8 @@ import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
 import { sharedData } from './shared-data'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
+import { RemoteAccess } from '../src/main/remote'
+import { OplogSync } from '../src/main/core/oplog-sync'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
@@ -150,6 +152,48 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   expect(asked[0]?.bot.id).toBe(remote.id)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   expect(a.nodes.reachable().has(b.nodes.self().id)).toBe(false)
+})
+it('relays a review and verdict A → B → C with no A–C link', async () => {
+  const a = await machine(); const b = await machine(); const c = await machine()
+  const { task: t, project, author } = task(a, 'reviewer')
+  const remote = reviewer(c, 'Studio reviewer')
+  reviewer(b, 'Unsupported reviewer', 'codex')
+  b.projects.adopt(project); c.projects.adopt(project)
+  const serve = async (ctx: Context): Promise<RemoteAccess> => {
+    const dir = machines.find(item => item.ctx === ctx)!.dir
+    const remote = new RemoteAccess(ctx, { dataDir: dir, webRoot: join(dir, 'web'), port: 15000 + Math.floor(Math.random() * 30000) })
+    await remote.enable()
+    ctx.effect(() => () => remote.dispose())
+    return remote
+  }
+  const relay = await serve(b)
+  await a.nodes.link(`http://127.0.0.1:${relay.port}`, relay.pair().pairing!.code)
+  await c.nodes.link(`http://127.0.0.1:${relay.port}`, relay.pair().pairing!.code)
+  for (const ctx of [a, b, c]) await ctx.plugin(OplogSync)
+  await expect.poll(() => a.nodes.reachable().has(b.nodes.self().id)).toBe(true)
+  await expect.poll(() => b.nodes.reachable().has(c.nodes.self().id)).toBe(true)
+  await c.oplogSync.sync(b.nodes.self().id)
+  await a.oplogSync.sync(b.nodes.self().id)
+  expect(a.nodes.list().map(node => node.id)).toEqual([b.nodes.self().id])
+  expect(a.nodes.reachable().has(c.nodes.self().id)).toBe(false)
+  expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(true)
+  a.projects.record(t.id, { status: 'Review', result: 'Result from A' })
+  await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
+  await a.oplogSync.sync(b.nodes.self().id)
+  await c.oplogSync.sync(b.nodes.self().id)
+  await expect.poll(() => c.projects.reviews(project.id)[0]?.state).toBe('approved')
+  await c.oplogSync.sync(b.nodes.self().id)
+  await a.oplogSync.sync(b.nodes.self().id)
+  await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
+  expect(asked).toHaveLength(1)
+  expect(asked[0]?.bot.id).toBe(remote.id)
+  expect(asked[0]?.bot.id).not.toBe(author.id)
+  expect(asked[0]?.reviewOnly).toBe(true)
+  expect(a.projects.reviews(project.id)[0]).toMatchObject({ nodeId: c.nodes.self().id, agentId: remote.id, state: 'approved' })
+  a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
+  // The outgoing link is still open; removing the only live first hop removes the route.
+  a.nodes.unlink(b.nodes.self().id)
+  expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
 it('send back reruns the author and counts rounds', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
