@@ -3,7 +3,7 @@ import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
+import { FolderOpen, House, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -66,6 +66,12 @@ export function App() {
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
+  const [railExpanded, setRailExpanded] = useState(false)
+  useEffect(() => {
+    const close = (event: KeyboardEvent): void => { if (event.key === 'Escape') setRailExpanded(false) }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [])
   const [summary, setSummary] = useState<HomeSummary | undefined>()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [activeOrgId, setActiveOrgId] = useState('')
@@ -489,13 +495,15 @@ export function App() {
   }
 
   return (
-    <div className="app">
-      <nav className="rail" aria-label="PerkOS Runtime">
+    <div className="app" data-rail-expanded={railExpanded}>
+      {railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => setRailExpanded(false)} />}
+      <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
+        <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => setRailExpanded(value => !value)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
         <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
         {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
         <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
-          <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span>{activeOrg?.name ?? 'This business'}</span></div>
+          <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span title={activeOrg?.name ?? 'This business'}>{activeOrg?.name ?? 'This business'}</span></div>
           <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         </div>
         {/* A project's work can live on several of the person's computers; this list joins them, per project id. */}

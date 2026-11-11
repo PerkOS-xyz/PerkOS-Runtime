@@ -2019,3 +2019,60 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .project-head-primary { flex-wrap: wrap; }
   .project-head .project-control-description { flex-basis: 100%; }
 }
+
+/* Sidebar labels stay readable at every width. */
+.rail { min-width: 0; min-height: 0; }
+.rail-tab { grid-template-columns: 18px minmax(0, 1fr) auto; }
+.rail-tab > span:not(.rail-count), .rail-project-body > .rail-tab,
+.rail-project-empty, .rail-project-adopt-head, .rail-adopt-link span,
+.rail-thread-more, .rail-project-error, .user-meta, .user-name,
+.rail-group-label, .rail-group-label > span, .rail-project-name,
+.rail-folder-where, .rail-folder-path, .rail-thread-where > span {
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rail-project-body > .rail-tab { display: block; }
+.rail-project-head { grid-template-columns: 12px 10px minmax(0, 1fr) minmax(0, auto); }
+.rail-project-chips { grid-column: 4; grid-row: 1; flex-wrap: nowrap; min-width: 0; max-width: 80px; overflow: hidden; margin-top: 0; }
+.rail-chip { min-width: 0; flex-shrink: 1; }
+.rail-adopt-link { min-width: 0; max-width: 100%; }
+.rail-thread { grid-template-columns: 6px minmax(0, 1fr) auto; }
+.rail-folder { grid-template-columns: 10px minmax(0, 1fr) auto; }
+.rail-folder-path[data-none='true'] { white-space: nowrap; }
+.user-row { grid-template-columns: 34px minmax(0, 1fr) auto; }
+.rail-toggle, .rail-backdrop, .rail-project-icon { display: none; }
+
+/* Between a phone and a wide window the sidebar is a rail of icons; phones keep their bar at the bottom. */
+@media (720px < width < 1100px) {
+  .app { grid-template-columns: 60px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .app > .frame { grid-column: 2; grid-row: 1; }
+  .app > .rail {
+    grid-column: 1; grid-row: 1; display: flex; flex-direction: column;
+    align-items: stretch; gap: 0; padding: 22px 8px 14px;
+    border-top: 0; border-right: 1px solid var(--line); z-index: 32;
+    background: linear-gradient(180deg, #15100e, #0d0a09);
+  }
+  .rail-toggle { display: flex; align-items: center; justify-content: center; flex: none; padding: 8px; margin-bottom: 18px; }
+  .app .rail-tabs, .app .rail-tabs-home, .app .rail-group .rail-tabs { flex: none; flex-direction: column; margin: 0 0 16px; padding: 0; gap: 2px; border: 0; }
+  .app .rail-group { display: flex; flex-direction: column; }
+  .app .rail-tab { flex: none; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 10px; padding: 8px 10px; font-size: 14px; border: 1px solid transparent; }
+  .app .rail-tab svg { width: 16px; height: 16px; }
+  .app .rail-fill { display: block; flex: 1; }
+  .app .user-menu { flex: none; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .app .user-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; padding: 8px 10px; }
+  .app .user-face { width: 34px; height: 34px; font-size: 13px; }
+  .app .user-text { align-items: stretch; }
+  .app .user-name, .app .user-chevron { display: block; }
+  .app .rail .rail-projects-group { display: flex; }
+  .app[data-rail-expanded='false'] .rail :is(.wordmark, .rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
+  .app[data-rail-expanded='false'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
+  .app[data-rail-expanded='false'] .rail-project:not(:has([aria-current='page'])) { display: none; }
+  .app[data-rail-expanded='false'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
+  .app[data-rail-expanded='false'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
+  .app[data-rail-expanded='false'] .user-row { display: flex; justify-content: center; padding: 8px 0; }
+  .app .user-pop { left: 0; right: auto; min-width: 220px; }
+  .app[data-rail-expanded='true'] > .rail { position: absolute; inset: 0 auto 0 0; width: 240px; padding-inline: 14px; z-index: 32; }
+  .app[data-rail-expanded='true'] .rail .wordmark { display: flex; }
+  .app[data-rail-expanded='true'] .rail-group-label, .app[data-rail-expanded='true'] .rail-count { display: flex; }
+  .app[data-rail-expanded='true'] .rail-project-body > .rail-tab { display: block; }
+  .rail-backdrop { display: block; position: absolute; inset: 0; z-index: 31; border: 0; background: rgba(6, 4, 3, 0.66); }
+}

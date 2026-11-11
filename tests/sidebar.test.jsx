@@ -1,0 +1,57 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { readFileSync } from 'node:fs'
+import { expect, it, vi } from 'vitest'
+import { RailProjects } from '../src/renderer/src/work/RailProjects'
+import { UserMenu } from '../src/renderer/src/settings/UserMenu'
+
+const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
+// Resolve the final declarations for a selector, including later overrides.
+function declarations(selector) {
+  const result = {}
+  for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!rule[1].trim().split(/,\s*/).includes(selector)) continue
+    for (const declaration of rule[2].split(';')) {
+      const [key, ...value] = declaration.split(':')
+      if (value.length) result[key.trim()] = value.join(':').trim()
+    }
+  }
+  return result
+}
+it('keeps the narrow rail at 60px and expands over the content', () => {
+  const narrow = css.slice(css.indexOf('@media (720px < width < 1100px)'))
+  expect(narrow).toMatch(/\.app\s*\{[^}]*grid-template-columns:\s*60px minmax\(0, 1fr\)/)
+  expect(declarations(".app[data-rail-expanded='true'] > .rail")).toMatchObject({ position: 'absolute', width: '240px' })
+  expect(declarations('.app > .frame')['grid-column']).toBe('2')
+  expect(declarations('.app').position).toBe('relative')
+  expect(declarations('.rail-project-head')['grid-template-columns']).toBe('12px 10px minmax(0, 1fr) minmax(0, auto)')
+  expect(declarations('.rail-project-chips')).toMatchObject({ 'grid-column': '4', 'grid-row': '1', 'flex-wrap': 'nowrap' })
+  expect(app).toContain('setRailExpanded(value => !value)')
+  expect(app).toContain("event.key === 'Escape'")
+  expect(app).toContain('title={`${label} (${SHORTCUT}${key})`}')
+})
+it('keeps sidebar labels on one line with ellipsis, including empty folder paths', () => {
+  for (const selector of ['.rail-tab > span:not(.rail-count)', '.rail-project-body > .rail-tab', '.rail-group-label', '.rail-group-label > span', '.user-name', '.user-meta', '.rail-project-name', '.rail-folder-where', '.rail-folder-path', ".rail-folder-path[data-none='true']", '.rail-thread-title', '.rail-project-empty', '.rail-project-adopt-head', '.rail-adopt-link span', '.rail-thread-more', '.rail-project-error']) {
+    // The empty path inherits clipping from .rail-folder-path.
+    const inherited = selector.includes('[data-none') ? declarations('.rail-folder-path') : {}
+    expect({ ...inherited, ...declarations(selector) }, selector).toMatchObject({ 'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis' })
+  }
+})
+it('gives the open project a visible rail icon and every sidebar button a tooltip', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  window.perkos = { folders: { info: vi.fn().mockResolvedValue({}) } }
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const project = { projectId: 'p', orgId: 'o', name: 'A long project name', nodes: [{ name: 'This computer', short: 'Here', state: 'idle' }], threads: [{chatId: 't', title: 'Long thread title', state: 'idle', nodeName: 'This computer'}], waiting: 0, working: 0 }
+  try {
+    await act(async () => root.render(<><RailProjects projects={[project]} nodes={[{id: 'remote', name: 'Another workstation', state: 'online'}]} openProjectId="p" onAllProjects={() => {}} onBoard={() => {}} /><UserMenu profile={{ name: 'A long profile name' }} onSettings={() => {}} onRunSetup={() => {}} /></>))
+    expect(container.querySelector('.rail-project-icon')).not.toBeNull()
+    expect(container.querySelector('.rail-thread').title).toContain('Long thread title')
+    expect(container.querySelector('.rail-adopt-link').title).toContain('Another workstation')
+    for (const button of container.querySelectorAll('button')) expect(button.title).not.toBe('')
+    expect(container.querySelector('.rail-project-name').title).toBe(project.name)
+    expect(container.querySelector('.rail-folder-path').title).toContain('No folder yet')
+  } finally { act(() => root.unmount()) }
+})
