@@ -15,7 +15,8 @@
     "start": "electron-vite preview",
     "serve": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "evals": "tsx evals/runner.ts"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.1.0",
