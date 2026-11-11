@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { keepRunning } from './lifecycle'
 import { notifyApprovals, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { RemoteAccess } from './remote'
@@ -81,12 +82,16 @@ async function main(): Promise<void> {
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
-  app.on('window-all-closed', () => {
-    stopNotices()
-    disconnect()
-    void remote.dispose()
-    void ctx.fiber.dispose()
-    app.quit()
+  keepRunning(window, {
+    icon,
+    count: () => ctx.work.states().length,
+    subscribe: update => ctx.on('work/changed', update),
+    dispose: async () => {
+      stopNotices()
+      disconnect()
+      await remote.dispose()
+      await ctx.fiber.dispose()
+    },
   })
 }
 

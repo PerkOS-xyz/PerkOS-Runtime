@@ -7,12 +7,14 @@ import './styles.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
+import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
 
 const root = document.getElementById('root')
 if (root !== null) {
   createRoot(root).render(
     <StrictMode>
+      <QuitConfirm />
       {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
       {'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
     </StrictMode>,

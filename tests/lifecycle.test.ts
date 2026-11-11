@@ -1,0 +1,77 @@
+import { EventEmitter } from 'node:events'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({ app: new (class extends Object {})(), ipc: {}, tray: {}, menu: [] as unknown[] }))
+vi.mock('electron', async () => {
+  const { EventEmitter } = await import('node:events')
+  mocks.app = Object.assign(new EventEmitter(), { quit: vi.fn() })
+  mocks.ipc = new EventEmitter()
+  mocks.tray = Object.assign(new EventEmitter(), { setToolTip: vi.fn(), setContextMenu: vi.fn(), destroy: vi.fn() })
+  return {
+    app: mocks.app, ipcMain: mocks.ipc,
+    Tray: class { constructor() { return mocks.tray } },
+    Menu: { buildFromTemplate: (items: unknown[]) => { mocks.menu = items; return items } },
+    nativeImage: { createFromPath: () => ({ resize: () => ({}) }) },
+  }
+})
+import { app, ipcMain, type BrowserWindow } from 'electron'
+import { keepRunning } from '../src/main/lifecycle'
+
+function setup(count = 1) {
+  const window = Object.assign(new EventEmitter(), {
+    webContents: { send: vi.fn() }, hide: vi.fn(), show: vi.fn(), focus: vi.fn(),
+    isMinimized: () => false, restore: vi.fn(),
+  })
+  const dispose = vi.fn(async () => {})
+  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, dispose })
+  return { window, dispose }
+}
+function emitQuit() {
+  const event = { preventDefault: vi.fn() }
+  app.emit('before-quit', event)
+  return event
+}
+beforeEach(() => {
+  app.removeAllListeners()
+  ipcMain.removeAllListeners()
+  vi.clearAllMocks()
+})
+describe('desktop background lifecycle', () => {
+  it('hides on close without disposing the core or quitting and opens on Dock activation', () => {
+    const { window, dispose } = setup()
+    const event = { preventDefault: vi.fn() }
+    window.emit('close', event)
+    app.emit('window-all-closed')
+    expect(event.preventDefault).toHaveBeenCalled()
+    expect(window.hide).toHaveBeenCalled()
+    expect(dispose).not.toHaveBeenCalled()
+    expect(app.quit).not.toHaveBeenCalled()
+    app.emit('activate')
+    expect(window.show).toHaveBeenCalled()
+  })
+  it('asks for local work, ignores foreign replies, and Cancel leaves the core alive', () => {
+    const { window, dispose } = setup(2)
+    expect(emitQuit().preventDefault).toHaveBeenCalled()
+    expect(window.webContents.send).toHaveBeenCalledWith('perkos:quit-request', 2)
+    ipcMain.emit('perkos:quit-answer', { sender: {} }, true)
+    expect(dispose).not.toHaveBeenCalled()
+    ipcMain.emit('perkos:quit-answer', { sender: window.webContents }, false)
+    expect(dispose).not.toHaveBeenCalled()
+    expect(app.quit).not.toHaveBeenCalled()
+  })
+  it('quits after acceptance and disposes only once', async () => {
+    const { window, dispose } = setup()
+    emitQuit()
+    ipcMain.emit('perkos:quit-answer', { sender: window.webContents }, true)
+    ipcMain.emit('perkos:quit-answer', { sender: window.webContents }, true)
+    await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+  it('quits without asking when idle', async () => {
+    const { window, dispose } = setup(0)
+    emitQuit()
+    expect(window.webContents.send).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+})
