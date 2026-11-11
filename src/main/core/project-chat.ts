@@ -50,7 +50,7 @@ const nameIn = (team: readonly Bot[]) => (id: string | undefined): string => (id
 function boardLines(tasks: readonly Task[], team: readonly Bot[]): string[] {
   const nameOf = nameIn(team)
   return tasks.slice(-BRIEF_TASKS).map(task => {
-    const head = `- [${task.status}] ${task.name} · ${nameOf(task.agentId)} · ${task.priority}`
+    const head = `- [${task.status}] ${task.code === undefined ? '' : `${task.code} `}${task.name} · ${nameOf(task.agentId)} · ${task.priority}`
     const work = task.result === undefined || (task.status !== 'Review' && task.status !== 'Done') ? '' : `\n  Latest work: ${excerpt(task.result)}`
     const error = task.error === undefined ? '' : `\n  Last attempt failed: ${excerpt(task.error)}`
     return `${head}${work}${error}`
@@ -97,7 +97,7 @@ export function memberBrief(input: BriefInput & { agent: Bot }, where: 'team' | 
   const own = tasks.filter(task => task.agentId === agent.id)
   const others = tasks.filter(task => task.agentId !== agent.id)
   const mine = own.map(task => [
-    `- [${task.status}] ${task.name} · ${task.priority}`,
+    `- [${task.status}] ${task.code === undefined ? '' : `${task.code} `}${task.name} · ${task.priority}`,
     task.prompt === '' ? '' : `  What to do: ${excerpt(task.prompt)}`,
     task.feedback === undefined ? '' : `  The person sent it back with: ${excerpt(task.feedback)}`,
     task.result === undefined ? '' : `  Your latest work: ${excerpt(task.result)}`,
@@ -110,7 +110,7 @@ export function memberBrief(input: BriefInput & { agent: Bot }, where: 'team' | 
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     teamSection(team, sparky, agent.id),
     own.length === 0 ? 'You have no tasks on this board yet.' : `Your tasks on the board:\n${mine.join('\n')}`,
-    others.length === 0 ? '' : `The rest of the board, as "[column] task · owner":\n${others.slice(-BRIEF_TASKS).map(task => `- [${task.status}] ${task.name} · ${nameIn(team)(task.agentId)}`).join('\n')}`,
+    others.length === 0 ? '' : `The rest of the board, as "[column] task · owner":\n${others.slice(-BRIEF_TASKS).map(task => `- [${task.status}] ${task.code === undefined ? '' : `${task.code} `}${task.name} · ${nameIn(team)(task.agentId)}`).join('\n')}`,
     `Answer from your work on this project. ${PLAIN} You cannot move cards or start tasks from this chat.`,
   ].filter(part => part !== '').join('\n\n')
 }

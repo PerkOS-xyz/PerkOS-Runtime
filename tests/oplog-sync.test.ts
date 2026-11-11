@@ -82,7 +82,7 @@ describe('shared data between two nodes', () => {
     const reports = await laptop.ctx.oplogSync.sync(homeId)
     expect(reports.map(report => report.scope).sort()).toEqual(['global', `project:${shared.id}`].sort())
     expect(home.ctx.oplog.get('global', 'person', 'ana')).toEqual({ name: 'Ana', role: 'Kitchen' })
-    expect(laptop.ctx.oplog.get(`project:${shared.id}`, 'task', 't1')).toEqual({ name: 'Price the menu', status: 'Backlog' })
+    expect(laptop.ctx.oplog.get(`project:${shared.id}`, 'task', 't1')).toEqual({ name: 'Price the menu', status: 'Backlog', allocation: 'CS-1', code: 'CS-1' })
     expect(home.ctx.oplog.scopes()).not.toContain(`project:${privateOne.id}`)
     const quiet = await laptop.ctx.oplogSync.sync(homeId)
     expect(quiet.every(report => report.pulled.applied + report.pushed.applied === 0)).toBe(true)

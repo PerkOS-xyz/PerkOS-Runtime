@@ -159,7 +159,8 @@ const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onClose }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose }: {
+  onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
   tasks: Task[]
@@ -273,16 +274,25 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onClose
             ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
             : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
         </div>
+        {task !== undefined && ['Predecessors', 'Successors'].map(label => {
+          const related = tasks.filter(each => label === 'Predecessors' ? task.parents?.includes(each.id) : each.parents?.includes(task.id))
+          return related.length === 0 ? null : (
+          <div className="field" key={label}><strong>{label}</strong>
+            {related.map(each => (
+              <button type="button" key={each.id} onClick={() => onOpen?.(each)}>{each.code} {each.name} · {each.status}</button>
+            ))}
+          </div>
+        )})}
         {(parents.length > 0 || choices.length > 0) && (
           <div className="field">
-            <label htmlFor="task-parents">Starts after</label>
+            <label htmlFor="task-parents">Waits for</label>
             <div className="task-parents">
               {parents.map(id => {
                 const parent = tasks.find(each => each.id === id)
                 if (parent === undefined) return null
                 return (
                   <span key={id} className="parent-chip" data-done={parent.status === 'Done'} title={parent.status === 'Done' ? 'Done' : `Still in ${parent.status}`}>
-                    {parent.name}
+                    <button type="button" onClick={() => onOpen?.(parent)}>{parent.code} {parent.name}</button>
                     <button type="button" aria-label={`Stop waiting for ${parent.name}`} onClick={() => setParents(list => list.filter(each => each !== id))}><X aria-hidden="true" /></button>
                   </span>
                 )
@@ -290,7 +300,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onClose
               {choices.length > 0 && (
                 <select id="task-parents" value="" onChange={event => { const id = event.target.value; if (id !== '') setParents(list => [...list, id]) }}>
                   <option value="">{parents.length === 0 ? 'Any time' : 'And after…'}</option>
-                  {choices.map(each => <option key={each.id} value={each.id}>{each.name}</option>)}
+                  {choices.map(each => <option key={each.id} value={each.id}>{each.code} {each.name}</option>)}
                 </select>
               )}
             </div>

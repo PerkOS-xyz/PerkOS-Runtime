@@ -8,7 +8,7 @@ import type { Task } from './contract'
  * @param board - a project's board.
  * @returns for each task, the tasks it waits for that are not Done yet. A task deleted since does not hold anything up.
  */
-export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'parents'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status'>>> {
+export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>> {
   const byId = new Map(board.map(task => [task.id, task]))
   return new Map(board.map(task => [task.id, (task.parents ?? []).flatMap(id => {
     const parent = byId.get(id)
@@ -34,4 +34,8 @@ export function waitersOf(board: readonly Pick<Task, 'id' | 'parents'>[], taskId
     }
   }
   return found
+}
+
+export function waitingLabel(tasks: readonly Pick<Task, 'code' | 'name' | 'status'>[]): string {
+  return `Waiting: ${tasks.map(task => `${task.code ?? task.name} (${task.status})`).join(', ')}`
 }

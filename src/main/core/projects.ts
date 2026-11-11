@@ -16,6 +16,7 @@ import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
 import type {} from './oplog'
+import { codeAssignments, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
@@ -120,13 +121,15 @@ export class Projects extends Service {
     ctx.on('oplog/changed', scope => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
+      this.ensureCodes(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId), this.project(projectId)?.key])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
     })
+    for (const project of this.items) this.ensureCodes(project.id)
   }
 
   /**
@@ -156,7 +159,7 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines'> {
@@ -263,7 +266,8 @@ export class Projects extends Service {
     const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
     this.saveProjects()
-    return { ...project }
+    this.ensureCodes(project.id)
+    return this.withBoard(project)
   }
 
   /**
@@ -271,10 +275,15 @@ export class Projects extends Service {
    * @param patch - a new name or goal.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal'>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
+    if (patch.key !== undefined) {
+      const key = patch.key.trim().toUpperCase()
+      if (!/^[A-Z]{1,4}$/.test(key)) throw new Error('Use one to four letters for the project key.')
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { key })
+    }
     const next: Project = {
       ...current,
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'project') }),
@@ -283,7 +292,7 @@ export class Projects extends Service {
     }
     this.items[index] = next
     this.saveProjects()
-    return { ...next }
+    return this.withBoard(next)
   }
 
   /**
@@ -354,6 +363,26 @@ export class Projects extends Service {
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
 
+  private coding = false
+
+  private ensureCodes(projectId: string): void {
+    if (this.coding || this.project(projectId) === undefined) return
+    this.coding = true
+    try {
+      const scope = projectScope(projectId)
+      const key = this.project(projectId)?.key ?? 'TASK'
+      if (this.ctx.oplog.get(scope, PROJECT, projectId)?.['key'] === undefined) this.ctx.oplog.write(scope, PROJECT, projectId, { key })
+      const rows = this.ctx.oplog.list(scope, TASK)
+      this.ctx.db.transaction(() => {
+        for (const change of codeAssignments(rows, key)) {
+          this.ctx.oplog.write(scope, TASK, change.id, change.fields)
+        }
+      })
+    } finally {
+      this.coding = false
+    }
+  }
+
   /**
    * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
    * @returns the new task.
@@ -361,9 +390,12 @@ export class Projects extends Service {
   createTask(draft: TaskDraft): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
+    const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
     const id = randomUUID()
     const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
+      allocation, code: allocation,
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',

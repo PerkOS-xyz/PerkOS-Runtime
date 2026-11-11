@@ -2,11 +2,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
+import { projectBrief } from '../src/main/core/project-chat'
+import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { waitingLabel } from '../src/shared/tasks'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -113,4 +116,123 @@ it('seeds merge limits and keeps edited policy in shared project settings', asyn
     expect(changed).toBeGreaterThan(0)
     expect(() => ctx.projects.setMergePolicy(plain.id, [], -1)).toThrow('nonnegative integer')
   } finally { await ctx.fiber.dispose() }
+})
+
+describe('task codes', () => {
+  it('reads tasks without listing the task scope or writing', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+      const list = vi.spyOn(ctx.oplog, 'list')
+      const write = vi.spyOn(ctx.oplog, 'write')
+      expect(ctx.projects.task(task.id)?.code).toBe('RUNT-1')
+      expect(list).not.toHaveBeenCalledWith(`project:${project.id}`, 'task')
+      ctx.projects.board(project.id)
+      expect(write).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('assigns codes on create and uses the editable shared project key', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'PerkOS Runtime' })
+    const write = vi.spyOn(ctx.oplog, 'write')
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+    expect(first.code).toBe('PR-1')
+    expect(write.mock.calls.find(call => call[1] === 'task' && call[2] === first.id)?.[3]).toMatchObject({ code: 'PR-1', allocation: 'PR-1' })
+    ctx.projects.update(project.id, { key: 'PRT' })
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Second' }).code).toBe('PRT-2')
+    await ctx.fiber.dispose()
+  })
+
+  it('backfills once in creation order', async () => {
+    writeFileSync(join(dataDir, 'tasks.json'), JSON.stringify([
+      { id: 'z', projectId: 'legacy', name: 'Later', createdAt: 2 },
+      { id: 'a', projectId: 'legacy', name: 'Earlier', createdAt: 1 },
+    ]))
+    const ctx = await core()
+    const project = ctx.projects.adopt({ id: 'legacy', name: 'Runtime' })
+    const scope = `project:${project.id}`
+    expect(ctx.projects.board(project.id).map(task => task.code)).toEqual(['RUNT-1', 'RUNT-2'])
+    const count = ctx.oplog.since(scope, {}).length
+    ctx.projects.board(project.id)
+    expect(ctx.oplog.since(scope, {}).length).toBe(count)
+    await ctx.fiber.dispose()
+  })
+
+  it('backfills an existing project at startup before any task read', async () => {
+    writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([
+      { id: 'legacy', orgId: 'old', name: 'Runtime', goal: '', createdAt: 1, updatedAt: 1 },
+    ]))
+    writeFileSync(join(dataDir, 'tasks.json'), JSON.stringify([
+      { id: 'old-task', projectId: 'legacy', name: 'Earlier', createdAt: 1 },
+    ]))
+    const ctx = await core()
+    expect(ctx.oplog.get('project:legacy', 'task', 'old-task')?.code).toBe('RUNT-1')
+    const count = ctx.oplog.since('project:legacy', {}).length
+    await ctx.fiber.dispose()
+    const again = await core()
+    expect(again.oplog.since('project:legacy', {}).length).toBe(count)
+    await again.fiber.dispose()
+  })
+
+  it('never reuses a removed task number', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+    ctx.projects.removeTask(first.id)
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Next' }).code).toBe('RUNT-2')
+    await ctx.fiber.dispose()
+  })
+
+  it('repairs two offline creates identically on both computers and keeps the repair', async () => {
+    const left = await core()
+    const project = left.projects.create({ orgId: left.orgs.active(), name: 'Runtime' })
+    const otherDir = mkdtempSync(join(tmpdir(), 'perkos-codes-peer-'))
+    const right = new Context()
+    try {
+      await right.plugin(Orgs, { dataDir: otherDir })
+      await right.plugin(Bots, { dataDir: otherDir })
+      await sharedData(right, otherDir)
+      await right.plugin(Projects, { dataDir: otherDir })
+      right.projects.adopt(project)
+      const a = left.projects.createTask({ projectId: project.id, name: 'Left' })
+      const b = right.projects.createTask({ projectId: project.id, name: 'Right' })
+      expect(a.code).toBe(b.code)
+      const scope = `project:${project.id}`
+      const l = left.oplog.since(scope, {})
+      const r = right.oplog.since(scope, {})
+      left.oplog.apply(scope, r)
+      right.oplog.apply(scope, l)
+      const expected = [a, b].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
+      expect(left.projects.board(project.id).map(task => [task.id, task.code])).toEqual(expected.map((task, i) => [task.id, `RUNT-${i + 1}`]))
+      expect(right.projects.board(project.id)).toMatchObject(left.projects.board(project.id).map(({ id, code }) => ({ id, code })))
+      left.oplog.apply(scope, right.oplog.since(scope, {}))
+      right.oplog.apply(scope, left.oplog.since(scope, {}))
+      left.projects.createTask({ projectId: project.id, name: 'Third' })
+      expect(left.projects.task(expected[1]!.id)?.code).toBe('RUNT-2')
+      expect(right.projects.board(project.id).map(task => task.code)).toEqual(['RUNT-1', 'RUNT-2'])
+    } finally {
+      await left.fiber.dispose()
+      await right.fiber.dispose()
+      rmSync(otherDir, { recursive: true, force: true })
+    }
+  })
+})
+
+it('waiting label lists each code with its status', () => {
+  expect(waitingLabel([{ name: 'First', code: 'PRT-31', status: 'Review' }, { name: 'Second', code: 'PRT-4', status: 'In progress' }])).toBe('Waiting: PRT-31 (Review), PRT-4 (In progress)')
+})
+
+it('includes codes in Sparky planning and project chat context', async () => {
+  const ctx = await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+  expect(planPrompt({ project, business: 'Test', board: [task], computers: [] })).toContain('RUNT-1 First')
+  expect(projectBrief({ project, business: 'Test', tasks: [task], team: ctx.bots.list(), sparky: ctx.bots.list()[0]! })).toContain('RUNT-1 First')
+  await ctx.fiber.dispose()
+})
+
+it('waiting label falls back to the task name without a code', () => {
+  expect(waitingLabel([{ name: 'Legacy task', status: 'Review' }])).toBe('Waiting: Legacy task (Review)')
 })
