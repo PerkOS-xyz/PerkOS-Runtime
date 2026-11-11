@@ -432,5 +432,13 @@ export class Coordinator extends Service {
     this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: question })
     this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer: 'Sparky asked you about it.' })
   }
-}
 
+  /**
+   * Tell the person about something that is not one task's, such as the
+   * health of a computer, as one question in the project.
+   * @returns the message id.
+   */
+  notify(projectId: string, text: string): string {
+    return this.send(projectId, { kind: 'question', to: 'person', text })
+  }
+}
