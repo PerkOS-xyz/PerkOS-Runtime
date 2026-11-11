@@ -134,15 +134,15 @@ export class Repair extends Service {
     // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
     if (waitingForReviewer(notice)) {
       if (now - since < NO_REVIEWER_MS) return
-      return this.askPerson(task, repair, signature, `${label(task)} has had no reviewer for ${hours(now - since)}. Add a reviewer agent, or link a computer that has one.`)
+      return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent, or link a computer that has one.')
     }
     if (now - since < STUCK_MS) return
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
-      return this.askPerson(task, repair, signature, `${label(task)} needs you: ${notice}`, exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined)
+      return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
     }
     if (repair.count >= PER_TASK || budget.today >= PER_DAY) {
       const why = repair.count >= PER_TASK ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
-      return this.askPerson(task, repair, signature, `${label(task)} is still stuck (${exit.reason}). ${why}, so it is yours now: ${notice}`, { kind: 'review-again', label: 'Review it again' })
+      return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
     }
     if (this.act(project, task, exit as ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair, signature, now)) budget.today += 1
   }
@@ -178,7 +178,7 @@ export class Repair extends Service {
       const repair = task.repair?.version === version ? task.repair : this.fresh(version)
       const signature = repairSignature(task.id, 'drop-wait', parent.id, version)
       if (repair.done.includes(signature)) continue
-      this.askPerson(task, repair, signature, `${label(task)} waits for ${label(parent)}, stuck in Review for ${hours(now - since)}: ${parent.reviewNotice}. Drop the wait so it can start?`, { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id })
+      this.askPerson(task, repair, signature, `Waits for ${label(parent)}, stuck in Review for ${hours(now - since)}`, { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id }, `${parent.reviewNotice}\n\nDrop the wait so it can start?`)
     }
   }
 
@@ -195,14 +195,14 @@ export class Repair extends Service {
     }
   }
 
-  private askPerson(task: Task, repair: TaskRepair, signature: string, text: string, action?: CoordinationAction): void {
+  private askPerson(task: Task, repair: TaskRepair, signature: string, text: string, action?: CoordinationAction, detail?: string): void {
     const coordinator = this.ctx.get('coordinator')
     if (coordinator === undefined) return
     // One open question per task: the person already has one about it.
     const open = coordinator.messages(task.projectId).some(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
-    if (!open) coordinator.ask(task, text, action)
+    if (!open) coordinator.ask(task, text, action, detail)
     this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: 'Sparky asked you about it.' } })
-    this.ctx.get('log')?.write('info', 'repair.asked', { projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: text })
+    this.ctx.get('log')?.write('info', 'repair.asked', { projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: `${label(task)}: ${text}` })
   }
 
   /** One line from Sparky in the project chat. */
@@ -219,6 +219,10 @@ export class Repair extends Service {
   private fresh(version: string): TaskRepair {
     return { version, count: 0, done: [], times: [], note: '' }
   }
+}
+
+function capitalize(text: string): string {
+  return text === '' ? text : text[0]!.toUpperCase() + text.slice(1)
 }
 
 function label(task: Task): string {

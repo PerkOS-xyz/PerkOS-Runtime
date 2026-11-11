@@ -144,7 +144,8 @@ it('stops after two repairs of a task and asks the person, with a button to revi
   stuck(ctx, task.id, 'Review was interrupted. The person needs to review this task.', STUCK_MS + 1)
   await ctx.repair.pass()
   const [question] = questions(ctx, project.id)
-  expect(question?.text).toContain('Sparky already moved it 2 times')
+  expect(question?.text).toBe('Still stuck: the review was interrupted')
+  expect(question?.detail).toContain('Sparky already moved it 2 times')
   expect(question?.action).toEqual({ kind: 'review-again', label: 'Review it again' })
   expect(ctx.projects.task(task.id)?.repair?.note).toBe('Sparky asked you about it.')
   await ctx.repair.pass()
@@ -160,7 +161,7 @@ it('keeps to the daily budget of the project', async () => {
   ctx.projects.record(other.id, { repair: { version, count: 1, done: [], times: Array.from({ length: PER_DAY }, () => Date.now()), note: 'n' } })
   stuck(ctx, task.id, 'Reviewer timed out.', STUCK_MS + 1)
   await ctx.repair.pass()
-  expect(questions(ctx, project.id)[0]?.text).toContain(`Sparky made ${PER_DAY} repairs in this project today`)
+  expect(questions(ctx, project.id)[0]?.detail).toContain(`Sparky made ${PER_DAY} repairs in this project today`)
 })
 
 it('tells the person when no reviewer has been reachable for two hours', async () => {
@@ -171,7 +172,7 @@ it('tells the person when no reviewer has been reachable for two hours', async (
   expect(questions(ctx, project.id)).toHaveLength(0)
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NO_REVIEWER_MS)
   await ctx.repair.pass()
-  expect(questions(ctx, project.id)[0]?.text).toContain('has had no reviewer for')
+  expect(questions(ctx, project.id)[0]?.text).toContain('Has had no reviewer for')
 })
 
 it('asks whether to drop the wait on a parent stuck for hours, and drops it on the button', async () => {

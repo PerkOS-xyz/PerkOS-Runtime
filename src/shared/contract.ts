@@ -424,6 +424,8 @@ export interface CoordinationMessage {
   answer?: string
   /** One action Sparky can take when the person presses it. */
   action?: CoordinationAction
+  /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */
+  detail?: string
   ts: number
 }
 
