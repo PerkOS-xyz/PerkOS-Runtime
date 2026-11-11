@@ -100,6 +100,8 @@ async function main(): Promise<void> {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
         const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean }
         const updater = new AutoUpdate({
+          port: remote.port,
+          recoveryLog: join(dataDir, 'update-restart.log'),
           root,
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
