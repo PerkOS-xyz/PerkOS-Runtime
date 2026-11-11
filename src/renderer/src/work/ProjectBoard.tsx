@@ -70,6 +70,30 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
 }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
+  const chatRef = useRef<HTMLDivElement>(null)
+  const chatToggleRef = useRef<HTMLButtonElement>(null)
+  const toggleChatRef = useRef(onToggleChat)
+  toggleChatRef.current = onToggleChat
+  useEffect(() => {
+    if (!showChat) return
+    const narrow = window.matchMedia('(min-width: 721px) and (max-width: 1279px)')
+    const focusDrawer = (): void => {
+      if (narrow.matches) chatRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || !narrow.matches || event.defaultPrevented) return
+      event.preventDefault()
+      toggleChatRef.current?.()
+      chatToggleRef.current?.focus()
+    }
+    focusDrawer()
+    narrow.addEventListener('change', focusDrawer)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      narrow.removeEventListener('change', focusDrawer)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showChat])
   const [closingCycle, setClosingCycle] = useState(false)
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
@@ -153,7 +177,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
-    chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
     folderAndPermissions: <ProjectFolder crews={crews} project={project} onError={setError} />,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
@@ -179,7 +203,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         </section>
       </header>
       <div className="workspace" data-chat={showChat}>
-        {showChat && chat}
+        {showChat && <div className="project-chat-panel" ref={chatRef}>
+          <button type="button" className="ghost project-chat-close" aria-label="Close project chat" onClick={() => { onToggleChat?.(); chatToggleRef.current?.focus() }}><X size={16} aria-hidden="true" /></button>
+          {chat}
+        </div>}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {(questions.length > 0 || decided.length > 0) && !gitOpen && !knowledge && (
