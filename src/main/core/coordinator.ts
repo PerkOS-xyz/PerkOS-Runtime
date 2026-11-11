@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
+import { settledBy } from '../../shared/sparky-notes'
 import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
@@ -65,6 +66,7 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
     ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
     ...(typeof fields['detail'] === 'string' && fields['detail'] !== '' ? { detail: fields['detail'] } : {}),
+    ...(fields['review'] === true ? { review: true } : {}),
     ts: typeof fields['ts'] === 'number' ? fields['ts'] : 0,
   }
 }
@@ -146,6 +148,7 @@ export class Coordinator extends Service {
 
   private deciding: Promise<void> | undefined
   private again = false
+  private settling = false
 
   constructor(ctx: Context) {
     super(ctx, 'coordinator')
@@ -155,7 +158,10 @@ export class Coordinator extends Service {
       ctx.emit('coordination/changed', projectId, this.lead(projectId), this.messages(projectId))
       void this.decide().catch(() => undefined)
     })
-    ctx.on('tasks/changed', (projectId, tasks) => this.escalate(projectId, tasks))
+    ctx.on('tasks/changed', (projectId, tasks) => {
+      this.escalate(projectId, tasks)
+      this.settle(projectId)
+    })
   }
 
   /** @returns who leads the project now, or undefined when nobody does. */
@@ -224,7 +230,35 @@ export class Coordinator extends Service {
    * @returns the message id.
    */
   ask(task: Task, text: string, action?: CoordinationAction, detail?: string): string {
-    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }), ...(detail === undefined ? {} : { detail: detail.slice(0, 8_000) }) })
+    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }), ...(detail === undefined ? {} : { detail: detail.slice(0, 8_000) }), ...(task.status === 'Review' ? { review: true } : {}) })
+  }
+
+  /**
+   * Settle the questions that no longer need the person: their task is done or
+   * gone, the wait ended, or the task left Review. Any computer may do it; the
+   * answer says why, so the person can still read it under handled.
+   * @returns how many it settled.
+   */
+  settle(projectId: string): number {
+    // Settling one changes the project, which asks to settle again: once is enough.
+    if (this.settling || this.ctx.get('brakes')?.stopped === true) return 0
+    this.settling = true
+    let settled = 0
+    try {
+      for (const message of this.messages(projectId)) {
+        const answer = settledBy(message, id => this.ctx.projects.task(id))
+        if (answer === undefined) continue
+        this.close(projectId, message.id, answer)
+        settled += 1
+        this.ctx.get('log')?.write('info', 'coordination.settled', { projectId, ...(message.taskId === undefined ? {} : { taskId: message.taskId }), msg: answer })
+      }
+    } finally { this.settling = false }
+    return settled
+  }
+
+  /** Settle a message with the reason it no longer needs anyone. */
+  close(projectId: string, messageId: string, answer: string): void {
+    this.ctx.oplog.write(projectScope(projectId), MESSAGE, messageId, { ok: true, answer })
   }
 
   /**
@@ -329,12 +363,12 @@ export class Coordinator extends Service {
       return true
     }
     this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: 'Sparky asked you about it.' })
-    this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: decision.question })
+    this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: decision.question, review: true })
     return true
   }
 
   reviewEscalation(task: Task, note: string): void {
-    this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text: 'Stopped after 3 reviewer rounds', detail: note.slice(0, 8_000) })
+    this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text: 'Stopped after 3 reviewer rounds', detail: note.slice(0, 8_000), review: true })
   }
 
   /**

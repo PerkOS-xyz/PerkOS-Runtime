@@ -10,6 +10,7 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { reviewHoldNotice } from '../../../shared/review-limit'
+import { repairLine } from '../../../shared/sparky-notes'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
@@ -252,6 +253,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   <ul className="board-cards">
                     {column.map((task, index) => {
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
+                      const repairNote = repairLine(task, questions)
                       const reviewText = reviewCardLine(project.review, task, pendingReview) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
                       const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
                       const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
@@ -300,7 +302,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
                             {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
-                            {task.repair !== undefined && task.repair.note !== '' && task.status !== 'Done' && <span className="board-card-repair" title={task.repair.note}>{task.repair.note}</span>}
+                            {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}

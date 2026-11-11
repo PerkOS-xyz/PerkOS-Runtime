@@ -189,6 +189,44 @@ it('asks whether to drop the wait on a parent stuck for hours, and drops it on t
   expect(ctx.projects.task(child.id)?.parents ?? []).toEqual([])
 })
 
+it('settles its own questions once the wait or the review they were about is over', async () => {
+  const ctx = await machine(); const { project, task: parent } = board(ctx)
+  const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', prompt: 'x', parents: [parent.id], ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(parent.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.' })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + PARENT_STUCK_MS + 60_000)
+  await ctx.repair.pass()
+  ctx.coordinator.reviewEscalation(ctx.projects.task(parent.id)!, 'The reviewer note.')
+  // Sparky asked about the stuck parent too.
+  expect(new Set(questions(ctx, project.id).map(message => message.taskId))).toEqual(new Set([child.id, parent.id]))
+  // Nothing changed yet: both still need the person.
+  expect(ctx.coordinator.settle(project.id)).toBe(0)
+
+  // The person sends the parent back to work: its Review question is over, and so is the wait on a stuck Review.
+  const open = questions(ctx, project.id).length
+  const close = vi.spyOn(ctx.coordinator, 'close')
+  ctx.projects.record(parent.id, { status: 'Backlog', reviewNotice: null })
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  // Each one once, although settling a question changes the project again.
+  expect(open).toBe(3)
+  expect(close).toHaveBeenCalledTimes(open)
+  const answers = ctx.coordinator.messages(project.id).filter(message => message.ok === true).map(message => message.answer)
+  expect(answers).toContain(`${parent.code} left Review.`)
+  expect(answers).toContain(`${parent.code} is no longer stuck in Review.`)
+  expect(ctx.projects.task(child.id)?.parents).toEqual([parent.id])
+})
+
+it('settles a question about a task that got done, on the next look', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
+  ctx.coordinator.reviewEscalation(ctx.projects.task(task.id)!, 'The reviewer note.')
+  // Written without a board event, as when it arrives from a linked computer.
+  ctx.oplog.write(`project:${project.id}`, 'task', task.id, { status: 'Done' })
+  expect(ctx.projects.task(task.id)?.status).toBe('Done')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  expect(ctx.coordinator.messages(project.id)[0]).toMatchObject({ ok: true, answer: `${task.code} is done.` })
+})
+
 it('does nothing when the person turned it off', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   ctx.projects.setSelfRepair(project.id, false)
