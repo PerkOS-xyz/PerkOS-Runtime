@@ -1926,7 +1926,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .stage-head.project-head { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 12px 16px; }
 .project-head-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 8px; min-width: 0; }
 .project-head .project-control { flex: none; min-width: 0; white-space: nowrap; }
-.project-head .project-control-title { flex: 1 1 120px; min-width: 64px; }
+.project-head .project-control-title { flex: 1 1 14ch; min-width: 14ch; font-size: 20px; }
 .project-head .board-name { display: block; font-size: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .project-head .board-progress { padding: 3px 6px; font-size: 10px; }
 .project-head .board-progress-bar { display: none; }
@@ -1947,6 +1947,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-settings .allowed-chip { max-width: 100%; }
 .project-settings .allowed-chip code, .project-settings .project-checkout { overflow-wrap: anywhere; white-space: normal; }
 .project-settings .project-checkout { margin: 0; }
+
+.project-head .project-control-more { display: none; }
+.project-more { width: max-content; }
+@media (width < 1200px) {
+  .project-head-primary { flex-wrap: wrap; }
+  .project-head-row > .project-control-plan, .project-head-row > .project-control-settings { display: none; }
+  .project-head .project-control-more { display: block; }
+  .project-head .board-progress select { field-sizing: content; width: auto; min-width: 0; }
+  .project-head .board-goal { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+  .project-head { --project-settings-anchor: var(--project-more-anchor); }
+}
 
 .merge-approval { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .merge-approval .review-actions { margin: 0; flex-wrap: wrap; }

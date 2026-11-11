@@ -101,6 +101,9 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const moreId = useId()
+  const moreRef = useRef<HTMLElement>(null)
+  const moreAnchor = `--project-more-${moreId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsId = useId()
   const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsRef = useRef<HTMLElement>(null)
@@ -190,14 +193,21 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     startReady: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>,
     lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
   }
+  // These wrappers supply project-control-plan/settings for the responsive More menu.
   const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
   return (
     <main className="stage board">
-      <header className="stage-head project-head">
+      <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary">{renderControls(layout.row1)}</div>
-        <div className="project-head-row project-head-secondary">{renderControls(layout.row2)}</div>
-        <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
+        <div className="project-head-row project-head-secondary">{renderControls(layout.row2)}
+          <div className="project-control project-control-more"><button type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId}>More</button></div>
+        </div>
+        <section ref={moreRef} id={moreId} popover="auto" className="project-settings project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">
+          <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => { moreRef.current?.hidePopover(); setPlanning(true) }}><Sparkles aria-hidden="true" />Plan with Sparky</button>
+          <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
+        </section>
+        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           <ProjectSettings key={project.id} project={project} crews={crews} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(layout.settings)}</section>
