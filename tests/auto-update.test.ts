@@ -1,8 +1,9 @@
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, rm, chmod } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AutoUpdate, runUpdateCommand } from '../src/main/core/auto-update'
+import { runInNewContext } from 'node:vm'
+import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 
 const folders: string[] = []
 afterEach(async () => {
@@ -49,9 +50,10 @@ async function setup(lockChanged = false) {
     }
     return ''
   })
-  const updater = new AutoUpdate({ root, version: old.slice(0, 7), enabled: true, busy: () => busy, relaunch, changed: vi.fn(), run })
+  const log = vi.fn()
+  const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => busy, relaunch, changed: vi.fn(), run, log })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { root, old, target, git, updater, run, relaunch, busy: () => { busy = true }, fail: () => { failBuild = true } }
+  return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, fail: () => { failBuild = true } }
 }
 
 describe('idle source updates', () => {
@@ -100,4 +102,82 @@ describe('idle source updates', () => {
     await f.updater.check()
     expect(f.run).not.toHaveBeenCalled()
   })
+})
+
+it('cleans inherited npm configuration case insensitively', () => {
+  vi.stubEnv('npm_config_ignore_scripts', 'true')
+  vi.stubEnv('NPM_CONFIG_OMIT', 'dev')
+  vi.stubEnv('npm_execpath', '/old/npm')
+  expect(Object.keys(updateEnvironment()).some(key => /^npm_/i.test(key))).toBe(false)
+  vi.unstubAllEnvs()
+})
+
+it('rejects skipped install scripts before activation', async () => {
+  const f = await setup(true)
+  const original = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd, command, args) => args[0] === 'install'
+    ? 'npm warn install-scripts electron scripts were skipped'
+    : original(cwd, command, args))
+  await f.updater.check()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  expect(f.log).toHaveBeenCalledWith('update.step_failed', expect.objectContaining({ step: 'npm install' }))
+  expect(f.relaunch).not.toHaveBeenCalled()
+})
+
+it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 'koffi cannot load'])('keeps current build when validation fails: %s', async reason => {
+  const f = await setup(true)
+  const original = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'node' && args[1]?.includes("require('koffi')")) throw new Error(reason)
+    return original(cwd, command, args)
+  })
+  await f.updater.check()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+  expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
+})
+
+it.each([true, false])('watchdog restores and restarts only when startup fails (%s)', async healthy => {
+  let time = 0
+  const run = vi.fn()
+  const fs = { access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
+  const child = { unref: vi.fn() }
+  const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
+  await runInNewContext(script, {
+    require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join } : { execFileSync: run, spawn: run.mockReturnValue(child) },
+    process: { kill: () => { throw Error('exited') } },
+    Date: { now: () => time },
+    setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
+    fetch: async () => { if (!healthy) throw Error('offline') },
+    AbortSignal, console,
+  })
+  expect(fs.rename).toHaveBeenCalledTimes(healthy ? 0 : 2)
+  if (!healthy) {
+    expect(time).toBeGreaterThanOrEqual(90000)
+    expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
+    expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
+    expect(fs.appendFile).toHaveBeenCalledWith('/data/recovery.log', expect.stringContaining('update.step_failed'))
+  }
+})
+
+it('restores the old build if the relaunch callback fails', async () => {
+  const f = await setup(true)
+  f.relaunch.mockImplementation(() => { throw new Error('launcher failed') })
+  await f.updater.check()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+  expect(f.updater.updating).toBe(false)
+  expect(f.updater.status.updateError).toContain('launcher failed')
+})
+
+it('rejects npm stderr warnings even when install exits successfully', async () => {
+  const bin = await mkdtemp(join(tmpdir(), 'perkos-fake-npm-'))
+  folders.push(bin)
+  await writeFile(join(bin, 'npm'), '#!/bin/sh\n[ -z "$npm_config_ignore_scripts" ] || exit 2\necho "npm warn install-scripts electron was blocked" >&2\n')
+  await chmod(join(bin, 'npm'), 0o755)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  vi.stubEnv('npm_config_ignore_scripts', 'true')
+  try {
+    await expect(runUpdateCommand(bin, 'npm', ['install'])).rejects.toThrow('Install scripts were skipped')
+  } finally { vi.unstubAllEnvs() }
 })
