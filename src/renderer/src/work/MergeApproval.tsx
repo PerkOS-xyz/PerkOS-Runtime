@@ -13,12 +13,19 @@ export function MergeApproval({ project, task }: { project: Project; task: Task 
     catch (error) { setError(String(error)) }
     finally { setBusy(false) }
   }
-  return <div className="review-actions" role="group" aria-label="Merge approval" onClick={event => event.stopPropagation()}>
-    <p>{project.merger.name} {request.state === 'ready' ? 'is ready to merge' : 'is waiting to merge'} PR #{request.pr.split('/').pop()}</p>
-    {request.summary && <p>{request.summary}</p>}
-    {request.reason && <p role="status">{request.reason}</p>}
+  const reason = request.reason.includes('Unsupported host GitHub operation')
+    ? 'PerkOS could not read this pull request on GitHub' : request.reason
+  const pr = `PR #${request.pr.split('/').pop()}`
+  const state = request.state === 'ready' ? `Ready to merge ${pr}`
+    : request.state === 'blocked' ? 'Merge blocked'
+    : request.state === 'merging' ? `Merging ${pr}`
+    : request.state === 'dismissed' ? `Waiting to merge ${pr}`
+    : `${project.merger.name} is getting ${pr} ready`
+  return <div className="merge-approval" role="group" aria-label="Merge approval" onClick={event => event.stopPropagation()}>
+    <span className="board-card-live" role="status">{state}{request.state === 'blocked' && reason ? ':' : ''}{reason && <span className="board-card-error merge-reason">{reason}</span>}</span>
+    {request.summary && <span className="board-card-prompt">{request.summary}</span>}
     {error && <p role="alert">{error}</p>}
-    {request.state === 'ready' && <><button disabled={busy} onClick={() => void decide(true)}>Merge</button><button disabled={busy} onClick={() => void decide(false)}>Not now</button></>}
+    {request.state === 'ready' && <div className="review-actions"><button disabled={busy} onClick={() => void decide(true)}>Merge</button><button disabled={busy} onClick={() => void decide(false)}>Not now</button></div>}
     {request.state === 'dismissed' && <button disabled={busy} onClick={() => void decide(false)}>Ask again</button>}
   </div>
 }

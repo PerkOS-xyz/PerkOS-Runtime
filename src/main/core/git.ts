@@ -573,6 +573,9 @@ export async function hostGithub(args: string[], runner = (command: string[]) =>
   const merge = args.length === 8 && args[0] === 'api' && args[1] === '--method' && args[2] === 'PUT' && args[4] === '-f' && args[5] === 'merge_method=merge' && args[6] === '-f' && /^sha=[a-f0-9]{40,64}$/.test(args[7] ?? '')
   const operation = read && new RegExp('^' + repo + '$').test(route ?? '') ? 'read repository'
     : read && new RegExp('^' + repo + '/pulls/[1-9][0-9]*$').test(route ?? '') ? 'read pull request'
+    : read && new RegExp('^' + repo + '/pulls/[1-9][0-9]*/files\\?per_page=100$').test(route ?? '') ? 'read pull request files'
+    : read && new RegExp('^' + repo + '/commits/[a-fA-F0-9]{40,64}/check-runs\\?per_page=100$').test(route ?? '') ? 'read check runs'
+    : read && new RegExp('^' + repo + '/commits/[a-fA-F0-9]{40,64}/status$').test(route ?? '') ? 'read commit status'
     : read && new RegExp('^' + repo + '/git/ref/heads/[^\\s]+$').test(route ?? '') ? 'read default branch'
     : merge && new RegExp('^' + repo + '/pulls/[1-9][0-9]*/merge$').test(route ?? '') ? 'merge pull request' : undefined
   if (!operation) throw new Error('Unsupported host GitHub operation.')

@@ -80,3 +80,11 @@ it('a push after Approve blocks the card on every pass', async () => {
     expect(task.mergeRequest.reason).toBe('The pull request changed after you approved it. Review it again.')
   }
 })
+
+it('rechecks a host-refused card on the next pass', async () => {
+  const { work, task, project } = fixture()
+  task.mergeRequest.state = 'blocked'
+  task.mergeRequest.reason = 'Unsupported host GitHub operation.'
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
+})

@@ -1831,3 +1831,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-settings .allowed-chip { max-width: 100%; }
 .project-settings .allowed-chip code, .project-settings .project-checkout { overflow-wrap: anywhere; white-space: normal; }
 .project-settings .project-checkout { margin: 0; }
+
+.merge-approval { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.merge-approval .review-actions { margin: 0; flex-wrap: wrap; }
+.merge-approval .board-card-live { display: block; text-transform: none; }
+.merge-reason { display: block; }
