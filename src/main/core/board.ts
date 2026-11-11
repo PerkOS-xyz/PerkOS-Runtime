@@ -12,7 +12,7 @@
  */
 import type { ConflictView } from './oplog'
 import { MAX_VALUE } from './oplog'
-import type { DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus } from '../../shared/contract'
+import type { DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 
 export const TASK = 'task'
 /** A project's board settings, shared like its tasks: one entity per project, named by its id. */
@@ -81,10 +81,14 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
+  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'approvalBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const retry = fields['reviewRetry']
+  if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
+  const repair = fields['repair']
+  if (isRepair(repair)) optional.repair = repair
   for (const key of ['reviewRounds', 'reviewedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
@@ -148,4 +152,14 @@ export function readSavedTasks(value: unknown, owner: { id: string; name: string
     }
     return [{ id, projectId, fields }]
   })
+}
+
+/** A task's repair record as another computer wrote it; anything malformed is left out. */
+function isRepair(value: unknown): value is TaskRepair {
+  if (value === null || typeof value !== 'object') return false
+  const each = value as Record<string, unknown>
+  return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
+    && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
+    && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

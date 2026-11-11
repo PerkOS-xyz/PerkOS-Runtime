@@ -80,6 +80,8 @@ export interface ConflictView {
 const MAX_NAME = 200
 /** Largest value of one change, as JSON. */
 export const MAX_VALUE = 64 * 1024
+/** Review evidence can fill a CLI model's reading window; other fields stay small. */
+const valueLimit = (entity: string, field: string): number => entity === 'review' && field === 'prompt' ? 2 * 1024 * 1024 : MAX_VALUE
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
@@ -202,7 +204,7 @@ export class OpLog {
         name(field, 'A field')
         const value = JSON.stringify(raw) as string | undefined
         if (value === undefined) throw new Error(`${field} must be a JSON value.`)
-        if (value.length > MAX_VALUE) throw new Error(`${field} is larger than ${MAX_VALUE / 1024} KB.`)
+        if (value.length > valueLimit(entity, field)) throw new Error(`${field} is larger than ${valueLimit(entity, field) / 1024} KB.`)
         const now = this.current(scope, entity, entityId, field)
         if (!always && now?.value === value) continue
         seq += 1
@@ -245,9 +247,9 @@ export class OpLog {
   }
 
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
-  changedAt(scope: string, entity: string): Map<string, string> {
+  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
-      WHERE s.scope = ? AND s.entity = ? GROUP BY s.entity_id`).all(scope, entity) as Array<{ id: string; at: string }>
+      WHERE s.scope = ? AND s.entity = ? AND (? IS NULL OR s.field = ?) GROUP BY s.entity_id`).all(scope, entity, field ?? null, field ?? null) as Array<{ id: string; at: string }>
     return new Map(rows.map(row => [row.id, row.at]))
   }
 
@@ -303,7 +305,7 @@ export class OpLog {
     if (raw['base'] !== null && !isName(raw['base'])) return undefined
     if (!('value' in raw) || raw['value'] === undefined) return undefined
     const json = JSON.stringify(raw['value']) as string | undefined
-    if (json === undefined || json.length > MAX_VALUE) return undefined
+    if (json === undefined || json.length > valueLimit(raw['entity'], raw['field'])) return undefined
     return {
       json,
       op: {
@@ -409,16 +411,35 @@ export class Oplog extends Service {
   static readonly inject = ['db', 'nodes']
 
   private readonly log: OpLog
+  private changes = 0
+  /** Reads that every board look repeats, kept until the log changes. */
+  private readonly kept = new Map<string, unknown>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
     this.log = new OpLog(ctx.db.database, ctx.nodes.self().id, ctx.db.transaction)
   }
 
+  /** A number that moves on every change to the log, so a reader can keep what it read until then. */
+  get generation(): number {
+    return this.changes
+  }
+
+  private changed(scope: string): void {
+    this.changes += 1
+    this.kept.clear()
+    this.ctx.emit('oplog/changed', scope)
+  }
+
+  private keep<T>(key: string, read: () => T): T {
+    if (!this.kept.has(key)) this.kept.set(key, read())
+    return this.kept.get(key) as T
+  }
+
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
     const ops = this.log.write(scope, entity, entityId, fields)
-    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    if (ops.length > 0) this.changed(scope)
     return ops
   }
 
@@ -449,32 +470,32 @@ export class Oplog extends Service {
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[]): ApplyReport {
     const report = this.log.apply(scope, incoming)
-    if (report.applied > 0) this.ctx.emit('oplog/changed', scope)
+    if (report.applied > 0) this.changed(scope)
     return report
   }
 
   conflicts(scope: string): ConflictView[] {
-    return this.log.conflicts(scope)
+    return [...this.keep(`conflicts\0${scope}`, () => this.log.conflicts(scope))]
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
     return this.log.find(entity, entityId)
   }
 
-  changedAt(scope: string, entity: string): Map<string, string> {
-    return this.log.changedAt(scope, entity)
+  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
+    return new Map(this.keep(`changedAt ${scope} ${entity} ${field ?? ''}`, () => this.log.changedAt(scope, entity, field)))
   }
 
   /** See `OpLog.forget`. */
   forget(scope: string): void {
     this.log.forget(scope)
-    this.ctx.emit('oplog/changed', scope)
+    this.changed(scope)
   }
 
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
     const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    if (ops.length > 0) this.changed(scope)
     return ops
   }
 }

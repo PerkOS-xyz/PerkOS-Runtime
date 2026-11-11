@@ -63,6 +63,7 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "lucide-react": "1.61.0",
+    "motion": "12.42.2",
     "node-diff3": "3.2.1",
     "node-pty": "1.2.0-beta.15",
     "qrcode": "1.5.4",
@@ -81,12 +82,23 @@
     "@vitejs/plugin-react": "6.1.2",
     "electron": "45.0.0",
     "electron-vite": "6.0.0",
+    "jsdom": "31.0.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "tsx": "4.23.15",
     "typescript": "6.0.3",
     "vite": "8.3.5",
     "vitest": "4.1.12"
+  },
+  "allowScripts": {
+    "electron": true,
+    "esbuild": true,
+    "node-pty": true,
+    "koffi": true,
+    "fsevents": true,
+    "protobufjs": true,
+    "@deepseek-ai/dsh-subprocess-local": true,
+    "@google/genai": false
   },
   "overrides": {
     "undici@8": "8.12.4",

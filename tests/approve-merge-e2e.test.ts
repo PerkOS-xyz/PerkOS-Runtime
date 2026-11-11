@@ -9,6 +9,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { hostGithub } from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
@@ -25,8 +26,11 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere'])('Approve through the window respects merge gates: %s', async scenario => {
-  const latePush = scenario === 'late push'
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks'])('Approve through the window respects merge gates: %s', async scenario => {
+  const automatic = scenario.startsWith('automatic')
+  const failedChecks = scenario === 'automatic failed checks'
+  const sensitive = scenario === 'automatic sensitive'
+  const latePush = scenario === 'late push' || scenario === 'automatic late push'
   const mergedElsewhere = scenario === 'merged elsewhere'
   dir = mkdtempSync(join(tmpdir(), 'perkos-approve-merge-'))
   // Keep validation worktrees, agent environments and git configuration inside this fixture.
@@ -38,7 +42,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere'])('Approve thro
   git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [failedChecks ? 'node -e "process.exit(1)"' : 'node -e "process.exit(0)"'] }))
   git(repo, 'add', '.')
   git(repo, 'commit', '-qm', 'Initial')
   git(repo, 'push', '-qu', 'origin', 'main')
@@ -61,7 +65,7 @@ if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--metho
 } else if (args.length === 2 && args[0] === 'api') {
   if (route === 'repos/a/b') value = {default_branch:'main'};
   else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:fs.existsSync(${JSON.stringify(merged)}) ? 'closed' : 'open', merged:fs.existsSync(${JSON.stringify(merged)}), mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
-  else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:'feature.txt',patch:'@@ -0,0 +1 @@\\n+A feature'}];
+  else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:${JSON.stringify(scenario === 'automatic sensitive' ? 'package.json' : 'feature.txt')},patch:'@@ -0,0 +1 @@\\n+A feature'}];
   else if (route === 'repos/a/b/commits/' + head + '/check-runs?per_page=100') value = {total_count:1,check_runs:[{name:'Tests',conclusion:'success'}]};
   else if (route === 'repos/a/b/commits/' + head + '/status') value = {total_count:1,state:'success',statuses:[{context:'Tests',state:'success'}]};
   else if (route === 'repos/a/b/git/ref/heads/main') value = {object:{sha:${JSON.stringify(base)}}};
@@ -84,6 +88,7 @@ console.log(JSON.stringify(value));
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
   const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
@@ -91,6 +96,7 @@ console.log(JSON.stringify(value));
   ctx.projects.setFolder(project.id, repo)
   ctx.projects.setAccess(project.id, 'full')
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
+  ctx.projects.setMergeAfterApproval(project.id, automatic)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature', agentId: merger.id })
   ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b' })
   const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
@@ -106,10 +112,23 @@ console.log(JSON.stringify(value));
     git(worktree, 'push', '-q', 'origin', 'task')
   }
   if (mergedElsewhere) writeFileSync(merged, approvedHead)
+  if (scenario === 'automatic disabled during merge') {
+    Object.assign(ctx.work, { github: async (args: string[]) => {
+      if (ctx!.projects.task(task.id)?.mergeRequest?.state === 'merging') ctx!.projects.setMergeAfterApproval(project.id, false)
+      return hostGithub(args)
+    } })
+  }
   // checkMerges invokes the real private prepareMerge and summary policy.
   await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
-  if (latePush) {
+  if (failedChecks) {
+    expect(card.state).toBe('blocked')
+    expect(card.reason).toMatch(/^checks:/)
+    expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
+  } else if (sensitive) {
+    expect(card).toMatchObject({ state: 'blocked', reason: 'Sensitive path: package.json' })
+    expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
+  } else if (latePush) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'The pull request changed after you approved it. Review it again.' })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
     await ctx.work.checkMerges()
@@ -118,6 +137,11 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'merged', reason: '' })
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
     expect(existsSync(worktree)).toBe(false)
+  } else if (automatic) {
+    expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
+    expect(ctx.projects.task(task.id)!.status).toBe('Done')
+    if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
+    expect(ctx.projectChat.history(project.id).at(-1)?.content).toBe('Merged by Test merger after your approval: Add feature')
   } else {
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
@@ -126,6 +150,6 @@ console.log(JSON.stringify(value));
   }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
-  expect(existsSync(merged)).toBe(!latePush)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks)
 }, 30_000)

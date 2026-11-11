@@ -95,6 +95,13 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
 export class Nodes extends Service {
   static readonly inject = ['secrets']
 
+  private readonly incomingOnline = new Set<string>()
+
+  /** Online linked computers in either direction. Incoming links share the same log. */
+  reachable(): Set<string> {
+    return new Set([...this.incomingOnline, ...this.list().filter(node => node.state === 'online').map(node => node.id)])
+  }
+
   updater?: AutoUpdate
   version: ComputerVersion = {}
 
@@ -131,6 +138,12 @@ export class Nodes extends Service {
 
   constructor(ctx: Context, private readonly config: NodesConfig) {
     super(ctx, 'nodes')
+    ctx.on('nodes/event', (nodeId, event) => {
+      if (event.type !== 'activity/link') return
+      this.ctx.get('log')?.write('info', event.online ? 'node.online' : 'node.offline', { data: { peerNodeId: nodeId } })
+      if (event.online) this.incomingOnline.add(nodeId)
+      else this.incomingOnline.delete(nodeId)
+    })
     ctx.on('work/activity', (taskId, text, ageMs) => {
       for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
     })

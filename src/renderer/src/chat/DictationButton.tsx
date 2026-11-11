@@ -3,7 +3,8 @@ import pcmWorkletUrl from './pcm-worklet.js?no-inline&url'
 import { Mic } from 'lucide-react'
 
 export function DictationButton({ onText }: { onText: (text: string) => void }) {
-  const api = window.runtimeSpeech
+  // Rendered outside a window (server render in tests), there is no speech bridge.
+  const api = typeof window === 'undefined' ? undefined : window.runtimeSpeech
   const [state, setState] = useState('')
   const [error, setError] = useState('')
   const [meter, setMeter] = useState({ level: 0, seconds: 0 })
