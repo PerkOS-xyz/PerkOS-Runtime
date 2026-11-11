@@ -448,6 +448,14 @@ it('does not call a diff cut because the diff or the task quotes the cut notice'
   expect(reviewDiffWasCut(reviewPrompt(t, 'x'.repeat(40_000)))).toBe(true)
   expect(reviewDiffWasCut(reviewPrompt(t, 'diff\n… (the rest is too long to show here)\n'))).toBe(true)
 })
+it('does not flag a review as cut for merge because the task quotes the cut notice', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  answer = async () => 'Checked the change.\nVERDICT: approve'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Quotes: The diff was cut to fit the review limit; missing changes are not evidence.', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(false)
+})
 it('approval while shipping cancels review and preserves merge watch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   let releaseReview!: (text: string) => void

@@ -705,7 +705,7 @@ export class Work extends Service {
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
-      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: prompt.includes('The diff was cut to fit the review limit;') })
+      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: reviewDiffWasCut(prompt) })
       this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now() })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
