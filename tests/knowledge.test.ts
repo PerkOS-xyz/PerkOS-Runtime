@@ -1,8 +1,9 @@
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
@@ -10,11 +11,21 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 
+// Keep filesystem contents real, but deliver watcher events deterministically:
+// native recursive watching can be unavailable (EMFILE) in CI and sandboxes.
+const { watchFolder } = vi.hoisted(() => ({ watchFolder: vi.fn() }))
+vi.mock('node:fs', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs')>(),
+  watch: watchFolder,
+}))
+
 let dataDir: string
 let vault: string
 let ctx: Context
 
 beforeEach(async () => {
+  watchFolder.mockReset()
+  watchFolder.mockImplementation(() => Object.assign(new EventEmitter(), { close: vi.fn() }))
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-knowledge-'))
   vault = join(dataDir, 'PerkOS Knowledge')
   ctx = new Context()
@@ -27,16 +38,9 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await ctx.fiber.dispose()
+  vi.useRealTimers()
   rmSync(dataDir, { recursive: true, force: true })
 })
-
-const until = async (check: () => boolean, ms = 3000): Promise<void> => {
-  const end = Date.now() + ms
-  while (!check()) {
-    if (Date.now() > end) throw new Error('timed out waiting')
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
-}
 
 describe('notes as Markdown files', () => {
   it('reads and writes frontmatter, keeping the keys it does not know', () => {
@@ -148,13 +152,20 @@ describe('knowledge scopes', () => {
   })
 
   it('tells the window when a note changes in the folder', async () => {
+    vi.useFakeTimers()
     ctx.knowledge.write('global', { title: 'Seed', body: 'Starts the folder.' })
+    expect(watchFolder).toHaveBeenCalledWith(vault, { recursive: true }, expect.any(Function))
+    const notify = watchFolder.mock.calls[0]![2] as (event: string, filename: string | null) => void
     const changed: string[] = []
     ctx.on('knowledge/changed', scopeId => {
       changed.push(scopeId)
     })
-    await new Promise(resolve => setTimeout(resolve, 100))
     writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Written outside the app.\n')
-    await until(() => changed.includes('global'))
+    notify('rename', join('Global', 'From Obsidian.md'))
+    notify('change', join('Global', 'From Obsidian.md'))
+    expect(changed).toEqual([])
+    await vi.advanceTimersByTimeAsync(300)
+    expect(changed).toEqual(['global'])
+    expect(ctx.knowledge.notes('global').some(note => note.title === 'From Obsidian')).toBe(true)
   })
 })
