@@ -63,6 +63,39 @@ async function answer(ctx: Context, id: string, model = ''): Promise<string> {
   return text
 }
 
+it.each(['transient', 'signed-out', 'failed'] as const)('confirms account changes and preserves failed readings: %s', async kind => {
+  fakeCli('account-probe', `cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Reviewed"}]}}'`)
+  const signedIn = { signedIn: true, detail: 'Signed in', models: ['sonnet'], defaultModel: 'sonnet' }
+  const signedOut = { ...signedIn, signedIn: false }
+  const account = vi.fn().mockResolvedValue(signedIn)
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'account-probe', account }])
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    expect((await runtime.status()).state).toBe('ready')
+    const before = account.mock.calls.length
+    if (kind === 'failed') account.mockRejectedValue(new Error('timeout'))
+    else if (kind === 'signed-out') account.mockResolvedValue(signedOut)
+    else account.mockResolvedValueOnce(signedOut).mockResolvedValue(signedIn)
+    await runtime.act?.('check')
+    const statuses = await Promise.all([runtime.status(), runtime.status()])
+    expect(statuses.map(status => status.state)).toEqual(kind === 'signed-out' ? ['needs-setup', 'needs-setup'] : ['ready', 'ready'])
+    expect(account.mock.calls.length - before).toBe(kind === 'signed-out' ? 3 : kind === 'transient' ? 2 : 1)
+    if (kind !== 'signed-out') {
+      let text = ''
+      for await (const chunk of runtime.chat({ bot, model: 'sonnet', reviewOnly: true, messages: [{ role: 'user', content: 'Review', at: 0 }], signal: new AbortController().signal })) {
+        if (chunk.type === 'text') text += chunk.delta
+      }
+      expect(text).toBe('Reviewed')
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('rejects malformed Claude account output as a failed reading', async () => {
+  fakeCli('bad-account', `echo 'not JSON'`)
+  await expect(CLAUDE_CODE.account(join(bin, 'bad-account'))).rejects.toThrow()
+})
+
 describe('subscriptions through the person\'s own CLI', () => {
   it('uses a signed-in Claude Code with no tools, the agent\'s instructions, and the prompt on stdin', async () => {
     fakeCli('fake-claude', `
