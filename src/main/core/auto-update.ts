@@ -46,10 +46,31 @@ export class AutoUpdate {
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
   }
   get updating(): boolean {
-    return this.running
+    return this.running || (this.status.keepLatest === true && this.status.updatingTo !== undefined)
   }
-  async check(): Promise<void> {
-    if (this.running || !this.status.keepLatest || Date.now() - this.started < 120_000 || this.options.busy()) return
+  private checking?: Promise<void>
+  private lastFetch = -Infinity
+  private fetchedTarget = ''
+  private failed?: { target: string; at: number }
+
+  /** Dispatch checks bypass startup delay and let a failed update yield to work. */
+  async beforeWork(): Promise<boolean> {
+    if (!this.status.keepLatest) return false
+    if (this.checking) await this.checking
+    else await this.check(true)
+    return this.updating
+  }
+
+  async check(dispatch = false, forceFetch = false): Promise<void> {
+    if (this.checking) return this.checking
+    this.checking = this.performCheck(dispatch, forceFetch).finally(() => { this.checking = undefined })
+    return this.checking
+  }
+
+  private async performCheck(dispatch: boolean, forceFetch: boolean): Promise<void> {
+    if (this.running || !this.status.keepLatest || (!dispatch && (Date.now() - this.started < 120_000 || this.options.busy()))) return
+    const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
+    if (!fetchDue && !this.status.updatingTo) return
     this.options.log?.('update.check')
     this.running = true
     const run = this.options.run ?? runUpdateCommand
@@ -61,11 +82,16 @@ export class AutoUpdate {
     let rollback: (() => Promise<void>) | undefined
     try {
       if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '') return
-      await git('fetch', 'origin')
-      const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
-      const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
-      if (!branch) throw new Error('Could not read origin default branch')
-      target = await git('rev-parse', `refs/remotes/origin/${branch}`)
+      if (fetchDue) {
+        this.lastFetch = Date.now()
+        await git('fetch', 'origin')
+        const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
+        const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
+        if (!branch) throw new Error('Could not read origin default branch')
+        this.fetchedTarget = await git('rev-parse', `refs/remotes/origin/${branch}`)
+      }
+      target = this.fetchedTarget
+      if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       const before = await git('rev-parse', 'HEAD')
       if (target === before) return
       this.options.log?.('update.start', { target })
@@ -74,6 +100,7 @@ export class AutoUpdate {
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
       this.options.changed()
+      if (this.options.busy()) return
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -123,13 +150,14 @@ export class AutoUpdate {
     } catch (error) {
       await rollback?.()
       this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
+      this.failed = { target, at: Date.now() }
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
-      if (!ready) delete this.status.updatingTo
+      if (!ready && (!this.options.busy() || this.status.updateError)) delete this.status.updatingTo
       this.running = ready
       this.options.changed()
     }
@@ -141,6 +169,7 @@ export class AutoUpdate {
         await rollback?.()
         if (temporary) await rm(temporary, { recursive: true, force: true })
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
+        this.failed = { target, at: Date.now() }
         this.running = false
         delete this.status.updatingTo
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
