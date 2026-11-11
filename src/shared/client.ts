@@ -50,6 +50,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setFolderPath: (id, path) => call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
+      closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
       setReview: (id, review) => call('projects.setReview', id, review),

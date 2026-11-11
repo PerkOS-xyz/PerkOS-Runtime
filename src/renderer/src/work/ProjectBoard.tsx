@@ -1,3 +1,4 @@
+import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { reviewCardLine } from '../../../shared/review'
@@ -106,7 +107,15 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   useEffect(() => {
     if (work.length === 0) readGit()
   }, [work.length, readGit])
-  const done = tasks.filter(task => task.status === 'Done').length
+  const [selected, setSelected] = useState<string>()
+  useEffect(() => { setSelected(undefined); setDialog(undefined) }, [project.id])
+  const current = project.currentCycleId ?? cycleId(project.id, 1)
+  const shown = selected ?? current
+  const readOnly = shown !== current
+  const visible = cycleTasks(project, tasks, shown)
+  const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
+  const cycle = project.cycles?.find(c => c.id === shown)
+  const done = visible.filter(task => task.status === 'Done').length
   // Ready: assigned, not running anywhere, and on a computer that is reachable now.
   const waiting = waitingFor(tasks)
   // Ready: given to an agent or a computer, not running anywhere, waiting for nothing, and on a computer that is reachable now.
@@ -126,7 +135,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const move = (taskId: string, status: TaskStatus): void => {
     setOver(undefined)
     const task = tasks.find(item => item.id === taskId)
-    if (task === undefined || task.status === status) return
+    if (readOnly || task === undefined || task.status === status) return
     setError(undefined)
     window.perkos.tasks.update(taskId, { status }).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
@@ -134,10 +143,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const layout = projectHeaderLayout({ chat: chat !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 })
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
-    progress: <span className="board-progress">{tasks.length === 0 ? 'no tasks yet' : `${done} of ${tasks.length} done`}</span>,
-    task: <button type="button" className="primary" onClick={() => setDialog({})}>+ Task</button>,
-    plan: <button type="button" className="ghost icon-label" onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
-    autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
+    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> · {done} of {visible.length} done{readOnly && ' · Read only'}</span>,
+    task: <button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button>,
+    plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
+    autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
     chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
@@ -147,7 +156,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => { closeSettings(); setTerminal(open => !open) }} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
     knowledge: <button type="button" className="ghost icon-label" aria-pressed={knowledge} onClick={() => { closeSettings(); setGitOpen(false); onToggleKnowledge?.() }} title={knowledge ? 'Back to the board' : 'What the team knows and decided in this project'}><BookOpen aria-hidden="true" />{knowledge ? 'Board' : 'Knowledge'}</button>,
     edit: <button type="button" className="ghost" onClick={() => { closeSettings(); onEdit() }}>Edit</button>,
-    startReady: <button type="button" className="ghost icon-label" onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>,
+    startReady: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={startReady}><Play aria-hidden="true" />Start {ready.length} ready</button>,
     lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
   }
   const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
@@ -160,6 +169,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           {renderControls(layout.settings)}
+          <button type="button" disabled={readOnly} onClick={() => { if (window.confirm(`Close Cycle ${cycle?.number ?? 1}? Done tasks stay here. Backlog, In progress and Review tasks move to the next cycle.`)) void window.perkos.projects.closeCycle(project.id, current).catch(failure => setError(String(failure))) }}>Close cycle</button>
           <label>Project key <input aria-label="Project key" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /></label>
         </section>
       </header>
@@ -195,7 +205,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
             : (
           <div className="board-columns">
             {STATUSES.map(status => {
-              const column = tasks.filter(task => task.status === status)
+              const column = visible.filter(task => task.status === status)
               return (
                 <section
                   key={status}
@@ -234,7 +244,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             data-reviewing={pendingReview !== undefined}
                             data-working={run?.state === 'working' || away === 'working'}
                             data-conflict={task.conflicts !== undefined}
-                            draggable
+                            draggable={!readOnly}
                             onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
                             onClick={() => setDialog({ task })}
                           >
@@ -288,7 +298,14 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
       </div>
-      {dialog !== undefined && (
+      {archivedTask !== undefined && <dialog open aria-label="Past cycle task" className="modal">
+        <h2>{archivedTask.code} {archivedTask.name}</h2>
+        <p>Read only · {archivedTask.status}</p><p>{archivedTask.prompt}</p>
+        <p>{archivedTask.result}</p>
+        {(['Predecessors', 'Successors'] as const).map(label => <section key={label}><h3>{label}</h3>{tasks.filter(t => label === 'Predecessors' ? archivedTask.parents?.includes(t.id) : t.parents?.includes(archivedTask.id)).map(t => <button type="button" className="ghost" key={t.id} onClick={() => setDialog({ task: t })}>{t.code ?? t.name} · {t.status}</button>)}</section>)}
+        <button type="button" className="ghost" onClick={() => setDialog(undefined)}>Close</button>
+      </dialog>}
+      {dialog !== undefined && archivedTask === undefined && (
         <TaskDialog key={dialog.task?.id ?? 'new'}
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}

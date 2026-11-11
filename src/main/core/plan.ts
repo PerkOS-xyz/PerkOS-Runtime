@@ -1,3 +1,4 @@
+import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 /**
  * The `plans` service: a project's plan as shared data. Sparky drafts it from
  * the project's goal, its board and the agents every computer announces (see
@@ -104,13 +105,14 @@ export function describeComputers(computers: readonly TeamComputer[]): string {
  * @param input - the project, its business, the board's task names, every computer's agents for that business, and what the person asks to plan.
  * @returns the prompt.
  */
-export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string; code?: string }>; computers: TeamComputer[]; brief?: string }): string {
+export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string; code?: string; cycleId?: string }>; pastFinished?: string; computers: TeamComputer[]; brief?: string }): string {
   const { project, business, board, computers } = input
   const brief = input.brief?.trim() ?? ''
   return [
     `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
     project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
     brief === '' ? '' : `The person asks you to plan this, and only this:\n${brief}`,
+    input.pastFinished ?? 'Past cycles finished 0 tasks.',
     board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.code === undefined ? '' : `${task.code} `}${task.name} (${task.status})`).join('\n')}`,
     describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
@@ -233,8 +235,9 @@ export class Plans extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self()
     const { roster, computers } = this.ctx.coordinator.team(project)
-    const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status, code: task.code }))
-    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief }), options.signal)
+    const allTasks = this.ctx.projects.board(projectId)
+    const board = cycleTasks(project, allTasks).map(task => ({ name: task.name, status: task.status, code: task.code }))
+    const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief, pastFinished: pastCycleLine(project, allTasks) }), options.signal)
     const tasks = readDraft(reply, roster, self.id)
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, byName: self.name, createdAt: Date.now() })
@@ -272,6 +275,7 @@ export class Plans extends Service {
         plan.tasks.forEach((task, index) => {
           if (this.ctx.oplog.get(scope, TASK, task.id) !== undefined) return
           this.ctx.oplog.write(scope, TASK, task.id, {
+            cycleId: this.ctx.projects.currentCycleId(projectId),
             name: task.name,
             prompt: task.prompt,
             status: 'Backlog',

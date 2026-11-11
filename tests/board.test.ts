@@ -141,3 +141,27 @@ describe('the board in the shared change log', () => {
     await ctx.fiber.dispose()
   })
 })
+
+it('converges when two computers close the same cycle offline', async () => {
+  const ctx = await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cycles' })
+  const scope = `project:${project.id}`
+  const done = ctx.projects.createTask({ projectId: project.id, name: 'Finished', status: 'Done' })
+  const pending = ctx.projects.createTask({ projectId: project.id, name: 'Next' })
+  const other = otherComputer()
+  other.apply(scope, ctx.oplog.since(scope, {}))
+  const first = `${project.id}:cycle:1`
+  const next = `${project.id}:cycle:2`
+  ctx.projects.closeCycle(project.id, first)
+  other.write(scope, 'cycle', first, { closedAt: Date.now() + 1 })
+  other.write(scope, 'cycle', next, { number: 2, startedAt: Date.now() + 1 })
+  other.write(scope, 'project', project.id, { currentCycleId: next })
+  other.write(scope, 'task', pending.id, { cycleId: next })
+  ctx.oplog.apply(scope, other.since(scope, ctx.oplog.vector(scope)))
+  other.apply(scope, ctx.oplog.since(scope, other.vector(scope)))
+  expect(ctx.projects.project(project.id)?.cycles).toHaveLength(2)
+  for (const entity of ['cycle', 'task', 'project']) expect(ctx.oplog.list(scope, entity)).toEqual(other.list(scope, entity))
+  expect(ctx.projects.task(done.id)?.cycleId).toBe(first)
+  expect(ctx.projects.task(pending.id)?.cycleId).toBe(next)
+  await ctx.fiber.dispose()
+})
