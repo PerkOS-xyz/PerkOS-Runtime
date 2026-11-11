@@ -41,7 +41,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
 
   return (
     <section className="room" aria-label={agent === undefined ? 'Project chat' : `Chat with ${agent.name} about ${project.name}`}>
-      <div className="room-picker" role="tablist" aria-label="Who to talk to">
+      <div className="room-picker room-tabs" role="tablist" aria-label="Who to talk to">
         <button type="button" role="tab" className="room-pick" aria-selected={agent === undefined} onClick={() => onSpeaker(undefined)}>
           <span className="room-pick-team" aria-hidden="true"><Users /></span>
           <span>Project chat</span>

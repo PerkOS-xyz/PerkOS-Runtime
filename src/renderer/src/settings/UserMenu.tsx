@@ -63,11 +63,11 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
           <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
         </div>
       )}
-      <button type="button" className="user-row" aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>
+      <button type="button" className="user-row" title={`${profile.name} · Settings`} aria-label={`${profile.name} · Settings`} aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>
         <span className="user-face" style={{ background: `radial-gradient(circle at 30% 25%, hsla(${h}, 75%, 66%, 0.9), hsla(${(h + 40) % 360}, 70%, 38%, 0.9))` }} aria-hidden="true">{initials(profile.name)}</span>
         <span className="user-text">
-          <span className="user-name">{profile.name}</span>
-          <span className="user-meta">Settings</span>
+          <span className="user-name" title={profile.name}>{profile.name}</span>
+          <span className="user-meta" title="Settings">Settings</span>
         </span>
         <ChevronUp className="user-chevron" aria-hidden="true" />
       </button>

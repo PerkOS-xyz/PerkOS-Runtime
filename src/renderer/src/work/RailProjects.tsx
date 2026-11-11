@@ -1,6 +1,6 @@
-import { ArrowLeft, ChevronRight, MonitorSmartphone } from 'lucide-react'
+import { ArrowLeft, ChevronRight, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import type { FolderInfo, NodeView } from '../../../shared/contract'
+import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 
@@ -36,13 +36,15 @@ function Chip({ chip }: { chip: NodeChip }) {
 
 /**
  * The rail's "Projects across nodes" list: one row per project id, joining
- * this computer's overview and every linked one. Rows open to their threads,
- * from every node, newest first.
+ * this computer's overview and every linked one. Rows open the board; the
+ * separate chevron reveals threads from every node, newest first.
  */
-export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
   openProjectId?: string
   onAllProjects: () => void
   onBoard: (project: JoinedProject) => void
+  /** The person's businesses; a row names its business when there is more than one. */
+  orgs?: Org[]
   projects: JoinedProject[]
   nodes: NodeView[]
   /** Open a thread on this computer: the project, and its chat with that speaker (or the project chat). */
@@ -62,13 +64,14 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
   return (
     <div className="rail-group rail-projects-group" aria-label="Projects across your computers">
       {openProjectId === undefined
-        ? <div className="rail-group-label"><span>Projects</span><span className="rail-projects-count">{listed.length}</span></div>
-        : <button type="button" className="rail-tab" onClick={onAllProjects} aria-label="All projects"><ArrowLeft aria-hidden="true" /><span>All projects</span></button>}
+        ? <div className="rail-group-label"><span title="Projects">Projects</span><span className="rail-projects-count">{listed.length}</span></div>
+        : <button type="button" className="rail-tab" onClick={onAllProjects} aria-label="All projects" title="All projects"><ArrowLeft aria-hidden="true" /><span>All projects</span></button>}
       <ul className="rail-projects">
         {listed.map(project => (
           <Row
             key={project.projectId}
             project={project}
+            {...(orgs.length > 1 ? { business: orgs.find(org => org.id === project.orgId)?.name ?? project.orgId } : {})}
             focused={openProjectId === project.projectId}
             onBoard={onBoard}
             nodes={nodes}
@@ -84,7 +87,9 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
 }
 
 /** One project, with its chips and (when open) its threads. */
-function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+  /** The project's business, named when the person has more than one. */
+  business?: string
   focused: boolean
   onBoard: (project: JoinedProject) => void
   project: JoinedProject
@@ -94,8 +99,9 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
 }) {
-  const [expanded, setOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const open = focused || expanded
+  const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
   const [adoptError, setAdoptError] = useState<string | undefined>()
@@ -125,35 +131,40 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
 
   return (
     <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
-      <button
-        type="button"
-        className="rail-project-head"
-        aria-expanded={focused ? undefined : open}
-        aria-current={focused ? 'page' : undefined}
-        onClick={() => focused ? onBoard(project) : setOpen(current => !current)}
-      >
-        <ChevronRight className="rail-project-twist" aria-hidden="true" />
-        <span className="project-mark" aria-hidden="true" />
-        <span className="rail-project-name" title={project.name}>{project.name}</span>
-        <span className="rail-project-chips">
-          {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
-        </span>
-      </button>
+      <div className="rail-project-row">
+        <button type="button" className="rail-project-expand" title={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-label={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-expanded={open} onClick={() => setExpanded(!expanded)}>
+          <ChevronRight className="rail-project-twist" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="rail-project-head"
+          title={label}
+          aria-label={label}
+          aria-current={focused ? 'page' : undefined}
+          onClick={() => onBoard(project)}
+        >
+          <span aria-hidden="true" />
+          <span className="project-mark" aria-hidden="true" />
+          <FolderOpen className="rail-project-icon" aria-hidden="true" />
+          <span className="rail-project-name" title={label}>{label}</span>
+          <span className="rail-project-chips">
+            {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
+          </span>
+        </button>
+      </div>
 
       {open && (
         <div className="rail-project-body">
-          {focused && <>
-            <button type="button" className="rail-tab" disabled={localChip === undefined} onClick={() => onBoard(project)}>Board</button>
-            <button type="button" className="rail-tab" onClick={() => {
-              if (localChip !== undefined) onOpenLocal(project.projectId, project.orgId, undefined)
-              else {
-                const node = project.nodes[0]
-                if (node?.nodeId !== undefined) onOpenRemote(node.nodeId, project.projectId, undefined)
-              }
-            }}>Project chat</button>
-          </>}
+          <button type="button" className="rail-tab" title="Board" onClick={() => onBoard(project)}>Board</button>
+          <button type="button" className="rail-tab" title="Project chat" onClick={() => {
+            if (localChip !== undefined) onOpenLocal(project.projectId, project.orgId, undefined)
+            else {
+              const node = project.nodes[0]
+              if (node?.nodeId !== undefined) onOpenRemote(node.nodeId, project.projectId, undefined)
+            }
+          }}>Project chat</button>
           {project.threads.length === 0
-            ? <p className="rail-project-empty">No conversations yet.</p>
+            ? <p className="rail-project-empty" title="No conversations yet.">No conversations yet.</p>
             : (
               <ul className="rail-threads">
                 {threads.map(thread => (
@@ -185,7 +196,7 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
                 ))}
                 {moreThreads > 0 && (
                   <li>
-                    <button type="button" className="rail-thread-more" onClick={() => setShowAll(true)}>
+                    <button type="button" className="rail-thread-more" title={`Show ${moreThreads} more`} onClick={() => setShowAll(true)}>
                       Show {moreThreads} more
                     </button>
                   </li>
@@ -197,7 +208,7 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
 
           {canAdoptFrom.length > 0 && (
             <div className="rail-project-adopt" aria-label="Work on this project from another computer">
-              <span className="rail-project-adopt-head">Also work on it from</span>
+              <span className="rail-project-adopt-head" title="Also work on it from">Also work on it from</span>
               {canAdoptFrom.map(node => (
                 <button
                   key={node.nodeId}
@@ -212,7 +223,7 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
                   <span>{adopting === node.nodeId ? 'Asking…' : shortNodeName(node.nodeName)}</span>
                 </button>
               ))}
-              {adoptError !== undefined && <p className="rail-project-error" role="alert">{adoptError}</p>}
+              {adoptError !== undefined && <p className="rail-project-error" role="alert" title={adoptError}>{adoptError}</p>}
             </div>
           )}
         </div>
@@ -269,14 +280,14 @@ function Folders({ project, nodes, here, editing, onEdit }: {
 
   return (
     <div className="rail-folders" aria-label="Where its agents work on each computer">
-      <span className="rail-project-adopt-head">Folders</span>
+      <span className="rail-project-adopt-head" title="Folders">Folders</span>
       <ul>
         {rows.map(chip => (
           <li key={keyOf(chip)} className="rail-folder" data-set={chip.folder !== undefined} data-offline={chip.offline}>
             {chip.nodeId === undefined
               ? <span className="rail-chip-here" aria-hidden="true" />
               : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
-            <span className="rail-folder-where">{chip.nodeId === undefined ? 'This computer' : chip.short}</span>
+            <span className="rail-folder-where" title={chip.nodeId === undefined ? 'This computer' : chip.name}>{chip.nodeId === undefined ? 'This computer' : chip.short}</span>
             <button
               type="button"
               className="rail-folder-change"
@@ -287,7 +298,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
               {chip.folder === undefined ? 'Choose' : 'Change'}
             </button>
             {chip.folder === undefined
-              ? <span className="rail-folder-path" data-none="true">No folder yet: its agents only talk</span>
+              ? <span className="rail-folder-path" data-none="true" title="No folder yet: its agents only talk">No folder yet: its agents only talk</span>
               : <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>}
             {editing === keyOf(chip) && (
               <div className="rail-folder-field">
@@ -302,7 +313,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
           </li>
         ))}
       </ul>
-      {problem !== undefined && <p className="rail-project-error" role="alert">{problem}</p>}
+      {problem !== undefined && <p className="rail-project-error" role="alert" title={problem}>{problem}</p>}
     </div>
   )
 }
