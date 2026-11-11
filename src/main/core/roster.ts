@@ -28,7 +28,8 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
     return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
   }) : []
-  return { nodeId, name: fields['name'], agents, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
+  return { nodeId, name: fields['name'], agents, reachable, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
@@ -38,6 +39,8 @@ export class Roster extends Service {
     super(ctx, 'roster')
     ctx.on('bots/changed', () => this.announce())
     ctx.on('orgs/changed', () => this.announce())
+    ctx.on('nodes/changed', () => this.announce())
+    ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') this.announce() })
     // Only a run starting or ending changes the load; streamed text does not.
     ctx.on('work/changed', () => this.announce())
     this.announce()
@@ -51,7 +54,19 @@ export class Roster extends Service {
       const business = bot.orgId === undefined ? undefined : orgs.get(bot.orgId)
       return { id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
     })
-    this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, busy: this.ctx.work.states().length })
+    this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length })
+  }
+
+  /** Review records and verdicts relay through the existing shared project log. */
+  reviewReachable(): Set<string> {
+    const reachable = this.ctx.nodes.reachable()
+    const roster = new Map(this.list().map(node => [node.nodeId, node]))
+    // Iterating the set also visits additions; cycles terminate after each id once.
+    for (const id of reachable) {
+      for (const neighbor of roster.get(id)?.reachable ?? []) reachable.add(neighbor)
+    }
+    reachable.delete(this.ctx.nodes.self().id)
+    return reachable
   }
 
   /** @returns every computer as it last announced itself, this one first. */
