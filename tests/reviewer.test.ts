@@ -10,7 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readVerdict, reviewPrompt, reviewSource } from '../src/main/core/work'
+import { Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource } from '../src/main/core/work'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -437,6 +437,15 @@ it('bounds the diff and tells the reviewer in words when cut', async () => {
   expect(prompt).toContain('VERDICT: approve')
   const escaped = '\\'.repeat(8_000)
   expect(reviewPrompt({ ...t, prompt: escaped, acceptance: escaped, result: escaped }, escaped.repeat(20))).toContain('The diff was cut')
+})
+it('does not call a diff cut because the diff or the task quotes the cut notice', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const quoted = "+  if (prompt.includes('The diff was cut to fit the review limit; missing changes are not evidence.')) throw\n+  const marker = '… (the rest is too long to show here)'\n"
+  const small = reviewPrompt({ ...t, result: 'The diff was cut to fit the review limit; missing changes are not evidence.' }, quoted)
+  expect(small).toContain('The diff was not cut.')
+  expect(reviewDiffWasCut(small)).toBe(false)
+  expect(reviewDiffWasCut(reviewPrompt(t, 'x'.repeat(40_000)))).toBe(true)
+  expect(reviewDiffWasCut(reviewPrompt(t, 'diff\n… (the rest is too long to show here)\n'))).toBe(true)
 })
 it('approval while shipping cancels review and preserves merge watch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
