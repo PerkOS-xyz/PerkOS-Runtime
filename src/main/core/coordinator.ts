@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
-import { projectScope, scopeProject } from './board'
+import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
 import type {} from './nodes'
@@ -39,6 +39,8 @@ declare module '@deepseek-ai/cordis' {
 
 const LEAD = 'lead'
 const MESSAGE = 'coordination'
+/** Marks a task Sparky already rethought, so it does so once. */
+const RETHINK = 'rethink'
 /** How long the lead holds the turn after it last planned or decided. */
 export const LEAD_MS = 24 * 60 * 60_000
 /** The most messages a project keeps showing; older settled ones are left in the log. */
@@ -73,6 +75,45 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (kind === 'review-again') return { kind, label }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
+  return undefined
+}
+
+/** What Sparky decided about a task the reviewer keeps sending back. */
+export type Rethink =
+  | { action: 'rewrite'; prompt: string; acceptance: string; note: string }
+  | { action: 'split'; tasks: Array<{ name: string; prompt: string; acceptance: string }>; note: string }
+  | { action: 'reassign'; agent: string; computer: string; note: string }
+  | { action: 'ask'; question: string }
+  | { action: 'continue' }
+
+/** @returns Sparky's decision from its reply, or undefined when it is not one. */
+export function readRethink(reply: string): Rethink | undefined {
+  const start = reply.indexOf('{')
+  const end = reply.lastIndexOf('}')
+  if (start < 0 || end <= start) return undefined
+  let value: unknown
+  try { value = JSON.parse(reply.slice(start, end + 1)) } catch { return undefined }
+  const text = (key: string): string | undefined => { const each = field(value, key); return typeof each === 'string' && each.trim() !== '' ? each.trim() : undefined }
+  const action = text('action')
+  if (action === 'continue') return { action }
+  if (action === 'ask') { const question = text('question'); return question === undefined ? undefined : { action, question } }
+  const note = text('note')
+  if (note === undefined) return undefined
+  if (action === 'rewrite') {
+    const prompt = text('prompt'); const acceptance = text('acceptance')
+    return prompt === undefined || acceptance === undefined ? undefined : { action, prompt: prompt.slice(0, 8_000), acceptance: acceptance.slice(0, 4_000), note }
+  }
+  if (action === 'reassign') {
+    const agent = text('agent')
+    return agent === undefined ? undefined : { action, agent, computer: text('computer') ?? '', note }
+  }
+  if (action === 'split') {
+    const parts = field(value, 'tasks')
+    if (!Array.isArray(parts) || parts.length < 2 || parts.length > 3) return undefined
+    const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance') }))
+    if (!tasks.every(part => typeof part.name === 'string' && part.name.trim() !== '' && typeof part.prompt === 'string' && typeof part.acceptance === 'string')) return undefined
+    return { action, tasks: tasks.map(part => ({ name: (part.name as string).trim(), prompt: (part.prompt as string).trim(), acceptance: (part.acceptance as string).trim() })), note }
+  }
   return undefined
 }
 
@@ -207,6 +248,88 @@ export class Coordinator extends Service {
     // Only the owner computer reviews its task; another one carries the request to it.
     const started = this.ctx.get('repair')?.reviewAgain(task) === true
     this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `Sparky is reviewing ${task.name} again.`, ...(started ? {} : { carry: true }) })
+  }
+
+  /**
+   * The reviewer sent the task back twice: before a third round, Sparky reads
+   * the task and both notes and fixes the task, splits it, gives it to another
+   * agent or asks the person. Once per task; off with the project's Stuck work
+   * setting.
+   * @param taskId - a task in Review this computer owns.
+   * @param note - the reviewer's latest note.
+   * @returns whether Sparky handled it; otherwise the caller sends it back as usual.
+   */
+  async rethink(taskId: string, note: string): Promise<boolean> {
+    const task = this.ctx.projects.task(taskId)
+    const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
+    if (task === undefined || project === undefined || !this.ctx.projects.owns(task)) return false
+    const scope = projectScope(project.id)
+    if (this.ctx.oplog.get(scope, PROJECT, project.id)?.['selfRepair'] === false || this.ctx.oplog.get(scope, RETHINK, task.id) !== undefined) return false
+    this.ctx.oplog.write(scope, RETHINK, task.id, { at: Date.now() })
+    const notes = (task.reviews ?? []).filter(review => review.state === 'sent back' && review.note !== '').map(review => review.note).slice(-2)
+    if (!notes.includes(note)) notes.push(note)
+    const { roster, computers } = this.team(project)
+    const prompt = [
+      `You are Sparky, the coordinator of the project "${project.name}". The reviewer sent this task back to its builder twice. Before a third try, decide what would get it done.`,
+      `Task: ${task.name}`,
+      task.prompt === '' ? '' : `What to do: ${task.prompt}`,
+      task.acceptance === undefined ? '' : `Done when: ${task.acceptance}`,
+      task.result === undefined ? '' : `The builder's last result: ${task.result.slice(0, 2_000)}`,
+      `It ran on ${short(task.ownerName ?? 'a computer')}${task.agentName === undefined ? '' : ` with ${task.agentName}`}.`,
+      ...notes.map((each, index) => `Reviewer note ${index + 1}: ${each.slice(0, 2_000)}`),
+      describeComputers(computers),
+      'Pick one:',
+      '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
+      '- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order.',
+      '- "reassign": another agent on an online computer that is not too busy is a better fit.',
+      '- "ask": only the person can unblock it (a key, an account, a decision).',
+      '- "continue": the notes are clear and the builder can fix it in one more round.',
+      'Reply with JSON only, in one of these forms:',
+      '{"action":"rewrite","prompt":"full new what to do","acceptance":"full new done when","note":"one sentence for the person: what changed and why"}',
+      '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"..."}],"note":"one sentence for the person"}',
+      '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
+      '{"action":"ask","question":"one short question for the person"}',
+      '{"action":"continue"}',
+    ].filter(line => line !== '').join('\n\n')
+    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000)).catch(() => ''))
+    if (decision === undefined || decision.action === 'continue') return false
+    const current = this.ctx.projects.task(task.id)
+    if (current === undefined || current.status !== 'Review') return true
+    const told = (answer: string): void => { this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer }) }
+    if (decision.action === 'rewrite') {
+      this.ctx.projects.updateTask(task.id, { prompt: decision.prompt, acceptance: decision.acceptance })
+      told(`Sparky changed ${task.name}: ${decision.note}`)
+      this.ctx.get('log')?.write('info', 'repair.rewrote', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
+      this.ctx.work.sendBack(task.id, `${note}\n\nSparky changed the task: ${decision.note} Do it as it reads now.`)
+      return true
+    }
+    if (decision.action === 'split') {
+      let previous: string | undefined
+      const codes: string[] = []
+      for (const part of decision.tasks) {
+        const made = this.ctx.projects.createTask({ projectId: project.id, name: part.name, prompt: part.prompt, acceptance: part.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(previous === undefined ? {} : { parents: [previous] }) })
+        previous = made.id
+        codes.push(made.code ?? made.name)
+      }
+      this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', reviewNotice: null, reviewAttempt: null, error: `Split by Sparky into ${codes.join(', ')}.` })
+      told(`Sparky split ${task.name} into ${codes.join(', ')}: ${decision.note}`)
+      this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes } })
+      return true
+    }
+    if (decision.action === 'reassign') {
+      const computer = roster.find(node => decision.computer !== '' && (same(node.name, decision.computer) || same(short(node.name), decision.computer)))
+      const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
+        .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId))
+      if (found === undefined) return false
+      this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: null, reviewAttempt: null })
+      this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name })
+      told(`Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}: ${decision.note}`)
+      this.ctx.get('log')?.write('info', 'repair.reassigned', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
+      return true
+    }
+    this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: 'Sparky asked you about it.' })
+    this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: decision.question })
+    return true
   }
 
   reviewEscalation(task: Task, note: string): void {
