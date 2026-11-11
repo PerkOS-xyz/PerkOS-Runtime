@@ -5,6 +5,7 @@ import { isShipping, pullNumber } from '../../../shared/proof'
 import { waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
+import { TaskChip } from './TaskChip'
 
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -278,9 +279,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           const related = tasks.filter(each => label === 'Predecessors' ? task.parents?.includes(each.id) : each.parents?.includes(task.id))
           return related.length === 0 ? null : (
           <div className="field" key={label}><strong>{label}</strong>
-            {related.map(each => (
-              <button type="button" key={each.id} onClick={() => onOpen?.(each)}>{each.code} {each.name} · {each.status}</button>
-            ))}
+            <div className="task-parents">{related.map(each => (
+              <TaskChip key={each.id} task={each} onOpen={() => onOpen?.(each)} />
+            ))}</div>
           </div>
         )})}
         {(parents.length > 0 || choices.length > 0) && (
@@ -291,10 +292,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 const parent = tasks.find(each => each.id === id)
                 if (parent === undefined) return null
                 return (
-                  <span key={id} className="parent-chip" data-done={parent.status === 'Done'} title={parent.status === 'Done' ? 'Done' : `Still in ${parent.status}`}>
-                    <button type="button" onClick={() => onOpen?.(parent)}>{parent.code} {parent.name}</button>
-                    <button type="button" aria-label={`Stop waiting for ${parent.name}`} onClick={() => setParents(list => list.filter(each => each !== id))}><X aria-hidden="true" /></button>
-                  </span>
+                  <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)}
+                    onRemove={() => setParents(list => list.filter(each => each !== id))} />
                 )
               })}
               {choices.length > 0 && (
