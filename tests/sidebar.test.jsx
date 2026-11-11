@@ -26,8 +26,9 @@ it('keeps the narrow rail at 60px and expands over the content', () => {
   expect(declarations(".app[data-rail-expanded='true'] > .rail")).toMatchObject({ position: 'absolute', width: '240px' })
   expect(declarations('.app > .frame')['grid-column']).toBe('2')
   expect(declarations('.app').position).toBe('relative')
-  expect(declarations('.rail-project-head')['grid-template-columns']).toBe('12px 10px minmax(0, 1fr) minmax(0, auto)')
-  expect(declarations('.rail-project-chips')).toMatchObject({ 'grid-column': '4', 'grid-row': '1', 'flex-wrap': 'nowrap' })
+  // The name keeps the whole row; the computer chips stay under it, with their versions.
+  expect(declarations('.rail-project-head')['grid-template-columns']).toBe('12px 10px minmax(0, 1fr)')
+  expect(declarations('.rail-project-chips')['grid-row']).toBeUndefined()
   expect(app).toContain('setRailExpanded(value => !value)')
   expect(app).toContain("event.key === 'Escape'")
   expect(app).toContain('title={`${label} (${SHORTCUT}${key})`}')
@@ -46,7 +47,7 @@ it('gives the open project a visible rail icon and every sidebar button a toolti
   const root = createRoot(container)
   const project = { projectId: 'p', orgId: 'o', name: 'A long project name', nodes: [{ name: 'This computer', short: 'Here', state: 'idle' }], threads: [{chatId: 't', title: 'Long thread title', state: 'idle', nodeName: 'This computer'}], waiting: 0, working: 0 }
   try {
-    await act(async () => root.render(<><RailProjects projects={[project]} nodes={[{id: 'remote', name: 'Another workstation', state: 'online'}]} openProjectId="p" onAllProjects={() => {}} onBoard={() => {}} /><UserMenu profile={{ name: 'A long profile name' }} onSettings={() => {}} onRunSetup={() => {}} /></>))
+    await act(async () => root.render(<><RailProjects projects={[project]} orgs={[]} nodes={[{id: 'remote', name: 'Another workstation', state: 'online'}]} openProjectId="p" onAllProjects={() => {}} onBoard={() => {}} /><UserMenu profile={{ name: 'A long profile name' }} onSettings={() => {}} onRunSetup={() => {}} /></>))
     expect(container.querySelector('.rail-project-icon')).not.toBeNull()
     expect(container.querySelector('.rail-thread').title).toContain('Long thread title')
     expect(container.querySelector('.rail-adopt-link').title).toContain('Another workstation')

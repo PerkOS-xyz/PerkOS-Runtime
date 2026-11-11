@@ -1,6 +1,6 @@
 import { ArrowLeft, ChevronRight, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import type { FolderInfo, NodeView } from '../../../shared/contract'
+import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 
@@ -36,13 +36,14 @@ function Chip({ chip }: { chip: NodeChip }) {
 
 /**
  * The rail's "Projects across nodes" list: one row per project id, joining
- * this computer's overview and every linked one. Rows open to their threads,
- * from every node, newest first.
+ * this computer's overview and every linked one. Rows open the board; the
+ * separate chevron reveals threads from every node, newest first.
  */
-export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+export function RailProjects({ projects, orgs, nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
   openProjectId?: string
   onAllProjects: () => void
   onBoard: (project: JoinedProject) => void
+  orgs: Org[]
   projects: JoinedProject[]
   nodes: NodeView[]
   /** Open a thread on this computer: the project, and its chat with that speaker (or the project chat). */
@@ -69,6 +70,7 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
           <Row
             key={project.projectId}
             project={project}
+            {...(orgs.length > 1 ? { business: orgs.find(org => org.id === project.orgId)?.name ?? project.orgId } : {})}
             focused={openProjectId === project.projectId}
             onBoard={onBoard}
             nodes={nodes}
@@ -84,7 +86,9 @@ export function RailProjects({ projects, nodes, onOpenLocal, onOpenRemote, onAdo
 }
 
 /** One project, with its chips and (when open) its threads. */
-function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+  /** The project's business, named when the person has more than one. */
+  business?: string
   focused: boolean
   onBoard: (project: JoinedProject) => void
   project: JoinedProject
@@ -94,8 +98,9 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
 }) {
-  const [expanded, setOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const open = focused || expanded
+  const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
   const [adoptError, setAdoptError] = useState<string | undefined>()
@@ -125,36 +130,38 @@ function Row({ project, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote
 
   return (
     <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
-      <button
-        type="button"
-        className="rail-project-head"
-        title={project.name}
-        aria-label={project.name}
-        aria-expanded={focused ? undefined : open}
-        aria-current={focused ? 'page' : undefined}
-        onClick={() => focused ? onBoard(project) : setOpen(current => !current)}
-      >
-        <ChevronRight className="rail-project-twist" aria-hidden="true" />
-        <span className="project-mark" aria-hidden="true" />
-        <FolderOpen className="rail-project-icon" aria-hidden="true" />
-        <span className="rail-project-name" title={project.name}>{project.name}</span>
-        <span className="rail-project-chips">
-          {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
-        </span>
-      </button>
+      <div className="rail-project-row">
+        <button type="button" className="rail-project-expand" title={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-label={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-expanded={open} onClick={() => setExpanded(!expanded)}>
+          <ChevronRight className="rail-project-twist" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className="rail-project-head"
+          title={label}
+          aria-label={label}
+          aria-current={focused ? 'page' : undefined}
+          onClick={() => onBoard(project)}
+        >
+          <span aria-hidden="true" />
+          <span className="project-mark" aria-hidden="true" />
+          <FolderOpen className="rail-project-icon" aria-hidden="true" />
+          <span className="rail-project-name" title={label}>{label}</span>
+          <span className="rail-project-chips">
+            {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
+          </span>
+        </button>
+      </div>
 
       {open && (
         <div className="rail-project-body">
-          {focused && <>
-            <button type="button" className="rail-tab" title="Board" disabled={localChip === undefined} onClick={() => onBoard(project)}>Board</button>
-            <button type="button" className="rail-tab" title="Project chat" onClick={() => {
-              if (localChip !== undefined) onOpenLocal(project.projectId, project.orgId, undefined)
-              else {
-                const node = project.nodes[0]
-                if (node?.nodeId !== undefined) onOpenRemote(node.nodeId, project.projectId, undefined)
-              }
-            }}>Project chat</button>
-          </>}
+          <button type="button" className="rail-tab" title="Board" onClick={() => onBoard(project)}>Board</button>
+          <button type="button" className="rail-tab" title="Project chat" onClick={() => {
+            if (localChip !== undefined) onOpenLocal(project.projectId, project.orgId, undefined)
+            else {
+              const node = project.nodes[0]
+              if (node?.nodeId !== undefined) onOpenRemote(node.nodeId, project.projectId, undefined)
+            }
+          }}>Project chat</button>
           {project.threads.length === 0
             ? <p className="rail-project-empty" title="No conversations yet.">No conversations yet.</p>
             : (

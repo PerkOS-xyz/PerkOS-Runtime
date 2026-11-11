@@ -128,6 +128,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    let localProjects: Project[] = []
     void Promise.all([
       window.perkos.bots.list().then(list => {
         setBots(list)
@@ -140,7 +141,7 @@ export function App() {
         setOrgs(result.orgs)
         setActiveOrgId(result.activeOrgId)
       }),
-      window.perkos.projects.list().then(setProjects),
+      window.perkos.projects.list().then(list => { localProjects = list; setProjects(list) }),
       window.perkos.tasks.work().then(setWork),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
@@ -151,10 +152,17 @@ export function App() {
         }
         return { ...seeded, ...current }
       })).catch(() => undefined),
-    ]).finally(() => {
+    ]).finally(async () => {
       try {
         const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
-        if (saved) { setActiveOrgId(saved.orgId); setProjectId(saved.id); setView('project') }
+        const last = localProjects.find(item => item.id === saved?.id)
+        if (last !== undefined) {
+          // Persist the restored business too; an unknown business can still show its local board.
+          await window.perkos.orgs.setActive(last.orgId).catch(() => undefined)
+          setActiveOrgId(last.orgId)
+          setProjectId(last.id)
+          setView('project')
+        }
       } catch { /* No saved project. */ }
       setLoaded(true)
     })
@@ -349,16 +357,22 @@ export function App() {
     setSelectedId(botId)
     setView('chat')
   }
+  /** Local ownership wins over a stale or remote overview, even if the business is unknown. */
+  const selectProjectBusiness = (id: string, fallbackOrgId: string): void => {
+    const orgId = projects.find(item => item.id === id)?.orgId ?? fallbackOrgId
+    setActiveOrgId(orgId)
+    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
+  }
   /** Open a project's board (or its knowledge), switching to its business first. */
   const openProject = (id: string, orgId: string, knowledge = false): void => {
-    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
+    selectProjectBusiness(id, orgId)
     setProjectId(id)
     setProjectKnowledge(knowledge)
     setView('project')
   }
   /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
   const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => {
-    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
+    selectProjectBusiness(id, orgId)
     if (projectRef.current === id) {
       setProjectSpeaker(speaker)
     } else {
@@ -374,6 +388,8 @@ export function App() {
   }
   /** Open a project chat on a linked node. */
   const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => {
+    const joined = allProjects.find(item => item.projectId === projectIdRemote)
+    if (joined !== undefined) selectProjectBusiness(projectIdRemote, joined.orgId)
     setRemoteChat({ nodeId, projectId: projectIdRemote, ...(botId === undefined ? {} : { botId }) })
     setView('remote-project-chat')
   }
@@ -417,9 +433,9 @@ export function App() {
 
   useEffect(() => {
     if (!loaded) return
-    if (view === 'project' && projectId) localStorage.setItem('perkos.updateProject', JSON.stringify({ id: projectId, orgId: activeOrgId }))
+    if (view === 'project' && projectId) localStorage.setItem('perkos.updateProject', JSON.stringify({ id: projectId, orgId: project?.orgId ?? activeOrgId }))
     else localStorage.removeItem('perkos.updateProject')
-  }, [loaded, view, projectId, activeOrgId])
+  }, [loaded, view, projectId, project, activeOrgId])
 
   const bot = agents.find(item => item.id === selectedId)
   const activeOrg = orgs.find(item => item.id === activeOrgId)
@@ -509,9 +525,15 @@ export function App() {
         {/* A project's work can live on several of the person's computers; this list joins them, per project id. */}
         <RailProjects
           projects={allProjects}
+          orgs={orgs}
           openProjectId={inProject ? project.id : view === 'remote-project-chat' ? remoteChat?.projectId : undefined}
           onAllProjects={() => setView('projects')}
-          onBoard={item => openProject(item.projectId, item.orgId)}
+          onBoard={item => {
+            // A project that only lives on a linked computer has no board here: open its chat there instead.
+            if (projects.some(each => each.id === item.projectId)) return openProject(item.projectId, item.orgId)
+            const there = item.nodes.find(chip => chip.nodeId !== undefined)
+            if (there?.nodeId !== undefined) openRemoteThread(there.nodeId, item.projectId, undefined)
+          }}
           nodes={nodes}
           onOpenLocal={openLocalThread}
           onOpenRemote={openRemoteThread}
