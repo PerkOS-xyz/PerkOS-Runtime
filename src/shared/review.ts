@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import type { Project, ReviewRecord, Task } from './contract'
+import type { Project, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
  * One char per token also allows for dense code and escaped JSON. */
@@ -18,7 +18,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
 }
 
 /** Shared wording for the review card; person projects retain their original line. */
-export function reviewCardLine(mode: Project['review'], task: Task, pending?: ReviewRecord): string {
+export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview): string {
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'

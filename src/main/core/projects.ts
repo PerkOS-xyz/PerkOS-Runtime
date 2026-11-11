@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -405,7 +405,7 @@ export class Projects extends Service {
     const scope = projectScope(projectId)
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope)
-    const reviews = this.reviews(projectId)
+    const reviews = this.taskReviews(projectId)
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
@@ -516,6 +516,14 @@ export class Projects extends Service {
 
   private reviewsRead: { generation: number; byProject: Map<string, ReviewRecord[]> } | undefined
 
+  /**
+   * The reviews as tasks carry them: every board snapshot goes to the window, to phones and to linked computers on
+   * each change, so it leaves out the prompt and diff each reviewer read (megabytes in a busy project).
+   */
+  private taskReviews(projectId: string): TaskReview[] {
+    return this.reviews(projectId).map(({ prompt: _prompt, diff: _diff, ...review }) => review)
+  }
+
   private readReviews(projectId: string): ReviewRecord[] {
     const scope = projectScope(projectId)
     return this.ctx.oplog.list(scope, 'review').flatMap(each => {
@@ -586,7 +594,7 @@ export class Projects extends Service {
     const projectId = found === undefined ? undefined : scopeProject(found.scope)
     if (found === undefined || projectId === undefined) return undefined
     const task = readTask(projectId, id, found.fields, this.ctx.oplog.changedAt(found.scope, TASK).get(id), this.ctx.oplog.conflicts(found.scope))
-    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviews(projectId).filter(review => review.taskId === id) }
+    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId).filter(review => review.taskId === id) }
   }
 
   /**
