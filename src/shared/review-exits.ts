@@ -27,7 +27,12 @@ export interface ReviewExit {
 
 interface Rule extends ReviewExit { match: RegExp }
 
-const REBASE = 'Rebase onto the latest main and resolve the conflicts without changing behavior.'
+/** What a builder is asked when the latest main conflicts with its branch; never "rebase", which agents did by copying files. */
+export function mergeMainNote(files: readonly string[] = []): string {
+  return `Merge the latest main into this branch yourself: run \`git fetch origin main\` and \`git merge origin/main\` in this folder, resolve the conflicts${files.length === 0 ? '' : ` in ${files.join(', ')}`} without changing behavior, run the tests, and commit the merge. Do not copy files from main and do not leave changes uncommitted.`
+}
+
+const REBASE = mergeMainNote()
 
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },

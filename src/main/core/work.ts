@@ -21,7 +21,7 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
-import { git, hostGithub, gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
+import { git, hostGithub, gitExclude, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks } from './proof'
 import { checksOf } from '../../shared/proof'
 import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -800,6 +800,21 @@ export class Work extends Service {
     })
     queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
     return true
+  }
+
+  /**
+   * Sparky's first way out of conflicts: merge the latest main into the task's
+   * branch on this computer and push it, so the pull request moves on without
+   * the builder. Conflicts are left for the builder, with the files named.
+   * @returns what happened, or `unavailable` when the task has no branch here.
+   */
+  async bringUpToDate(taskId: string): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId)) return { kind: 'unavailable' }
+    const result = await gitMergeBase(task.worktree)
+    if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
+    this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, data: result })
+    return result
   }
 
   sendBack(taskId: string, note: string): void {

@@ -246,6 +246,32 @@ export async function gitPush(folder: string, destination?: { github: string; br
   return gitStatus(folder)
 }
 
+/** What bringing a task branch up to date with its base did. */
+export type MergeBaseResult = { kind: 'current' | 'merged' | 'dirty' } | { kind: 'conflicts'; files: string[] }
+
+/**
+ * Bring a task's branch up to date with its base by merging the latest base into it. A merge, not a rebase: the
+ * pull request is never rewritten, so the push that follows is a plain one. Uncommitted work is never touched, and
+ * a merge with conflicts is undone, naming the files.
+ * @param folder - a task's worktree.
+ */
+export async function gitMergeBase(folder: string): Promise<MergeBaseResult> {
+  ensureFolder(folder)
+  const status = await gitStatus(folder)
+  if (!status.repo) throw new Error('This folder is not a git repository.')
+  if (status.files.length > 0) return { kind: 'dirty' }
+  const base = (await baseBranch(folder)) ?? 'main'
+  if ((await git(folder, ['check-ref-format', `refs/heads/${base}`])).code !== 0) throw new Error('The base branch has an invalid name.')
+  const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], NETWORK_MS)
+  if (fetched.code !== 0) throw failure(fetched, `Git could not fetch the latest ${base}.`)
+  if ((await git(folder, ['merge-base', '--is-ancestor', `origin/${base}`, 'HEAD'])).code === 0) return { kind: 'current' }
+  const merged = await git(folder, ['merge', '--no-edit', '-m', `Merge the latest ${base} into this task`, `origin/${base}`])
+  if (merged.code === 0) return { kind: 'merged' }
+  const files = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
+  await git(folder, ['merge', '--abort'])
+  return { kind: 'conflicts', files }
+}
+
 /**
  * Bring the branch up to date from origin, only when it can move forward without a merge.
  * @param folder - a project's folder.

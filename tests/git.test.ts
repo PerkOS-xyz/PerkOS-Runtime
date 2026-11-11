@@ -3,7 +3,7 @@ import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { gitBranch, gitCommit, gitDiff, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+import { gitBranch, gitCommit, gitDiff, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
 
 import { scratchPush } from './scratch-push'
 
@@ -164,5 +164,43 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     const pulled = await gitPull(repo)
     expect(pulled.behind).toBe(0)
     expect(sh(repo, 'log', '-1', '--format=%s').trim()).toBe('Hours')
+  })
+})
+
+describe('bringing a task branch up to date with main', () => {
+  /** A task branch from the first commit, and main moved on by another merge. */
+  function behind(mainFile: string, mainText: string): void {
+    sh(repo, 'switch', '-q', '-c', 'task')
+    writeFileSync(join(repo, 'task.md'), 'task work\n')
+    sh(repo, 'add', '-A'); sh(repo, 'commit', '-q', '-m', 'Task')
+    sh(repo, 'switch', '-q', 'main')
+    writeFileSync(join(repo, mainFile), mainText)
+    sh(repo, 'add', '-A'); sh(repo, 'commit', '-q', '-m', 'Main moved'); sh(repo, 'push', '-q', 'origin', 'main')
+    sh(repo, 'reset', '-q', '--hard', 'HEAD~1')
+    sh(repo, 'switch', '-q', 'task')
+  }
+
+  it('merges the latest main without rewriting the branch', async () => {
+    behind('menu.md', '# Menu\n')
+    const before = sh(repo, 'rev-parse', 'HEAD').trim()
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'merged' })
+    expect(readFileSync(join(repo, 'menu.md'), 'utf8')).toBe('# Menu\n')
+    expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD')).toContain(before)
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'current' })
+  })
+
+  it('undoes a merge with conflicts and names the files', async () => {
+    behind('task.md', 'main wrote this\n')
+    const before = sh(repo, 'rev-parse', 'HEAD').trim()
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'conflicts', files: ['task.md'] })
+    expect(sh(repo, 'rev-parse', 'HEAD').trim()).toBe(before)
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+  })
+
+  it('leaves uncommitted work alone', async () => {
+    behind('menu.md', '# Menu\n')
+    writeFileSync(join(repo, 'task.md'), 'not committed\n')
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'dirty' })
+    expect(readFileSync(join(repo, 'task.md'), 'utf8')).toBe('not committed\n')
   })
 })
