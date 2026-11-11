@@ -298,6 +298,9 @@ button { cursor: pointer; }
 
 .role[aria-pressed='true'] { color: var(--text); border-color: rgba(255, 178, 122, 0.55); background: rgba(255, 106, 43, 0.08); }
 
+.dialog.close-cycle-confirm { margin: auto; color: var(--text); }
+.close-cycle-confirm::backdrop { background: rgba(6, 4, 3, 0.66); backdrop-filter: blur(6px); }
+
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 
 .error-line { color: var(--danger); font-size: 13px; margin: 0 0 10px; }
@@ -762,9 +765,13 @@ button { cursor: pointer; }
 .task-parents select { flex: 1; min-width: 160px; }
 .parent-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); font-size: 12.5px; }
 .parent-chip[data-done='true'] { color: var(--ok); border-color: rgba(127, 214, 163, 0.35); }
-.parent-chip button { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
-.parent-chip button:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.parent-chip-remove { flex: 0 0 18px; display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
+.parent-chip-remove:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
 .parent-chip svg { width: 12px; height: 12px; }
+.parent-chip-link { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.parent-chip-link:hover { text-decoration: underline; }
+.parent-chip-status { flex-shrink: 0; color: var(--text-muted); }
+
 /* What the lead's Sparky needs from the person, above the columns: amber, like everything waiting for them. */
 .lead-notes { margin: 16px 24px 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); }
 .lead-notes header { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; font-weight: 650; color: var(--warn); }

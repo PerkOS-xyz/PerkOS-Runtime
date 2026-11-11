@@ -1,3 +1,5 @@
+import { CloseCycleConfirm } from './CloseCycleConfirm'
+import { TaskChip } from './TaskChip'
 import { MergeApproval } from './MergeApproval'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
@@ -67,6 +69,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
 }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
+  const [closingCycle, setClosingCycle] = useState(false)
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
@@ -170,7 +173,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           {renderControls(layout.settings)}
-          <button type="button" disabled={readOnly} onClick={() => { if (window.confirm(`Close Cycle ${cycle?.number ?? 1}? Done tasks stay here. Backlog, In progress and Review tasks move to the next cycle.`)) void window.perkos.projects.closeCycle(project.id, current).catch(failure => setError(String(failure))) }}>Close cycle</button>
+          <button type="button" disabled={readOnly} onClick={() => { closeSettings(); setClosingCycle(true) }}>Close cycle</button>
           <label>Project key <input aria-label="Project key" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /></label>
         </section>
       </header>
@@ -304,7 +307,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <h2>{archivedTask.code} {archivedTask.name}</h2>
         <p>Read only · {archivedTask.status}</p><p>{archivedTask.prompt}</p>
         <p>{archivedTask.result}</p>
-        {(['Predecessors', 'Successors'] as const).map(label => <section key={label}><h3>{label}</h3>{tasks.filter(t => label === 'Predecessors' ? archivedTask.parents?.includes(t.id) : t.parents?.includes(archivedTask.id)).map(t => <button type="button" className="ghost" key={t.id} onClick={() => setDialog({ task: t })}>{t.code ?? t.name} · {t.status}</button>)}</section>)}
+        {(['Predecessors', 'Successors'] as const).map(label => <section key={label}><h3>{label}</h3><div className="task-parents">{tasks.filter(t => label === 'Predecessors' ? archivedTask.parents?.includes(t.id) : t.parents?.includes(archivedTask.id)).map(t => <TaskChip key={t.id} task={t} onOpen={() => setDialog({ task: t })} />)}</div></section>)}
         <button type="button" className="ghost" onClick={() => setDialog(undefined)}>Close</button>
       </dialog>}
       {dialog !== undefined && archivedTask === undefined && (
@@ -319,6 +322,12 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           onClose={() => setDialog(undefined)}
         />
       )}
+      {closingCycle && <CloseCycleConfirm number={cycle?.number ?? 1}
+        onCancel={() => setClosingCycle(false)}
+        onConfirm={() => {
+          setClosingCycle(false)
+          void window.perkos.projects.closeCycle(project.id, current).catch(failure => setError(String(failure)))
+        }} />}
       {planning && <PlanDialog project={project} agents={agents} crews={crews} onClose={() => setPlanning(false)} />}
     </main>
   )
