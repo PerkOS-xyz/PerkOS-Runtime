@@ -24,3 +24,13 @@ const api = buildApi(call, listener => {
 })
 
 contextBridge.exposeInMainWorld('perkos', api)
+
+// Desktop lifecycle stays separate from the API exposed to linked computers.
+contextBridge.exposeInMainWorld('runtimeLifecycle', {
+  onQuit: (listener: (count: number | null) => void) => {
+    const handler = (_event: IpcRendererEvent, count: number | null): void => listener(count)
+    ipcRenderer.on('perkos:quit-request', handler)
+    return () => ipcRenderer.removeListener('perkos:quit-request', handler)
+  },
+  answer: (accepted: boolean) => ipcRenderer.send('perkos:quit-answer', accepted),
+})
