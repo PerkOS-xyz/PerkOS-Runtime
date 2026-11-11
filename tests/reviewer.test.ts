@@ -84,13 +84,60 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   expect(asked[0]!.messages[0]!.content).toContain('Result')
   expect(asked[0]!.messages[0]!.content).toContain('Tests')
 })
-it('no reviewer leaves the task to the person', async () => {
+it('no reviewer waits without choosing the author', async () => {
   const ctx = await machine(); const { task: t } = task(ctx, 'reviewer')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
   expect(asked).toHaveLength(0)
+})
+it.each([
+  'No reachable reviewer other than the author. The person needs to review this task.',
+  'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.',
+])('retries an availability notice when a reviewer appears: %s', async notice => {
+  const ctx = await machine(); const { task: t } = task(ctx, 'reviewer')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: notice })
+  expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Waiting for a reviewer')
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(0)
+  reviewer(ctx)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBeUndefined()
+  expect(asked).toHaveLength(1)
+})
+it.each([
+  'Stopped after 3 reviewer rounds. The person needs to review this task.',
+  'Person decided.',
+  'Waiting for you: diff too large for m',
+])('does not retry a final notice: %s', async reviewNotice => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice })
+  reviewer(ctx)
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe(reviewNotice)
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(asked).toHaveLength(0)
+})
+it('chooses an incoming linked reviewer only while online and runs on that computer', async () => {
+  const a = await machine(); const b = await machine()
+  const { task: t, project } = task(a, 'reviewer'); const remote = reviewer(b)
+  b.projects.adopt(project)
+  a.oplog.apply('global', b.oplog.since('global', {}))
+  expect(a.nodes.list()).toHaveLength(0)
+  a.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(a, t.id)
+  expect(a.projects.reviews(project.id)).toHaveLength(0)
+  a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: true })
+  await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
+  expect(a.projects.reviews(project.id)[0]).toMatchObject({ agentId: remote.id, nodeId: b.nodes.self().id })
+  expect(a.projects.task(t.id)?.reviewNotice).toBeUndefined()
+  const scope = `project:${project.id}`
+  b.oplog.apply(scope, a.oplog.since(scope, {}))
+  await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
+  expect(asked[0]?.bot.id).toBe(remote.id)
+  a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
+  expect(a.nodes.reachable().has(b.nodes.self().id)).toBe(false)
 })
 it('send back reruns the author and counts rounds', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
