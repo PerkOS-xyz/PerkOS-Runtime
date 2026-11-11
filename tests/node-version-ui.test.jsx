@@ -1,0 +1,63 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, expect, it, vi } from 'vitest'
+import { useNodes } from '../src/renderer/src/nodes/useNodes'
+import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { RailProjects } from '../src/renderer/src/work/RailProjects'
+import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcrossNodes'
+
+let root
+let listeners
+const initial = { id: 'mini', name: 'Mac mini', url: 'http://mini:3170', state: 'online', linkedAt: 1, queued: [], version: '4f60a52', updatingTo: '66d3146', updateError: 'old failure' }
+function Chip() {
+  const { nodes, teams } = useNodes()
+  const { projects } = useProjectsAcrossNodes(nodes)
+  return <>
+    <RailProjects projects={projects} nodes={nodes} openProjectId="project" onAllProjects={() => {}} onBoard={() => {}} onOpenLocal={() => {}} onOpenRemote={() => {}} onAdopt={async () => {}} />
+    <NodesView nodes={nodes} teams={teams} onChat={() => {}} />
+  </>
+}
+afterEach(() => {
+  act(() => root?.unmount())
+  vi.unstubAllGlobals()
+})
+async function mount() {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  listeners = new Set()
+  window.perkos = {
+    nodes: {
+      self: vi.fn().mockResolvedValue({ id: 'studio', name: 'Mac Studio', version: '21843bd' }),
+      list: vi.fn().mockResolvedValue([initial]),
+      call: vi.fn(async (_id, method) => method === 'projects.overview' ? [{ projectId: 'project', orgId: 'org', name: 'Runtime', folder: '/tmp/runtime', working: 0, waiting: 0, threads: [], updatedAt: 0 }] : []),
+    },
+    projects: { overview: vi.fn().mockResolvedValue([]) },
+    folders: { info: vi.fn().mockResolvedValue({ picker: false, home: '/tmp', example: '/tmp' }) },
+    onEvent: callback => { listeners.add(callback); return () => listeners.delete(callback) },
+  }
+  const container = document.createElement('div')
+  root = createRoot(container)
+  await act(async () => root.render(<Chip />))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  return container
+}
+function listener(event) { for (const callback of listeners) callback(event) }
+function expectVersion(container, version) {
+  expect(container.querySelector('.rail-chip[data-local="false"]').textContent).toBe(`Mac mini · ${version}`)
+  expect(container.querySelector('.rail-folder-where').textContent).toBe(`Mac mini · ${version}`)
+  expect(container.querySelector('[aria-label="Mac mini"] h2').textContent).toBe(`Mac mini · ${version}`)
+}
+it('updates the chip immediately when a linked computer reports a new version', async () => {
+  const container = await mount()
+  expect(container.textContent).toContain('Mac mini · 4f60a52')
+  act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'computer', computer: { version: '66d3146' } } }))
+  expectVersion(container, '66d3146')
+  expect(container.querySelector('[aria-label="Mac mini"]').textContent).not.toContain('old failure')
+  expect(window.perkos.nodes.list).toHaveBeenCalledTimes(1)
+})
+it('reloads the linked version when its event stream resets after restart', async () => {
+  const container = await mount()
+  window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '66d3146', updatingTo: undefined, updateError: undefined }])
+  await act(async () => listener({ type: 'node/reset', nodeId: 'mini' }))
+  expectVersion(container, '66d3146')
+})
