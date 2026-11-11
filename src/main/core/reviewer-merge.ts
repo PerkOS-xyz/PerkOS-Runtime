@@ -14,6 +14,16 @@ import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
 
+/** GitHub check runs and legacy commit statuses both gate a person-approved merge. */
+export async function requireGithubChecks(repo: string, head: string, github = hostGithub): Promise<void> {
+  const checks = JSON.parse(await github(['api', `repos/${repo}/commits/${head}/check-runs?per_page=100`]))
+  const failed = (checks.check_runs ?? []).filter((c: { conclusion: string }) => !['success', 'neutral', 'skipped'].includes(c.conclusion))
+  if (checks.total_count > 100) throw new Error('There are too many checks to read')
+  if (failed.length) throw new Error('Checks failed or are still running: ' + failed.map((c: { name: string }) => c.name).join(', '))
+  const status = JSON.parse(await github(['api', `repos/${repo}/commits/${head}/status`]))
+  if (status.total_count > 0 && status.state !== 'success') throw new Error('Checks failed or are still running: ' + (status.statuses ?? []).filter((s: { state: string }) => s.state !== 'success').map((s: { context: string }) => s.context).join(', '))
+}
+
 /** Capture all content, including untracked files, without changing the real index. */
 export async function reviewedTree(folder: string): Promise<string> {
   const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
@@ -29,7 +39,7 @@ export async function reviewedTree(folder: string): Promise<string> {
   } finally { isolated.dispose(); await rm(temporary, { recursive: true, force: true }) }
 }
 
-export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true): Promise<string> {
+export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const command = async (args: string[], cwd = folder): Promise<string> => {
     const result = await git(cwd, args)
@@ -38,22 +48,26 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   }
   let temporary: string | undefined
   try {
-    if (task.ownerNode !== nodeId) wait('only the owner computer may merge')
-    if (review.state !== 'approved' || review.finishedAt === undefined) wait('reviewer approval missing')
-    if (project.review !== 'reviewer') wait('person review required')
+    if (!acceptedHead && task.ownerNode !== nodeId) wait('only the owner computer may merge')
+    if ((!acceptedHead && review.state !== 'approved') || review.finishedAt === undefined) wait('reviewer approval missing')
+    if (!acceptedHead && project.review !== 'reviewer') wait('person review required')
     if (task.reviewDiffCut) wait('diff too large for the reviewer')
-    if (review.agentId === task.agentId) wait('reviewer is the author')
+    if (!acceptedHead && review.agentId === task.agentId) wait('reviewer is the author')
     if (!task.pushRepo || !task.branch || !task.pr) wait('no GitHub destination')
     const repo = task.pushRepo!
     const pr = JSON.parse(await github(['api', `repos/${repo}/pulls/${task.pr!.split('/').pop()}`]))
     if (pr.number !== Number(task.pr!.split('/').pop()) || pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
+    if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
+    if (acceptedHead ? pr.mergeable !== true : pr.mergeable === false) wait('The pull request has conflicts')
+    if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
     const baseName = JSON.parse(await github(['api', `repos/${repo}`])).default_branch as string
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
     const base = await command(['rev-parse', `refs/remotes/origin/${baseName}`])
     const head = await command(['rev-parse', 'HEAD'])
     if (head !== pr.head.sha) wait('pull request head changed')
-    if (!task.reviewTree || await command(['rev-parse', head + '^{tree}']) !== task.reviewTree) wait('changed after review')
+    if (!acceptedHead && (!task.reviewTree || await command(['rev-parse', head + '^{tree}']) !== task.reviewTree)) wait('changed after review')
     const ancestor = await command(['merge-base', base, head])
     const reviewDiff = await git(folder, ['diff', ancestor, head])
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
@@ -92,6 +106,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     if ((await git(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
     // Never merge a different head, or knowingly merge against a newer base.
     const current = JSON.parse(await github(['api', `repos/${repo}/git/ref/heads/${baseName}`]))
+    if (acceptedHead) await requireGithubChecks(repo, head, github)
     if (!stillApproved()) wait('task or project changed during checks')
     if (await command(['rev-parse', 'HEAD']) !== head) wait('task branch changed during checks')
     if (current.object.sha !== base) wait('default branch changed during checks')

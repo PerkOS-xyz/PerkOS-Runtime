@@ -76,6 +76,7 @@ export type WorkRecord = Partial<{
   pushRepo: string | null
   branch: string | null
   worktree: string | null
+  approvedHead: string | null
   pr: string | null
   dispatchState: DispatchState | null
   proof: TaskProof[] | null
@@ -124,7 +125,7 @@ export class Projects extends Service {
       if (projectId === undefined) return
       this.ensureCodes(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -160,7 +161,7 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines'> {
@@ -182,6 +183,27 @@ export class Projects extends Service {
     if (!Number.isSafeInteger(maxLines) || maxLines < 0) throw new Error('Changed lines must be a nonnegative integer.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean), mergeMaxLines: maxLines })
     return this.project(id)!
+  }
+
+  merger(id: string): Project['merger'] {
+    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as Project['merger']
+    return value && typeof value.nodeId === 'string' && typeof value.agentId === 'string' && typeof value.name === 'string' ? value : undefined
+  }
+
+  setMerger(id: string, merger: Project['merger']): Project {
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: merger ?? null })
+    return this.project(id)!
+  }
+
+  mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
+    const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
+    if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
+    return value as Task['mergeRequest']
+  }
+
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>): void {
+    if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
+    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -360,7 +382,7 @@ export class Projects extends Service {
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
-        return task === undefined ? [] : [{ ...task, reviews: this.reviews(projectId).filter(review => review.taskId === task.id) }]
+        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviews(projectId).filter(review => review.taskId === task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -516,7 +538,7 @@ export class Projects extends Service {
     const projectId = found === undefined ? undefined : scopeProject(found.scope)
     if (found === undefined || projectId === undefined) return undefined
     const task = readTask(projectId, id, found.fields, this.ctx.oplog.changedAt(found.scope, TASK).get(id), this.ctx.oplog.conflicts(found.scope))
-    return task === undefined ? undefined : { ...task, reviews: this.reviews(projectId).filter(review => review.taskId === id) }
+    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviews(projectId).filter(review => review.taskId === id) }
   }
 
   /**
@@ -549,7 +571,7 @@ export class Projects extends Service {
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined) fields['status'] = record.status
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }

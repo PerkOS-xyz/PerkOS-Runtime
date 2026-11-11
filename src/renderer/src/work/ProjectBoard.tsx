@@ -1,3 +1,4 @@
+import { MergeApproval } from './MergeApproval'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
@@ -150,7 +151,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
     chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
-    folderAndPermissions: <ProjectFolder project={project} onError={setError} />,
+    folderAndPermissions: <ProjectFolder crews={crews} project={project} onError={setError} />,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
     checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
     terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => { closeSettings(); setTerminal(open => !open) }} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
@@ -285,6 +286,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 )}
                             </span>
                           </button>
+                          <MergeApproval project={project} task={task} />
                         </li>
                       )
                     })}
@@ -326,7 +328,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
  * Where the project's agents work: a folder on this computer, and how far they
  * may reach there. Without one, they only talk.
  */
-function ProjectFolder({ project, onError }: { project: Project; onError: (text: string) => void }) {
+function ProjectFolder({ project, onError, crews }: { crews: Crew[]; project: Project; onError: (text: string) => void }) {
   const name = project.folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const access = project.access ?? 'ask'
   const fail = (failure: unknown): void => onError(failure instanceof Error ? failure.message : String(failure))
@@ -371,6 +373,10 @@ function ProjectFolder({ project, onError }: { project: Project; onError: (text:
           </button>
         </div>
       )}
+      <label className="review-select">Who merges <select aria-label="Who merges" value={project.merger ? project.merger.nodeId + ':' + project.merger.agentId : ''} onChange={event => {
+        const picked = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: agent.name + ' on ' + crew.short }))).find(item => item.nodeId + ':' + item.agentId === event.target.value)
+        void window.perkos.projects.setMerger(project.id, picked).catch(fail)
+      }}><option value="">You, on GitHub</option>{crews.flatMap(crew => crew.agents.map(agent => <option key={crew.nodeId + ':' + agent.id} value={crew.nodeId + ':' + agent.id}>{agent.name} on {crew.short}</option>))}</select></label>
       <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
         <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
       </select></label>

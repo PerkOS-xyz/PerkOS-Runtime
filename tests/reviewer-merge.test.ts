@@ -194,3 +194,51 @@ it.each([1e9, -1, NaN, '60000', undefined, 1.5, Infinity, 60000])('bounds untrus
   expect(result).toContain(limit === 60000 ? 'Merged by' : 'diff too large for the reviewer')
   expect(merged).toBe(limit === 60000)
 })
+
+it('a person approval is bound to the displayed head', async () => {
+  project.review = 'person'
+  task.approvedHead = 'outdated-head'
+  const notice = await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, 'outdated-head')
+  expect(notice).toContain('The pull request changed after you looked at it')
+  expect(merged).toBe(false)
+})
+it('a person approval runs the gates and merges on the selected computer', async () => {
+  project.review = 'person'
+  const personGithub = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('Merged by')
+  expect(merged).toBe(true)
+})
+it('person approval cannot bypass sensitive paths', async () => {
+  write('.github/test', 'change'); commit()
+  const personGithub = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('sensitive path')
+  expect(merged).toBe(false)
+})
+it('blocks failed GitHub checks and shows their names', async () => {
+  const personGithub = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [{ name: 'Tests', conclusion: 'failure' }] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('Tests')
+  expect(merged).toBe(false)
+})
+it('a merge click cannot approve a head that Approve never shipped', async () => {
+  task.approvedHead = 'previously-approved-head'
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)).toContain('The pull request changed after you approved it. Review it again.')
+  expect(merged).toBe(false)
+})
