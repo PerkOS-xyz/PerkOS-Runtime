@@ -63,6 +63,7 @@ function readProject(value: unknown): Project | undefined {
 export type WorkRecord = Partial<{
   reviewRounds: number | null
   reviewRetry: Task['reviewRetry'] | null
+  repair: Task['repair'] | null
   reviewNotice: string | null
   reviewAttempt: string | null
   reviewDiffSize: string | null
@@ -128,7 +129,7 @@ export class Projects extends Service {
       if (projectId === undefined) return
       this.ensureCodes(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -164,7 +165,7 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeAfterApproval'> {
@@ -250,6 +251,17 @@ export class Projects extends Service {
     if (clean.length > 20) throw new Error('Allow up to 20 commands.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: clean })
     return this.withBoard(project)
+  }
+
+  /** Sparky moves stuck work on its own unless the person turned it off. */
+  selfRepair(projectId: string): boolean {
+    return this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['selfRepair'] !== false
+  }
+
+  setSelfRepair(id: string, on: boolean): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { selfRepair: on })
+    return this.project(id)!
   }
 
   private autoRun(projectId: string): boolean {
@@ -610,7 +622,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

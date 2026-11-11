@@ -194,6 +194,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   return (
                     <li key={message.id}>
                       <span className="lead-note-text">{message.text}</span>
+                      {message.action !== undefined && <button type="button" onClick={() => void window.perkos.coordination.act(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>{message.action.label}</button>}
                       {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
                       <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
                     </li>
@@ -276,6 +277,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
+                            {task.repair !== undefined && task.repair.note !== '' && task.status !== 'Done' && <span className="board-card-repair" title={task.repair.note}>{task.repair.note}</span>}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
@@ -392,6 +394,7 @@ function ProjectFolder({ project, onError, crews }: { crews: Crew[]; project: Pr
         void window.perkos.projects.setMerger(project.id, picked).catch(fail)
       }}><option value="">You, on GitHub</option>{crews.flatMap(crew => crew.agents.map(agent => <option key={crew.nodeId + ':' + agent.id} value={crew.nodeId + ':' + agent.id}>{agent.name} on {crew.short}</option>))}</select></label>
       <label className="review-select">After you approve <select aria-label="After you approve" value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => void window.perkos.projects.setMergeAfterApproval(project.id, event.target.value === 'auto').catch(fail)}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select></label>
+      <label className="review-select">Stuck work <select aria-label="Stuck work" value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => void window.perkos.projects.setSelfRepair(project.id, event.target.value === 'sparky').catch(fail)}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select></label>
       <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
         <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
       </select></label>

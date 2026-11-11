@@ -15,7 +15,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
+import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
 import { projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
@@ -25,6 +25,7 @@ import type {} from './orgs'
 import type {} from './projects'
 import type {} from './roster'
 import type {} from './work'
+import type {} from './repair'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -60,8 +61,19 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     text: fields['text'],
     ...(fields['ok'] === true ? { ok: true } : {}),
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
+    ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
     ts: typeof fields['ts'] === 'number' ? fields['ts'] : 0,
   }
+}
+
+function readAction(value: unknown): CoordinationAction | undefined {
+  const kind = field(value, 'kind')
+  const label = field(value, 'label')
+  if (typeof label !== 'string') return undefined
+  if (kind === 'review-again') return { kind, label }
+  const parentId = field(value, 'parentId')
+  if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
+  return undefined
 }
 
 /** What the lead's Sparky decided about a failing task. */
@@ -162,6 +174,39 @@ export class Coordinator extends Service {
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, from: self.id, fromName: self.name, ts: Date.now() })
     return id
+  }
+
+  /**
+   * Ask the person one question about a task, with an optional button that
+   * Sparky carries out when they press it.
+   * @returns the message id.
+   */
+  ask(task: Task, text: string, action?: CoordinationAction): string {
+    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }) })
+  }
+
+  /**
+   * The person pressed a message's button: do what it says, then settle it.
+   * @param projectId - the project.
+   * @param messageId - the message.
+   */
+  act(projectId: string, messageId: string): void {
+    const message = this.messages(projectId).find(each => each.id === messageId)
+    if (message === undefined) throw new Error('That message is gone.')
+    if (message.ok === true) return
+    const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId)
+    if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
+    const scope = projectScope(projectId)
+    if (message.action.kind === 'drop-wait') {
+      const parentId = message.action.parentId
+      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) })
+      const parent = this.ctx.projects.task(parentId)
+      this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
+      return
+    }
+    // Only the owner computer reviews its task; another one carries the request to it.
+    const started = this.ctx.get('repair')?.reviewAgain(task) === true
+    this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `Sparky is reviewing ${task.name} again.`, ...(started ? {} : { carry: true }) })
   }
 
   reviewEscalation(task: Task, note: string): void {

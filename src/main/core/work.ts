@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { git, hostGithub, gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
@@ -690,6 +690,9 @@ export class Work extends Service {
       const candidates = nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
         .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
       const previous = task.reviewRetry
+      // Sparky asked for another reviewer: the one that could not judge it goes last.
+      const avoid = task.repair?.avoid
+      if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
@@ -762,6 +765,24 @@ export class Work extends Service {
    * @param taskId - the task.
    * @param note - what to change.
    */
+  /**
+   * Sparky's way out of a stuck review: forget the last review, its attempts
+   * and any approval waiting to merge, and review the task again.
+   * @param taskId - a task in Review that this computer owns.
+   * @param repair - what Sparky did, kept on the task.
+   * @returns whether the task will be reviewed again.
+   */
+  repairReview(taskId: string, repair: TaskRepair): boolean {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
+    this.ctx.projects.record(taskId, {
+      repair, reviewNotice: null, reviewAttempt: null, reviewRetry: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewDiffCut: null,
+      ...(task.dispatchState === 'awaiting_merge' ? { dispatchState: null } : {}),
+    })
+    queueMicrotask(() => void this.reviewTasks().catch(() => undefined))
+    return true
+  }
+
   sendBack(taskId: string, note: string): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
