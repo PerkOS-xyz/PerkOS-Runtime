@@ -134,12 +134,15 @@ export class Health extends Service {
       this.ctx.oplog.write(scope, 'health', signature, { rule: rule.id, cause, computer: self.name, version, at: Date.now() })
       told = true
       if (rule.appTask && this.isApp(project)) {
+        // One open task per cause: a new version must not file the same fix again.
+        const name = `Fix a repeated failure: ${cause.slice(0, 70)}`.trim()
+        if (this.ctx.projects.board(project.id).some(task => task.status !== 'Done' && task.name === name)) continue
         const tasks = [...new Set(recent.map(each => each.taskId).filter((id): id is string => id !== undefined))].map(id => this.ctx.projects.task(id)?.code ?? id).slice(0, 10)
         this.ctx.projects.createTask({
           projectId: project.id,
           ownerNode: self.id,
           priority: 'High',
-          name: `Fix a repeated failure: ${cause.slice(0, 70)}`,
+          name,
           prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${rule.id === 'repeated' ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })

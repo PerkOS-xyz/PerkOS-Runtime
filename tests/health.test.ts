@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -17,6 +17,7 @@ import { sharedData } from './shared-data'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 afterEach(async () => {
+  vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -91,6 +92,11 @@ it("adds a board task with the evidence in the app's own project instead", async
   expect(fix?.prompt).toContain(tasks[0]!.code!)
   expect(questions(ctx, made.id)).toHaveLength(0)
   // Once per cause and version.
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
+  expect(ctx.projects.board(made.id).filter(task => task.name.startsWith('Fix a repeated failure'))).toHaveLength(1)
+  // A new version does not file the same fix while that one is open.
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
   for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
   expect(ctx.projects.board(made.id).filter(task => task.name.startsWith('Fix a repeated failure'))).toHaveLength(1)
 })
