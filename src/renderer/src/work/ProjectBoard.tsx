@@ -1,3 +1,4 @@
+import { identityLabel } from '../../../shared/model'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { TaskChip } from './TaskChip'
@@ -289,7 +290,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                   <span className="board-card-agent">
                                     <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
                                     {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-                                    {agentName}
+                                    {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
                                   </span>
                                 )}
                             </span>

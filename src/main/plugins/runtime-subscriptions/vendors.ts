@@ -47,6 +47,7 @@ export interface AgentInput extends ChatInput {
 /** What a reader keeps between lines of one answer. */
 export interface ReadState {
   streamed: boolean
+  model?: string
   /** Tools started in this answer, by the vendor's id, until they end. */
   tools?: Map<string, ToolView>
   /** The folder the agent works in, for shorter paths. */
@@ -444,7 +445,7 @@ export const CLAUDE_CODE: Vendor = {
     ],
     stdin: prompt,
   }),
-  read: readMessages('Claude Code'),
+  read: withIdentity(readMessages('Claude Code')),
 }
 
 // Disables plug-in features Codex loads from outside config.toml even when
@@ -605,7 +606,29 @@ export const GROK: Vendor = {
     }
   },
   failure: grokFailure,
-  read: readMessages('Grok'),
+  read: withIdentity(readMessages('Grok')),
+}
+
+CODEX.read = withIdentity(CODEX.read)
+
+/** Runtime output is authoritative; configured aliases are never evidence. */
+export function reportedModel(line: unknown): string | undefined {
+  const payload = field(line, 'payload')
+  const config = field(line, 'config') ?? field(line, 'session') ?? payload
+  const usage = field(line, 'modelUsage')
+  const models = typeof usage === 'object' && usage !== null ? Object.keys(usage) : []
+  return text(field(line, 'model')) ?? text(field(config, 'model'))
+    ?? text(field(field(line, 'message'), 'model')) ?? (models.length === 1 ? models[0] : undefined)
+}
+
+function withIdentity(read: Vendor['read']): Vendor['read'] {
+  return (line, state) => {
+    const model = reportedModel(line)
+    const identity: RuntimeChunk[] = model !== undefined && model !== state.model
+      ? [{ type: 'identity', identity: { model } }] : []
+    if (model !== undefined) state.model = model
+    return [...identity, ...read(line, state)]
+  }
 }
 
 export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK]

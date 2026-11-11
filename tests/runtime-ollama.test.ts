@@ -24,6 +24,11 @@ async function fakeOllama(models: string[]): Promise<string> {
       response.end(JSON.stringify({ models: models.map(name => ({ name })) }))
       return
     }
+    if (request.url === '/api/show') {
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ details: { family: 'qwen3' } }))
+      return
+    }
     if (request.url === '/api/chat') {
       let body = ''
       request.on('data', chunk => { body += String(chunk) })
@@ -97,4 +102,15 @@ describe('runtime-ollama', () => {
     expect(['unavailable', 'needs-setup']).toContain(status?.state)
     expect(status?.detail).toMatch(/Optional\. If you use Ollama|Ollama is installed but not running/)
   })
+})
+
+
+it('reports the full Ollama tag confirmed by /api/show', async () => {
+  ctx = await boot(await fakeOllama(['qwen3-coder:30b']))
+  const chunks = []
+  for await (const chunk of ctx.runtimes.get('ollama')!.chat({
+    bot: { id: 'b', name: 'Builder', role: 'builder', runtime: 'ollama', model: '', instructions: '', createdAt: 0 },
+    model: 'qwen3-coder:30b', messages: [], signal: AbortSignal.timeout(2000),
+  })) chunks.push(chunk)
+  expect(chunks).toContainEqual({ type: 'identity', identity: { model: 'qwen3-coder:30b' } })
 })

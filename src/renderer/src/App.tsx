@@ -1,3 +1,4 @@
+import { agentModel } from '../../shared/model'
 import { activityStore } from './work/activity-store'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { FolderOpen, House, MonitorSmartphone, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
@@ -671,7 +672,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   onNotice: (text: string) => void
   onSent: (message: ChatMessage) => void
 }) {
-  const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+  const model = agentModel(bot)
   const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
   const [folder, setFolder] = useState<string | undefined>()
   const [access, setAccess] = useState<AccessMode>('ask')

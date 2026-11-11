@@ -1,3 +1,4 @@
+import { identityLabel } from '../../../shared/model'
 import { type ReactNode, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
@@ -365,7 +366,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         {(task?.reviews?.length ?? 0) > 0 && <section aria-label="Review rounds">
           <h3>Review rounds</h3>
           {task?.reviews?.map(review => <div key={review.id}>
-            <p>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString()}</p>
+            <p>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {identityLabel(review.observedRuntime)} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString()}</p>
             {review.note !== '' && <pre className="work-text">{review.note}</pre>}
             {(review.state === 'queued' || review.state === 'reviewing') && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>}
           </div>)}

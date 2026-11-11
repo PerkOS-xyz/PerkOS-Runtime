@@ -1,3 +1,4 @@
+import { agentModel } from '../../../shared/model'
 import { computerLabel, useComputer } from './useComputer'
 import { useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
@@ -86,7 +87,7 @@ function AgentList({ node, bots, team, onChat }: { node: NodeView; bots: Bot[]; 
     <ul className="overview-grid computer-agents">
       {bots.map(bot => {
         const runtime = team.runtimes.find(item => item.id === bot.runtime)
-        const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+        const model = agentModel(bot)
         const waiting = node.queued.filter(item => item.botId === bot.id).length
         return (
           <li key={bot.id}>

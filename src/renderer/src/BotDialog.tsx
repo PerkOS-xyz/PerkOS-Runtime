@@ -1,3 +1,4 @@
+import { agentModel } from '../../shared/model'
 import { useRef, useState } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
@@ -146,6 +147,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
         </div>
         <div className="field">
           <label htmlFor="bot-model">Model</label>
+          {bot && <small>Last run: {agentModel(bot)}</small>}
           <select id="bot-model" value={draft.model} onChange={event => set({ model: event.target.value })}>
             <option value="">Default{runtime?.defaultModel ? ` (${runtime.defaultModel})` : ''}</option>
             {runtime?.models.map(model => <option key={model} value={model}>{model}</option>)}

@@ -7,6 +7,7 @@ import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeStatus, ToolVie
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
+  | { type: 'identity'; identity: import('../../shared/contract').RuntimeIdentity }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */

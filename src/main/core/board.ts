@@ -85,6 +85,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const identity = fields['observedRuntime']
+  if (identity && typeof identity === 'object' && typeof (identity as Record<string, unknown>).model === 'string') optional.observedRuntime = identity as Task['observedRuntime']
   const retry = fields['reviewRetry']
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
   for (const key of ['reviewRounds', 'reviewedAt'] as const) {
