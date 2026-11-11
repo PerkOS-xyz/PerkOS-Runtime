@@ -133,6 +133,44 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it('starts no new task while Review is at its limit, except when the person starts one', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const codex = ctx.bots.create({ ...agent, name: 'Codex' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    expect(ctx.projects.project(project.id)?.reviewLimit).toBe(5)
+    expect(() => ctx.projects.setReviewLimit(project.id, -1)).toThrow()
+    expect(() => ctx.projects.setReviewLimit(project.id, 1.5)).toThrow()
+    expect(() => ctx.projects.setReviewLimit(project.id, 100)).toThrow()
+    expect(ctx.projects.setReviewLimit(project.id, 1).reviewLimit).toBe(1)
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First', priority: 'High', agentId: claude.id })
+    ctx.projects.createTask({ projectId: project.id, name: 'Second', agentId: codex.id })
+    const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', priority: 'Low', agentId: claude.id })
+    ctx.projects.setAutoRun(project.id, true)
+    // Both agents are free and Review is empty: two tasks start.
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second'])
+    releases.get('First')?.()
+    await expect.poll(() => ctx.projects.task(first.id)?.status, { timeout: 5000 }).toBe('Review')
+
+    // Review is full: Claude is free, and Third still waits.
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(third.id)?.status).toBe('Backlog')
+    expect(took).toEqual(['First', 'Second'])
+
+    // The person can still start it by hand.
+    ctx.work.start(third.id)
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second', 'Third'])
+    ctx.work.stop(third.id)
+
+    // No limit: the board runs as before.
+    const fourth = ctx.projects.createTask({ projectId: project.id, name: 'Fourth', agentId: claude.id })
+    expect(await ctx.scheduler.look()).toEqual([])
+    ctx.projects.setReviewLimit(project.id, 0)
+    await expect.poll(() => took, { timeout: 5000 }).toContain('Fourth')
+    expect(ctx.projects.task(fourth.id)?.status).toBe('In progress')
+    await ctx.fiber.dispose()
+  })
+
   it('tries a failed task once more, then leaves it to the person, and never starts again what the person stopped', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

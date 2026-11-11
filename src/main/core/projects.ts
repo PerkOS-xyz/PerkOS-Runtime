@@ -13,6 +13,7 @@ import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -130,7 +131,7 @@ export class Projects extends Service {
       if (projectId === undefined) return
       this.ensureCodes(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -166,7 +167,7 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeAfterApproval'> {
@@ -257,6 +258,19 @@ export class Projects extends Service {
   /** Sparky moves stuck work on its own unless the person turned it off. */
   selfRepair(projectId: string): boolean {
     return this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['selfRepair'] !== false
+  }
+
+  /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+  reviewLimit(projectId: string): number {
+    const saved = this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['reviewLimit']
+    return typeof saved === 'number' && Number.isInteger(saved) && saved >= 0 && saved <= REVIEW_LIMIT_MAX ? saved : REVIEW_LIMIT
+  }
+
+  setReviewLimit(id: string, limit: number): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    if (!Number.isInteger(limit) || limit < 0 || limit > REVIEW_LIMIT_MAX) throw new Error(`The Review limit is a whole number from 0 to ${REVIEW_LIMIT_MAX}; 0 means no limit.`)
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { reviewLimit: limit })
+    return this.project(id)!
   }
 
   setSelfRepair(id: string, on: boolean): Project {

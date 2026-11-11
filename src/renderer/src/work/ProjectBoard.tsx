@@ -9,6 +9,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { reviewHoldNotice } from '../../../shared/review-limit'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
@@ -158,6 +159,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     && (task.dispatchState === undefined || task.dispatchState === 'held' || task.dispatchState === 'failed')
     && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const autoRun = project.autoRun === true
+  const holdNotice = reviewHoldNotice(project, tasks)
   const toggleAutoRun = (): void => {
     setError(undefined)
     window.perkos.projects.setAutoRun(project.id, !autoRun).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
@@ -246,6 +248,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                     <span>{status}</span>
                     <span className="board-count">{column.length}</span>
                   </header>
+                  {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <ul className="board-cards">
                     {column.map((task, index) => {
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))

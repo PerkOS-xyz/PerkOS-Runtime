@@ -10,6 +10,7 @@
  * row (`failed`); those start again when the person starts them. Tasks with no
  * computer yet are for the person, or the leader, to give one.
  */
+import { reviewHold, reviewHoldLine } from '../../shared/review-limit'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskPriority } from '../../shared/contract'
 import { waitingFor } from '../../shared/tasks'
@@ -91,6 +92,9 @@ export class Scheduler extends Service {
     return this.looking
   }
 
+  /** The projects whose new tasks wait for Review to empty, to log each hold once. */
+  private readonly holding = new Set<string>()
+
   private async startReady(): Promise<string[]> {
     // The emergency stop: nothing starts on its own until Resume.
     if (this.ctx.get('brakes')?.stopped === true) return []
@@ -101,6 +105,14 @@ export class Scheduler extends Service {
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
+      // Finish before starting more: with Review at its limit, nothing new starts on its own.
+      const hold = reviewHold(project, board)
+      if (hold.held !== this.holding.has(project.id)) {
+        if (hold.held) this.holding.add(project.id)
+        else this.holding.delete(project.id)
+        this.ctx.get('log')?.write('info', hold.held ? 'scheduler.held' : 'scheduler.released', { projectId: project.id, msg: reviewHoldLine(hold), data: hold })
+      }
+      if (hold.held) continue
       const waiting = waitingFor(board)
       const ready = board
         .filter(task => task.ownerNode === self && task.status === 'Backlog' && task.dispatchState === undefined && (waiting.get(task.id)?.length ?? 0) === 0)

@@ -668,6 +668,9 @@ button { cursor: pointer; }
 .board-col[data-over='true'] { border-color: rgba(255, 178, 122, 0.55); background: rgba(255, 106, 43, 0.06); }
 .board-col-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; font-weight: 700; font-size: 13.5px; }
 .board-col-head i { width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
+/* Why nothing new starts: Review is at its limit. */
+.board-col-hold { margin: 0 12px 8px; padding: 6px 9px; border-radius: 9px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.07); color: var(--warn); font-family: var(--font-mono); font-size: 11px; line-height: 1.4; }
+.board-col-hold::before { content: '◷ '; }
 .board-col[data-status='In progress'] .board-col-head i { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.6); }
 .board-col[data-status='Review'] .board-col-head i { background: var(--warn); }
 .board-col[data-status='Done'] .board-col-head i { background: var(--ok); }

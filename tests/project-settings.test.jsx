@@ -13,7 +13,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -66,6 +66,9 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   expect(api.setMergePolicy).toHaveBeenCalledWith('p', ['private/**', '.env'], 600)
   await change(field('Maximum changed lines'), '900', true)
   expect(api.setMergePolicy).toHaveBeenLastCalledWith('p', project.mergeSensitivePaths, 900)
+  expect(field('Review limit').value).toBe('5')
+  await change(field('Review limit'), '3', true)
+  expect(api.setReviewLimit).toHaveBeenCalledWith('p', 3)
   await change(field('Task code prefix'), 'WORK', true)
   expect(api.update).toHaveBeenCalledWith('p', { key: 'WORK' })
   await click('+ Allow a command')
