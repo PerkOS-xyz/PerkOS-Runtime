@@ -670,6 +670,14 @@ export class Work extends Service {
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       // The project's own checks run on the work before the person sees it.
       const proof = worktree === undefined ? undefined : await this.check(run, worktree, project)
+      const current = this.ctx.projects.task(taskId)
+      if (worktree && current && !current.pr && current.pushRepo && current.branch && this.ctx.projects.owns(current)) {
+        const pr = await this.pullRequests.find(worktree, { github: current.pushRepo, branch: current.branch }).catch(() => undefined)
+        const latest = this.ctx.projects.task(taskId)
+        if (pr?.state === 'OPEN' && latest && !latest.pr && this.ctx.projects.owns(latest)) {
+          this.ctx.projects.record(taskId, { pr: pr.url })
+        }
+      }
       this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) })
     } catch (error) {
       const stopped = run.controller.signal.aborted
