@@ -75,9 +75,11 @@ export interface BotRuntime {
   chat(request: RuntimeChatRequest): AsyncIterable<RuntimeChunk>
   /** True when `chat` can work in a folder with the runtime's own agent (Claude Code, Codex), reading `workspace`. */
   readonly worksInFolders?: boolean
+  /** Use native chat even when route metadata is available. */
+  readonly chatOnly?: boolean
   /**
-   * Where the agent engine can run this model with tools. Runtimes without it
-   * (the person's own CLIs) answer through `chat` only.
+   * Model route and context metadata. The agent engine can use this endpoint
+   * with tools unless chatOnly is true. Runtimes without it answer through chat.
    * @param model - the model to use, already resolved.
    * @param avoid - route ids not to use this time, such as one that just failed.
    * @returns the endpoint, or throws with a sentence the person can act on.

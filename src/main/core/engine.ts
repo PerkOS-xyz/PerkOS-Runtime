@@ -81,7 +81,7 @@ export class Engine extends Service {
    * @returns whether it can run agents with tools.
    */
   serves(runtime: BotRuntime): boolean {
-    return runtime.route !== undefined
+    return runtime.route !== undefined && runtime.chatOnly !== true
   }
 
   private stored(): Record<string, Stored> {
@@ -108,7 +108,7 @@ export class Engine extends Service {
   async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
     if (this.ctx.get('nodes')?.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
     const runtime = turn.runtime
-    if (runtime.route === undefined) throw new Error('This agent\'s model cannot work in a folder yet.')
+    if (runtime.route === undefined || runtime.chatOnly === true) throw new Error('This agent\'s model cannot work in a folder yet.')
     let route = await runtime.route(turn.model)
     const kernel = await this.start(turn.onStatus)
 
