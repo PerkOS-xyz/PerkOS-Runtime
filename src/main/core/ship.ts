@@ -8,7 +8,7 @@
  */
 import type { GitPullRequest, Task } from '../../shared/contract'
 import { checksOf } from '../../shared/proof'
-import { gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
+import { git, gitCommit, gitCommitsAhead, gitExclude, gitFindPullRequest, gitOpenPullRequest, gitPullRequestAt, gitPush, gitStatus, gitWorkDiffContext } from './git'
 
 /** Opening and reading pull requests; the GitHub CLI signed in on this computer unless a test gives its own. */
 export interface PullRequests {
@@ -21,7 +21,7 @@ export const githubPullRequests: PullRequests = { open: gitOpenPullRequest, find
 
 /** What approving did with the work. */
 export type Shipped =
-  | { kind: 'pr'; pr: GitPullRequest }
+  | { kind: 'pr'; pr: GitPullRequest; head: string }
   /** Committed on its branch; the repository has no GitHub origin to open a pull request on. */
   | { kind: 'branch'; branch: string }
   /** The agent changed no file. */
@@ -131,7 +131,10 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   let status = await gitStatus(folder)
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
   if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
-  if (await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing } : { kind: 'nothing' }
+  const headResult = await git(folder, ['rev-parse', 'HEAD'])
+  if (headResult.code !== 0) throw new Error('Could not read the approved commit')
+  const head = headResult.stdout.trim()
+  if (await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
   if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '' }
   if (!task.branch) throw new Error('The task has no recorded branch.')
@@ -140,5 +143,5 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
     pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired, diffLimit), consult }),
     gitPush(folder, { github: task.pushRepo, branch: task.branch }),
   ])
-  return { kind: 'pr', pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }) }
+  return { kind: 'pr', head, pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }) }
 }

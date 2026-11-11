@@ -1,3 +1,4 @@
+import { MergeApproval } from './MergeApproval'
 import { Users } from 'lucide-react'
 import type { Bot, ChatMessage, Project, Task, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -73,6 +74,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
         )}
       </header>
 
+      {agent === undefined && tasks.map(task => <MergeApproval key={task.id} project={project} task={task} />)}
       {reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
       {who === undefined
         ? <p className="room-missing">Sparky coordinates the project chat. Add an agent named Sparky, or talk to one of the team above.</p>

@@ -152,3 +152,14 @@ describe('a project\'s terminal', () => {
     expect(ended).toBe(true)
   })
 })
+
+it('refuses merge acceptance from a remote caller including a linked agent', async () => {
+  for (const host of [device, { ...device, peer: 'linked-node' }]) {
+    const { handlers } = createApi(ctx, host)
+    await expect(call(handlers, 'tasks.mergeDecision', 'task', 'request', true)).rejects.toThrow('computer itself')
+  }
+})
+it('does not expose forwarded merge decisions to an ordinary remote client', async () => {
+  const { handlers } = createApi(ctx, device)
+  await expect(call(handlers, 'tasks.windowMergeDecision', 'task', 'request', true)).rejects.toThrow('linked desktop window')
+})

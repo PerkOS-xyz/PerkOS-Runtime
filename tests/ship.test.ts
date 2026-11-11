@@ -415,6 +415,7 @@ describe('approving work done in a repository', () => {
       expect(diff).not.toContain('.perkos')
       const approved = await ctx.work.approve(menu)
       expect(approved).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/perkos-test/cafe/pull/1' })
+      expect(approved.approvedHead).toBe(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim())
       expect(approved.proof?.map(each => each.label)).toEqual(['Tests', 'Pull request #1'])
       // The lead writes the description from the diff, independently of the worker.
       expect(opened[0]).toMatchObject({ folder: worktree, title: 'Write the menu' })

@@ -53,6 +53,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
+      setMerger: (id, merger) => call('projects.setMerger', id, merger),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
       git: {
@@ -91,6 +92,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       work: () => call('tasks.work'),
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
+      mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approve: id => call('tasks.approve', id),
       diff: id => call('tasks.diff', id),
       sendBack: (id, note) => call('tasks.sendBack', id, note),

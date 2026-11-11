@@ -1,0 +1,82 @@
+import { expect, it, vi } from 'vitest'
+import { Work } from '../src/main/core/work'
+
+function fixture() {
+  const request = { id: 'request', head: 'sha-on-card', pr: 'https://github.com/a/b/pull/81', summary: 'Adds a feature. Updates its view.', state: 'ready', reason: '' }
+  const task = { id: 'task', projectId: 'project', dispatchState: 'awaiting_merge', pr: request.pr, pushRepo: 'a/b', approvedHead: 'sha-on-card', branch: 'task', mergeRequest: request }
+  const project = { id: 'project', merger: { nodeId: 'studio', agentId: 'codex', name: 'Codex on Mac Studio' } }
+  const recordMerge = vi.fn((_task, value) => { task.mergeRequest = value })
+  const github = vi.fn(async (args: string[]) => {
+    if (args[1]?.endsWith('/pulls/81')) return JSON.stringify({ head: { sha: 'sha-on-card', ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } }, state: 'open', mergeable: true, additions: 1, deletions: 0 })
+    if (args[1]?.includes('/files?')) return JSON.stringify([{ filename: 'feature', patch: '+feature' }])
+    if (args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [] })
+    return JSON.stringify({ default_branch: 'main' })
+  })
+  const work = Object.assign(Object.create(Work.prototype), { ctx: { projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
+  return { work, task, project, github, recordMerge }
+}
+it('Not now consumes the card and leaves the task waiting', async () => {
+  const { work, task, github } = fixture()
+  await work.mergeDecision('task', 'request', false)
+  expect(task.mergeRequest.state).toBe('dismissed')
+  expect(task.dispatchState).toBe('awaiting_merge')
+  await work.mergeDecision('task', 'request', true)
+  expect(github).not.toHaveBeenCalled()
+})
+it('a stale request id and chat text cannot authorize a merge', async () => {
+  const { work, github, recordMerge } = fixture()
+  await work.mergeDecision('task', 'merge', true)
+  expect(github).not.toHaveBeenCalled()
+  expect(recordMerge).not.toHaveBeenCalled()
+})
+it('preparation captures the PR head and never merges', async () => {
+  const { work, task, github } = fixture()
+  delete (task as { mergeRequest?: unknown }).mergeRequest
+  await work.prepareMerge({ id: 'project' }, task)
+  expect(github).not.toHaveBeenCalled()
+  const project = { id: 'project', merger: { nodeId: 'studio', agentId: 'codex', name: 'Codex on Mac Studio' } }
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.head).toBe('sha-on-card')
+  expect(task.mergeRequest.state).toBe('ready')
+  expect(github.mock.calls.every(([args]) => !args.includes('PUT'))).toBe(true)
+})
+it('a changed PR expires the existing approval', async () => {
+  const { work, task, project } = fixture()
+  task.mergeRequest.head = 'previous-head'
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.state).toBe('blocked')
+  expect(task.mergeRequest.reason).toBe('The pull request changed after you looked at it')
+})
+it('repeated acceptance consumes the request once', async () => {
+  const { work, recordMerge } = fixture()
+  await Promise.all([work.mergeDecision('task', 'request', true), work.mergeDecision('task', 'request', true)])
+  expect(recordMerge.mock.calls.filter(([, value]) => value.state === 'merging')).toHaveLength(1)
+})
+
+it.each(['checks', 'mergeable'])('a blocked %s card recovers without a new commit', async gate => {
+  const { work, task, project, github } = fixture()
+  delete (task as { mergeRequest?: unknown }).mergeRequest
+  const normal = github.getMockImplementation()!
+  let pending = true
+  github.mockImplementation(async args => {
+    const value = JSON.parse(await normal(args))
+    if (pending && gate === 'checks' && args[1]?.includes('/check-runs')) value.check_runs = [{ name: 'Tests', conclusion: null }]
+    if (pending && gate === 'mergeable' && args[1]?.endsWith('/pulls/81')) value.mergeable = null
+    return JSON.stringify(value)
+  })
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.state).toBe('blocked')
+  const id = task.mergeRequest.id
+  pending = false
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ id, head: 'sha-on-card', state: 'ready' })
+})
+it('a push after Approve blocks the card on every pass', async () => {
+  const { work, task, project } = fixture()
+  task.approvedHead = 'person-reviewed-head'
+  for (let pass = 0; pass < 2; pass++) {
+    await work.prepareMerge(project, task)
+    expect(task.mergeRequest.state).toBe('blocked')
+    expect(task.mergeRequest.reason).toBe('The pull request changed after you approved it. Review it again.')
+  }
+})

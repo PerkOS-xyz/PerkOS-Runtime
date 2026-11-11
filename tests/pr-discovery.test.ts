@@ -40,6 +40,7 @@ it.each([
 })
 
 it.each([true, false])('Approve discovers an existing PR: %s', async exists => {
+  vi.spyOn(git, 'git').mockResolvedValue({ code: 0, stdout: 'approved-head\n', stderr: '' })
   vi.spyOn(git, 'gitExclude').mockResolvedValue()
   vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, branch: 'task/menu', ahead: 1, behind: 0, files: [] })
   vi.spyOn(git, 'gitCommitsAhead').mockResolvedValue(1)
@@ -53,5 +54,5 @@ it.each([true, false])('Approve discovers an existing PR: %s', async exists => {
   expect(requests.find).toHaveBeenCalledWith(dir, { github: 'owner/repo', branch: 'task/menu' })
   expect(requests.open).toHaveBeenCalledTimes(exists ? 0 : 1)
   expect(push).toHaveBeenCalledTimes(1)
-  expect(shipped).toMatchObject({ kind: 'pr', pr: { number: exists ? 42 : 43 } })
+  expect(shipped).toMatchObject({ kind: 'pr', head: 'approved-head', pr: { number: exists ? 42 : 43 } })
 })

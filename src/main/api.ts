@@ -228,6 +228,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setMerger': (id, value) => {
+      onThisComputer()
+      const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }
+      return ctx.projects.setMerger(text(id, 'project'), merger)
+    },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
@@ -265,6 +270,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note')))
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
+    'tasks.mergeDecision': (id, requestId, accept) => {
+      onThisComputer()
+      const taskId = text(id, 'task')
+      const request = text(requestId, 'request')
+      const task = ctx.projects.task(taskId)
+      const merger = task && ctx.projects.project(task.projectId)?.merger
+      if (task && merger && merger.nodeId !== ctx.nodes.self().id) {
+        return (async () => {
+          await ctx.get('oplogSync')?.sync(merger.nodeId, [projectScope(task.projectId)])
+          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true])
+        })()
+      }
+      return ctx.work.mergeDecision(taskId, request, accept === true)
+    },
+    // Internal forwarding from a linked desktop window. Never offered as an agent tool.
+    'tasks.windowMergeDecision': (id, requestId, accept) => {
+      if (host.peer === undefined) throw new Error('Only a linked desktop window can forward a merge decision.')
+      return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true)
+    },
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
       ? ctx.work.approve(text(id, 'task'))
       : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId))),

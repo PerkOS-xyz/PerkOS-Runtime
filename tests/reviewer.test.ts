@@ -407,7 +407,7 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
   releaseReview('Redo it.\nVERDICT: send back')
   await ctx.work.reviewTasks()
-  finishShip({ kind: 'pr', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
+  finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
   await approved
   await ctx.work.reviewTasks()
   await expect.poll(() => ctx.work.states().length).toBe(0)
@@ -743,7 +743,7 @@ it('the owner ships an approved review once and keeps merge watching after a gat
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const folder = machines.at(-1)!.dir
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  const ship = vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
+  const ship = vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
   // The injected host API refuses this fake destination.
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: folder, pushRepo: 'a/b', branch: 'task' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Waiting for you: Fake GitHub')
@@ -765,7 +765,7 @@ it('reviewed branch without GitHub destination stays in Review', async () => {
 it('merge gates do not block reconciliation and reviewer approval preserves the person decision', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
   let release!: (text: string) => void
   const merge = vi.spyOn(mergePolicy, 'mergeReviewedTask').mockImplementation(() => new Promise(resolve => { release = resolve }))
   const decide = vi.spyOn(ctx.projects, 'decide')
@@ -819,7 +819,7 @@ it('refuses content changed during evidence collection', async () => {
 it('prevents a second merge while the first owner merge is pending', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
   let release!: (text: string) => void
   const merge = vi.spyOn(mergePolicy, 'mergeReviewedTask').mockImplementation(() => new Promise(resolve => { release = resolve }))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
@@ -838,7 +838,7 @@ it('prevents a second merge while the first owner merge is pending', async () =>
 it.each(['approve', 'send back'])('revokes automatic merge when the person chooses %s during gates', async decision => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1, state: 'OPEN', title: 'Change' } })
   let valid!: () => boolean
   let release!: (text: string) => void
   vi.spyOn(mergePolicy, 'mergeReviewedTask').mockImplementation(async (_folder, _project, _task, _review, _node, _github, stillApproved) => {
