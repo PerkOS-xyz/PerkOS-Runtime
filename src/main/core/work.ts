@@ -607,9 +607,11 @@ export class Work extends Service {
                 const settings = this.ctx.projects.project(project.id)
                 return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current) && reviewSource(current) === source && current.reviewedAt === record.finishedAt && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
               })
+              this.ctx.get('log')?.write((/^(Merged|Already merged)/.test(notice)) ? 'info' : 'warn', (/^(Merged|Already merged)/.test(notice)) ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
               this.ctx.projects.record(task.id, { reviewNotice: notice })
             }
           } catch (error) {
+            this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
             this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
           } finally { this.merging.delete(task.id) } })()
 
@@ -656,6 +658,7 @@ export class Work extends Service {
       const candidates = nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
         .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
+      this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
@@ -685,6 +688,7 @@ export class Work extends Service {
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
+      this.ctx.get('log')?.write('warn', 'review.failed', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: attempt, msg: notice })
       // An unchanged waiting reason must not trigger another tasks/changed retry.
       if (fresh !== undefined && fresh.reviewNotice !== notice && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice })
     }
@@ -717,6 +721,8 @@ export class Work extends Service {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
     this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    const task = this.ctx.projects.task(taskId)!
+    this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
     this.start(taskId)
   }
 
@@ -760,8 +766,12 @@ export class Work extends Service {
     const task = this.ctx.projects.task(run.state.taskId)
     if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(run.state.taskId, { dispatchState: 'working' })
     this.push(true)
+    const runId = randomUUID()
     const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === run.state.taskId)
+    const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id }
+    if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
     void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
+      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { reason: this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
       this.runs.delete(run.state.taskId)
       this.note()

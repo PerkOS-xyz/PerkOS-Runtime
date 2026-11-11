@@ -102,6 +102,7 @@ async function main(): Promise<void> {
         const updater = new AutoUpdate({
           root,
           version: __PERKOS_VERSION__,
+          log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
           enabled: saved.enabled === true,
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
         const initial = setTimeout(() => void updater.check(), 120_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
       }
-    } catch (error) { console.error('[auto-update]', error) }
+    } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }
   ctx.nodes.publishVersion()
 

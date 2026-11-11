@@ -92,7 +92,7 @@ export class Scheduler extends Service {
   }
 
   private async startReady(): Promise<string[]> {
-    try { await this.ctx.work.reviewTasks() } catch (error) { this.ctx.logger.warn('Review reconciliation failed', error) }
+    try { await this.ctx.work.reviewTasks() } catch (error) { this.ctx.get('log')?.write('error', 'review.failed', { msg: 'Review reconciliation failed', data: error }) }
     const self = this.ctx.nodes.self().id
     const started: string[] = []
     for (const project of this.ctx.projects.list()) {
