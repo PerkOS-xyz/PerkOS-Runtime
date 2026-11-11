@@ -33,6 +33,25 @@ const PAIR_TRIES = 5
 const MAX_BODY = 4096
 /** Events kept so a device that drops can catch up when it reconnects. */
 const RECENT_EVENTS = 4000
+
+/**
+ * What a full-snapshot event is a snapshot of, or undefined for events that add to what came before
+ * (a turn's text, a terminal's output).
+ */
+export function snapshotKey(event: CoreEvent): string | undefined {
+  switch (event.type) {
+    case 'tasks': case 'plan': case 'coordination': return `${event.type}:${event.projectId}`
+    case 'bots': case 'runtimes': case 'connections': case 'orgs': case 'projects': case 'work': case 'checks':
+    case 'brakes': case 'remote': case 'computer': case 'nodes': return event.type
+    case 'oplog': return `oplog:${event.scope}`
+    case 'knowledge': return `knowledge:${event.scopeId}`
+    case 'node/event': {
+      const inner = snapshotKey(event.event)
+      return inner === undefined ? undefined : `node:${event.nodeId}:${inner}`
+    }
+    default: return undefined
+  }
+}
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
 /** How long a device's terminals and session outlive its last connection. */
@@ -115,7 +134,9 @@ export class RemoteAccess {
   private seq = 0
   /** This run of the app: numbers from another run mean nothing here, so a device that brings one starts over. */
   private readonly boot = randomUUID()
-  private readonly recent: Array<{ seq: number; event: CoreEvent }> = []
+  private readonly recent: Array<{ seq: number; event: CoreEvent; key?: string }> = []
+  /** The last event the limit dropped from `recent`: a device that saw less than this reloads. */
+  private dropped = 0
   private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
   private readonly sessions = new Map<string, { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout }>()
@@ -132,9 +153,19 @@ export class RemoteAccess {
   private publish(event: CoreEvent): void {
     const seq = ++this.seq
     // Activity is ephemeral: reconnect snapshots recompute its age at send time.
-    if (event.type !== 'activity') this.recent.push({ seq, event })
+    if (event.type !== 'activity') {
+      // A newer snapshot of the same thing replaces the older one: a device catching up only needs the latest, and
+      // thousands of full boards would otherwise fill the memory.
+      const key = snapshotKey(event)
+      if (key !== undefined) {
+        const older = this.recent.findIndex(item => item.key === key)
+        if (older >= 0) this.recent.splice(older, 1)
+      }
+      this.recent.push({ seq, event, ...(key === undefined ? {} : { key }) })
+    }
     const keep = this.options.recentEvents ?? RECENT_EVENTS
-    if (this.recent.length > keep) this.recent.splice(0, this.recent.length - keep)
+    // Only what the limit drops is lost to a device catching up; a replaced snapshot is not.
+    if (this.recent.length > keep) this.dropped = this.recent.splice(0, this.recent.length - keep).at(-1)?.seq ?? this.dropped
     for (const listener of this.listeners) listener(seq, event)
   }
 
@@ -366,13 +397,12 @@ export class RemoteAccess {
     }
     // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
     // or when the app restarted since (its numbers then belong to another run).
-    const oldest = this.recent[0]?.seq ?? this.seq + 1
     const hello = { seq: this.seq, boot: this.boot }
     if (since === undefined) send({ hello })
     else if (boot !== this.boot) send({ reset: true, ...hello })
     else if (since >= this.seq) send({ hello })
-    else if (since + 1 >= oldest) {
-      for (const item of this.recent) if (item.seq > since) send(item)
+    else if (since >= this.dropped) {
+      for (const item of this.recent) if (item.seq > since) send({ seq: item.seq, event: item.event })
     } else send({ reset: true, ...hello })
     const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
     this.listeners.add(listener)

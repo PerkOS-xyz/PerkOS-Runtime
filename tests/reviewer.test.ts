@@ -1327,3 +1327,17 @@ it('reviews a full 90 KB diff through the Claude Code context window without a r
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
 })
+
+it('gives a task its reviews without the prompt and diff the reviewer read', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n+' + 'x'.repeat(5000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.reviews(project.id)[0]?.prompt.length).toBeGreaterThan(5000)
+  for (const carried of [ctx.projects.task(t.id)?.reviews?.[0], ctx.projects.board(project.id)[0]?.reviews?.[0]]) {
+    expect(carried).toMatchObject({ state: 'approved', agentName: 'Reviewer' })
+    expect(carried).not.toHaveProperty('prompt')
+    expect(carried).not.toHaveProperty('diff')
+  }
+  expect(JSON.stringify(ctx.projects.board(project.id)).length).toBeLessThan(5000)
+})

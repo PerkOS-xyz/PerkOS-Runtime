@@ -87,6 +87,9 @@ export interface Project {
 
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
+/** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
+
 export interface ReviewRecord {
   observedRuntime?: RuntimeIdentity
   id: string
@@ -189,7 +192,7 @@ export interface Task {
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergedBy?: string; mergedAt?: number }
-  reviews?: ReviewRecord[]
+  reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Why a person is needed. */

@@ -7,7 +7,7 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
-import { fromJson, nearby, RemoteAccess } from '../src/main/remote'
+import { fromJson, nearby, RemoteAccess, snapshotKey } from '../src/main/remote'
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -163,6 +163,40 @@ describe('remote access', () => {
     await settle()
     expect(late.messages[0]).toMatchObject({ reset: true })
     late.socket.close()
+  })
+
+  it('keeps one snapshot of each thing for a device catching up, and every part of what only adds', async () => {
+    expect(snapshotKey({ type: 'tasks', projectId: 'p', tasks: [] })).toBe('tasks:p')
+    expect(snapshotKey({ type: 'node/event', nodeId: 'n', event: { type: 'tasks', projectId: 'p', tasks: [] } })).toBe('node:n:tasks:p')
+    expect(snapshotKey({ type: 'node/event', nodeId: 'n', event: { type: 'turn/text', botId: 'b', chatId: 'c', turnId: 't', delta: 'x' } })).toBeUndefined()
+    expect(snapshotKey({ type: 'turn/text', botId: 'b', chatId: 'c', turnId: 't', delta: 'x' })).toBeUndefined()
+
+    await remote.enable()
+    const code = remote.pair().pairing?.code ?? ''
+    const { token } = await (await pairWith(code)).json() as { token: string }
+    const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
+      const messages: Array<Record<string, unknown>> = []
+      socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
+      await new Promise(resolve => socket.once('open', resolve))
+      return { socket, messages }
+    }
+    const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+    const first = await open()
+    await settle()
+    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
+    first.socket.close()
+    await settle()
+    for (const name of ['One', 'Two', 'Three', 'Four']) ctx.bots.create({ name, role: 'builder', runtime: 'free', model: '', instructions: '' })
+    const back = await open(start, boot)
+    await settle()
+    const bots = back.messages.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> } | undefined).filter(event => event?.type === 'bots')
+    // Four changes, one snapshot kept: the latest, with everything in it.
+    expect(bots).toHaveLength(1)
+    expect(bots[0]?.bots?.map(bot => bot.name)).toEqual(expect.arrayContaining(['One', 'Two', 'Three', 'Four']))
+    expect(back.messages.some(message => message['reset'] === true)).toBe(false)
+    expect(back.messages.every(message => message['key'] === undefined)).toBe(true)
+    back.socket.close()
   })
 })
 
