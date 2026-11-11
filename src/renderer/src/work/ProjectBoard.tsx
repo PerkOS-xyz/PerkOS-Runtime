@@ -23,6 +23,16 @@ import { STATUSES, TaskDialog } from './Dialogs'
 import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
 
+/** Keep long coordination notes readable without taking room from the cards. */
+function LeadNoteText({ children }: { children: ReactNode }) {
+  const [expanded, setExpanded] = useState(false)
+  const id = useId()
+  return <div className="lead-note-text">
+    <div id={id} className="lead-note-body" data-expanded={expanded}>{children}</div>
+    <button type="button" className="ghost" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>{expanded ? 'Show less' : 'Show more'}</button>
+  </div>
+}
+
 /** Whether the project chat is hidden, remembered on this computer. */
 const CHAT_HIDDEN = 'perkos.projectChat.hidden'
 
@@ -193,13 +203,15 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   const task = tasks.find(item => item.id === message.taskId)
                   return (
                     <li key={message.id}>
-                      <span className="lead-note-text">{message.text}</span>
-                      {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
-                      <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
+                      <LeadNoteText>{message.text}</LeadNoteText>
+                      <div className="lead-note-actions">
+                        {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
+                        <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
+                      </div>
                     </li>
                   )
                 })}
-                {decided.map(message => <li key={message.id} data-decided="true"><span className="lead-note-text">{message.answer}</span></li>)}
+                {decided.map(message => <li key={message.id} data-decided="true"><LeadNoteText>{message.answer}</LeadNoteText></li>)}
               </ul>
             </section>
           )}

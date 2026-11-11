@@ -655,18 +655,20 @@ button { cursor: pointer; }
 /* ── project board ────────────────────────────────────────────────── */
 
 .board-error { margin: 12px 32px 0; }
-.board-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(220px, 1fr)); gap: 14px; padding: 20px 24px 24px; overflow-x: auto; }
+.board-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; padding: 20px 24px 24px; overflow-x: auto; }
 .board-col {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
   border-radius: 16px;
   border: 1px solid var(--line);
   background: rgba(21, 16, 14, 0.7);
   transition: border-color 140ms ease, background 140ms ease;
 }
 .board-col[data-over='true'] { border-color: rgba(255, 178, 122, 0.55); background: rgba(255, 106, 43, 0.06); }
-.board-col-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; font-weight: 700; font-size: 13.5px; }
+.board-col-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px 10px; font-weight: 700; font-size: 13.5px; }
 .board-col-head i { width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
 .board-col[data-status='In progress'] .board-col-head i { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.6); }
 .board-col[data-status='Review'] .board-col-head i { background: var(--warn); }
@@ -773,12 +775,16 @@ button { cursor: pointer; }
 .parent-chip-status { flex-shrink: 0; color: var(--text-muted); }
 
 /* What the lead's Sparky needs from the person, above the columns: amber, like everything waiting for them. */
-.lead-notes { margin: 16px 24px 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); }
+.lead-notes { flex: none; max-height: 30%; overflow-y: auto; margin: 16px 24px 0; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); }
 .lead-notes header { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; font-weight: 650; color: var(--warn); }
 .lead-notes ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.lead-notes li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.lead-notes li { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
 .lead-notes li[data-decided='true'] { color: var(--text-muted); font-size: 12.5px; }
-.lead-note-text { flex: 1; min-width: 200px; line-height: 1.45; }
+.lead-note-text { flex: 1; min-width: 0; line-height: 1.45; }
+.lead-note-body { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.lead-note-body[data-expanded='true'] { display: block; }
+.lead-note-actions { position: sticky; top: 0; flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.lead-note-actions button { white-space: nowrap; }
 .board-lead { margin-left: 8px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); white-space: nowrap; }
 /* Commands also allowed in Ask first, beside the access switch. */
 .allowed { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -995,9 +1001,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 .head-actions .ghost[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); background: var(--surface); }
 .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
-.workspace[data-chat='true'] { grid-template-columns: clamp(340px, 31%, 400px) minmax(0, 1fr); }
+.workspace[data-chat='true'] { grid-template-columns: clamp(240px, 31%, 400px) minmax(0, 1fr); }
 .board-area { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.workspace[data-chat='true'] .board-columns { grid-template-columns: repeat(4, minmax(164px, 1fr)); gap: 10px; padding: 18px 16px 22px; }
+.workspace[data-chat='true'] .board-columns { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; padding: 18px 16px 22px; }
 .workspace[data-chat='true'] .board-error { margin: 12px 20px 0; }
 
 .room { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: linear-gradient(180deg, rgba(236, 27, 105, 0.04), transparent 38%), rgba(13, 10, 9, 0.55); animation: room-in 360ms cubic-bezier(.2,.8,.2,1) both; }
