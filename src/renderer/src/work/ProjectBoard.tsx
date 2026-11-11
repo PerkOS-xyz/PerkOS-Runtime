@@ -1,3 +1,4 @@
+import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { TaskChip } from './TaskChip'
 import { MergeApproval } from './MergeApproval'
@@ -207,6 +208,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
             : knowledge
             ? <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
             : (
+          <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
           <div className="board-columns">
             {STATUSES.map(status => {
               const column = visible.filter(task => task.status === status)
@@ -241,7 +243,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
                       return (
-                        <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
+                        <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
                           <div
                             role="button"
                             tabIndex={0}
@@ -292,7 +294,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 )}
                             </span>
                           </div>
-                        </li>
+                        </BoardCardMotion>
                       )
                     })}
                   </ul>
@@ -301,6 +303,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
               )
             })}
           </div>
+          </BoardMotion>
             )}
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
