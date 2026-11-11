@@ -31,6 +31,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('remote/changed', remote => send({ type: 'remote', remote })),
     ctx.on('terminal/data', (terminalId, data) => send({ type: 'terminal/data', terminalId, data })),
     ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
+    ctx.on('nodes/version', computer => send({ type: 'computer', computer })),
     ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
     ctx.on('nodes/event', (nodeId, event) => send({ type: 'node/event', nodeId, event })),
     ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),

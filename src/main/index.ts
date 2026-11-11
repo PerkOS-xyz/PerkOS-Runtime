@@ -3,12 +3,15 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
+import { AutoUpdate, runUpdateCommand } from './core/auto-update'
+import { readJson, writeJson } from './core/store'
 import { userInfo } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { keepRunning } from './lifecycle'
+import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { RemoteAccess } from './remote'
@@ -32,6 +35,8 @@ function accountName(): string {
     return ''
   }
 }
+
+declare const __PERKOS_VERSION__: string
 
 async function main(): Promise<void> {
   await app.whenReady()
@@ -63,7 +68,10 @@ async function main(): Promise<void> {
       nodeIntegration: false,
     },
   })
-  window.once('ready-to-show', () => window.show())
+  const restartFile = join(dataDir, 'update-window.json')
+  const restart = readJson(restartFile, {}) as { hidden?: boolean }
+  writeJson(restartFile, {})
+  window.once('ready-to-show', () => { if (!restart.hidden) window.show() })
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
     return { action: 'deny' }
@@ -81,6 +89,36 @@ async function main(): Promise<void> {
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
+
+  ctx.nodes.version = { version: __PERKOS_VERSION__ }
+  if (!app.isPackaged) {
+    const root = resolve(import.meta.dirname, '../..')
+    try {
+      const top = await runUpdateCommand(root, 'git', ['rev-parse', '--show-toplevel'])
+      const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
+      if (top === root && manifest.name === 'perkos-runtime') {
+        ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
+        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean }
+        const updater = new AutoUpdate({
+          root,
+          version: __PERKOS_VERSION__,
+          enabled: saved.enabled === true,
+          busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
+          changed: () => ctx.nodes.publishVersion(),
+          relaunch: () => {
+            writeJson(restartFile, { hidden: !window.isVisible() })
+            return restartAfterUpdate(app, root, dataDir)
+          },
+        })
+        ctx.nodes.updater = updater
+        ctx.nodes.version = updater.status
+        const timer = setInterval(() => void updater.check(), 5 * 60_000)
+        const initial = setTimeout(() => void updater.check(), 120_000)
+        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
+      }
+    } catch (error) { console.error('[auto-update]', error) }
+  }
+  ctx.nodes.publishVersion()
 
   keepRunning(window, {
     icon,

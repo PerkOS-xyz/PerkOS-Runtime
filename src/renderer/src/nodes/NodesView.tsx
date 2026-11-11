@@ -1,3 +1,4 @@
+import { computerLabel, useComputer } from './useComputer'
 import { useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
 import type { Bot, NodeView } from '../../../shared/contract'
@@ -10,6 +11,8 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 export function nodeLine(node: NodeView): string {
   const waiting = node.queued.filter(item => item.state === 'waiting').length
   const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
+  if (node.updatingTo) return `Updating to ${node.updatingTo}`
+  if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem
   return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
 }
@@ -24,6 +27,7 @@ export function NodesView({ nodes, teams, onChat }: {
   teams: Record<string, NodeTeam>
   onChat: (nodeId: string, botId: string) => void
 }) {
+  const computer = useComputer()
   const [adding, setAdding] = useState(false)
   const online = nodes.filter(node => node.state === 'online').length
   return (
@@ -43,14 +47,24 @@ export function NodesView({ nodes, teams, onChat }: {
         )}
       </header>
       <div className="overview-scroll">
+        <section className="computer">
+          <header className="computer-head">
+            <div>
+              <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
+              <span>This computer</span>
+              {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+            </div>
+          </header>
+        </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name}>
             <header className="computer-head">
               <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
               <div>
-                <h2>{node.name}</h2>
+                <h2>{computerLabel(node.name, node)}</h2>
                 <span>{nodeLine(node)}</span>
+                {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />

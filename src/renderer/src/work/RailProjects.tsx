@@ -21,14 +21,14 @@ function Dot({ state }: { state: NodeChip['state'] }) {
  */
 function Chip({ chip }: { chip: NodeChip }) {
   const title = chip.nodeId === undefined
-    ? `This computer${chip.state === 'waiting' ? ' · waits for you' : chip.state === 'working' ? ' · working now' : ''}`
+    ? `${chip.name}${chip.state === 'waiting' ? ' · waits for you' : chip.state === 'working' ? ' · working now' : ''}`
     : `${chip.name}${chip.offline ? ' · offline' : chip.state === 'waiting' ? ' · waits for you' : chip.state === 'working' ? ' · working now' : ''}`
   return (
     <span className="rail-chip" data-local={chip.nodeId === undefined} data-offline={chip.offline} title={title}>
       {chip.nodeId === undefined
         ? <span className="rail-chip-here" aria-hidden="true" />
         : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
-      {chip.nodeId !== undefined && <span className="rail-chip-name">{chip.short}</span>}
+      <span className="rail-chip-name">{chip.short}</span>
       <Dot state={chip.state} />
     </span>
   )

@@ -206,6 +206,16 @@ export class Work extends Service {
     return moved
   }
 
+  private shipping = 0
+
+  computerBusy(): boolean {
+    return this.shipping > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+  }
+
+  private available(): void {
+    if (this.ctx.nodes.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
+  }
+
   /** @returns the tasks agents are on now or waiting for. */
   states(): WorkState[] {
     return [...this.runs.values()].map(run => ({ ...run.state }))
@@ -217,6 +227,7 @@ export class Work extends Service {
    * @param taskId - the task.
    */
   start(taskId: string): void {
+    this.available()
     if (this.runs.has(taskId)) return
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
@@ -265,6 +276,16 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false): Promise<Task> {
+    this.available()
+    this.shipping += 1
+    try {
+      return await this.ship(taskId, reviewer)
+    } finally {
+      this.shipping -= 1
+    }
+  }
+
+  private async ship(taskId: string, reviewer: boolean): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (!reviewer) this.ctx.projects.decide(taskId, {})
@@ -306,15 +327,22 @@ export class Work extends Service {
    * @returns how many tasks became Done.
    */
   async checkMerges(): Promise<number> {
+    if (this.ctx.nodes.updater?.updating) return 0
     // One look at a time; a look asked for during one shares it.
-    this.checking ??= this.lookAtMerges().finally(() => { this.checking = undefined })
+    this.checking ??= this.lookAtMerges().finally(() => {
+      this.checking = undefined
+      for (const folder of this.updatedRepositories) void this.ctx.nodes.checkUpdateFor(folder)
+      this.updatedRepositories.clear()
+    })
     return this.checking
   }
 
+  private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
 
   /** Only the window API calls this. No agent tool or chat parser exposes it. */
   async mergeDecision(taskId: string, requestId: string, accept: boolean): Promise<void> {
+    this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
     const project = this.ctx.projects.project(task.projectId)!
@@ -410,6 +438,7 @@ export class Work extends Service {
         if (pr?.state === 'MERGED') {
           this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, proof: [...(task.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
           merged += 1
+          if (project.folder) this.updatedRepositories.add(project.folder)
           // The work is in the base branch now: its working copy goes; the branch stays.
           if (project.folder !== undefined && task.worktree !== undefined) {
             await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
@@ -521,6 +550,7 @@ export class Work extends Service {
 
   /** Reconcile fresh shared records, then queue this computer's reviewer work. */
   async reviewTasks(): Promise<void> {
+    if (this.ctx.nodes.updater?.updating) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {
         const task = this.ctx.projects.task(record.taskId)

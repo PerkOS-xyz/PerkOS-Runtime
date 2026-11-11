@@ -624,7 +624,15 @@ export interface QueuedMessage {
 }
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
-export interface NodeView {
+export interface ComputerVersion {
+  version?: string
+  updatesSupported?: boolean
+  keepLatest?: boolean
+  updatingTo?: string
+  updateError?: string
+}
+
+export interface NodeView extends ComputerVersion {
   id: string
   name: string
   /** Its address, such as http://100.64.0.2:3170. */
@@ -729,6 +737,7 @@ export type CoreEvent =
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
+  | { type: 'computer'; computer: ComputerVersion }
   | { type: 'nodes'; nodes: NodeView[] }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
@@ -938,7 +947,8 @@ export interface PerkosApi {
   /** Other computers with PerkOS Runtime, linked from this one to use their agents. Only this computer can link or unlink them. */
   nodes: {
     /** This computer, as linked computers know it. */
-    self(): Promise<{ id: string; name: string }>
+    self(): Promise<{ id: string; name: string } & ComputerVersion>
+    keepLatest(enabled: boolean): Promise<void>
     list(): Promise<NodeView[]>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>

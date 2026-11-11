@@ -106,6 +106,7 @@ export class Engine extends Service {
    * @returns how it ended and the tools it used.
    */
   async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
+    if (this.ctx.get('nodes')?.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
     const runtime = turn.runtime
     if (runtime.route === undefined) throw new Error('This agent\'s model cannot work in a folder yet.')
     let route = await runtime.route(turn.model)

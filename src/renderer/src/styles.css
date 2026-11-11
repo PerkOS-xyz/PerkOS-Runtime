@@ -1069,7 +1069,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-chip[data-offline='true'] { opacity: 0.45; }
 .rail-chip-icon { width: 10px; height: 10px; flex: none; }
 .rail-chip-here { width: 7px; height: 7px; border-radius: 2px; background: linear-gradient(135deg, var(--ember-soft), #ec1b69); transform: rotate(45deg); flex: none; }
-.rail-chip-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 80px; }
+.rail-chip-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
 .rail-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--off); flex: none; }
 .rail-chip-dot[data-state='working'] { background: var(--ok); box-shadow: 0 0 6px rgba(127, 214, 163, 0.65); }
 .rail-chip-dot[data-state='waiting'] { background: #38bdf8; box-shadow: 0 0 6px rgba(56, 189, 248, 0.75); }

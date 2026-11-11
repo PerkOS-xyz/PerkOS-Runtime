@@ -95,6 +95,25 @@ describe('nodeAddress', () => {
 })
 
 describe('linked computers', () => {
+  it('shares the running version and clears update status after a failure or restart', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    home.ctx.nodes.version = { version: 'aaaaaaa' }
+    await linkTo(laptop, home)
+    await until(() => laptop.ctx.nodes.list()[0]?.version === 'aaaaaaa')
+    home.ctx.nodes.version = { version: 'aaaaaaa', updatingTo: 'bbbbbbb' }
+    home.ctx.nodes.publishVersion()
+    await until(() => laptop.ctx.nodes.list()[0]?.updatingTo === 'bbbbbbb')
+    home.ctx.nodes.version = { version: 'aaaaaaa', updateError: 'Update to bbbbbbb failed at npm run build\ncompiler failed' }
+    home.ctx.nodes.publishVersion()
+    await until(() => laptop.ctx.nodes.list()[0]?.updateError !== undefined)
+    expect(laptop.ctx.nodes.list()[0]?.updatingTo).toBeUndefined()
+    home.ctx.nodes.version = { version: 'bbbbbbb' }
+    home.ctx.nodes.publishVersion()
+    await until(() => laptop.ctx.nodes.list()[0]?.version === 'bbbbbbb')
+    expect(laptop.ctx.nodes.list()[0]?.updateError).toBeUndefined()
+  })
+
   it('links with the other computer\'s code and uses its agents from here', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()

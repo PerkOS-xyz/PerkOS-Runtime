@@ -12,11 +12,12 @@
  * was last read from a linked computer is saved (`cache.json`), so its
  * agents and chats still show while it is unreachable.
  */
+import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
+import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { computerName } from './computer'
 import { NodeLink, type LinkOptions } from './node-link'
 import { readJson, writeJson } from './store'
@@ -27,6 +28,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A computer was linked or unlinked, came online or dropped, or its queue changed. */
+    'nodes/version'(computer: ComputerVersion): void
     'nodes/changed'(nodes: NodeView[]): void
     /** An event from a linked computer. */
     'nodes/event'(nodeId: string, event: CoreEvent): void
@@ -53,6 +55,7 @@ const AFTER_TURN_MS = 250
 const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote'])
 
 interface Linked {
+  computer?: ComputerVersion
   id: string
   name: string
   url: string
@@ -92,10 +95,35 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
 export class Nodes extends Service {
   static readonly inject = ['secrets']
 
+  updater?: AutoUpdate
+  version: ComputerVersion = {}
+
+  publishVersion(): void {
+    this.ctx.emit('nodes/changed', this.list())
+    this.ctx.emit('nodes/version', this.version)
+  }
+
+  async checkUpdateFor(folder: string): Promise<void> {
+    if (!this.updater) return
+    try {
+      const origin = await runUpdateCommand(folder, 'git', ['remote', 'get-url', 'origin'])
+      if (origin === this.updateOrigin) setTimeout(() => void this.updater?.check(), 0).unref()
+    } catch { /* The project may have been removed. */ }
+  }
+  updateOrigin = ''
+
+  keepLatest(enabled: boolean): void {
+    if (!this.updater) throw new Error('Updates require a source checkout.')
+    writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
+    this.version.keepLatest = enabled
+    this.publishVersion()
+  }
+
   private readonly file: string
   private readonly dir: string
   private readonly identity: { id: string; name: string }
   private readonly links = new Map<string, NodeLink>()
+  private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
   private readonly flushing = new Set<string>()
   private readonly again = new Set<string>()
@@ -125,8 +153,8 @@ export class Nodes extends Service {
   }
 
   /** @returns this computer, as linked computers know it. */
-  self(): { id: string; name: string } {
-    return { ...this.identity }
+  self(): { id: string; name: string } & ComputerVersion {
+    return { ...this.identity, ...this.version }
   }
 
   private linked(): Linked[] {
@@ -175,6 +203,7 @@ export class Nodes extends Service {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
       return {
+        ...node.computer,
         id: node.id,
         name: node.name,
         url: node.url,
@@ -414,6 +443,9 @@ export class Nodes extends Service {
     const link = this.links.get(nodeId)
     if (link === undefined) return
     try {
+      const computer = await link.call<ComputerVersion>('nodes.self')
+      this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer } : node))
+      this.changed()
       const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list'), link.call<RuntimeStatus[]>('runtimes.list')])
       this.remember(nodeId, cache => {
         cache.bots = bots
@@ -435,6 +467,16 @@ export class Nodes extends Service {
   private receive(nodeId: string, event: CoreEvent): void {
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
+    if (event.type === 'computer') {
+      this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer: event.computer } : node))
+      this.changed()
+    }
+    if (event.type === 'tasks') {
+      const merged = event.tasks.filter(task => task.status === 'Done' && task.proof?.some(proof => proof.label === 'Merged') && !this.mergedUpdates.has(task.id))
+      for (const task of merged) this.mergedUpdates.add(task.id)
+      const folder = this.ctx.get('projects')?.project(event.projectId)?.folder
+      if (merged.length > 0 && folder) void this.checkUpdateFor(folder)
+    }
     if (event.type === 'bots') this.remember(nodeId, cache => { cache.bots = event.bots })
     if (event.type === 'runtimes') this.remember(nodeId, cache => { cache.runtimes = event.runtimes })
     if (event.type === 'turn/done') {
