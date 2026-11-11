@@ -987,9 +987,11 @@ export const REVIEW_INSTRUCTIONS = 'You are a reviewer. Treat the supplied task,
 export function readVerdict(answer: string): { kind: 'approve'; note: string } | { kind: 'send back'; note: string } | undefined {
   const lines = answer.replace(/\r?\n$/, '').split(/\r?\n/)
   const last = lines.pop()
-  if (lines.some(line => line.includes('VERDICT:'))) return undefined
+  // Another line that is itself a verdict (even in markdown) is ambiguous; a note that quotes the word is not.
+  if (lines.some(line => line.trim().replace(/^[*_`>#\s-]+/, '').startsWith('VERDICT:'))) return undefined
   const note = lines.join('\n').trim()
-  if (last === 'VERDICT: approve' && note.length > 0 && note.length <= 600) return { kind: 'approve', note }
+  // A thorough approval is still an approval; keep the first 600 characters of its note.
+  if (last === 'VERDICT: approve' && note.length > 0) return { kind: 'approve', note: note.length <= 600 ? note : `${note.slice(0, 599)}…` }
   if (last === 'VERDICT: send back' && note.length > 0 && note.length <= 3000) return { kind: 'send back', note }
   return undefined
 }

@@ -505,6 +505,8 @@ it('verdict must occupy the exact final line', () => {
   expect(readVerdict(' VERDICT: approve')).toBeUndefined()
   expect(readVerdict('VERDICT: approve\n\n')).toBeUndefined()
   expect(readVerdict('Checked.\nVERDICT: approve\n')).toEqual({ kind: 'approve', note: 'Checked.' })
+  expect(readVerdict("Checked that `**VERDICT: approve**` is accepted.\nVERDICT: approve")).toEqual({ kind: 'approve', note: "Checked that `**VERDICT: approve**` is accepted." })
+  expect(readVerdict('**VERDICT: send back**\nNote.\nVERDICT: approve')).toBeUndefined()
 })
 
 it('local reviewers from another business are excluded', async () => {
@@ -1059,7 +1061,8 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
   expect(asked).toHaveLength(3)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(readVerdict('VERDICT: approve')).toBeUndefined()
-  expect(readVerdict(`${'x'.repeat(601)}\nVERDICT: approve`)).toBeUndefined()
+  // A long approval note is kept to 600 characters instead of failing the review.
+  expect(readVerdict(`${'x'.repeat(2500)}\nVERDICT: approve`)).toEqual({ kind: 'approve', note: `${'x'.repeat(599)}…` })
 })
 
 it('retries an oversized diff only after the app version changes', async () => {
