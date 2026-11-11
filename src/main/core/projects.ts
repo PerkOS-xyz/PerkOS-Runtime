@@ -1,3 +1,4 @@
+import type {} from './log'
 /**
  * The `projects` service: each business's projects, kept in
  * `<dataDir>/projects.json`, and every project's task board, kept in the
@@ -203,7 +204,10 @@ export class Projects extends Service {
 
   recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
+    const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
+    if (!previous) this.event(task, 'merge.prepared')
+    if (previous?.state !== value.state || previous?.reason !== value.reason) this.event(task, `merge.${value.state}`, { reason: value.reason })
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -473,6 +477,7 @@ export class Projects extends Service {
       ...assignee,
       createdAt: Date.now(),
     })
+    this.event(this.task(id)!, 'task.created')
     return this.task(id) as Task
   }
 
@@ -497,12 +502,15 @@ export class Projects extends Service {
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, startedAt: _start, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
+    this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
 
   /** Only the reviewer's computer writes progress on a record. */
   recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt'>>): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, patch)
+    const task = this.task(record.taskId)
+    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId)
   }
 
   /**
@@ -531,6 +539,7 @@ export class Projects extends Service {
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
     })
+    this.transition(current, this.task(id)!)
     return this.task(id) as Task
   }
 
@@ -584,6 +593,7 @@ export class Projects extends Service {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
+    this.transition(current, this.task(id)!)
     return this.task(id) as Task
   }
 
@@ -601,6 +611,7 @@ export class Projects extends Service {
       ...(decision.status === undefined ? {} : { status: decision.status }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
+    this.transition(current, this.task(id)!)
     return this.task(id) as Task
   }
 
@@ -674,6 +685,18 @@ export class Projects extends Service {
     const node = this.ctx.nodes.list().find(each => each.id === ownerNode)
     if (node === undefined) throw new Error('That computer is not linked to this one.')
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
+  }
+
+  private event(task: Task, event: string, data?: unknown, reviewId?: string, agentId = task.agentId): void {
+    this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data })
+  }
+
+  private transition(before: Task, after: Task): void {
+    if (before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.event(after, 'task.approved')
+    if (before.status !== after.status) {
+      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.approved' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
+      if (event) this.event(after, event)
+    }
   }
 
   private saveProjects(): void {

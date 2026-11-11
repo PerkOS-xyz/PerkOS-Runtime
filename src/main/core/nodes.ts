@@ -140,6 +140,7 @@ export class Nodes extends Service {
     super(ctx, 'nodes')
     ctx.on('nodes/event', (nodeId, event) => {
       if (event.type !== 'activity/link') return
+      this.ctx.get('log')?.write('info', event.online ? 'node.online' : 'node.offline', { data: { peerNodeId: nodeId } })
       if (event.online) this.incomingOnline.add(nodeId)
       else this.incomingOnline.delete(nodeId)
     })

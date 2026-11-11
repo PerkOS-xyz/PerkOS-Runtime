@@ -34,6 +34,7 @@ import { OplogSync } from './oplog-sync'
 import { Coordinator } from './coordinator'
 import { Plans } from './plan'
 import { Roster } from './roster'
+import { Log } from './log'
 import { Scheduler } from './scheduler'
 
 export interface CoreOptions {
@@ -56,10 +57,13 @@ export interface CoreOptions {
  */
 export async function startCore(options: CoreOptions): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(Log, { dataDir: options.dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  ctx.log.write('info', 'node.online')
+  ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
   await ctx.plugin(Oplog)

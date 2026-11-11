@@ -28,6 +28,7 @@ export class AutoUpdate {
     busy: () => boolean
     changed: () => void
     relaunch: () => void | Promise<void>
+    log?: (event: string, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
@@ -37,6 +38,7 @@ export class AutoUpdate {
   }
   async check(): Promise<void> {
     if (this.running || !this.status.keepLatest || Date.now() - this.started < 120_000 || this.options.busy()) return
+    this.options.log?.('update.check')
     this.running = true
     const run = this.options.run ?? runUpdateCommand
     const git = (...args: string[]): Promise<string> => run(this.options.root, 'git', args)
@@ -53,6 +55,7 @@ export class AutoUpdate {
       target = await git('rev-parse', `refs/remotes/origin/${branch}`)
       const before = await git('rev-parse', 'HEAD')
       if (target === before) return
+      this.options.log?.('update.start', { target })
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
       this.status.updatingTo = target.slice(0, 7)
@@ -92,6 +95,7 @@ export class AutoUpdate {
       stage = 'relaunch'
       ready = true
     } catch (error) {
+      this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
@@ -104,8 +108,10 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
+        this.options.log?.('update.relaunched', { target })
         await this.options.relaunch()
       } catch (error) {
+        this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.running = false
         delete this.status.updatingTo
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
