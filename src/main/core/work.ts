@@ -729,7 +729,10 @@ export class Work extends Service {
       if (reviewSource(this.ctx.projects.task(task.id) ?? task) !== source) return
       this.ctx.projects.record(task.id, { reviewDiffSize: diffSize(diff) })
       source = reviewSource(this.ctx.projects.task(task.id)!)
-      const prompt = reviewPrompt(task, diff, window)
+      // Remote model metadata is owned by the reviewer computer. Preserve the
+      // evidence in a bounded envelope here; reviewAnswer applies its real window
+      // before calling the model. Allow JSON escaping of gitDiff's 200K cap.
+      const prompt = reviewPrompt(task, diff, window, picked === undefined ? 1_500_000 : undefined)
       if (reviewDiffWasCut(prompt)) {
         this.ctx.projects.record(task.id, { reviewDiffCut: true })
         source = reviewSource(this.ctx.projects.task(task.id)!)
@@ -1075,8 +1078,8 @@ export function reviewSource(task: Task): string {
 }
 
 /** Reserve the diff and proof identities before trimming optional evidence. */
-export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number): string {
-  const budget = diffBudget(contextWindow)
+export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number, transportLimit?: number): string {
+  const budget = transportLimit ?? diffBudget(contextWindow)
   const evidence = {
     name: task.name, prompt: task.prompt, acceptance: task.acceptance,
     result: task.result?.slice(0, 12_000),
@@ -1091,7 +1094,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     JSON.stringify(evidence),
     'End with exactly one verdict line: VERDICT: approve or VERDICT: send back. For approve, put a nonempty note of at most 600 characters above it saying what you checked. For send back, put a nonempty note of at most 3000 characters above it. No other verdict lines.',
   ].join('\n\n')
-  const limit = diffBudget(contextWindow, 56_000)
+  const limit = transportLimit ?? diffBudget(contextWindow, 56_000)
   // Measure the final text on every pass, including JSON escaping and instructions.
   if (typeof evidence.proof === 'string') {
     // Older queued reviews contain proof JSON that may already be truncated.

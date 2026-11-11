@@ -1033,6 +1033,26 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
 })
 
 
+it.each([8192, 200_000])('sends a remote reviewer the full diff before applying its %s-token window', async window => {
+  const a = await machine(); const b = await machine()
+  const { task: t, project } = task(a); reviewer(b)
+  b.runtimes.get('builtin')!.contextWindow = () => window
+  b.projects.adopt(project)
+  a.oplog.apply('global', b.oplog.since('global', {}))
+  vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
+  const diff = 'diff --git a/a b/a\n+' + 'x'.repeat(90 * 1024)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-2)!.dir })
+  await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
+  const queued = a.projects.reviews(project.id)[0]!
+  expect(reviewDiffWasCut(queued.prompt)).toBe(false)
+  expect(JSON.parse(queued.prompt.split('\n\n').find(part => part.startsWith('{'))!).diff).toBe(diff)
+  b.oplog.apply(`project:${project.id}`, a.oplog.since(`project:${project.id}`, {}))
+  await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
+  expect(b.projects.reviews(project.id)[0]?.state).toBe(window === 8192 ? 'failed' : 'approved')
+  expect(asked).toHaveLength(window === 8192 ? 0 : 1)
+})
+
 it('a 131072-token reviewer approves a 40,000-char diff and the host merges it', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
