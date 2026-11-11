@@ -183,6 +183,7 @@ export interface Task {
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Why a person is needed. */
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; model?: string; contextWindow?: number; failed?: boolean }
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
