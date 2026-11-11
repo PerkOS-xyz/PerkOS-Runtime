@@ -13,7 +13,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setAccess', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -51,6 +51,11 @@ it('saves settings through their existing APIs and confirms before closing a cyc
   await render()
   await change(field('Access'), 'full')
   expect(api.setAccess).toHaveBeenCalledWith('p', 'full')
+  expect(field('Stuck work').value).toBe('sparky')
+  await change(field('Stuck work'), 'ask')
+  expect(api.setSelfRepair).toHaveBeenCalledWith('p', false)
+  await change(field('Stuck work'), 'sparky')
+  expect(api.setSelfRepair).toHaveBeenLastCalledWith('p', true)
   await change(field('Review'), 'reviewer')
   expect(api.setReview).toHaveBeenCalledWith('p', 'reviewer')
   await change(field('Who merges'), 'mac:codex')
@@ -90,4 +95,9 @@ it('shows brief Saved feedback and errors under the affected control', async () 
   api.setAccess.mockRejectedValueOnce(new Error('Access could not be saved'))
   await change(field('Access'), 'full')
   expect(field('Access').parentElement.querySelector('[role="alert"]').textContent).toBe('Access could not be saved')
+})
+
+it('preserves disabled self repair from existing projects', async () => {
+  await render({ project: { ...project, selfRepair: false } })
+  expect(field('Stuck work').value).toBe('ask')
 })
