@@ -8,7 +8,7 @@ export function DictationButton({ onText }: { onText: (text: string) => void }) 
   const [state, setState] = useState('')
   const [error, setError] = useState('')
   const [meter, setMeter] = useState({ level: 0, seconds: 0 })
-  const active = useRef<{ id: string; context: AudioContext; stream: MediaStream; node: AudioWorkletNode } | undefined>(undefined)
+  const active = useRef<{ id: string; context: AudioContext; stream: MediaStream; node: AudioWorkletNode; queue: Promise<void> } | undefined>(undefined)
   const alive = useRef(true)
   const busy = useRef(false)
   const release = () => {
@@ -26,7 +26,12 @@ export function DictationButton({ onText }: { onText: (text: string) => void }) 
     const session = release()
     if (!session) return
     setState('Transcribing')
-    try { const text = await api.stop(session.id); if (alive.current && text) onText(text) }
+    try {
+      // Drain captured frames before flushing VAD, including a manual stop.
+      await session.queue
+      const text = await api.stop(session.id)
+      if (alive.current && text) onText(text)
+    }
     catch (failure) { if (alive.current) setError(String(failure)) }
     finally { busy.current = false; if (alive.current) setState('') }
   }
@@ -55,19 +60,19 @@ export function DictationButton({ onText }: { onText: (text: string) => void }) 
       id = await api.start()
       if (!alive.current) { await api.cancel(id); stream.getTracks().forEach(track => track.stop()); await context.close(); return }
       const node = new AudioWorkletNode(context, 'microphone-pcm')
-      active.current = { id, stream, context, node }
+      const session = { id, stream, context, node, queue: Promise.resolve() }
+      active.current = session
       context.createMediaStreamSource(stream).connect(node)
       node.connect(context.destination) // The processor outputs silence.
       setState('Recording')
       let samples = 0
-      let queue = Promise.resolve()
       node.port.onmessage = (event: MessageEvent<Float32Array>) => {
         const pcm = event.data
         samples += pcm.length
         setMeter({ level: Math.min(1, Math.sqrt(pcm.reduce((sum, value) => sum + value * value, 0) / pcm.length) * 5), seconds: samples / 16000 })
-        queue = queue.then(async () => {
-          if (active.current?.id !== id) return
-          if (await api.pcm(id!, pcm)) await stop()
+        session.queue = session.queue.then(async () => {
+          // Do not await stop here: it waits for this queue to drain.
+          if (await api.pcm(session.id, pcm)) void stop()
         }).catch(async failure => {
           const session = release()
           if (session) await api.cancel(session.id).catch(() => {})

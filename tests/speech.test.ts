@@ -3,9 +3,10 @@ import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
-import { SpeechCut, vadConfig } from '../src/main/speech-core'
+import { SPEECH_FILES, SpeechCut, vadConfig } from '../src/main/speech-core'
 import { downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -53,12 +54,30 @@ describe('local dictation', () => {
     expect(silence.finish()).toEqual([])
   })
 
-  it('refuses a wrong pinned hash and deletes the partial file', async () => {
+  it('keeps the reviewed speech manifest pinned and the detector fixture identical', () => {
+    expect(SPEECH_FILES.map(file => [file.name, file.sha256, file.bytes])).toEqual([
+      ['tiny-encoder.int8.onnx', 'd24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434', 12937772],
+      ['tiny-decoder.int8.onnx', 'd2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925', 89855401],
+      ['tiny-tokens.txt', 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126', 816730],
+      ['silero_vad.onnx', '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6', 643854],
+    ])
+    for (const file of SPEECH_FILES.slice(0, 3)) {
+      expect(file.url).toBe(`https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c/${file.name}`)
+    }
+    expect(SPEECH_FILES[3].url).toBe('https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx')
+    const detector = readFileSync(new URL('./fixtures/speech/silero_vad.onnx', import.meta.url))
+    expect(createHash('sha256').update(detector).digest('hex')).toBe(SPEECH_FILES[3].sha256)
+    expect(detector.length).toBe(SPEECH_FILES[3].bytes)
+  })
+
+  it.each(SPEECH_FILES)('refuses corrupt bytes from the actual $name pin', async file => {
     const dir = mkdtempSync(join(tmpdir(), 'perkos-speech-'))
-    vi.stubGlobal('fetch', async () => new Response('wrong bytes'))
+    const fetch = vi.fn(async () => new Response('wrong bytes'))
+    vi.stubGlobal('fetch', fetch)
     try {
-      const dest = join(dir, 'model.onnx')
-      await expect(downloadVerified({ url: 'https://invalid.test/model', sha256: '0'.repeat(64) }, dest)).rejects.toThrow('checksum')
+      const dest = join(dir, file.name)
+      await expect(downloadVerified(file, dest)).rejects.toThrow('checksum')
+      expect(fetch).toHaveBeenCalledWith(file.url, {})
       expect(existsSync(dest)).toBe(false)
       expect(existsSync(`${dest}.part`)).toBe(false)
     } finally { vi.unstubAllGlobals(); rmSync(dir, { recursive: true, force: true }) }
