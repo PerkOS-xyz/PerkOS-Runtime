@@ -43,6 +43,8 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /Content changed while preparing review|changed after review|changed after you (approved|looked at) it|pull request head changed|during checks|could not read the reviewed diff/i, kind: 'retry', reason: 'the work changed during the review' },
   { match: /diff too large for the reviewer|reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
+  { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
+  { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
   { match: /diff too large for /, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
