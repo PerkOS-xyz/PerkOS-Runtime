@@ -64,6 +64,7 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     ...(fields['ok'] === true ? { ok: true } : {}),
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
     ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
+    ...(typeof fields['detail'] === 'string' && fields['detail'] !== '' ? { detail: fields['detail'] } : {}),
     ts: typeof fields['ts'] === 'number' ? fields['ts'] : 0,
   }
 }
@@ -222,8 +223,8 @@ export class Coordinator extends Service {
    * Sparky carries out when they press it.
    * @returns the message id.
    */
-  ask(task: Task, text: string, action?: CoordinationAction): string {
-    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }) })
+  ask(task: Task, text: string, action?: CoordinationAction, detail?: string): string {
+    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }), ...(detail === undefined ? {} : { detail: detail.slice(0, 8_000) }) })
   }
 
   /**
@@ -333,7 +334,7 @@ export class Coordinator extends Service {
   }
 
   reviewEscalation(task: Task, note: string): void {
-    this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text: `${task.name} stopped after 3 reviewer rounds: ${note}` })
+    this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text: 'Stopped after 3 reviewer rounds', detail: note.slice(0, 8_000) })
   }
 
   /**
