@@ -699,7 +699,7 @@ export class Work extends Service {
       // Sparky asked for another reviewer: the one that could not judge it goes last.
       const avoid = task.repair?.avoid
       if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
-      if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
+      if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
@@ -717,7 +717,10 @@ export class Work extends Service {
         if (task.reviewNotice === undefined) this.ctx.projects.record(task.id, { reviewNotice: 'Stopped after 3 review attempts. The person needs to review this task.' })
         return
       }
-      if (task.reviewNotice?.startsWith('Waiting for you: diff too large') && previous?.source === key && previous.version === version && previous.reviewer === identity && previous.model === picked?.model && previous.contextWindow === window) return
+      if (task.reviewNotice?.startsWith('Waiting for you: diff too large') && previous?.source === key && previous.version === version && previous.reviewer === identity && previous.model === picked?.model && previous.contextWindow === window) {
+        if (previous.attempts < 3) this.ctx.projects.record(task.id, { reviewRetry: { ...previous, attempts: previous.attempts + 1 } })
+        return
+      }
       this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, model: picked?.model, contextWindow: window } })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const budget = diffBudget(window)

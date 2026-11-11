@@ -1133,17 +1133,34 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
   expect(readVerdict(`${'x'.repeat(2500)}\nVERDICT: approve`)).toEqual({ kind: 'approve', note: `${'x'.repeat(599)}…` })
 })
 
-it('retries an oversized diff only after the app version changes', async () => {
+it('counts each guard-blocked retry for an oversized diff and resets after the app version changes', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+  // Guard firings increment attempts; retryableReview returns false once attempts reaches 3
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
   await ctx.work.reviewTasks()
-  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
+  // Version change resets the counter: the next explicit pass makes a fresh attempt
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
+})
+
+it('when the diff is too large for one reviewer, tries the other reviewer next', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx, 'SmallContext', 'builtin')
+  reviewer(ctx, 'LargeContext', 'ollama')
+  // builtin has a small context window: budget = 4096 chars (8192 / 2)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
+  // ollama has no route: default budget = 30 000 chars
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(5_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('LargeContext')
+  expect(asked).toHaveLength(1)
+  expect(asked[0]!.bot.name).toBe('LargeContext')
 })
 
 it('gives a review that used up its attempts three more after the app version changes', async () => {
