@@ -46,6 +46,7 @@ export interface Org {
 
 /** A project inside a business. Its tasks live on the project's board. */
 export interface Project {
+  key?: string
   id: string
   orgId: string
   name: string
@@ -139,6 +140,7 @@ export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | '
  * computer whose agent does a task is its owner, and only it records the run.
  */
 export interface Task {
+  code?: string
   id: string
   projectId: string
   name: string
@@ -765,7 +767,7 @@ export interface PerkosApi {
   projects: {
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal'>>): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */

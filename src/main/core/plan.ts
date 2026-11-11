@@ -104,14 +104,14 @@ export function describeComputers(computers: readonly TeamComputer[]): string {
  * @param input - the project, its business, the board's task names, every computer's agents for that business, and what the person asks to plan.
  * @returns the prompt.
  */
-export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string }>; computers: TeamComputer[]; brief?: string }): string {
+export function planPrompt(input: { project: Project; business: string; board: Array<{ name: string; status: string; code?: string }>; computers: TeamComputer[]; brief?: string }): string {
   const { project, business, board, computers } = input
   const brief = input.brief?.trim() ?? ''
   return [
     `You are Sparky, the coordinator. Plan the work for the project "${project.name}" of ${business}.`,
     project.goal === '' ? 'The project has no written goal; infer it from the name.' : `Goal: ${project.goal}`,
     brief === '' ? '' : `The person asks you to plan this, and only this:\n${brief}`,
-    board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.name} (${task.status})`).join('\n')}`,
+    board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.code === undefined ? '' : `${task.code} `}${task.name} (${task.status})`).join('\n')}`,
     describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
     'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
@@ -233,7 +233,7 @@ export class Plans extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self()
     const { roster, computers } = this.ctx.coordinator.team(project)
-    const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status }))
+    const board = this.ctx.projects.board(projectId).map(task => ({ name: task.name, status: task.status, code: task.code }))
     const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief }), options.signal)
     const tasks = readDraft(reply, roster, self.id)
     const id = randomUUID()

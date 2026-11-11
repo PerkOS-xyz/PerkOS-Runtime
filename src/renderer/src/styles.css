@@ -753,7 +753,7 @@ button { cursor: pointer; }
 .task-diff { max-height: 280px; margin: 0 0 12px; }
 .review-actions.merge-wait > span { display: inline-flex; align-items: center; gap: 7px; }
 .review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
-.board-card-waits { font-family: var(--font-mono); font-size: 10.5px; line-height: 1.4; color: var(--text-faint); }
+.board-card-waits { font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--text); }
 .board-card-waits::before { content: '◷ '; }
 /* Run on its own: lit like the board's other live states while it is on. */
 .auto-run[aria-pressed='true'] { color: var(--ember-soft); border-color: rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.08); }

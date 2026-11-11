@@ -70,10 +70,11 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal'>> {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
-  return { ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  const key = field(value, 'key')
+  return { ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */

@@ -11,7 +11,7 @@ import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { checksOf, pullNumber } from '../../../shared/proof'
-import { waitingFor } from '../../../shared/tasks'
+import { waitingFor, waitingLabel } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
 import { STATUSES, TaskDialog } from './Dialogs'
@@ -160,6 +160,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           {renderControls(layout.settings)}
+          <label>Project key <input aria-label="Project key" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /></label>
         </section>
       </header>
       <div className="workspace" data-chat={showChat}>
@@ -237,7 +238,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
                             onClick={() => setDialog({ task })}
                           >
-                            <span className="board-card-name">{task.name}</span>
+                            <span className="board-card-name">{task.code ? `${task.code} ${task.name}` : task.name}</span>
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
                             {task.status !== 'In progress' && away !== undefined && (
@@ -257,7 +258,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
-                            {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits">Waits for {blockers.map(each => each.name).join(', ')}</span>}
+                            {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
                             <span className="board-card-foot">
                               <span className="priority" data-priority={task.priority}>{task.priority}</span>
@@ -288,13 +289,14 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         </div>
       </div>
       {dialog !== undefined && (
-        <TaskDialog
+        <TaskDialog key={dialog.task?.id ?? 'new'}
           {...(dialog.task === undefined ? {} : { task: tasks.find(item => item.id === dialog.task?.id) ?? dialog.task })}
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           tasks={tasks}
           projectId={project.id}
           crews={crews}
           {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
+          onOpen={task => setDialog({ task })}
           onClose={() => setDialog(undefined)}
         />
       )}
