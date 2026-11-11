@@ -546,7 +546,7 @@ export class Work extends Service {
       const limit = this.ctx.get('usage')?.check(agent)
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
-      const window = (await picked.runtime.route?.(picked.model))?.contextWindow
+      const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
       if (!summaryOnly) {
         if (reviewDiffWasCut(prompt)) throw new Error(`Waiting for you: diff too large for ${picked.model}`)
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
@@ -675,7 +675,7 @@ export class Work extends Service {
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       const picked = chosen.node.nodeId === self.id ? await this.ctx.chats.pick(chosen.agent as Bot) : undefined
       if (picked && 'error' in picked) throw new Error(picked.error)
-      const window = picked ? (await picked.runtime.route?.(picked.model))?.contextWindow : undefined
+      const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow : undefined
       const version = this.ctx.nodes.self().version ?? 'unknown'
       const identity = `${chosen.node.nodeId}:${chosen.agent.id}`
       const key = retrySource({ ...task, reviewTree: tree })

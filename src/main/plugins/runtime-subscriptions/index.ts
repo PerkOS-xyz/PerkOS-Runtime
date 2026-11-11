@@ -197,6 +197,11 @@ class SubscriptionRuntime implements BotRuntime {
     this.worksInFolders = vendor.agent !== undefined
   }
 
+  contextWindow(model: string): number | undefined {
+    const windows = this.vendor.contextWindows
+    return windows !== undefined && Object.hasOwn(windows, model) ? windows[model] : undefined
+  }
+
   private async account(binary: string): Promise<Account> {
     // A sign-out is read again sooner: the person may be signing in in a terminal or the browser right now.
     if (this.cached !== undefined && Date.now() - this.cached.at < (this.cached.account.signedIn ? ACCOUNT_TTL_MS : SIGNED_OUT_TTL_MS)) return this.cached.account
