@@ -11,6 +11,9 @@ import { join, resolve } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { connectSpeech } from './speech'
+import { allowsMicrophone } from '../shared/speech'
+import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
@@ -97,6 +100,15 @@ async function main(): Promise<void> {
   })
   window.webContents.on('will-navigate', event => event.preventDefault())
 
+  const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
+  const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
+  window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
+  })
+  window.webContents.session.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    allowsMicrophone(permission, contents === window.webContents && details.isMainFrame === true,
+      details.requestingUrl?.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', details.mediaType === 'audio' ? ['audio'] : []))
+  const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()))
   const disconnect = connectBridge(ctx, window, remote)
   // An approval waiting on a linked computer, or here while the window is behind, reaches the person anyway.
   const stopApprovals = notifyApprovals(ctx, window)
@@ -150,6 +162,7 @@ async function main(): Promise<void> {
     subscribe: update => ctx.on('work/changed', update),
     dispose: async () => {
       stopNotices()
+      stopSpeech()
       disconnect()
       await remote.dispose()
       await ctx.fiber.dispose()

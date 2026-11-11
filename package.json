@@ -69,6 +69,7 @@
     "qrcode": "1.5.4",
     "react-force-graph-2d": "1.29.1",
     "semver": "7.8.6",
+    "sherpa-onnx-node": "2.0.1",
     "ws": "8.22.2"
   },
   "devDependencies": {
@@ -102,5 +103,15 @@
   "overrides": {
     "undici@8": "8.12.4",
     "zod@4": "4.6.7"
+  },
+  "build": {
+    "asarUnpack": [
+      "node_modules/sherpa-onnx-*/**/*"
+    ],
+    "mac": {
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "PerkOS uses the microphone for local dictation. Audio stays on this computer."
+      }
+    }
   }
 }

@@ -1952,6 +1952,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .merge-approval .board-card-live { display: block; text-transform: none; }
 .merge-reason { display: block; }
 
+.dictation { display: flex; flex-direction: column; align-items: flex-end; max-width: 250px; }
+.dictation button { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.dictation meter { width: 48px; }
+.dictation [role="alert"] { font-size: 12px; color: var(--error, #f6a795); }
+
 /* Keep a metadata line reserved even for older messages without timestamps. */
 .msg-time, .msg-date { font-family: var(--font-mono); font-size: 11px; font-weight: 400; color: var(--text-faint); }
 .msg-time { display: inline-block; min-height: 16px; line-height: 16px; }

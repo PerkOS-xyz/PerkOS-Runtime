@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
+import { DictationButton } from './DictationButton'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { messageTime } from './message-time'
 
@@ -257,6 +258,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               }
             }}
           />
+          <DictationButton onText={text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text)} />
           {live !== undefined
             ? <button type="button" className="ghost" onClick={onStop}>Stop</button>
             : <button type="button" className="primary" onClick={send} disabled={draft.trim() === ''}>Send</button>}

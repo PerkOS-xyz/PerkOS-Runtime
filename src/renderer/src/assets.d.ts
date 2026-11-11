@@ -16,3 +16,8 @@ declare module '*.webp' {
 interface ImportMeta {
   glob<T>(pattern: string, options: { eager: true; query: '?url'; import: 'default' }): Record<string, T>
 }
+
+declare module '*?no-inline&url' {
+  const url: string
+  export default url
+}

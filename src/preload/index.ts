@@ -34,3 +34,14 @@ contextBridge.exposeInMainWorld('runtimeLifecycle', {
   },
   answer: (accepted: boolean) => ipcRenderer.send('perkos:quit-answer', accepted),
 })
+
+// Speech deliberately has no remote transport.
+contextBridge.exposeInMainWorld('runtimeSpeech', {
+  ready: () => call('speech.ready'),
+  start: () => call('speech.start'),
+  pcm: (id: string, samples: Float32Array) => call('speech.pcm', id, samples),
+  stop: (id: string) => call('speech.stop', id),
+  cancel: (id: string) => call('speech.cancel', id),
+  status: () => call('speech.status'),
+  remove: () => call('speech.remove'),
+})
