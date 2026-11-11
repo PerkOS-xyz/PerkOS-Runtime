@@ -255,6 +255,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Asked by a linked computer, it is planned here: a request goes to the lead once, never around.
     'plans.draft': (projectId, brief) => ctx.plans.draft(text(projectId, 'project'), { forwarded: host.peer !== undefined, ...(typeof brief === 'string' ? { brief } : {}) }),
     'coordination.get': projectId => ({ ...(ctx.coordinator.lead(text(projectId, 'project')) === undefined ? {} : { lead: ctx.coordinator.lead(text(projectId, 'project')) }), messages: ctx.coordinator.messages(text(projectId, 'project')) }),
+    'brakes.get': () => ctx.brakes.state(),
+    'brakes.stop': () => ctx.brakes.stop(),
+    'brakes.resume': () => ctx.brakes.resume(),
     'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
     'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message')),
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),

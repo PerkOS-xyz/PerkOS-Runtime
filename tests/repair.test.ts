@@ -87,7 +87,7 @@ it('knows a way out of every notice the code writes', () => {
   ]
   expect(gates.length).toBeGreaterThan(20)
   for (const notice of [...gates, ...notices, ...failures]) expect(reviewExit(notice).reason, notice).not.toBe('unknown')
-  expect(reviewExit('Waiting for you: The pull request has conflicts')).toMatchObject({ kind: 'send back', note: expect.stringContaining('Rebase onto the latest main') })
+  expect(reviewExit('Waiting for you: The pull request has conflicts')).toMatchObject({ kind: 'send back', note: expect.stringContaining('git merge origin/main') })
   expect(reviewExit('Waiting for you: checks: Tests, Lint').note).toContain('Failed: Tests, Lint.')
   expect(reviewExit('Merged by PerkOS Runtime after Reviewer\'s review').kind).toBe('none')
   expect(reviewExit('Something new').kind).toBe('person')
@@ -133,7 +133,7 @@ it('sends a task with conflicts back to its builder with the rebase note', async
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
   await ctx.repair.pass()
-  expect(sendBack).toHaveBeenCalledWith(task.id, expect.stringContaining('Rebase onto the latest main'))
+  expect(sendBack).toHaveBeenCalledWith(task.id, expect.stringContaining('Merge the latest main into this branch yourself'))
   expect(ctx.projects.task(task.id)?.repair?.note).toBe('Sparky sent it back: the pull request has conflicts.')
 })
 
@@ -195,4 +195,28 @@ it('does nothing when the person turned it off', async () => {
   await ctx.repair.pass()
   expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
   expect(asked).toHaveLength(0)
+})
+
+it('merges the latest main itself before sending a task with conflicts back', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'merged' })
+  const review = vi.spyOn(ctx.work, 'repairReview').mockReturnValue(true)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => review.mock.calls.length).toBe(1)
+  expect(bring).toHaveBeenCalledWith(task.id)
+  expect(review.mock.calls[0]![1].note).toBe('Sparky merged the latest main into it, so it is reviewed again.')
+})
+
+it('sends a task back with the files when the latest main conflicts with it', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
+  vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'] })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
+  expect(sendBack.mock.calls[0]![1]).toContain('Do not copy files from main')
 })

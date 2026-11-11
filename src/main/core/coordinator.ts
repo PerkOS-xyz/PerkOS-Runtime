@@ -384,6 +384,7 @@ export class Coordinator extends Service {
   }
 
   private async decideAll(): Promise<void> {
+    if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
       if (this.lead(project.id)?.holder !== self) continue

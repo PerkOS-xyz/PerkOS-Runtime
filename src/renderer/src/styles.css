@@ -1228,6 +1228,26 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .crumb-pop-action svg { width: 15px; height: 15px; color: var(--ember-soft); }
 .crumb-pop-empty { margin: 0; padding: 6px 10px 8px; font-size: 13px; color: var(--text-faint); }
 
+/* The emergency stop: always at hand in the top bar, red, one confirm away. */
+.estop { position: relative; margin-left: auto; -webkit-app-region: no-drag; }
+.estop + .topbar-sparky { margin-left: 8px; }
+.estop-button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; border: 1px solid rgba(255, 122, 107, 0.4); background: rgba(255, 122, 107, 0.08); color: var(--danger); font-size: 12.5px; font-weight: 650; transition: background 140ms ease, border-color 140ms ease; }
+.estop-button:hover, .estop-button[aria-expanded='true'] { background: rgba(255, 122, 107, 0.16); border-color: var(--danger); }
+.estop-button svg { width: 15px; height: 15px; }
+.estop-confirm { position: absolute; right: 0; top: calc(100% + 8px); z-index: 60; width: 300px; padding: 14px; border-radius: 14px; border: 1px solid rgba(255, 122, 107, 0.45); background: var(--bg-raised); box-shadow: 0 18px 40px -16px rgba(0, 0, 0, 0.7); animation: rise 200ms cubic-bezier(.2,.8,.2,1) both; }
+.estop-confirm strong { display: block; font-size: 13.5px; color: var(--text); }
+.estop-confirm p { margin: 6px 0 12px; font-size: 12.5px; line-height: 1.5; color: var(--text-muted); }
+.estop-actions { display: flex; gap: 8px; }
+.estop-go { padding: 6px 12px; border-radius: 9px; border: 1px solid var(--danger); background: var(--danger); color: #1b0d0a; font-weight: 700; font-size: 12.5px; }
+.estop-go:hover:not(:disabled) { filter: brightness(1.08); }
+.estop-banner { display: flex; align-items: center; gap: 10px; padding: 9px 16px; border-bottom: 1px solid rgba(255, 122, 107, 0.45); background: repeating-linear-gradient(135deg, rgba(255, 122, 107, 0.16) 0 14px, rgba(255, 122, 107, 0.09) 14px 28px); color: var(--text); font-size: 13px; }
+.estop-banner > svg { width: 18px; height: 18px; flex: none; color: var(--danger); }
+.estop-banner > span { flex: 1; min-width: 0; }
+.estop-banner strong { color: var(--danger); }
+.estop-resume { display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--ok); background: rgba(127, 214, 163, 0.14); color: var(--ok); font-weight: 700; font-size: 12.5px; }
+.estop-resume svg { width: 14px; height: 14px; }
+@media (max-width: 720px) { .estop-button { padding: 4px 8px; font-size: 0; gap: 0; } .estop-confirm { position: fixed; left: 12px; right: 12px; top: 56px; width: auto; } }
+@media (prefers-reduced-motion: reduce) { .estop-confirm { animation: none; } }
 .topbar-sparky { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 5px; border-radius: 999px; border: 1px solid rgba(236, 27, 105, 0.3); background: linear-gradient(135deg, rgba(255, 106, 43, 0.08), rgba(236, 27, 105, 0.08)); color: var(--text); font-size: 13px; font-weight: 600; transition: border-color 150ms ease, box-shadow 150ms ease; }
 .topbar-sparky:hover { border-color: rgba(236, 27, 105, 0.6); box-shadow: 0 0 18px -6px rgba(236, 27, 105, 0.7); }
 

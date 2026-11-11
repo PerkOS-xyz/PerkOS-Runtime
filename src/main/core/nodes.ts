@@ -111,7 +111,7 @@ export class Nodes extends Service {
   }
 
   async checkUpdateFor(folder: string): Promise<void> {
-    if (!this.updater) return
+    if (!this.updater || this.ctx.get('brakes')?.stopped === true) return
     try {
       const origin = await runUpdateCommand(folder, 'git', ['remote', 'get-url', 'origin'])
       if (origin === this.updateOrigin) await this.updater.check(true, true)

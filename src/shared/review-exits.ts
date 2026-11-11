@@ -27,7 +27,12 @@ export interface ReviewExit {
 
 interface Rule extends ReviewExit { match: RegExp }
 
-const REBASE = 'Rebase onto the latest main and resolve the conflicts without changing behavior.'
+/** What a builder is asked when the latest main conflicts with its branch; never "rebase", which agents did by copying files. */
+export function mergeMainNote(files: readonly string[] = []): string {
+  return `Merge the latest main into this branch yourself: run \`git fetch origin main\` and \`git merge origin/main\` in this folder, resolve the conflicts${files.length === 0 ? '' : ` in ${files.join(', ')}`} without changing behavior, run the tests, and commit the merge. Do not copy files from main and do not leave changes uncommitted.`
+}
+
+const REBASE = mergeMainNote()
 
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
@@ -36,6 +41,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },
+  { match: /^Paused by the emergency stop/, kind: 'retry', reason: 'the emergency stop paused it' },
   { match: /cancelled because the task or project changed/, kind: 'retry', reason: 'the review was cancelled' },
   { match: /runtime is not available|is not available\. Open Settings/i, kind: 'retry', reason: "the reviewer's runtime was not available" },
   { match: /^Sign in to |is signed out/, kind: 'retry', reason: 'the reviewer read as signed out' },

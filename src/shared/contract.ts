@@ -108,6 +108,8 @@ export interface ReviewRecord {
   prompt: string
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
+  diff?: string
 }
 
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
@@ -389,6 +391,14 @@ export interface ProjectLead {
  * Cloud names them: a computer escalates a task that failed twice to the
  * lead; the lead's Sparky gives it to another agent, or asks the person.
  */
+/** The emergency stop: when it holds, nothing starts on its own on any linked computer. */
+export interface EmergencyStop {
+  stopped: boolean
+  /** The computer that pressed it last. */
+  by?: string
+  at?: number
+}
+
 /** Sparky's repairs of one task, counted per app version. */
 export interface TaskRepair {
   version: string
@@ -754,6 +764,7 @@ export type CoreEvent =
   | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
+  | { type: 'brakes'; brakes: EmergencyStop }
   | { type: 'work'; work: WorkState[] }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
@@ -896,6 +907,12 @@ export interface PerkosApi {
     discard(projectId: string, planId: string): Promise<void>
   }
   /** Who leads a project, and the messages between its computers and the person. */
+  /** The emergency stop for every linked computer. */
+  brakes: {
+    get(): Promise<EmergencyStop>
+    stop(): Promise<EmergencyStop>
+    resume(): Promise<EmergencyStop>
+  }
   coordination: {
     get(projectId: string): Promise<{ lead?: ProjectLead; messages: CoordinationMessage[] }>
     /** The person dealt with a message for them. */

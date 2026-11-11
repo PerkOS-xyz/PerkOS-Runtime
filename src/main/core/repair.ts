@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { reviewExit, type ReviewExit } from '../../shared/review-exits'
+import { mergeMainNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { projectScope, TASK } from './board'
@@ -104,6 +104,7 @@ export class Repair extends Service {
   }
 
   private look(): void {
+    if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
       if (project.selfRepair === false) continue
@@ -155,6 +156,12 @@ export class Repair extends Service {
       ...(exit.kind === 'another reviewer' && task.reviewRetry?.reviewer !== undefined ? { avoid: task.reviewRetry.reviewer } : {}),
     }
     if (exit.kind !== 'another reviewer') delete next.avoid
+    if (exit.kind === 'send back' && exit.reason === 'the pull request has conflicts' && task.worktree !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
+      this.ctx.projects.record(task.id, { repair: { ...next, note: 'Sparky is merging the latest main into it.' } })
+      void this.mergeMain(project, task, next)
+      this.ctx.get('log')?.write('info', 'repair.merging_main', { projectId: project.id, taskId: task.id, taskCode: task.code, data: { count: next.count } })
+      return true
+    }
     if (exit.kind === 'send back') {
       this.ctx.projects.record(task.id, { repair: next })
       try { this.ctx.work.sendBack(task.id, exit.note ?? exit.reason) } catch (error) {
@@ -165,6 +172,28 @@ export class Repair extends Service {
     this.tell(project, task, note)
     this.ctx.get('log')?.write('info', EVENT[exit.kind], { projectId: project.id, taskId: task.id, taskCode: task.code, msg: note, data: { reason: exit.reason, notice: task.reviewNotice, count: next.count } })
     return true
+  }
+
+  /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */
+  private async mergeMain(project: Project, task: Task, repair: TaskRepair): Promise<void> {
+    const sendBack = (files: readonly string[]): void => {
+      const note = `Sparky sent it back: the latest main conflicts with it${files.length === 0 ? '' : ` in ${files.join(', ')}`}.`
+      this.ctx.projects.record(task.id, { repair: { ...repair, note } })
+      try { this.ctx.work.sendBack(task.id, mergeMainNote(files)) } catch (error) { this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error }) }
+      this.tell(project, task, note)
+    }
+    try {
+      const result = await this.ctx.work.bringUpToDate(task.id)
+      if (result.kind === 'merged' || result.kind === 'current') {
+        const note = 'Sparky merged the latest main into it, so it is reviewed again.'
+        if (this.ctx.work.repairReview(task.id, { ...repair, note })) this.tell(project, task, note)
+        return
+      }
+      sendBack(result.kind === 'conflicts' ? result.files : [])
+    } catch (error) {
+      this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
+      sendBack([])
+    }
   }
 
   /** A task that waits for a parent stuck in Review for hours asks whether to drop the wait, once. */
