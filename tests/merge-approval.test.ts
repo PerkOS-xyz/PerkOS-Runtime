@@ -7,12 +7,12 @@ function fixture() {
   const project = { id: 'project', merger: { nodeId: 'studio', agentId: 'codex', name: 'Codex on Mac Studio' } }
   const recordMerge = vi.fn((_task, value) => { task.mergeRequest = value })
   const github = vi.fn(async (args: string[]) => {
-    if (args[1]?.endsWith('/pulls/81')) return JSON.stringify({ head: { sha: 'sha-on-card', ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } }, state: 'open', mergeable: true, additions: 1, deletions: 0 })
+    if (args[1]?.endsWith('/pulls/81')) return JSON.stringify({ title: 'Add feature', body: 'PR body', head: { sha: 'sha-on-card', ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } }, state: 'open', mergeable: true, additions: 1, deletions: 0 })
     if (args[1]?.includes('/files?')) return JSON.stringify([{ filename: 'feature', patch: '+feature' }])
     if (args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [] })
     return JSON.stringify({ default_branch: 'main' })
   })
-  const work = Object.assign(Object.create(Work.prototype), { ctx: { projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
+  const work = Object.assign(Object.create(Work.prototype), { ctx: { bots: { get: () => ({ id: 'codex', runtime: 'builtin' }) }, projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
   return { work, task, project, github, recordMerge }
 }
 it('Not now consumes the card and leaves the task waiting', async () => {
@@ -87,4 +87,50 @@ it('rechecks a host-refused card on the next pass', async () => {
   task.mergeRequest.reason = 'Unsupported host GitHub operation.'
   await work.prepareMerge(project, task)
   expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '' })
+})
+
+it('an unsupported summary runtime heals a summary-only block without a model call', async () => {
+  const { work, task, project } = fixture()
+  work.ctx.bots.get = () => ({ id: 'codex', runtime: 'codex' })
+  task.mergeRequest.state = 'blocked'
+  task.mergeRequest.reason = 'codex cannot guarantee a review without commands or writes.'
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '', summary: 'Add feature · 1 files, +1/-0' })
+  expect(work.reviewAnswer).not.toHaveBeenCalled()
+})
+it('a summary timeout still offers Merge with the PR fallback', async () => {
+  vi.useFakeTimers()
+  try {
+    const { work, task, project } = fixture()
+    task.mergeRequest.state = 'retry'
+    work.reviewAnswer = Work.prototype.reviewAnswer
+    const pick = vi.fn(() => new Promise(() => {}))
+    work.ctx.chats = { pick }
+    const preparation = work.prepareMerge(project, task)
+    await vi.advanceTimersByTimeAsync(120_000)
+    await preparation
+    expect(pick).toHaveBeenCalledOnce()
+    expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '', summary: 'Add feature · 1 files, +1/-0' })
+  } finally { vi.useRealTimers() }
+})
+it('a failed summary still offers Merge', async () => {
+  const { work, task, project } = fixture()
+  task.mergeRequest.state = 'retry'
+  work.reviewAnswer.mockRejectedValue(new Error('Runtime unavailable'))
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ state: 'ready', reason: '', summary: 'Add feature · 1 files, +1/-0' })
+})
+it.each(['sensitive path', 'failed checks'])('%s still blocks before requesting a summary', async gate => {
+  const { work, task, project, github } = fixture()
+  task.mergeRequest.state = 'retry'
+  const normal = github.getMockImplementation()!
+  github.mockImplementation(async args => {
+    if (gate === 'sensitive path' && args[1]?.includes('/files?')) return JSON.stringify([{ filename: 'package.json', patch: '+feature' }])
+    if (gate === 'failed checks' && args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [{ name: 'Tests', conclusion: 'failure' }] })
+    return normal(args)
+  })
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.state).toBe('blocked')
+  expect(task.mergeRequest.reason).toMatch(gate === 'sensitive path' ? /Sensitive path:/ : /Tests/)
+  expect(work.reviewAnswer).not.toHaveBeenCalled()
 })
