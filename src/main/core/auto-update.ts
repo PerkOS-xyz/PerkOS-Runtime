@@ -109,8 +109,12 @@ export class AutoUpdate {
       await run(checkout, 'git', ['pull', '--ff-only', this.options.root, target])
       const changedLock = await git('diff', before, target, '--', 'package-lock.json') !== ''
       stage = 'npm install'
-      if (changedLock) assertInstallScripts(await run(checkout, 'npm', ['install']))
-      else await symlink(join(this.options.root, 'node_modules'), join(checkout, 'node_modules'), 'dir')
+      if (changedLock) {
+        assertInstallScripts(await run(checkout, 'npm', ['install']))
+        // Electron's package has no install script: a fresh install has no binary until its own installer fetches it.
+        stage = 'install Electron'
+        await run(checkout, 'node', ['node_modules/electron/install.js'])
+      } else await symlink(join(this.options.root, 'node_modules'), join(checkout, 'node_modules'), 'dir')
       stage = 'npm run build'
       await run(checkout, 'npm', ['run', 'build'])
       stage = 'verify dependencies'
