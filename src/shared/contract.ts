@@ -45,7 +45,11 @@ export interface Org {
 }
 
 /** A project inside a business. Its tasks live on the project's board. */
+export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
+
 export interface Project {
+  cycles?: Cycle[]
+  currentCycleId?: string
   key?: string
   id: string
   orgId: string
@@ -140,6 +144,7 @@ export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | '
  * computer whose agent does a task is its owner, and only it records the run.
  */
 export interface Task {
+  cycleId?: string
   code?: string
   id: string
   projectId: string
@@ -787,6 +792,7 @@ export interface PerkosApi {
     clearFolder(id: string): Promise<void>
     setAccess(id: string, access: AccessMode): Promise<void>
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
+    closeCycle(id: string, cycleId: string): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>

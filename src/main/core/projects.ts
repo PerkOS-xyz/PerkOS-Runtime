@@ -6,6 +6,7 @@
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
+import { cycleId } from '../../shared/cycles'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
@@ -123,7 +124,7 @@ export class Projects extends Service {
       if (projectId === undefined) return
       this.ensureCodes(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId), this.project(projectId)?.key])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -159,7 +160,7 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines'> {
@@ -266,7 +267,8 @@ export class Projects extends Service {
     const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
     this.saveProjects()
-    this.ensureCodes(project.id)
+    // Shared cycle dates arrive with the board instead of using this computer's adoption time.
+    if (this.ctx.oplog.list(projectScope(project.id), TASK).length > 0) this.ensureCodes(project.id)
     return this.withBoard(project)
   }
 
@@ -363,6 +365,44 @@ export class Projects extends Service {
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
 
+  cycles(projectId: string): import('../../shared/contract').Cycle[] {
+    return this.ctx.oplog.list(projectScope(projectId), 'cycle').map(row => ({ id: row.id, ...row.fields }) as unknown as import('../../shared/contract').Cycle).sort((a, b) => a.number - b.number)
+  }
+
+  currentCycleId(projectId: string): string {
+    return this.cycles(projectId).findLast(cycle => cycle.closedAt === undefined)?.id ?? cycleId(projectId, 1)
+  }
+
+  private ensureCycles(projectId: string): void {
+    const scope = projectScope(projectId)
+    if (!this.ctx.oplog.get(scope, 'cycle', cycleId(projectId, 1))) {
+      this.ctx.oplog.write(scope, 'cycle', cycleId(projectId, 1), { number: 1, startedAt: this.items.find(p => p.id === projectId)!.createdAt })
+    }
+    // A close marker also repairs a partially received close on another computer.
+    for (const cycle of this.cycles(projectId)) {
+      if (cycle.closedAt !== undefined && !this.ctx.oplog.get(scope, 'cycle', cycleId(projectId, cycle.number + 1))) {
+        this.ctx.oplog.write(scope, 'cycle', cycleId(projectId, cycle.number + 1), { number: cycle.number + 1, startedAt: cycle.closedAt })
+      }
+    }
+    const current = this.currentCycleId(projectId)
+    if (this.ctx.oplog.get(scope, PROJECT, projectId)?.currentCycleId !== current) this.ctx.oplog.write(scope, PROJECT, projectId, { currentCycleId: current })
+    const closed = new Set(this.cycles(projectId).filter(c => c.closedAt !== undefined).map(c => c.id))
+    for (const row of this.ctx.oplog.list(scope, TASK)) {
+      const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : cycleId(projectId, 1)
+      const target = closed.has(assigned) && row.fields.status !== 'Done' ? current : assigned
+      if (row.fields.cycleId !== target) this.ctx.oplog.write(scope, TASK, row.id, { cycleId: target })
+    }
+  }
+
+  closeCycle(projectId: string, selected: string): Project {
+    if (!this.project(projectId)) throw new Error('That project no longer exists.')
+    const cycle = this.cycles(projectId).find(c => c.id === selected)
+    if (!cycle) throw new Error('That cycle no longer exists.')
+    if (cycle.closedAt === undefined) this.ctx.oplog.write(projectScope(projectId), 'cycle', selected, { closedAt: Date.now() })
+    this.ensureCodes(projectId)
+    return this.project(projectId)!
+  }
+
   private coding = false
 
   private ensureCodes(projectId: string): void {
@@ -372,6 +412,7 @@ export class Projects extends Service {
       const scope = projectScope(projectId)
       const key = this.project(projectId)?.key ?? 'TASK'
       if (this.ctx.oplog.get(scope, PROJECT, projectId)?.['key'] === undefined) this.ctx.oplog.write(scope, PROJECT, projectId, { key })
+      this.ensureCycles(projectId)
       const rows = this.ctx.oplog.list(scope, TASK)
       this.ctx.db.transaction(() => {
         for (const change of codeAssignments(rows, key)) {
@@ -395,6 +436,7 @@ export class Projects extends Service {
     const id = randomUUID()
     const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
+      cycleId: this.currentCycleId(project.id),
       allocation, code: allocation,
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),

@@ -1,3 +1,4 @@
+import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 /**
  * The `projectChat` service: the chats shown beside a project's board.
  *
@@ -72,13 +73,15 @@ const teamSection = (team: readonly Bot[], sparky: Bot, you: string): string =>
  * @returns instructions added to Sparky's own.
  */
 export function projectBrief(input: BriefInput): string {
-  const { project, business, team, tasks, sparky } = input
+  const { project, business, team, sparky } = input
+  const tasks = cycleTasks(project, input.tasks)
   const teammates = team.filter(bot => bot.id !== sparky.id)
   return [
     `You are in the project chat of "${project.name}" for ${business}, shown next to its board. You coordinate this chat and this project; the whole team is in it.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     teamSection(team, sparky, sparky.id),
     boardSection(tasks, team),
+    pastCycleLine(project, input.tasks),
     `Answer about this project: what is done, what waits for the person's review, what is next and who should do it. ${PLAIN} You cannot move cards or start tasks from this chat; when the person wants new tasks, name them briefly and say that "Plan with Sparky" above the board adds them, or that they can add one by hand.`,
     teammates.length === 0
       ? 'You have no teammates in this business yet.'
@@ -93,7 +96,8 @@ export function projectBrief(input: BriefInput): string {
  * @returns instructions added to the agent's own.
  */
 export function memberBrief(input: BriefInput & { agent: Bot }, where: 'team' | 'own'): string {
-  const { project, business, team, tasks, sparky, agent } = input
+  const { project, business, team, sparky, agent } = input
+  const tasks = cycleTasks(project, input.tasks)
   const own = tasks.filter(task => task.agentId === agent.id)
   const others = tasks.filter(task => task.agentId !== agent.id)
   const mine = own.map(task => [
@@ -111,6 +115,7 @@ export function memberBrief(input: BriefInput & { agent: Bot }, where: 'team' | 
     teamSection(team, sparky, agent.id),
     own.length === 0 ? 'You have no tasks on this board yet.' : `Your tasks on the board:\n${mine.join('\n')}`,
     others.length === 0 ? '' : `The rest of the board, as "[column] task · owner":\n${others.slice(-BRIEF_TASKS).map(task => `- [${task.status}] ${task.code === undefined ? '' : `${task.code} `}${task.name} · ${nameIn(team)(task.agentId)}`).join('\n')}`,
+    pastCycleLine(project, input.tasks),
     `Answer from your work on this project. ${PLAIN} You cannot move cards or start tasks from this chat.`,
   ].filter(part => part !== '').join('\n\n')
 }

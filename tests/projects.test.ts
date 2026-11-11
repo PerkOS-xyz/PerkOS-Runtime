@@ -236,3 +236,27 @@ it('includes codes in Sparky planning and project chat context', async () => {
 it('waiting label falls back to the task name without a code', () => {
   expect(waitingLabel([{ name: 'Legacy task', status: 'Review' }])).toBe('Waiting: Legacy task (Review)')
 })
+
+it('backfills Cycle 1 once, assigns new tasks and rolls unfinished work forward', async () => {
+  const ctx = await core()
+  const p = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cycles' })
+  const scope = `project:${p.id}`
+  ctx.oplog.write(scope, 'task', 'legacy', { name: 'Old work', status: 'Done', createdAt: 1 })
+  const first = `${p.id}:cycle:1`
+  expect(ctx.projects.task('legacy')?.cycleId).toBe(first)
+  const before = ctx.oplog.since(scope, {}).length
+  ctx.projects.board(p.id)
+  ctx.projects.list()
+  expect(ctx.oplog.since(scope, {})).toHaveLength(before)
+  const pending = ['Backlog', 'In progress', 'Review'].map(status => ctx.projects.createTask({ projectId: p.id, name: status, status: status as Task['status'] }))
+  expect(pending.every(t => t.cycleId === first)).toBe(true)
+  ctx.projects.closeCycle(p.id, first)
+  const project = ctx.projects.project(p.id)!
+  expect(project.currentCycleId).toBe(`${p.id}:cycle:2`)
+  expect(ctx.projects.task('legacy')?.cycleId).toBe(first)
+  expect(pending.every(t => ctx.projects.task(t.id)?.cycleId === project.currentCycleId)).toBe(true)
+  expect(ctx.projects.createTask({ projectId: p.id, name: 'New cycle' }).cycleId).toBe(project.currentCycleId)
+  ctx.projects.closeCycle(p.id, first)
+  expect(ctx.projects.project(p.id)?.cycles).toHaveLength(2)
+  await ctx.fiber.dispose()
+})
