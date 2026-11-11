@@ -1,6 +1,7 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { messageTime } from './message-time'
 
 /** An answer while it streams in. */
 export interface LiveTurn {
@@ -140,7 +141,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   const follow = useRef(!startAtTop)
   const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
-  const named = team !== undefined
+  const days = new Set<string>()
+  const now = new Date()
   const liveAuthor = authorOf(live?.botId)
 
   useEffect(() => {
@@ -196,26 +198,39 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       >
         {lead}
         {history.length === 0 && live === undefined && empty}
-        {history.map(message => {
-          if (message.role === 'user') return <div key={`${message.at}-${message.role}`} className="msg user">{message.content}</div>
+        {history.map((message, index) => {
+          const when = messageTime(message.at, now)
+          const divider = when !== undefined && !days.has(when.day)
+          if (when !== undefined) days.add(when.day)
+          const timestamp = <span className="msg-time">{when !== undefined && <time dateTime={when.iso} title={when.full}>{when.time}</time>}</span>
+          const dateDivider = divider && <div className="msg-date">{when?.label}</div>
+          if (message.role === 'user') return (
+            <Fragment key={message.id ?? `${message.at}-${index}`}>
+              {dateDivider}
+              <div className="msg user">{message.content}{timestamp}</div>
+            </Fragment>
+          )
           const author = authorOf(message.botId)
           return (
-            <div key={`${message.at}-${message.role}-${message.botId ?? ''}`} className="msg-row">
-              <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
-              <div className="msg assistant">
-                {named && <span className="msg-author">{author.name}</span>}
-                {message.tools !== undefined && <ToolTrail tools={message.tools} />}
-                {message.content !== '' && <AnswerText text={message.content} />}
-                {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
+            <Fragment key={message.id ?? `${message.at}-${index}`}>
+              {dateDivider}
+              <div className="msg-row">
+                <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
+                <div className="msg assistant">
+                  <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
+                  {message.tools !== undefined && <ToolTrail tools={message.tools} />}
+                  {message.content !== '' && <AnswerText text={message.content} />}
+                  {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
+                </div>
               </div>
-            </div>
+            </Fragment>
           )
         })}
         {live !== undefined && (
           <div className="msg-row">
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
             <div className="msg assistant">
-              {named && <span className="msg-author">{liveAuthor.name}</span>}
+              <span className="msg-author">{liveAuthor.name}<span className="msg-time" /></span>
               {live.tools !== undefined && <ToolTrail tools={live.tools} />}
               {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} {...(onAnswer === undefined ? {} : { onAnswer })} />)}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <AnswerText text={live.text} />}

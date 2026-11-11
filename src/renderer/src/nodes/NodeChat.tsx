@@ -172,6 +172,7 @@ function Queue({ items, node, bot, busy }: { items: QueuedMessage[]; node: NodeV
         <li key={item.id} data-state={item.state}>
           <div className="queue-text"><AnswerText text={item.text} /></div>
           <div className="queue-meta">
+            {item.state === 'waiting' && <span>Waiting to send</span>}
             <span>
               {item.state === 'failed'
                 ? `${node.name} did not take it: ${item.error ?? 'no reason given'}`
