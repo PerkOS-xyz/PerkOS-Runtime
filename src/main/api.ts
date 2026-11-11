@@ -228,6 +228,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setSelfRepair': (id, on) => {
+      onThisComputer()
+      return ctx.projects.setSelfRepair(text(id, 'project'), on === true)
+    },
     'projects.setMergeAfterApproval': (id, on) => {
       onThisComputer()
       return ctx.projects.setMergeAfterApproval(text(id, 'project'), on === true)
@@ -252,6 +256,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.draft': (projectId, brief) => ctx.plans.draft(text(projectId, 'project'), { forwarded: host.peer !== undefined, ...(typeof brief === 'string' ? { brief } : {}) }),
     'coordination.get': projectId => ({ ...(ctx.coordinator.lead(text(projectId, 'project')) === undefined ? {} : { lead: ctx.coordinator.lead(text(projectId, 'project')) }), messages: ctx.coordinator.messages(text(projectId, 'project')) }),
     'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
+    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message')),
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),

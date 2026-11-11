@@ -247,9 +247,9 @@ export class OpLog {
   }
 
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
-  changedAt(scope: string, entity: string): Map<string, string> {
+  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
-      WHERE s.scope = ? AND s.entity = ? GROUP BY s.entity_id`).all(scope, entity) as Array<{ id: string; at: string }>
+      WHERE s.scope = ? AND s.entity = ? AND (? IS NULL OR s.field = ?) GROUP BY s.entity_id`).all(scope, entity, field ?? null, field ?? null) as Array<{ id: string; at: string }>
     return new Map(rows.map(row => [row.id, row.at]))
   }
 
@@ -482,8 +482,8 @@ export class Oplog extends Service {
     return this.log.find(entity, entityId)
   }
 
-  changedAt(scope: string, entity: string): Map<string, string> {
-    return new Map(this.keep(`changedAt\0${scope}\0${entity}`, () => this.log.changedAt(scope, entity)))
+  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
+    return new Map(this.keep(`changedAt ${scope} ${entity} ${field ?? ''}`, () => this.log.changedAt(scope, entity, field)))
   }
 
   /** See `OpLog.forget`. */
