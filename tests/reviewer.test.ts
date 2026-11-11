@@ -564,7 +564,7 @@ it('pins vendor review arguments with empty tools and rejects Codex', () => {
   expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
   expect(() => reviewArgs(CODEX, input)).toThrow('cannot guarantee')
 })
-it('verdict must occupy the exact final line', () => {
+it('verdict must occupy the last nonempty line', () => {
   expect(readVerdict('VERDICT: approve\nextra')).toBeUndefined()
   expect(readVerdict('VERDICT: approve ')).toBeUndefined()
   expect(readVerdict(' VERDICT: approve')).toBeUndefined()
@@ -1174,7 +1174,7 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
   await ctx.work.reviewTasks()
-  expect(asked).toHaveLength(3)
+  expect(asked).toHaveLength(6)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(readVerdict('VERDICT: approve')).toBeUndefined()
   // A long approval note is kept to 600 characters instead of failing the review.
@@ -1217,13 +1217,14 @@ it('gives a review that used up its attempts three more after the app version ch
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
   await ctx.work.reviewTasks()
-  expect(asked).toHaveLength(3)
+  // Each attempt asks once more to restate an unreadable verdict.
+  expect(asked).toHaveLength(6)
   answer = async () => 'Checked the change.\nVERDICT: approve'
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
   await ctx.work.reviewTasks()
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
-  expect(asked).toHaveLength(4)
+  expect(asked).toHaveLength(7)
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
 
@@ -1236,6 +1237,42 @@ it('gives subscription reviewers 300 seconds and other runtimes 120 seconds', as
   const timer = vi.spyOn(globalThis, 'setTimeout')
   await ctx.work.reviewAnswer(bot.id, 'Review').catch(() => undefined)
   expect(timer.mock.calls.some(call => call[1] === 300_000)).toBe(true)
+})
+
+
+it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
+  expect(readVerdict(`Checked.\n${line}`)).toEqual({ kind: 'approve', note: 'Checked.' })
+})
+
+it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back  \n\n'])('reads a final send back: %s', line => {
+  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.' })
+})
+
+it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
+  expect(readVerdict(answer)).toBeUndefined()
+})
+
+it('ends only ollama review prompts with answer examples', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  for (const runtime of [undefined, 'builtin', 'ollama']) {
+    const prompt = reviewPrompt(t, 'diff', undefined, runtime)
+    expect(prompt.includes('Correct approve answer:')).toBe(runtime === 'ollama')
+    expect(prompt.includes('Correct send back answer:')).toBe(runtime === 'ollama')
+    if (runtime === 'ollama') expect(prompt.endsWith('Add evidence for the missing test.\nVERDICT: send back')).toBe(true)
+  }
+})
+
+it('asks the same reviewer once to repair an unreadable verdict', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const r = reviewer(ctx, 'Local reviewer', 'ollama')
+  answer = async () => asked.length === 1 ? 'Checked the diff and tests. Looks fine.' : 'Checked the diff and tests.\n**VERDICT: approve**'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  expect(asked.map(request => request.bot.id)).toEqual([r.id, r.id])
+  expect(asked.every(request => request.reviewOnly)).toBe(true)
+  expect(asked[0]?.messages[0]?.content).toContain('Correct approve answer:')
+  expect(asked[1]?.messages[0]?.content).toContain('Checked the diff and tests. Looks fine.')
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(1)
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and tests.' })
 })
 
 it('reviews a full 90 KB diff through the Claude Code context window without a route', async () => {
