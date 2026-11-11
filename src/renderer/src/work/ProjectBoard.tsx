@@ -239,6 +239,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   <ul className="board-cards">
                     {column.map((task, index) => {
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
+                      const reviewText = reviewCardLine(project.review, task, pendingReview) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
                       const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
                       const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
                       const agent = agentOf(crews, task)
@@ -278,7 +279,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
+                            {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={reviewText}>{reviewText}</span>}
                             {linkedPr !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for merge' : task.status === 'Done' ? 'merged' : 'open'}</span>}
                             <ManualMerge task={task} />
                             <MergeApproval project={project} task={task} />
