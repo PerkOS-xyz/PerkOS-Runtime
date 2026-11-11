@@ -81,9 +81,9 @@ describe('project chat', () => {
     expect(instructions.startsWith(sparky.instructions)).toBe(true)
     expect(instructions).toContain('the project chat of "Launch day"')
     expect(instructions).toContain('Project goal: Open on Friday.')
-    expect(instructions).toContain('- [Review] LD-1 Write the menu · Scout · High')
+    expect(instructions).toContain('- [Review] TASK-1 Write the menu · Scout · High')
     expect(instructions).toContain('Latest work: Six drinks and two cakes.')
-    expect(instructions).toContain('- [Backlog] LD-2 Print the flyers · nobody yet · Medium')
+    expect(instructions).toContain('- [Backlog] TASK-2 Print the flyers · nobody yet · Medium')
 
     ctx.projectChat.clear(launch.id)
     expect(existsSync(join(dataDir, 'chats', `${projectChatId(launch.id)}.json`))).toBe(false)
@@ -116,7 +116,7 @@ describe('project chat', () => {
     expect(scoutTurn?.messages).toHaveLength(1)
     expect(scoutTurn?.messages[0]?.content).toContain('The person: How is the menu going? @Barista too')
     expect(scoutTurn?.messages[0]?.content).toContain('Barista: Ready to taste.')
-    expect(scoutTurn?.bot.instructions).toContain('Your tasks on the board:\n- [Backlog] LD-1 Write the menu · Medium\n  What to do: Six drinks.')
+    expect(scoutTurn?.bot.instructions).toContain('Your tasks on the board:\n- [Backlog] TASK-1 Write the menu · Medium\n  What to do: Six drinks.')
     expect(scoutTurn?.bot.instructions).toContain('Sparky coordinates the chat')
 
     // Each agent has its own chat inside the project, apart from the project chat and its own chat.
