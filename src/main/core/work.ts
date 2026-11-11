@@ -345,7 +345,8 @@ export class Work extends Service {
           const fresh = this.ctx.projects.task(taskId)
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
         }, request.head)
-        this.ctx.projects.recordMerge(task, { ...request, state: notice.startsWith('Merged by') ? 'merged' : 'blocked', reason: notice.startsWith('Merged by') ? '' : notice.replace('Waiting for you: ', '') })
+        const merged = notice.startsWith('Merged by') || notice === 'Already merged'
+        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', '') })
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       await this.checkMerges()
     } catch (error) {
@@ -358,6 +359,10 @@ export class Work extends Service {
     this.mergeBusy.add(task.id)
     try {
       const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
+      if (pr.state === 'closed' && pr.merged === true) {
+        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '' })
+        return
+      }
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       const permanentBlock = old?.state === 'blocked' && /^(Sensitive path:|Added lines may contain a secret|The pull request is too large|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
