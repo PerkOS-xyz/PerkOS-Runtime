@@ -652,7 +652,7 @@ export class Work extends Service {
             void coordinator.rethink(task.id, record.note).then(handled => { if (!handled) sendBack() }, sendBack)
           } else this.sendBack(task.id, record.note)
         } else if (record.state === 'failed' && record.finishedAt !== undefined) {
-          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: record.note, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: record.note, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
       if (project.review !== 'reviewer') continue
@@ -675,6 +675,10 @@ export class Work extends Service {
 
   private retryableReview(task: Task): boolean {
     if (/stopped|cancelled|Person decided/i.test(task.reviewNotice ?? '')) return false
+    if (reviewSignedOut(task.reviewNotice ?? '')) {
+      const last = this.ctx.projects.reviews(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
+      return last?.finishedAt !== undefined && Date.now() - last.finishedAt >= 5_000
+    }
     const retry = task.reviewRetry
     // Three attempts per app version: an update may have fixed what made the reviews fail.
     if (retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= 3) return false
@@ -1120,4 +1124,9 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     evidence.diff = remaining.slice(0, low)
   }
   return render()
+}
+
+/** Authentication availability is not a review verdict or a spent attempt. */
+function reviewSignedOut(note: string): boolean {
+  return /sign in to |is signed out|not authenticated|not signed in/i.test(note)
 }

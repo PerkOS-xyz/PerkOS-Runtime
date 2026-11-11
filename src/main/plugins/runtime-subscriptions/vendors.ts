@@ -420,13 +420,9 @@ export const CLAUDE_CODE: Vendor = {
     if (result.code !== 0 && /unknown (option|command)/i.test(result.stderr)) {
       return { signedIn: false, detail: '', fix: 'This Claude Code is too old to check its sign-in. Run `claude update`, then press Check again.', models: [], defaultModel: '' }
     }
-    let status: unknown
-    try {
-      status = JSON.parse(result.stdout) as unknown
-    } catch {
-      // Output that is not the status JSON counts as signed out; the sign-in step says what to do.
-      status = undefined
-    }
+    if (result.code === null) throw new Error('Claude Code sign-in check failed.')
+    const status: unknown = JSON.parse(result.stdout)
+    if (typeof field(status, 'loggedIn') !== 'boolean') throw new Error('Invalid Claude Code sign-in status.')
     const signedIn = field(status, 'loggedIn') === true
     const plan = text(field(status, 'subscriptionType'))
     const console = field(status, 'authMethod') === 'console'
@@ -506,6 +502,7 @@ export const CODEX: Vendor = {
   async account(binary) {
     const result = await runCli(binary, ['login', 'status'])
     const output = `${result.stdout}\n${result.stderr}`
+    if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && /logged in/i.test(output) && !/not logged in/i.test(output)
     return {
       signedIn,
@@ -610,6 +607,7 @@ export const GROK: Vendor = {
   async account(binary) {
     const result = await runCli(binary, ['models'])
     const output = `${result.stdout}\n${result.stderr}`
+    if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && !/not authenticated|not signed in/i.test(output)
     const models = [...output.matchAll(/^\s*[*-]\s+([\w.:-]+)/gm)].map(match => match[1] ?? '').filter(Boolean)
     const defaultModel = /^\s*\*\s+([\w.:-]+)/m.exec(output)?.[1] ?? /Default model:\s*([\w.:-]+)/.exec(output)?.[1] ?? models[0] ?? ''

@@ -175,6 +175,7 @@ class SubscriptionRuntime implements BotRuntime {
   readonly id: string
   readonly worksInFolders: boolean
   private cached: { at: number; account: Account } | undefined
+  private accountReading: Promise<Account> | undefined
   private login: ChildProcess | undefined
   private prompt: LoginPrompt = {}
   private loginError: string | undefined
@@ -205,9 +206,27 @@ class SubscriptionRuntime implements BotRuntime {
   private async account(binary: string): Promise<Account> {
     // A sign-out is read again sooner: the person may be signing in in a terminal or the browser right now.
     if (this.cached !== undefined && Date.now() - this.cached.at < (this.cached.account.signedIn ? ACCOUNT_TTL_MS : SIGNED_OUT_TTL_MS)) return this.cached.account
-    const account = await this.vendor.account(binary).catch(() => ({ signedIn: false, detail: '', models: [], defaultModel: '' }))
-    this.cached = { at: Date.now(), account }
-    return account
+    if (this.accountReading !== undefined) return this.accountReading
+    this.accountReading = (async () => {
+      const previous = this.cached?.account
+      try {
+        let account = await this.vendor.account(binary)
+        if (previous?.signedIn && !account.signedIn) {
+          for (let retry = 0; retry < 2 && !account.signedIn; retry++) {
+            await new Promise(resolve => setTimeout(resolve, 2_000))
+            account = await this.vendor.account(binary)
+          }
+        }
+        this.cached = { at: Date.now(), account }
+        return account
+      } catch {
+        // A failed probe says nothing about whether the person is signed in.
+        const account = previous ?? { signedIn: false, detail: '', models: [], defaultModel: '' }
+        this.cached = { at: Date.now(), account }
+        return account
+      }
+    })()
+    try { return await this.accountReading } finally { this.accountReading = undefined }
   }
 
   /** The card, with what a console with no window needs to say: installed, signed in, connected, and how to sign in. */
@@ -303,7 +322,7 @@ class SubscriptionRuntime implements BotRuntime {
 
   async act(actionId: string): Promise<void> {
     if (actionId === 'check') {
-      this.cached = undefined
+      if (this.cached !== undefined) this.cached.at = 0
       return
     }
     if (actionId === 'connect' || actionId === 'reconnect' || actionId === 'disconnect') {

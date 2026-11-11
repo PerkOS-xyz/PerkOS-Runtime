@@ -1194,3 +1194,17 @@ it('reviews a full 90 KB diff through the Claude Code context window without a r
   expect(asked[0]!.messages[0]!.content).toContain(diff.replaceAll('\n', '\\n'))
   expect(asked[0]!.messages[0]!.content).toContain('The diff was not cut.')
 })
+
+ it('does not spend a review attempt on a signed-out reviewer', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  answer = async () => { throw new Error('Sign in to Claude Code to use your plan here.') }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Sign in to Claude Code')
+  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(0)
+  answer = async () => 'Checked the change.\nVERDICT: approve'
+  const now = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+})
