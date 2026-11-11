@@ -33,7 +33,11 @@ export interface HealthConfig {
   dataDir: string
   /** The window failures are counted in, in milliseconds. */
   windowMs?: number
+  /** How often to settle notices whose cause stopped, in milliseconds; 0 only when asked (tests). */
+  everyMs?: number
 }
+
+const RECORD = 'health'
 
 /** One kind of repeated failure and when it is worth a word. */
 interface Rule {
@@ -100,10 +104,48 @@ export class Health extends Service {
   static readonly inject = ['projects', 'oplog', 'nodes']
 
   private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
+  /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
+  private readonly since = Date.now()
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
     ctx.on('log/entry', entry => { try { this.note(entry) } catch { /* Watching must never interrupt work. */ } })
+    const every = config.everyMs ?? 5 * 60_000
+    if (every > 0) {
+      const timer = setInterval(() => { try { this.settle() } catch { /* Watching must never interrupt work. */ } }, every)
+      timer.unref?.()
+      ctx.effect(() => () => clearInterval(timer))
+    }
+  }
+
+  /**
+   * Settle the notices this computer sent whose cause has not come back for a
+   * whole window, so the person is not left with news that stopped being true.
+   * A cause that returns later is told again.
+   * @returns how many it settled.
+   */
+  settle(now = Date.now()): number {
+    const coordinator = this.ctx.get('coordinator')
+    const window = this.config.windowMs ?? 60 * 60_000
+    if (coordinator === undefined || this.ctx.get('brakes')?.stopped === true || now - this.since < window) return 0
+    const self = this.ctx.nodes.self().id
+    const active = (key?: string): boolean => (key === undefined ? [...this.seen.values()].flat() : this.seen.get(key) ?? []).some(each => now - each.at < window)
+    let settled = 0
+    for (const project of this.ctx.projects.list()) {
+      const scope = projectScope(project.id)
+      const records = this.ctx.oplog.list(scope, RECORD)
+      for (const message of coordinator.messages(project.id)) {
+        if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId !== undefined || message.from !== self || now - message.ts < window) continue
+        // A notice from before notices were linked to their cause waits for every cause to be quiet.
+        const record = records.find(each => each.fields['messageId'] === message.id)
+        if (active(record === undefined ? undefined : `${String(record.fields['rule'])}\0${String(record.fields['cause'])}`)) continue
+        coordinator.close(project.id, message.id, 'It has not happened again.')
+        if (record !== undefined) this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
+        settled += 1
+      }
+    }
+    if (settled > 0) this.ctx.get('log')?.write('info', 'health.settled', { msg: `${settled} notice${settled === 1 ? '' : 's'} settled: the cause has not come back`, data: { settled } })
+    return settled
   }
 
   private note(entry: LogEntry): void {
@@ -130,8 +172,10 @@ export class Health extends Service {
     let told = false
     for (const project of projects) {
       const scope = projectScope(project.id)
-      if (this.ctx.oplog.get(scope, 'health', signature) !== undefined) continue
-      this.ctx.oplog.write(scope, 'health', signature, { rule: rule.id, cause, computer: self.name, version, at: Date.now() })
+      // Once per cause and version, and again when it came back after its notice was settled as over.
+      const before = this.ctx.oplog.get(scope, RECORD, signature)
+      if (before !== undefined && before['quiet'] !== true) continue
+      this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, at: Date.now(), quiet: false })
       told = true
       if (rule.appTask && this.isApp(project)) {
         // One open task per cause: a new version must not file the same fix again.
@@ -146,7 +190,17 @@ export class Health extends Service {
           prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${rule.id === 'repeated' ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })
-      } else this.ctx.get('coordinator')?.notify(project.id, text)
+      } else {
+        const coordinator = this.ctx.get('coordinator')
+        // One open notice per cause: the one from an earlier version gives way to this one.
+        for (const earlier of this.ctx.oplog.list(scope, RECORD)) {
+          const fields = earlier.fields
+          if (earlier.id === signature || fields['rule'] !== rule.id || fields['cause'] !== cause || fields['node'] !== self.id || typeof fields['messageId'] !== 'string') continue
+          if (coordinator?.messages(project.id).some(message => message.id === fields['messageId'] && message.ok !== true) === true) coordinator.close(project.id, fields['messageId'], 'A newer notice replaced it.')
+        }
+        const messageId = coordinator?.notify(project.id, text)
+        if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
+      }
     }
     if (!told) return
     this.ctx.get('log')?.write('warn', `health.${rule.id}`, { msg: text, data: { cause, count, version } })

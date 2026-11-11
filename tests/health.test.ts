@@ -18,6 +18,7 @@ import { sharedData } from './shared-data'
 const machines: Array<{ ctx: Context; dir: string }> = []
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -99,4 +100,41 @@ it("adds a board task with the evidence in the app's own project instead", async
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
   for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
   expect(ctx.projects.board(made.id).filter(task => task.name.startsWith('Fix a repeated failure'))).toHaveLength(1)
+})
+
+it('settles its notice when the cause stays away for an hour, and tells again when it comes back', async () => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const none = (times: number): void => { for (let n = 0; n < times; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id }) }
+  none(20)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  // It happened again 50 minutes in: an hour after the notice, it is still true.
+  vi.setSystemTime(start + 50 * 60_000)
+  none(1)
+  vi.setSystemTime(start + 61 * 60_000)
+  expect(ctx.health.settle()).toBe(0)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  // A whole hour without it.
+  vi.setSystemTime(start + 111 * 60_000)
+  expect(ctx.health.settle()).toBe(1)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  expect(ctx.coordinator.messages(made.id)[0]).toMatchObject({ ok: true, answer: 'It has not happened again.' })
+  // It comes back in the same version: the person hears about it again.
+  none(20)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+})
+
+it('keeps one open notice per cause when a new version reports it again', async () => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  const first = questions(ctx, made.id)
+  expect(first).toHaveLength(1)
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
+  ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  const open = questions(ctx, made.id)
+  expect(open).toHaveLength(1)
+  expect(open[0]!.id).not.toBe(first[0]!.id)
+  expect(ctx.coordinator.messages(made.id).find(message => message.id === first[0]!.id)).toMatchObject({ ok: true, answer: 'A newer notice replaced it.' })
 })
