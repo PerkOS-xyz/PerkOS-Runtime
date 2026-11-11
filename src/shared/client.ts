@@ -54,6 +54,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
+      setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
@@ -81,9 +82,15 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       approve: (projectId, planId, autoRun) => call('plans.approve', projectId, planId, autoRun),
       discard: (projectId, planId) => call('plans.discard', projectId, planId),
     },
+    brakes: {
+      get: () => call('brakes.get'),
+      stop: () => call('brakes.stop'),
+      resume: () => call('brakes.resume'),
+    },
     coordination: {
       get: projectId => call('coordination.get', projectId),
       done: (projectId, messageId) => call('coordination.done', projectId, messageId),
+      act: (projectId, messageId) => call('coordination.act', projectId, messageId),
     },
     tasks: {
       list: projectId => call('tasks.list', projectId),

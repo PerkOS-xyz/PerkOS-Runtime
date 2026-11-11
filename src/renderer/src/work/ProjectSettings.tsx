@@ -1,0 +1,110 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { X } from 'lucide-react'
+import type { Project } from '../../../shared/contract'
+import type { Crew } from './crews'
+import { chooseFolder, FolderPathField } from '../chat/FolderPath'
+
+export function reviewMergeSummary(review: Project['review'], automatic: boolean, merger?: string): string {
+  const reviewer = review === 'reviewer' ? 'the Reviewer agent reviews' : 'you review'
+  const merge = merger === undefined ? 'you merge on GitHub' : automatic ? `${merger} merges on its own` : `${merger} asks you to merge`
+  return `Agents work, ${reviewer}, ${merge}.`
+}
+
+type Save = (operation: () => Promise<unknown>) => Promise<void>
+
+/** Feedback belongs to the control whose API call completed. */
+function Setting({ label, hint, children }: { label: string; hint: string; children: (save: Save, id: string) => ReactNode }) {
+  const id = useId()
+  const [feedback, setFeedback] = useState<{ saved?: boolean; error?: string }>({})
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const revision = useRef(0)
+  useEffect(() => () => { clearTimeout(timer.current); revision.current++ }, [])
+  const save: Save = operation => {
+    const attempt = ++revision.current
+    clearTimeout(timer.current)
+    setFeedback({})
+    return Promise.resolve().then(operation).then(() => {
+      if (attempt !== revision.current) return
+      setFeedback({ saved: true })
+      timer.current = setTimeout(() => setFeedback({}), 2200)
+    }, failure => {
+      if (attempt === revision.current) setFeedback({ error: failure instanceof Error ? failure.message : String(failure) })
+    })
+  }
+  return <div className="project-setting">
+    <label htmlFor={id}>{label}</label>
+    <div className="project-setting-control">{children(save, id)}
+      {feedback.saved && <span className="setting-saved" role="status">Saved</span>}
+      <small id={`${id}-hint`}>{hint}</small>
+      {feedback.error && <p className="error-line" role="alert">{feedback.error}</p>}
+    </div>
+  </div>
+}
+
+export function ProjectSettings({ project, crews, readOnly, onCloseCycle }: { project: Project; crews: Crew[]; readOnly: boolean; onCloseCycle: () => void }) {
+  const [typing, setTyping] = useState<string>()
+  const access = project.access ?? 'ask'
+  const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
+  const merger = candidates.find(item => item.nodeId === project.merger?.nodeId && item.agentId === project.merger?.agentId)
+  const mergerName = merger?.name ?? project.merger?.name?.split(' · ')[0]
+  const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
+  const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
+  return <>
+    <section className="project-settings-section"><h2>Workspace</h2>
+      <Setting label="Folder" hint="Agents work in this folder on this computer.">{(save, id) => typing !== undefined
+        ? <FolderPathField example={typing} current={project.folder} onChoose={path => save(async () => { await window.perkos.projects.setFolderPath(project.id, path); setTyping(undefined) })} onCancel={() => setTyping(undefined)} />
+        : <div className="folder-chip" id={id}>
+          <code title={project.folder}>{project.folder ?? 'No folder selected'}</code>
+          <button type="button" className="folder-link" onClick={() => { void chooseFolder(async () => { await save(() => window.perkos.projects.pickFolder(project.id)) }, setTyping).catch(failure => save(() => Promise.reject(failure))) }}>{project.folder ? 'Change' : 'Choose'}</button>
+          {project.folder && <button type="button" className="folder-clear" aria-label="Stop working in this folder" onClick={() => save(() => window.perkos.projects.clearFolder(project.id))}><X size={13} /></button>}
+        </div>}
+      </Setting>
+      {project.folder !== undefined && <Setting label="Access" hint="Ask first limits commands. Full access allows any command on this computer.">{(save, id) => <select id={id} aria-describedby={`${id}-hint`} value={access} onChange={event => { const value = event.target.value as 'ask' | 'full'; save(() => window.perkos.projects.setAccess(project.id, value)) }}><option value="ask">Ask first</option><option value="full">Full access</option></select>}</Setting>}
+      {project.folder !== undefined && access === 'ask' && <Setting label="Commands agents may run" hint="Each allowed command may run with any arguments on every project computer.">{save => <AllowedCommands project={project} onSave={save} />}</Setting>}
+    </section>
+    <section className="project-settings-section"><h2>Review and merge</h2>
+      <Setting label="Review" hint="Choose who reviews completed tasks.">{(save, id) => <select id={id} aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => { const value = event.target.value as 'person' | 'reviewer'; save(() => window.perkos.projects.setReview(project.id, value)) }}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
+      <Setting label="Who merges" hint="Choose an agent and computer, or merge yourself on GitHub.">{(save, id) => <select id={id} value={project.merger ? `${project.merger.nodeId}:${project.merger.agentId}` : ''} onChange={event => { const picked = candidates.find(item => `${item.nodeId}:${item.agentId}` === event.target.value); save(() => window.perkos.projects.setMerger(project.id, picked)) }}><option value="">You, on GitHub</option>{project.merger && !merger && <option value={`${project.merger.nodeId}:${project.merger.agentId}`}>{mergerName}</option>}{candidates.map(item => <option key={`${item.nodeId}:${item.agentId}`} value={`${item.nodeId}:${item.agentId}`}>{item.name}</option>)}</select>}</Setting>
+      <Setting label="After you approve" hint="Automatic merging still follows your merge limits.">{(save, id) => <select id={id} value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => { const automatic = event.target.value === 'auto'; save(() => window.perkos.projects.setMergeAfterApproval(project.id, automatic)) }}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
+      <p className="project-merge-summary">{reviewMergeSummary(project.review, project.mergeAfterApproval === true, mergerName)}</p>
+      <Setting label="Stuck work" hint="Choose whether Sparky moves stuck work or asks you first.">{(save, id) => <select id={id} value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => { const enabled = event.target.value === 'sparky'; save(() => window.perkos.projects.setSelfRepair(project.id, enabled)) }}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
+      <details className="project-merge-limits"><summary>Merge limits</summary>
+        <Setting label="Sensitive paths" hint="One glob per line. Matching changes require your attention.">{(save, id) => <textarea id={id} key={paths} defaultValue={paths} rows={Math.max(1, paths.split('\n').length)} ref={element => { if (element && element.scrollHeight > 0) element.style.height = `${element.scrollHeight}px` }} onInput={event => { const element = event.currentTarget; element.rows = element.value.split('\n').length; element.style.height = 'auto'; element.style.height = `${element.scrollHeight}px` }} onBlur={event => { const value = event.target.value; if (value !== paths) save(() => window.perkos.projects.setMergePolicy(project.id, value.split('\n'), project.mergeMaxLines ?? 600)) }} />}</Setting>
+        <Setting label="Maximum changed lines" hint="Changes above this limit require your attention.">{(save, id) => <input id={id} type="number" min="0" key={project.mergeMaxLines} defaultValue={project.mergeMaxLines ?? 600} onBlur={event => { const value = Number(event.target.value); if (value !== (project.mergeMaxLines ?? 600)) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], value)) }} />}</Setting>
+      </details>
+    </section>
+    <section className="project-settings-section"><h2>Board</h2>
+      <Setting label="Task code prefix" hint={`Cards show ${project.key ?? 'TASK'}-12`}>{(save, id) => <input id={id} key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { const value = event.target.value; if (value !== project.key) save(() => window.perkos.projects.update(project.id, { key: value })) }} />}</Setting>
+      <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
+    </section>
+  </>
+}
+/**
+ * The commands the person also lets the project's agents run in Ask first,
+ * on every computer of the project: each one with any arguments.
+ */
+function AllowedCommands({ project, onSave }: { project: Project; onSave: (operation: () => Promise<unknown>) => void }) {
+  const allow = project.allow ?? []
+  const [adding, setAdding] = useState<string | undefined>()
+  const save = (commands: string[]): void => {
+    onSave(async () => { await window.perkos.projects.setAllowed(project.id, commands); setAdding(undefined) })
+  }
+  return (
+    <div className="allowed" role="group" aria-label="Also allowed in Ask first">
+      {allow.map(command => (
+        <span key={command} className="allowed-chip" title={`Agents may run ${command} with any arguments, without asking`}>
+          <code>{command}</code>
+          <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>
+        </span>
+      ))}
+      {adding === undefined
+        ? <button type="button" className="folder-link allowed-add" onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
+        : (
+          <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (adding.trim() !== '') save([...allow, adding]) }}>
+            <input autoFocus value={adding} placeholder="npm run e2e" aria-label="Command to allow" onChange={event => setAdding(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setAdding(undefined) }} />
+            <button type="submit" className="folder-link">Allow</button>
+          </form>
+        )}
+    </div>
+  )
+}

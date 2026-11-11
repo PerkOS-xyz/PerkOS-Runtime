@@ -32,6 +32,9 @@ import { Nodes } from './nodes'
 import { Oplog } from './oplog'
 import { OplogSync } from './oplog-sync'
 import { Coordinator } from './coordinator'
+import { Brakes } from './brakes'
+import { Repair } from './repair'
+import { Health } from './health'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Log } from './log'
@@ -67,6 +70,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
   await ctx.plugin(Oplog)
+  await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
   await ctx.plugin(Bots, { dataDir: options.dataDir })
@@ -79,6 +83,8 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Work, { dataDir: options.dataDir })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
+  await ctx.plugin(Repair)
+  await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })

@@ -42,7 +42,7 @@ export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000
 export function reviewTimeout(runtime: string): number { return REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default! }
 
 /** The same refusal line on the board, in the dialog and in project chat. */
-export function manualMergeLine(task: Task): string | undefined {
+export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'>): string | undefined {
   const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? line : undefined
 }

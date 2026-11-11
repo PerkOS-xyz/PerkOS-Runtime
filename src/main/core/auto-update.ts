@@ -1,14 +1,24 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, symlink, rename } from 'node:fs/promises'
+import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { ComputerVersion } from '../../shared/contract'
 
+export const updateEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !/^npm_/i.test(key) && key !== 'ELECTRON_RUN_AS_NODE'),
+)
+export const assertInstallScripts = (output: string): void => {
+  if (/npm warn install-scripts|(?:scripts?.*(?:skipped|blocked|not allowed))|(?:skipped.*scripts?)/i.test(output)) {
+    throw new Error(`Install scripts were skipped: ${output}`)
+  }
+}
+
 const execute = promisify(execFile)
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
-    const result = await execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined } })
+    const result = await execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: updateEnvironment() })
+    if (command === 'npm' && args[0] === 'install') assertInstallScripts(result.stdout + '\n' + result.stderr)
     return result.stdout.trim()
   } catch (error) {
     const failure = error as Error & { stdout?: string; stderr?: string }
@@ -22,6 +32,8 @@ export class AutoUpdate {
   private readonly started = Date.now()
   private running = false
   constructor(private readonly options: {
+    port: number
+    recoveryLog: string
     root: string
     version: string
     enabled: boolean
@@ -34,10 +46,31 @@ export class AutoUpdate {
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
   }
   get updating(): boolean {
-    return this.running
+    return this.running || (this.status.keepLatest === true && this.status.updatingTo !== undefined)
   }
-  async check(): Promise<void> {
-    if (this.running || !this.status.keepLatest || Date.now() - this.started < 120_000 || this.options.busy()) return
+  private checking?: Promise<void>
+  private lastFetch = -Infinity
+  private fetchedTarget = ''
+  private failed?: { target: string; at: number }
+
+  /** Dispatch checks bypass startup delay and let a failed update yield to work. */
+  async beforeWork(): Promise<boolean> {
+    if (!this.status.keepLatest) return false
+    if (this.checking) await this.checking
+    else await this.check(true)
+    return this.updating
+  }
+
+  async check(dispatch = false, forceFetch = false): Promise<void> {
+    if (this.checking) return this.checking
+    this.checking = this.performCheck(dispatch, forceFetch).finally(() => { this.checking = undefined })
+    return this.checking
+  }
+
+  private async performCheck(dispatch: boolean, forceFetch: boolean): Promise<void> {
+    if (this.running || !this.status.keepLatest || (!dispatch && (Date.now() - this.started < 120_000 || this.options.busy()))) return
+    const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
+    if (!fetchDue && !this.status.updatingTo) return
     this.options.log?.('update.check')
     this.running = true
     const run = this.options.run ?? runUpdateCommand
@@ -46,13 +79,19 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let temporary: string | undefined
+    let rollback: (() => Promise<void>) | undefined
     try {
       if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '') return
-      await git('fetch', 'origin')
-      const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
-      const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
-      if (!branch) throw new Error('Could not read origin default branch')
-      target = await git('rev-parse', `refs/remotes/origin/${branch}`)
+      if (fetchDue) {
+        this.lastFetch = Date.now()
+        await git('fetch', 'origin')
+        const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
+        const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
+        if (!branch) throw new Error('Could not read origin default branch')
+        this.fetchedTarget = await git('rev-parse', `refs/remotes/origin/${branch}`)
+      }
+      target = this.fetchedTarget
+      if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       const before = await git('rev-parse', 'HEAD')
       if (target === before) return
       this.options.log?.('update.start', { target })
@@ -61,6 +100,7 @@ export class AutoUpdate {
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
       this.options.changed()
+      if (this.options.busy()) return
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -69,10 +109,12 @@ export class AutoUpdate {
       await run(checkout, 'git', ['pull', '--ff-only', this.options.root, target])
       const changedLock = await git('diff', before, target, '--', 'package-lock.json') !== ''
       stage = 'npm install'
-      if (changedLock) await run(checkout, 'npm', ['install'])
+      if (changedLock) assertInstallScripts(await run(checkout, 'npm', ['install']))
       else await symlink(join(this.options.root, 'node_modules'), join(checkout, 'node_modules'), 'dir')
       stage = 'npm run build'
       await run(checkout, 'npm', ['run', 'build'])
+      stage = 'verify dependencies'
+      await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
       if (this.options.busy() || await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before) return
       await git('merge', '--ff-only', target)
@@ -92,17 +134,30 @@ export class AutoUpdate {
         await git('reset', '--hard', before)
         throw error
       }
+      rollback = async () => {
+        for (const folder of [...swapped].reverse()) {
+          await rm(join(this.options.root, folder), { recursive: true, force: true })
+          await rename(join(temporary!, folder), join(this.options.root, folder))
+        }
+        await git('reset', '--hard', before)
+      }
+      stage = 'start recovery watchdog'
+      const watchdog = join(temporary, 'watchdog.cjs')
+      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog }))
+      await run(this.options.root, 'node', ['-e', `const child = require('node:child_process').spawn(process.execPath, [${JSON.stringify(watchdog)}], { detached: true, stdio: 'ignore', env: process.env }); child.once('error', e => { throw e }); child.once('spawn', () => child.unref());`])
       stage = 'relaunch'
       ready = true
     } catch (error) {
+      await rollback?.()
       this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
+      this.failed = { target, at: Date.now() }
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {
       if (temporary) {
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
-        await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+        if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
-      if (!ready) delete this.status.updatingTo
+      if (!ready && (!this.options.busy() || this.status.updateError)) delete this.status.updatingTo
       this.running = ready
       this.options.changed()
     }
@@ -111,7 +166,10 @@ export class AutoUpdate {
         this.options.log?.('update.relaunched', { target })
         await this.options.relaunch()
       } catch (error) {
+        await rollback?.()
+        if (temporary) await rm(temporary, { recursive: true, force: true })
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
+        this.failed = { target, at: Date.now() }
         this.running = false
         delete this.status.updatingTo
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
@@ -119,4 +177,47 @@ export class AutoUpdate {
       }
     }
   }
+}
+
+/** Runs outside Electron so quitting or a broken new binary cannot stop recovery. */
+export function recoveryScript(config: { root: string; temporary: string; before: string; port: number; parent: number; folders: string[]; logFile: string }): string {
+  return `
+const { root, temporary, before, port, parent, folders, logFile } = ${JSON.stringify(config)};
+const fs = require('node:fs/promises');
+const { join } = require('node:path');
+const { execFileSync, spawn } = require('node:child_process');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+(async () => {
+  // Never mistake the old app's listening port for a successful restart.
+  while (true) {
+    try { await fs.access(temporary); } catch { return; }
+    try { process.kill(parent, 0); } catch { break; }
+    await sleep(250);
+  }
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    try {
+      await fetch('http://127.0.0.1:' + port, { signal: AbortSignal.timeout(1000) });
+      await fs.rm(temporary, { recursive: true, force: true });
+      return;
+    } catch {}
+    await sleep(1000);
+  }
+  // A live owner may be starting slowly or have remote access disabled. Never roll it back.
+  try {
+    const pid = Number(await fs.readFile(join(require('node:path').dirname(logFile), 'runtime.pid'), 'utf8'));
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    try { process.kill(pid, 0); return; } catch (error) { if (error.code !== 'ESRCH') return; }
+  } catch (error) { if (error.code !== 'ENOENT') return; }
+  await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
+  for (const folder of folders) {
+    await fs.rm(join(root, folder), { recursive: true, force: true });
+    await fs.rename(join(temporary, folder), join(root, folder));
+  }
+  execFileSync('git', ['reset', '--hard', before], { cwd: root });
+  const child = spawn('npm', ['run', 'start'], { cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, PERKOS_DATA_DIR: require('node:path').dirname(logFile), ELECTRON_RUN_AS_NODE: undefined, ELECTRON_RENDERER_URL: undefined } });
+  child.unref();
+  await fs.rm(temporary, { recursive: true, force: true });
+})().catch(error => { console.error(error); process.exitCode = 1; });
+`
 }

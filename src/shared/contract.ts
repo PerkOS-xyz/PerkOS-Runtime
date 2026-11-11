@@ -75,6 +75,8 @@ export interface Project {
   mergeMaxLines?: number
   merger?: { nodeId: string; agentId: string; name: string }
   review?: 'person' | 'reviewer'
+  /** False when the person turned off Sparky moving stuck work on its own. */
+  selfRepair?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -106,6 +108,8 @@ export interface ReviewRecord {
   prompt: string
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
+  diff?: string
 }
 
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
@@ -184,6 +188,8 @@ export interface Task {
   reviewRounds?: number
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; model?: string; contextWindow?: number; failed?: boolean }
+  /** What Sparky did to move the task when it was stuck, written by the owner computer. */
+  repair?: TaskRepair
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
@@ -385,6 +391,34 @@ export interface ProjectLead {
  * Cloud names them: a computer escalates a task that failed twice to the
  * lead; the lead's Sparky gives it to another agent, or asks the person.
  */
+/** The emergency stop: when it holds, nothing starts on its own on any linked computer. */
+export interface EmergencyStop {
+  stopped: boolean
+  /** The computer that pressed it last. */
+  by?: string
+  at?: number
+}
+
+/** Sparky's repairs of one task, counted per app version. */
+export interface TaskRepair {
+  version: string
+  /** Repairs in this version. */
+  count: number
+  /** Signatures already acted on, newest last. */
+  done: string[]
+  /** When each recent repair happened, for the project's daily budget. */
+  times: number[]
+  /** What Sparky did last, in one sentence, shown on the card. */
+  note: string
+  /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
+  avoid?: string
+}
+
+/** A button on a message for the person, which Sparky carries out. */
+export type CoordinationAction =
+  | { kind: 'drop-wait'; label: string; parentId: string }
+  | { kind: 'review-again'; label: string }
+
 export interface CoordinationMessage {
   id: string
   kind: 'escalation' | 'question'
@@ -398,11 +432,17 @@ export interface CoordinationMessage {
   ok?: boolean
   /** What was decided, in one sentence. */
   answer?: string
+  /** One action Sparky can take when the person presses it. */
+  action?: CoordinationAction
+  /** The long part (a reviewer's note, a notice), folded under the headline in `text`. */
+  detail?: string
   ts: number
 }
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Online neighbors; shared-log review requests can travel through these nodes. */
+  reachable?: string[]
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
@@ -724,6 +764,7 @@ export type CoreEvent =
   | { type: 'tasks'; projectId: string; tasks: Task[] }
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
+  | { type: 'brakes'; brakes: EmergencyStop }
   | { type: 'work'; work: WorkState[] }
   | { type: 'checks'; checks: StartupCheck[] }
   // Turns name the agent answering and the conversation: the agent's id for its own chat, `project-<id>` for a project's chat.
@@ -813,6 +854,8 @@ export interface PerkosApi {
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
+    /** Let Sparky move stuck work on its own (on by default). */
+    setSelfRepair(id: string, on: boolean): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
@@ -864,10 +907,18 @@ export interface PerkosApi {
     discard(projectId: string, planId: string): Promise<void>
   }
   /** Who leads a project, and the messages between its computers and the person. */
+  /** The emergency stop for every linked computer. */
+  brakes: {
+    get(): Promise<EmergencyStop>
+    stop(): Promise<EmergencyStop>
+    resume(): Promise<EmergencyStop>
+  }
   coordination: {
     get(projectId: string): Promise<{ lead?: ProjectLead; messages: CoordinationMessage[] }>
     /** The person dealt with a message for them. */
     done(projectId: string, messageId: string): Promise<void>
+    /** The person pressed the message's action button. */
+    act(projectId: string, messageId: string): Promise<void>
   }
   tasks: {
     list(projectId: string): Promise<Task[]>

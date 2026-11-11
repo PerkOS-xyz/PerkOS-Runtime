@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 /** Dev's parent exits with Electron, so restart the entire dev server in its own process group. */
 export async function restartAfterUpdate(
-  app: { relaunch(): void; quit(): void },
+  app: { relaunch(): void; exit(code: number): void },
   root: string,
   dataDir: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -12,7 +12,7 @@ export async function restartAfterUpdate(
   if (env.ELECTRON_RENDERER_URL !== undefined) {
     const log = openSync(join(dataDir, 'update-restart.log'), 'a')
     try {
-      const child = spawn('npm', ['run', 'dev'], {
+      const child = spawn('node', ['-e', restartScript({ parent: process.pid, dataDir, root })], {
         cwd: root,
         detached: true,
         stdio: ['ignore', log, log],
@@ -29,5 +29,37 @@ export async function restartAfterUpdate(
   } else {
     app.relaunch()
   }
-  app.quit()
+  app.exit(0)
+}
+
+/** The detached launcher cannot start Electron until the old process and listener are gone. */
+export function restartScript(config: { parent: number; dataDir: string; root: string }): string {
+  return `
+const { parent, dataDir, root } = ${JSON.stringify(config)};
+const fs = require('node:fs');
+const net = require('node:net');
+const { join } = require('node:path');
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
+const sleep = () => new Promise(resolve => setTimeout(resolve, 250));
+const portFree = () => new Promise(resolve => {
+  const server = net.createServer();
+  server.once('error', () => resolve(false));
+  server.listen(3170, () => server.close(() => resolve(true)));
+});
+(async () => {
+  while (alive(parent)) await sleep();
+  while (true) {
+    let locked = false;
+    try { const pid = Number(fs.readFileSync(join(dataDir, 'runtime.pid'), 'utf8')); locked = !pid || alive(pid); }
+    catch (e) { if (e.code !== 'ENOENT') throw e; }
+    if (!locked && await portFree()) break;
+    await sleep();
+  }
+  const child = require('node:child_process').spawn('npm', ['run', 'dev'], {
+    cwd: root, detached: true, stdio: 'inherit', env: { ...process.env, PERKOS_DATA_DIR: dataDir }
+  });
+  child.once('error', error => { console.error(error); process.exitCode = 1; });
+  child.unref();
+})().catch(error => { console.error(error); process.exitCode = 1; });
+`
 }

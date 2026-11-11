@@ -212,6 +212,13 @@ export class Chats extends Service {
     return Array.isArray(stored) ? stored.filter(isMessage) : []
   }
 
+  /** Append a notice from an agent without starting a model turn. */
+  post(chatId: string, botId: string, content: string): void {
+    const message: ChatMessage = { role: 'assistant', botId, content, at: Date.now() }
+    writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+    this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
+  }
+
   /** @param chatId - conversation to delete. */
   clear(chatId: string): void {
     this.stop(chatId)

@@ -1,0 +1,264 @@
+/**
+ * The `repair` service: Sparky moves stuck work on its own.
+ *
+ * Every minute, the computer that owns a task looks at the tasks it owns that
+ * sit in Review with a notice, and runs the notice's way out from the shared
+ * table (`review-exits`): review again, ask another reviewer, or send the work
+ * back to its builder with the reason. What only the person can do becomes one
+ * question with a button. A task that waits for a parent stuck for hours asks
+ * the person whether to drop the wait.
+ *
+ * Rules: one action per task, reason and app version; at most two repairs per
+ * task in a version and twenty per project a day, then the person is asked.
+ * Merge gates are never skipped: a review again still goes through every gate.
+ * Each repair shows on the card, in the project chat and in the event log, and
+ * the project setting "Stuck work" turns it off.
+ */
+import { createHash } from 'node:crypto'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
+import { projectChatId } from '../../shared/chats'
+import { mergeMainNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
+import { waitingForReviewer } from '../../shared/review'
+import { sparkyOf } from '../../shared/setup'
+import { projectScope, TASK } from './board'
+import type {} from './bots'
+import type {} from './chats'
+import type {} from './coordinator'
+import type {} from './log'
+import type {} from './nodes'
+import type {} from './oplog'
+import type {} from './projects'
+import type {} from './work'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    repair: Repair
+  }
+}
+
+export interface RepairConfig {
+  /** How often to look, in milliseconds; 0 looks only when asked (tests). */
+  everyMs?: number
+}
+
+/** How long a notice must stand before Sparky acts on it. */
+export const STUCK_MS = 15 * 60_000
+/** How long nobody may be able to review before the person is asked. */
+export const NO_REVIEWER_MS = 2 * 60 * 60_000
+/** How long a parent may be stuck before its child asks to drop the wait. */
+export const PARENT_STUCK_MS = 2 * 60 * 60_000
+/** Repairs per task in one app version. */
+export const PER_TASK = 2
+/** Repairs per project in a day. */
+export const PER_DAY = 20
+const DAY = 24 * 60 * 60_000
+const MESSAGE = 'coordination'
+
+const CARD: Record<'retry' | 'another reviewer' | 'send back', string> = {
+  retry: 'Sparky reviews it again',
+  'another reviewer': 'Sparky asks another reviewer',
+  'send back': 'Sparky sent it back',
+}
+const EVENT: Record<'retry' | 'another reviewer' | 'send back', string> = {
+  retry: 'repair.retried',
+  'another reviewer': 'repair.reviewer',
+  'send back': 'repair.sent_back',
+}
+
+/** @returns a short, stable id for one cause on one task in one version. */
+export function repairSignature(...parts: string[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+}
+
+export class Repair extends Service {
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'bots', 'chats']
+
+  private looking: Promise<void> | undefined
+
+  constructor(ctx: Context, private readonly config: RepairConfig = {}) {
+    super(ctx, 'repair')
+    const every = config.everyMs ?? 60_000
+    if (every > 0) {
+      const timer = setInterval(() => void this.pass().catch(error => this.ctx.get('log')?.write('error', 'repair.failed', { data: error })), every)
+      timer.unref?.()
+      ctx.effect(() => () => clearInterval(timer))
+    }
+  }
+
+  /** Look at every project once; a look asked for during one shares it. */
+  pass(): Promise<void> {
+    this.looking ??= Promise.resolve().then(() => this.look()).finally(() => { this.looking = undefined })
+    return this.looking
+  }
+
+  /**
+   * The person asked for a review again, from a message or the card.
+   * @returns whether this computer started it; another owner picks it up.
+   */
+  reviewAgain(task: Task): boolean {
+    if (!this.ctx.projects.owns(task)) return false
+    const version = this.version()
+    const current = task.repair?.version === version ? task.repair : this.fresh(version)
+    return this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' })
+  }
+
+  private look(): void {
+    if (this.ctx.get('brakes')?.stopped === true) return
+    const self = this.ctx.nodes.self().id
+    for (const project of this.ctx.projects.list()) {
+      if (project.selfRepair === false) continue
+      const board = this.ctx.projects.board(project.id)
+      const now = Date.now()
+      const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
+      const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
+      this.carryRequests(project, self)
+      for (const task of board) {
+        if (task.ownerNode !== self) continue
+        if (project.review === 'reviewer' && task.status === 'Review') this.stuckReview(project, task, noticeAt, budget, now)
+        if (task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
+      }
+    }
+  }
+
+  private stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): void {
+    const notice = task.reviewNotice
+    if (notice === undefined || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
+    const since = Date.parse(noticeAt.get(task.id) ?? '')
+    if (!Number.isFinite(since)) return
+    const exit = reviewExit(notice)
+    if (exit.kind === 'none') return
+    const version = this.version()
+    const repair = task.repair?.version === version ? task.repair : this.fresh(version)
+    const signature = repairSignature(task.id, exit.kind, exit.reason, version)
+    if (repair.done.includes(signature)) return
+    // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
+    if (waitingForReviewer(notice)) {
+      if (now - since < NO_REVIEWER_MS) return
+      return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent, or link a computer that has one.')
+    }
+    if (now - since < STUCK_MS) return
+    if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
+      return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
+    }
+    if (repair.count >= PER_TASK || budget.today >= PER_DAY) {
+      const why = repair.count >= PER_TASK ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
+      return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
+    }
+    if (this.act(project, task, exit as ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair, signature, now)) budget.today += 1
+  }
+
+  /** @returns whether Sparky did something. */
+  private act(project: Project, task: Task, exit: ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair: TaskRepair, signature: string, now: number): boolean {
+    const note = `${CARD[exit.kind]}: ${exit.reason}.`
+    const next: TaskRepair = {
+      ...repair, count: repair.count + 1, done: [...repair.done, signature].slice(-20), times: [...repair.times, now].filter(at => now - at < DAY).slice(-20), note,
+      ...(exit.kind === 'another reviewer' && task.reviewRetry?.reviewer !== undefined ? { avoid: task.reviewRetry.reviewer } : {}),
+    }
+    if (exit.kind !== 'another reviewer') delete next.avoid
+    if (exit.kind === 'send back' && exit.reason === 'the pull request has conflicts' && task.worktree !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
+      this.ctx.projects.record(task.id, { repair: { ...next, note: 'Sparky is merging the latest main into it.' } })
+      void this.mergeMain(project, task, next)
+      this.ctx.get('log')?.write('info', 'repair.merging_main', { projectId: project.id, taskId: task.id, taskCode: task.code, data: { count: next.count } })
+      return true
+    }
+    if (exit.kind === 'send back') {
+      this.ctx.projects.record(task.id, { repair: next })
+      try { this.ctx.work.sendBack(task.id, exit.note ?? exit.reason) } catch (error) {
+        this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
+        return false
+      }
+    } else if (!this.ctx.work.repairReview(task.id, next)) return false
+    this.tell(project, task, note)
+    this.ctx.get('log')?.write('info', EVENT[exit.kind], { projectId: project.id, taskId: task.id, taskCode: task.code, msg: note, data: { reason: exit.reason, notice: task.reviewNotice, count: next.count } })
+    return true
+  }
+
+  /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */
+  private async mergeMain(project: Project, task: Task, repair: TaskRepair): Promise<void> {
+    const sendBack = (files: readonly string[]): void => {
+      const note = `Sparky sent it back: the latest main conflicts with it${files.length === 0 ? '' : ` in ${files.join(', ')}`}.`
+      this.ctx.projects.record(task.id, { repair: { ...repair, note } })
+      try { this.ctx.work.sendBack(task.id, mergeMainNote(files)) } catch (error) { this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error }) }
+      this.tell(project, task, note)
+    }
+    try {
+      const result = await this.ctx.work.bringUpToDate(task.id)
+      if (result.kind === 'merged' || result.kind === 'current') {
+        const note = 'Sparky merged the latest main into it, so it is reviewed again.'
+        if (this.ctx.work.repairReview(task.id, { ...repair, note })) this.tell(project, task, note)
+        return
+      }
+      sendBack(result.kind === 'conflicts' ? result.files : [])
+    } catch (error) {
+      this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
+      sendBack([])
+    }
+  }
+
+  /** A task that waits for a parent stuck in Review for hours asks whether to drop the wait, once. */
+  private stuckParents(task: Task, board: readonly Task[], noticeAt: Map<string, string>, now: number): void {
+    for (const parentId of task.parents ?? []) {
+      const parent = board.find(each => each.id === parentId)
+      if (parent === undefined || parent.status !== 'Review' || parent.reviewNotice === undefined || reviewExit(parent.reviewNotice).kind === 'none') continue
+      const since = Date.parse(noticeAt.get(parent.id) ?? '')
+      if (!Number.isFinite(since) || now - since < PARENT_STUCK_MS) continue
+      const version = this.version()
+      const repair = task.repair?.version === version ? task.repair : this.fresh(version)
+      const signature = repairSignature(task.id, 'drop-wait', parent.id, version)
+      if (repair.done.includes(signature)) continue
+      this.askPerson(task, repair, signature, `Waits for ${label(parent)}, stuck in Review for ${hours(now - since)}`, { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id }, `${parent.reviewNotice}\n\nDrop the wait so it can start?`)
+    }
+  }
+
+  /** Reviews the person asked for on a computer that does not own the task. */
+  private carryRequests(project: Project, self: string): void {
+    const scope = projectScope(project.id)
+    for (const message of this.ctx.oplog.list(scope, MESSAGE)) {
+      const fields = message.fields
+      if (fields['carry'] !== true || fields['carried'] === true || typeof fields['taskId'] !== 'string') continue
+      const task = this.ctx.projects.task(fields['taskId'])
+      if (task === undefined || task.ownerNode !== self) continue
+      this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
+      this.reviewAgain(task)
+    }
+  }
+
+  private askPerson(task: Task, repair: TaskRepair, signature: string, text: string, action?: CoordinationAction, detail?: string): void {
+    const coordinator = this.ctx.get('coordinator')
+    if (coordinator === undefined) return
+    // One open question per task: the person already has one about it.
+    const open = coordinator.messages(task.projectId).some(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
+    if (!open) coordinator.ask(task, text, action, detail)
+    this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: 'Sparky asked you about it.' } })
+    this.ctx.get('log')?.write('info', 'repair.asked', { projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: `${label(task)}: ${text}` })
+  }
+
+  /** One line from Sparky in the project chat. */
+  private tell(project: Project, task: Task, note: string): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) return
+    this.ctx.chats.post(projectChatId(project.id), sparky.id, `${label(task)}: ${note}`)
+  }
+
+  private version(): string {
+    return this.ctx.nodes.self().version ?? 'unknown'
+  }
+
+  private fresh(version: string): TaskRepair {
+    return { version, count: 0, done: [], times: [], note: '' }
+  }
+}
+
+function capitalize(text: string): string {
+  return text === '' ? text : text[0]!.toUpperCase() + text.slice(1)
+}
+
+function label(task: Task): string {
+  return `${task.code ?? 'A task'} ${task.name}`
+}
+
+function hours(ms: number): string {
+  const value = Math.floor(ms / 3_600_000)
+  return value <= 1 ? 'over an hour' : `${value} hours`
+}
