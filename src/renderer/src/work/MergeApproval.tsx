@@ -5,7 +5,7 @@ export function MergeApproval({ project, task }: { project: Project; task: Task 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest
-  if (!project.merger || !request || task.dispatchState !== 'awaiting_merge' || request.state === 'merged') return null
+  if (!project.merger || !request || task.dispatchState !== 'awaiting_merge') return null
   const decide = async (accept: boolean) => {
     if (busy) return
     setBusy(true)
@@ -16,7 +16,8 @@ export function MergeApproval({ project, task }: { project: Project; task: Task 
   const reason = request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
-  const state = request.state === 'ready' ? `Ready to merge ${pr}`
+  const state = request.state === 'merged' ? 'Already merged'
+    : request.state === 'ready' ? `Ready to merge ${pr}`
     : request.state === 'blocked' ? 'Merge blocked'
     : request.state === 'merging' ? `Merging ${pr}`
     : request.state === 'dismissed' ? `Waiting to merge ${pr}`

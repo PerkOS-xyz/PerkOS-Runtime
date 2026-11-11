@@ -134,3 +134,39 @@ it.each(['sensitive path', 'failed checks'])('%s still blocks before requesting 
   expect(task.mergeRequest.reason).toMatch(gate === 'sensitive path' ? /Sensitive path:/ : /Tests/)
   expect(work.reviewAnswer).not.toHaveBeenCalled()
 })
+
+it.each(['ready', 'blocked', 'dismissed'])('recognizes an externally merged PR with an existing %s card', async state => {
+  const { work, task, project, github } = fixture()
+  task.mergeRequest.state = state
+  const normal = github.getMockImplementation()!
+  github.mockImplementation(async args => {
+    const value = JSON.parse(await normal(args))
+    if (args[1]?.endsWith('/pulls/81')) Object.assign(value, { state: 'closed', merged: true })
+    return JSON.stringify(value)
+  })
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ state: 'merged', reason: '' })
+  expect(work.reviewAnswer).not.toHaveBeenCalled()
+})
+it('offers a large character diff within the person line limit', async () => {
+  const { work, task, project, github } = fixture()
+  task.mergeRequest.state = 'retry'
+  const normal = github.getMockImplementation()!
+  github.mockImplementation(async args => args[1]?.includes('/files?')
+    ? JSON.stringify([{ filename: 'feature', patch: '+' + 'A feature '.repeat(4_000) }]) : normal(args))
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest.state).toBe('ready')
+})
+
+it('blocks a card over the person line limit', async () => {
+  const { work, task, project, github } = fixture()
+  task.mergeRequest.state = 'retry'
+  const normal = github.getMockImplementation()!
+  github.mockImplementation(async args => {
+    const value = JSON.parse(await normal(args))
+    if (args[1]?.endsWith('/pulls/81')) Object.assign(value, { additions: 600, deletions: 1 })
+    return JSON.stringify(value)
+  })
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ state: 'blocked', reason: 'The pull request is too large' })
+})

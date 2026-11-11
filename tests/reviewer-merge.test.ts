@@ -242,3 +242,27 @@ it('a merge click cannot approve a head that Approve never shipped', async () =>
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)).toContain('The pull request changed after you approved it. Review it again.')
   expect(merged).toBe(false)
 })
+
+it.each([false, true])('person approval ignores reviewer size limits (truncated evidence: %s)', async truncated => {
+  write('long', 'A feature '.repeat(4_000) + '\n'); commit()
+  task.reviewDiffCut = truncated
+  task.approvedHead = head
+  project.review = 'person'
+  response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
+  const result = await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)
+  expect(result).toContain('Merged by')
+  expect(merged).toBe(true)
+})
+it('recognizes a PR merged elsewhere before testing open-state gates', async () => {
+  response = (route, value) => route.endsWith('/pulls/1') ? { ...value, state: 'closed', merged: true } : value
+  expect(await run()).toBe('Already merged')
+  expect(merged).toBe(false)
+})
+
+it('person approval still enforces the changed-line limit', async () => {
+  write('large', 'line\n'.repeat(600)); commit()
+  task.approvedHead = head
+  response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)).toContain('size: 601')
+  expect(merged).toBe(false)
+})

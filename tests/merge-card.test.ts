@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 
 it('renders merge states, plain-language refusal and styled actions', () => {
   const component = readFileSync(new URL('../src/renderer/src/work/MergeApproval.tsx', import.meta.url), 'utf8')
-  for (const text of ['Ready to merge', 'Merge blocked', 'Merging', 'is getting', 'PerkOS could not read this pull request on GitHub', 'className="review-actions"', '>Merge</button>', '>Not now</button>', 'merge-reason']) {
+  for (const text of ['Already merged', 'Ready to merge', 'Merge blocked', 'Merging', 'is getting', 'PerkOS could not read this pull request on GitHub', 'className="review-actions"', '>Merge</button>', '>Not now</button>', 'merge-reason']) {
     expect(component).toContain(text)
   }
 })

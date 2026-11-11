@@ -51,12 +51,14 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     if (!acceptedHead && task.ownerNode !== nodeId) wait('only the owner computer may merge')
     if ((!acceptedHead && review.state !== 'approved') || review.finishedAt === undefined) wait('reviewer approval missing')
     if (!acceptedHead && project.review !== 'reviewer') wait('person review required')
-    if (task.reviewDiffCut) wait('diff too large for the reviewer')
+    if (!acceptedHead && task.reviewDiffCut) wait('diff too large for the reviewer')
     if (!acceptedHead && review.agentId === task.agentId) wait('reviewer is the author')
     if (!task.pushRepo || !task.branch || !task.pr) wait('no GitHub destination')
     const repo = task.pushRepo!
     const pr = JSON.parse(await github(['api', `repos/${repo}/pulls/${task.pr!.split('/').pop()}`]))
-    if (pr.number !== Number(task.pr!.split('/').pop()) || pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    if (pr.number !== Number(task.pr!.split('/').pop()) || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    if (pr.state === 'closed' && pr.merged === true) return 'Already merged'
+    if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
     if (acceptedHead ? pr.mergeable !== true : pr.mergeable === false) wait('The pull request has conflicts')
@@ -75,7 +77,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const requested = review.diffLimit
     const diffLimit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= REVIEW_MERGE_DIFF_CAP
       ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
-    if (reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
+    if (!acceptedHead && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) wait(`sensitive path: ${path}`)
     const stats = await command(['diff', '--numstat', ancestor, head])

@@ -25,7 +25,9 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each([false, true])('Approve through the window merges only the approved commit (late push: %s)', async latePush => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere'])('Approve through the window respects merge gates: %s', async scenario => {
+  const latePush = scenario === 'late push'
+  const mergedElsewhere = scenario === 'merged elsewhere'
   dir = mkdtempSync(join(tmpdir(), 'perkos-approve-merge-'))
   // Keep validation worktrees, agent environments and git configuration inside this fixture.
   vi.stubEnv('TMPDIR', dir)
@@ -42,7 +44,7 @@ it.each([false, true])('Approve through the window merges only the approved comm
   git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
-  writeFileSync(join(worktree, 'feature.txt'), 'A feature\n')
+  writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
@@ -103,6 +105,7 @@ console.log(JSON.stringify(value));
     git(worktree, 'commit', '-qm', 'Late change')
     git(worktree, 'push', '-q', 'origin', 'task')
   }
+  if (mergedElsewhere) writeFileSync(merged, approvedHead)
   // checkMerges invokes the real private prepareMerge and summary policy.
   await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
@@ -111,6 +114,10 @@ console.log(JSON.stringify(value));
     await window['tasks.mergeDecision']!(task.id, card.id, true)
     await ctx.work.checkMerges()
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked', reason: card.reason } })
+  } else if (mergedElsewhere) {
+    expect(card).toMatchObject({ state: 'merged', reason: '' })
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
+    expect(existsSync(worktree)).toBe(false)
   } else {
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
@@ -119,6 +126,6 @@ console.log(JSON.stringify(value));
   }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
   expect(existsSync(merged)).toBe(!latePush)
 }, 30_000)
