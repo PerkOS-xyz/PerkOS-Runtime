@@ -38,10 +38,21 @@ export function useNodes(): { nodes: NodeView[]; teams: Record<string, NodeTeam>
     void window.perkos.nodes.list().then(take).catch(() => undefined)
     return window.perkos.onEvent((event: CoreEvent) => {
       if (event.type === 'nodes') take(event.nodes)
-      else if (event.type === 'node/reset') loadTeam(event.nodeId)
+      else if (event.type === 'node/reset') {
+        loadTeam(event.nodeId)
+        void window.perkos.nodes.list().then(take).catch(() => undefined)
+      }
       else if (event.type === 'node/event') {
         const inner = event.event
-        if (inner.type === 'bots') setTeams(current => ({ ...current, [event.nodeId]: { bots: inner.bots, runtimes: current[event.nodeId]?.runtimes ?? [] } }))
+        if (inner.type === 'computer') {
+          setNodes(current => current.map(node => {
+            if (node.id !== event.nodeId) return node
+            // Version reports are snapshots: discard update status left by the old process.
+            const { version, updatesSupported, keepLatest, updatingTo, updateError, ...identity } = node
+            return { ...identity, ...inner.computer }
+          }))
+        }
+        else if (inner.type === 'bots') setTeams(current => ({ ...current, [event.nodeId]: { bots: inner.bots, runtimes: current[event.nodeId]?.runtimes ?? [] } }))
         else if (inner.type === 'runtimes') setTeams(current => ({ ...current, [event.nodeId]: { bots: current[event.nodeId]?.bots ?? [], runtimes: inner.runtimes } }))
       }
     })
