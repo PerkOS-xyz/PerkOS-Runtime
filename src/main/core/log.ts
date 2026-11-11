@@ -32,7 +32,13 @@ export function redact(value: unknown, key = '', seen = new Set<object>(), depth
   return result
 }
 
-declare module '@deepseek-ai/cordis' { interface Context { log: Log } }
+declare module '@deepseek-ai/cordis' {
+  interface Context { log: Log }
+  interface Events {
+    /** One journal line, already redacted, for watchers on this computer. */
+    'log/entry'(entry: LogEntry): void
+  }
+}
 
 /** Local JSON Lines journal. All public operations tolerate storage failures. */
 export class Log extends Service {
@@ -54,7 +60,9 @@ export class Log extends Service {
       for (const id of ids) entry[id] = fields[id] ?? null
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
-      this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(redact(entry)) + '\n' })
+      const clean = redact(entry) as LogEntry
+      this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(clean) + '\n' })
+      this.ctx.emit('log/entry', clean)
       // Bound memory when a disk stays unavailable.
       if (this.pending.length > 2000) this.pending.shift()
     } catch { /* Logging must never interrupt work. */ }
