@@ -193,3 +193,14 @@ describe('the log of one node', () => {
     expect(b.scopes()).toEqual(['project:p1'])
   })
 })
+
+it('syncs large review prompts while retaining the limit for other fields', () => {
+  const a = log('node-a'), b = log('node-b')
+  const prompt = 'x'.repeat(90 * 1024)
+  a.write('project:p', 'review', 'r', { prompt })
+  swap(a, b, 'project:p')
+  expect(b.get('project:p', 'review', 'r')?.prompt).toBe(prompt)
+  expect(() => a.write('project:p', 'task', 't', { prompt })).toThrow('64 KB')
+  expect(() => a.write('project:p', 'review', 'r', { note: prompt })).toThrow('64 KB')
+  expect(() => a.write('project:p', 'review', 'r', { prompt: 'x'.repeat(2 * 1024 * 1024) })).toThrow('2048 KB')
+})
