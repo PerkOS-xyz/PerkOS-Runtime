@@ -195,6 +195,14 @@ export class Chats extends Service {
     await this.ctx.get('engine')?.forget(chatId)
   }
 
+  /** Save a host-authored chat update once, including across restarts. */
+  postOnce(chatId: string, message: ChatMessage & { id: string }): void {
+    const history = this.history(chatId)
+    if (history.some(previous => previous.id === message.id)) return
+    writeJson(this.fileOf(chatId), [...history, message])
+    this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
+  }
+
   /**
    * @param chatId - an agent's id, or another conversation's id.
    * @returns the stored conversation, oldest first.

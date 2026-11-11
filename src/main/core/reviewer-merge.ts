@@ -41,6 +41,7 @@ export async function reviewedTree(folder: string): Promise<string> {
 
 export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
+  const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   const command = async (args: string[], cwd = folder): Promise<string> => {
     const result = await git(cwd, args)
     if (result.code !== 0) wait(`${args[0]}: ${result.stderr.split('\n')[0]}`)
@@ -61,7 +62,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
-    if (acceptedHead ? pr.mergeable !== true : pr.mergeable === false) wait('The pull request has conflicts')
+    if (pr.mergeable === false) manual('the pull request has conflicts with the default branch')
+    if (acceptedHead && pr.mergeable !== true) wait('GitHub is still checking whether the pull request can merge')
     if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
     const baseName = JSON.parse(await github(['api', `repos/${repo}`])).default_branch as string
@@ -79,15 +81,15 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
     if (!acceptedHead && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
-    for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) wait(`sensitive path: ${path}`)
+    for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
     const stats = await command(['diff', '--numstat', ancestor, head])
     let lines = 0
     for (const line of stats.split('\n').filter(Boolean)) {
       const [added, removed] = line.split('\t')
-      if (added === '-' || removed === '-') wait('size: binary change cannot be counted')
+      if (added === '-' || removed === '-') manual('the size of a binary change cannot be counted')
       lines += Number(added) + Number(removed)
     }
-    if (lines > (project.mergeMaxLines ?? 600)) wait(`size: ${lines} changed lines exceeds ${project.mergeMaxLines ?? 600}`)
+    if (lines > (project.mergeMaxLines ?? 600)) manual(`${lines} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
     const diff = await command(['diff', '--unified=0', ancestor, head])
     if (looksSecret(diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1)).join('\n'))) wait('secret scan: added lines contain a possible secret')
     const checksToRun = await readChecks(folder, undefined, async name => {
@@ -99,7 +101,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
     await command(['worktree', 'add', '--detach', temporary, base])
     const merged = await git(temporary, ['merge', '--no-commit', '--no-ff', head])
-    if (merged.code !== 0) wait('conflict with the default branch')
+    if (merged.code !== 0) manual('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
     const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
     if (setup === 'skipped') wait('checks: dependency setup needs permission')
@@ -116,7 +118,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     if (result.merged !== true) wait('GitHub refused the merge')
     return `Merged by PerkOS Runtime after ${review.agentName}'s review`
   } catch (error) {
-    return `Waiting for you: ${error instanceof Error ? error.message : String(error)}`
+    const reason = error instanceof Error ? error.message : String(error)
+    return reason.startsWith('Needs a manual merge on GitHub:') ? reason : `Waiting for you: ${reason}`
   } finally {
     if (temporary) {
       await git(folder, ['worktree', 'remove', '--force', temporary])

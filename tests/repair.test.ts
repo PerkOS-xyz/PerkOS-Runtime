@@ -91,6 +91,8 @@ it('knows a way out of every notice the code writes', () => {
   expect(reviewExit('Waiting for you: checks: Tests, Lint').note).toContain('Failed: Tests, Lint.')
   expect(reviewExit('Merged by PerkOS Runtime after Reviewer\'s review').kind).toBe('none')
   expect(reviewExit('Something new').kind).toBe('person')
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').reason).toBe('the pull request has conflicts')
+  expect(reviewExit('Needs a manual merge on GitHub: changes src/main/core/git.ts').kind).toBe('person')
   expect(reviewExit('Waiting for you: GitHub could not read pull request: Gh: HTTP 503')).toMatchObject({ kind: 'retry', reason: 'GitHub failed for a moment' })
   expect(reviewExit('Waiting for you: GitHub could not read pull request: Gh: HTTP 401')).toMatchObject({ kind: 'person', reason: 'GitHub refused the request' })
   expect(reviewExit('Sparky is rethinking this task after two send-backs.').kind).toBe('none')

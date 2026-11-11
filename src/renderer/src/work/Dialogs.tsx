@@ -1,4 +1,5 @@
 import { identityLabel } from '../../../shared/model'
+import { ManualMerge } from './ManualMerge'
 import { type ReactNode, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
@@ -374,6 +375,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList proof={task.proof} />}
         {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+        {task && <ManualMerge task={task} />}
         {(inReview || merging !== undefined) && task !== undefined && (note === undefined
           ? merging !== undefined
             ? (

@@ -166,6 +166,16 @@ export class ProjectChat extends Service {
     return [...messages, ...merges].sort((a, b) => a.at - b.at)
   }
 
+  manualMerge(task: Task, line: string): void {
+    if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
+    const sparky = sparkyOf(this.ctx.bots.list())
+    this.ctx.chats.postOnce(projectChatId(task.projectId), {
+      id: `manual-merge:${task.id}:${task.pr}`,
+      role: 'assistant', content: `${task.name}: ${line}. ${task.pr}`, at: Date.now(),
+      source: 'Sparky', ...(sparky ? { botId: sparky.id } : {}),
+    })
+  }
+
   /**
    * Write in the project chat, where Sparky answers and brings teammates in, or
    * in an agent's own chat inside the project. Answers arrive as `turn/*` events.
