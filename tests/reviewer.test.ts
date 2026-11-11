@@ -772,13 +772,16 @@ it('waits for the reviewer completion marker before applying a partially synced 
 
 it('ignores a request whose taskId differs from the record taskId', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const record = pending(ctx, t)
-  const scope = `project:${t.projectId}`
+  // Reviews are read once until the log changes, so the altered read is in place before the record is written.
+  let recordId = ''
   const authored = ctx.oplog.authored.bind(ctx.oplog)
   vi.spyOn(ctx.oplog, 'authored').mockImplementation((s, kind, id, node) => {
     const fields = authored(s, kind, id, node)
-    return kind === 'review' && id === record.id ? { ...fields, taskId: 'different-task' } : fields
+    return kind === 'review' && id === recordId ? { ...fields, taskId: 'different-task' } : fields
   })
+  const record = pending(ctx, t)
+  recordId = record.id
+  ctx.projects.record(t.id, { reviewDiffSize: 'touch' })
   expect(ctx.projects.reviews(t.projectId)).toEqual([])
 })
 it('createReview rejects a computer that does not own the task', async () => {

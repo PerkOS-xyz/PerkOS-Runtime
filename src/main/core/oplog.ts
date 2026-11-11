@@ -411,16 +411,35 @@ export class Oplog extends Service {
   static readonly inject = ['db', 'nodes']
 
   private readonly log: OpLog
+  private changes = 0
+  /** Reads that every board look repeats, kept until the log changes. */
+  private readonly kept = new Map<string, unknown>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
     this.log = new OpLog(ctx.db.database, ctx.nodes.self().id, ctx.db.transaction)
   }
 
+  /** A number that moves on every change to the log, so a reader can keep what it read until then. */
+  get generation(): number {
+    return this.changes
+  }
+
+  private changed(scope: string): void {
+    this.changes += 1
+    this.kept.clear()
+    this.ctx.emit('oplog/changed', scope)
+  }
+
+  private keep<T>(key: string, read: () => T): T {
+    if (!this.kept.has(key)) this.kept.set(key, read())
+    return this.kept.get(key) as T
+  }
+
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
     const ops = this.log.write(scope, entity, entityId, fields)
-    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    if (ops.length > 0) this.changed(scope)
     return ops
   }
 
@@ -451,12 +470,12 @@ export class Oplog extends Service {
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[]): ApplyReport {
     const report = this.log.apply(scope, incoming)
-    if (report.applied > 0) this.ctx.emit('oplog/changed', scope)
+    if (report.applied > 0) this.changed(scope)
     return report
   }
 
   conflicts(scope: string): ConflictView[] {
-    return this.log.conflicts(scope)
+    return [...this.keep(`conflicts\0${scope}`, () => this.log.conflicts(scope))]
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
@@ -464,19 +483,19 @@ export class Oplog extends Service {
   }
 
   changedAt(scope: string, entity: string): Map<string, string> {
-    return this.log.changedAt(scope, entity)
+    return new Map(this.keep(`changedAt\0${scope}\0${entity}`, () => this.log.changedAt(scope, entity)))
   }
 
   /** See `OpLog.forget`. */
   forget(scope: string): void {
     this.log.forget(scope)
-    this.ctx.emit('oplog/changed', scope)
+    this.changed(scope)
   }
 
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
     const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.ctx.emit('oplog/changed', scope)
+    if (ops.length > 0) this.changed(scope)
     return ops
   }
 }
