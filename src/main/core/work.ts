@@ -575,8 +575,31 @@ export class Work extends Service {
     } finally { clearTimeout(timer); signal.removeEventListener('abort', abort) }
   }
 
-  /** Reconcile fresh shared records, then queue this computer's reviewer work. */
-  async reviewTasks(): Promise<void> {
+  private reviewRunning: Promise<void> | undefined
+  private reviewQueued: Promise<void> | undefined
+  private reviewTook = 0
+
+  /**
+   * Reconcile fresh shared records, then queue this computer's reviewer work.
+   * Every board change asks for this, so asks during a pass share one more
+   * pass after it, which waits as long as the last pass took: a computer with
+   * many projects is never kept busy only by looking.
+   */
+  reviewTasks(): Promise<void> {
+    if (this.reviewQueued !== undefined) return this.reviewQueued
+    if (this.reviewRunning !== undefined) {
+      const gap = this.reviewTook
+      this.reviewQueued = this.reviewRunning.catch(() => undefined)
+        .then(() => gap > 50 ? new Promise<void>(resolve => setTimeout(resolve, gap).unref?.()) : undefined)
+        .then(() => { this.reviewQueued = undefined; return this.reviewTasks() })
+      return this.reviewQueued
+    }
+    const started = Date.now()
+    this.reviewRunning = this.reviewPass().finally(() => { this.reviewTook = Math.min(Date.now() - started, 5_000); this.reviewRunning = undefined })
+    return this.reviewRunning
+  }
+
+  private async reviewPass(): Promise<void> {
     if (this.ctx.nodes.updater?.updating) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {

@@ -70,6 +70,18 @@ async function settled(ctx: Context, id: string) {
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy).not.toBeUndefined()
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice).not.toBe('Reviewer is reading this task.')
 }
+it('shares one more review pass among the asks made during a pass', async () => {
+  const ctx = await machine(); task(ctx)
+  await ctx.work.reviewTasks()
+  const reviews = vi.spyOn(ctx.projects, 'reviews')
+  await ctx.work.reviewTasks()
+  const perPass = reviews.mock.calls.length
+  reviews.mockClear()
+  // Four asks at once: the first runs, the other three share the one after it.
+  await Promise.all([ctx.work.reviewTasks(), ctx.work.reviewTasks(), ctx.work.reviewTasks(), ctx.work.reviewTasks()])
+  expect(perPass).toBeGreaterThan(0)
+  expect(reviews.mock.calls.length).toBe(2 * perPass)
+})
 it('picks a reviewer other than the author and prefers another runtime', async () => {
   const ctx = await machine()
   const { task: t, author } = task(ctx, 'reviewer')
