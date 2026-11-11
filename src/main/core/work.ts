@@ -530,7 +530,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -548,11 +548,12 @@ export class Work extends Service {
       if (signal.aborted) throw new Error('Review stopped.')
       const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
       if (!summaryOnly) {
-        if (reviewDiffWasCut(prompt)) throw new Error(`Waiting for you: diff too large for ${picked.model}`)
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
         if (data !== undefined) {
           const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string }
-          prompt = reviewPrompt(evidence, evidence.diff, window)
+          // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
+          // already-trimmed diff from the prompt (local reviewers with known windows).
+          prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window)
         }
         if (reviewDiffWasCut(prompt)) throw new Error(`Waiting for you: diff too large for ${picked.model}`)
       }
@@ -733,7 +734,10 @@ export class Work extends Service {
       this.ctx.projects.record(task.id, { reviewDiffSize: diffSize(diff) })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const prompt = reviewPrompt(task, diff, window)
-      if (reviewDiffWasCut(prompt)) {
+      // For local reviewers the context window is known; fail fast if the diff won't fit.
+      // For remote reviewers (picked === undefined) the window is unknown: store the full
+      // diff so the reviewing machine can size it properly at run time.
+      if (reviewDiffWasCut(prompt) && picked !== undefined) {
         this.ctx.projects.record(task.id, { reviewDiffCut: true })
         source = reviewSource(this.ctx.projects.task(task.id)!)
         throw new Error(`Waiting for you: diff too large for ${model}`)
@@ -744,8 +748,10 @@ export class Work extends Service {
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
-      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: reviewDiffWasCut(prompt) })
-      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now() })
+      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
+      // For remote reviewers (picked === undefined), window is unknown at scheduling time, so use
+      // REVIEW_MERGE_DIFF_CAP as the merge gate limit — the reviewing machine enforces its own budget.
+      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: picked !== undefined ? Math.min(budget, REVIEW_MERGE_DIFF_CAP) : REVIEW_MERGE_DIFF_CAP, state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
@@ -758,7 +764,7 @@ export class Work extends Service {
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
     this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() })
     try {
-      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) })
+      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff)
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       const verdict = readVerdict(answer)
       if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
