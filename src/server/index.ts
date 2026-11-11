@@ -12,6 +12,7 @@
  * (default 3170), PERKOS_WEB_ROOT (default the built window in out/renderer),
  * PERKOS_KNOWLEDGE_DIR (default the data folder's `knowledge`).
  */
+import { acquireInstanceLock } from '../main/instance-lock'
 import { createInterface } from 'node:readline'
 import { homedir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -32,6 +33,10 @@ function personName(): string {
     return ''
   }
 }
+
+const release = acquireInstanceLock(dataDir)
+if (!release) { console.error('PerkOS Runtime is already running for ' + dataDir); process.exit(0) }
+process.once('exit', release)
 
 const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
 const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: personName(), openUrl: url => console.log(`  Open this link on any device: ${url}`), ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }) })

@@ -3,17 +3,18 @@ import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { TaskChip } from './TaskChip'
 import { MergeApproval } from './MergeApproval'
+import { SparkyNotes } from './SparkyNotes'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { reviewCardLine } from '../../../shared/review'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
-import { BookOpen, FolderOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, ShieldAlert, ShieldCheck, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
-import { chooseFolder, FolderPathField } from '../chat/FolderPath'
+import { ProjectSettings } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { checksOf, pullNumber } from '../../../shared/proof'
@@ -71,6 +72,30 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
 }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
+  const chatRef = useRef<HTMLDivElement>(null)
+  const chatToggleRef = useRef<HTMLButtonElement>(null)
+  const toggleChatRef = useRef(onToggleChat)
+  toggleChatRef.current = onToggleChat
+  useEffect(() => {
+    if (!showChat) return
+    const narrow = window.matchMedia('(min-width: 721px) and (max-width: 1279px)')
+    const focusDrawer = (): void => {
+      if (narrow.matches) chatRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || !narrow.matches || event.defaultPrevented) return
+      event.preventDefault()
+      toggleChatRef.current?.()
+      chatToggleRef.current?.focus()
+    }
+    focusDrawer()
+    narrow.addEventListener('change', focusDrawer)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      narrow.removeEventListener('change', focusDrawer)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showChat])
   const [closingCycle, setClosingCycle] = useState(false)
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
@@ -89,7 +114,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   }, [project.id])
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   // What the lead decided lately, said once on the board for half a day.
-  const decided = coordination.messages.filter(message => message.kind === 'escalation' && message.to === 'lead' && message.answer?.startsWith('Sparky gave ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 3)
+  const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
@@ -154,9 +179,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
-    chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
-    folderAndPermissions: <ProjectFolder crews={crews} project={project} onError={setError} />,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
     checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
     terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => { closeSettings(); setTerminal(open => !open) }} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
@@ -174,36 +198,18 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <div className="project-head-row project-head-secondary">{renderControls(layout.row2)}</div>
         <section ref={settingsRef} style={{ positionAnchor: settingsAnchor }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
-          {renderControls(layout.settings)}
-          <button type="button" disabled={readOnly} onClick={() => { closeSettings(); setClosingCycle(true) }}>Close cycle</button>
-          <label>Task code prefix <input aria-label="Task code prefix" key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { if (event.target.value !== project.key) void window.perkos.projects.update(project.id, { key: event.target.value }).catch(failure => setError(String(failure))) }} /><small>Cards show {project.key ?? 'TASK'}-12</small></label>
+          <ProjectSettings key={project.id} project={project} crews={crews} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
+          <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(layout.settings)}</section>
         </section>
       </header>
       <div className="workspace" data-chat={showChat}>
-        {showChat && chat}
+        {showChat && <div className="project-chat-panel" ref={chatRef}>
+          <button type="button" className="ghost project-chat-close" aria-label="Close project chat" onClick={() => { onToggleChat?.(); chatToggleRef.current?.focus() }}><X size={16} aria-hidden="true" /></button>
+          {chat}
+        </div>}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-          {(questions.length > 0 || decided.length > 0) && !gitOpen && !knowledge && (
-            <section className="lead-notes" aria-label="Sparky needs you">
-              <header>
-                {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
-                {questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}
-              </header>
-              <ul>
-                {questions.map(message => {
-                  const task = tasks.find(item => item.id === message.taskId)
-                  return (
-                    <li key={message.id}>
-                      <span className="lead-note-text">{message.text}</span>
-                      {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
-                      <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
-                    </li>
-                  )
-                })}
-                {decided.map(message => <li key={message.id} data-decided="true"><span className="lead-note-text">{message.answer}</span></li>)}
-              </ul>
-            </section>
-          )}
+          {!gitOpen && !knowledge && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : knowledge
@@ -277,6 +283,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
+                            {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
+                            {task.repair !== undefined && task.repair.note !== '' && task.status !== 'Done' && <span className="board-card-repair" title={task.repair.note}>{task.repair.note}</span>}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
@@ -336,99 +344,5 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         }} />}
       {planning && <PlanDialog project={project} agents={agents} crews={crews} onClose={() => setPlanning(false)} />}
     </main>
-  )
-}
-
-/**
- * Where the project's agents work: a folder on this computer, and how far they
- * may reach there. Without one, they only talk.
- */
-function ProjectFolder({ project, onError, crews }: { crews: Crew[]; project: Project; onError: (text: string) => void }) {
-  const name = project.folder?.split(/[\\/]/).filter(part => part !== '').pop()
-  const access = project.access ?? 'ask'
-  const fail = (failure: unknown): void => onError(failure instanceof Error ? failure.message : String(failure))
-  // The path field's example, while the person types a folder on a device with no picker.
-  const [typing, setTyping] = useState<string | undefined>()
-  useEffect(() => setTyping(undefined), [project.id])
-  const pick = (): void => void chooseFolder(async () => { await window.perkos.projects.pickFolder(project.id) }, setTyping).catch(fail)
-  const typeFolder = async (path: string): Promise<void> => {
-    await window.perkos.projects.setFolderPath(project.id, path)
-    setTyping(undefined)
-  }
-  if (typing !== undefined) {
-    return (
-      <div className="project-folder">
-        <FolderPathField example={typing} current={project.folder} onChoose={typeFolder} onCancel={() => setTyping(undefined)} />
-      </div>
-    )
-  }
-  return (
-    <div className="project-folder">
-      <div className="folder-chip" data-set={project.folder !== undefined} title={project.folder ?? 'The project\'s agents only talk until it has a folder'}>
-        <FolderOpen size={14} aria-hidden="true" />
-        {project.folder === undefined
-          ? <button type="button" className="folder-link" onClick={pick}>Work in a folder</button>
-          : (
-            <>
-              <code>{name}</code>
-              <button type="button" className="folder-link" onClick={pick}>Change</button>
-              <button type="button" className="folder-clear" aria-label="Stop working in this folder" title="Stop working in this folder" onClick={() => void window.perkos.projects.clearFolder(project.id).catch(fail)}>
-                <X size={13} aria-hidden="true" />
-              </button>
-            </>
-          )}
-      </div>
-      {project.folder !== undefined && (
-        <div className="access-switch" role="group" aria-label="How far the project's agents may reach" data-access={access}>
-          <button type="button" aria-pressed={access === 'ask'} onClick={() => void window.perkos.projects.setAccess(project.id, 'ask').catch(fail)} title={`Agents edit files in ${name ?? 'the folder'} and run build and test commands; anything else is refused`}>
-            <ShieldCheck size={13} aria-hidden="true" /> Ask first
-          </button>
-          <button type="button" aria-pressed={access === 'full'} onClick={() => void window.perkos.projects.setAccess(project.id, 'full').catch(fail)} title="Agents may run any command on this computer without asking">
-            <ShieldAlert size={13} aria-hidden="true" /> Full access
-          </button>
-        </div>
-      )}
-      <label className="review-select">Who merges <select aria-label="Who merges" value={project.merger ? project.merger.nodeId + ':' + project.merger.agentId : ''} onChange={event => {
-        const picked = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: agent.name + ' on ' + crew.short }))).find(item => item.nodeId + ':' + item.agentId === event.target.value)
-        void window.perkos.projects.setMerger(project.id, picked).catch(fail)
-      }}><option value="">You, on GitHub</option>{crews.flatMap(crew => crew.agents.map(agent => <option key={crew.nodeId + ':' + agent.id} value={crew.nodeId + ':' + agent.id}>{agent.name} on {crew.short}</option>))}</select></label>
-      <label className="review-select">After you approve <select aria-label="After you approve" value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => void window.perkos.projects.setMergeAfterApproval(project.id, event.target.value === 'auto').catch(fail)}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select></label>
-      <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
-        <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
-      </select></label>
-      <label>Sensitive paths (one glob per line)<textarea key={(project.mergeSensitivePaths ?? []).join('\n')} defaultValue={(project.mergeSensitivePaths ?? ['.github/**']).join('\n')} onBlur={event => void window.perkos.projects.setMergePolicy(project.id, event.target.value.split('\n'), project.mergeMaxLines ?? 600).catch(fail)} /></label>
-      <label>Maximum changed lines<input type="number" min="0" key={project.mergeMaxLines} defaultValue={project.mergeMaxLines ?? 600} onBlur={event => void window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], Number(event.target.value)).catch(fail)} /></label>
-      {project.folder !== undefined && access === 'ask' && <AllowedCommands project={project} onError={onError} />}
-    </div>
-  )
-}
-
-/**
- * The commands the person also lets the project's agents run in Ask first,
- * on every computer of the project: each one with any arguments.
- */
-function AllowedCommands({ project, onError }: { project: Project; onError: (text: string) => void }) {
-  const allow = project.allow ?? []
-  const [adding, setAdding] = useState<string | undefined>()
-  const save = (commands: string[]): void => {
-    window.perkos.projects.setAllowed(project.id, commands).then(() => setAdding(undefined), (failure: unknown) => onError(failure instanceof Error ? failure.message : String(failure)))
-  }
-  return (
-    <div className="allowed" role="group" aria-label="Also allowed in Ask first">
-      {allow.map(command => (
-        <span key={command} className="allowed-chip" title={`Agents may run ${command} with any arguments, without asking`}>
-          <code>{command}</code>
-          <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>
-        </span>
-      ))}
-      {adding === undefined
-        ? <button type="button" className="folder-link allowed-add" onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
-        : (
-          <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (adding.trim() !== '') save([...allow, adding]) }}>
-            <input autoFocus value={adding} placeholder="npm run e2e" aria-label="Command to allow" onChange={event => setAdding(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setAdding(undefined) }} />
-            <button type="submit" className="folder-link">Allow</button>
-          </form>
-        )}
-    </div>
   )
 }

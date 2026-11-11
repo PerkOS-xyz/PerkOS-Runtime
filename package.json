@@ -89,6 +89,16 @@
     "vite": "8.3.5",
     "vitest": "4.1.12"
   },
+  "allowScripts": {
+    "electron": true,
+    "esbuild": true,
+    "node-pty": true,
+    "koffi": true,
+    "fsevents": true,
+    "protobufjs": true,
+    "@deepseek-ai/dsh-subprocess-local": true,
+    "@google/genai": false
+  },
   "overrides": {
     "undici@8": "8.12.4",
     "zod@4": "4.6.7"

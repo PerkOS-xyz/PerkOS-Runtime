@@ -1,0 +1,222 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, expect, it, vi } from 'vitest'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, STUCK_MS } from '../src/main/core/repair'
+import { Roster } from '../src/main/core/roster'
+import { Runtimes } from '../src/main/core/runtimes'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { Work } from '../src/main/core/work'
+import * as mergePolicy from '../src/main/core/reviewer-merge'
+import { reviewExit } from '../src/shared/review-exits'
+import { projectChatId } from '../src/shared/chats'
+import { sharedData } from './shared-data'
+
+const machines: Array<{ ctx: Context; dir: string }> = []
+let asked: RuntimeChatRequest[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  asked = []
+})
+
+async function machine(): Promise<Context> {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-repair-'))
+  vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
+  const ctx = new Context()
+  machines.push({ ctx, dir })
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  await ctx.plugin(Repair, { everyMs: 0 })
+  for (const id of ['ollama', 'builtin']) {
+    const runtime: BotRuntime = {
+      id,
+      status: async () => ({ id, label: id, where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat(request) { asked.push(request); yield { type: 'text', delta: request.reviewOnly ? 'Checked the diff and tests.\nVERDICT: approve' : 'Author result' } },
+    }
+    ctx.effect(() => ctx.runtimes.add(runtime))
+  }
+  return ctx
+}
+
+function board(ctx: Context) {
+  ctx.bots.create({ name: 'Sparky', role: 'coordinator', runtime: 'builtin', model: '', instructions: '' })
+  const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+  const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', agentId: author.id })
+  return { project, task, author, reviewer }
+}
+
+/** Write a stuck notice now, then let time pass. */
+function stuck(ctx: Context, taskId: string, notice: string, after: number) {
+  ctx.projects.record(taskId, { status: 'Review', result: 'Result', reviewNotice: notice })
+  const start = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(start + after)
+}
+
+function questions(ctx: Context, projectId: string) {
+  return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
+}
+
+it('knows a way out of every notice the code writes', () => {
+  const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
+  const gates = [...sources[1]!.matchAll(/wait\('([^']+)'\)/g)].map(match => `Waiting for you: ${match[1]}`)
+  const notices = [...sources[0]!.matchAll(/reviewNotice: '([^']+)'/g)].map(match => match[1]!)
+  const failures = [
+    'Reviewer returned an invalid verdict. The person needs to review this task.', 'Reviewer timed out.', 'Review stopped or timed out.',
+    'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
+    "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
+    'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
+    'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
+    'No reachable reviewer other than the author. The person needs to review this task.',
+  ]
+  expect(gates.length).toBeGreaterThan(20)
+  for (const notice of [...gates, ...notices, ...failures]) expect(reviewExit(notice).reason, notice).not.toBe('unknown')
+  expect(reviewExit('Waiting for you: The pull request has conflicts')).toMatchObject({ kind: 'send back', note: expect.stringContaining('git merge origin/main') })
+  expect(reviewExit('Waiting for you: checks: Tests, Lint').note).toContain('Failed: Tests, Lint.')
+  expect(reviewExit('Merged by PerkOS Runtime after Reviewer\'s review').kind).toBe('none')
+  expect(reviewExit('Something new').kind).toBe('person')
+  expect(reviewExit('Waiting for you: GitHub could not read pull request: Gh: HTTP 503')).toMatchObject({ kind: 'retry', reason: 'GitHub failed for a moment' })
+  expect(reviewExit('Waiting for you: GitHub could not read pull request: Gh: HTTP 401')).toMatchObject({ kind: 'person', reason: 'GitHub refused the request' })
+  expect(reviewExit('Sparky is rethinking this task after two send-backs.').kind).toBe('none')
+  expect(reviewExit('Sparky asked you about it.').kind).toBe('none')
+})
+
+it('reviews a task again once when a passing cause has stood for 15 minutes', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: 'Review cancelled because the task or project changed. The person needs to review.' })
+  const start = Date.now()
+  const now = vi.spyOn(Date, 'now').mockReturnValue(start + STUCK_MS - 60_000)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  now.mockReturnValue(start + STUCK_MS + 60_000)
+  await ctx.repair.pass()
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ count: 1, note: 'Sparky reviews it again: the review was cancelled.' })
+  const chat = ctx.chats.history(projectChatId(project.id))
+  expect(chat.at(-1)?.content).toContain('Sparky reviews it again')
+  // The same cause in the same version is never acted on twice.
+  ctx.projects.record(task.id, { reviewedBy: null, reviewNotice: 'Review cancelled because the task or project changed. The person needs to review.' })
+  now.mockReturnValue(start + 3 * STUCK_MS)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(1)
+})
+
+it('asks another reviewer after an invalid verdict, putting the last one last', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const other = ctx.bots.create({ name: 'Second', role: 'reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const first = ctx.bots.list().find(bot => bot.name === 'Reviewer')!
+  ctx.projects.record(task.id, { reviewRetry: { source: 's', attempts: 3, version: 'v', reviewer: `${ctx.nodes.self().id}:${first.id}` } })
+  stuck(ctx, task.id, 'Reviewer returned an invalid verdict. The person needs to review this task.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe(other.name)
+  expect(ctx.projects.task(task.id)?.repair?.avoid).toBe(`${ctx.nodes.self().id}:${first.id}`)
+})
+
+it('sends a task with conflicts back to its builder with the rebase note', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(sendBack).toHaveBeenCalledWith(task.id, expect.stringContaining('Merge the latest main into this branch yourself'))
+  expect(ctx.projects.task(task.id)?.repair?.note).toBe('Sparky sent it back: the pull request has conflicts.')
+})
+
+it('stops after two repairs of a task and asks the person, with a button to review again', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const version = ctx.nodes.self().version ?? 'unknown'
+  ctx.projects.record(task.id, { repair: { version, count: 2, done: [], times: [], note: '' } })
+  stuck(ctx, task.id, 'Review was interrupted. The person needs to review this task.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  const [question] = questions(ctx, project.id)
+  expect(question?.text).toBe('Still stuck: the review was interrupted')
+  expect(question?.detail).toContain('Sparky already moved it 2 times')
+  expect(question?.action).toEqual({ kind: 'review-again', label: 'Review it again' })
+  expect(ctx.projects.task(task.id)?.repair?.note).toBe('Sparky asked you about it.')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
+  ctx.coordinator.act(project.id, question!.id)
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+})
+
+it('keeps to the daily budget of the project', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const other = ctx.projects.createTask({ projectId: project.id, name: 'Other', prompt: 'x' })
+  const version = ctx.nodes.self().version ?? 'unknown'
+  ctx.projects.record(other.id, { repair: { version, count: 1, done: [], times: Array.from({ length: PER_DAY }, () => Date.now()), note: 'n' } })
+  stuck(ctx, task.id, 'Reviewer timed out.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)[0]?.detail).toContain(`Sparky made ${PER_DAY} repairs in this project today`)
+})
+
+it('tells the person when no reviewer has been reachable for two hours', async () => {
+  const ctx = await machine(); const { project, task, reviewer } = board(ctx)
+  ctx.bots.remove(reviewer.id)
+  stuck(ctx, task.id, 'No reachable reviewer other than the author. The person needs to review this task.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NO_REVIEWER_MS)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)[0]?.text).toContain('Has had no reviewer for')
+})
+
+it('asks whether to drop the wait on a parent stuck for hours, and drops it on the button', async () => {
+  const ctx = await machine(); const { project, task: parent } = board(ctx)
+  const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', prompt: 'x', parents: [parent.id], ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(parent.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.' })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + PARENT_STUCK_MS + 60_000)
+  await ctx.repair.pass()
+  const question = questions(ctx, project.id).find(message => message.taskId === child.id)
+  expect(question?.action).toEqual({ kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id })
+  ctx.coordinator.act(project.id, question!.id)
+  expect(ctx.projects.task(child.id)?.parents ?? []).toEqual([])
+})
+
+it('does nothing when the person turned it off', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  ctx.projects.setSelfRepair(project.id, false)
+  expect(ctx.projects.project(project.id)?.selfRepair).toBe(false)
+  stuck(ctx, task.id, 'Reviewer timed out.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  expect(asked).toHaveLength(0)
+})
+
+it('merges the latest main itself before sending a task with conflicts back', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'merged' })
+  const review = vi.spyOn(ctx.work, 'repairReview').mockReturnValue(true)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => review.mock.calls.length).toBe(1)
+  expect(bring).toHaveBeenCalledWith(task.id)
+  expect(review.mock.calls[0]![1].note).toBe('Sparky merged the latest main into it, so it is reviewed again.')
+})
+
+it('sends a task back with the files when the latest main conflicts with it', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
+  vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'] })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
+  expect(sendBack.mock.calls[0]![1]).toContain('Do not copy files from main')
+})
