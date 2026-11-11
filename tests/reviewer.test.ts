@@ -386,10 +386,11 @@ it('bounds the diff and tells the reviewer in words when cut', async () => {
   expect(prompt).toContain('The diff was cut')
   const evidence = JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!)
   expect(evidence.diff.length).toBeLessThanOrEqual(30_000)
-  expect(JSON.stringify(prompt).length).toBeLessThan(64 * 1024)
+  expect(evidence.diff.length).toBeGreaterThan(0)
+  expect(prompt.length).toBeLessThanOrEqual(diffBudget(undefined, 56_000))
   expect(prompt).toContain('VERDICT: approve')
   const escaped = '\\'.repeat(8_000)
-  expect(JSON.stringify(reviewPrompt({ ...t, prompt: escaped, acceptance: escaped, result: escaped, proof: [{ status: 'passed', label: escaped, at: 1 }] }, escaped.repeat(20))).length).toBeLessThan(64 * 1024)
+  expect(reviewPrompt({ ...t, prompt: escaped, acceptance: escaped, result: escaped }, escaped.repeat(20))).toContain('The diff was cut')
 })
 it('approval while shipping cancels review and preserves merge watch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -860,10 +861,10 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
 it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
   expect(diffBudget(window)).toBe(expected)
 })
-it('bounds the complete review prompt to the model budget', async () => {
+it('preserves the task name even when mandatory evidence exceeds the prompt target', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const prompt = reviewPrompt({ ...t, name: 'n'.repeat(8000) }, '\\"\n'.repeat(10000), 8192)
-  expect(prompt.length).toBeLessThanOrEqual(4096)
+  expect(JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!).name).toBe('n'.repeat(8000))
   expect(prompt).toContain('The diff was cut')
 })
 it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
@@ -887,25 +888,23 @@ it('uses singular line for one changed line', () => {
   expect(diffSize('diff --git a/a b/a\n+x')).toBe('1 file, +1/-0 line')
 })
 
-it('reviewer computer stops an oversized prompt before the model and shows the reason on the card', async () => {
+it.each([false, true])('reviewer computer trims evidence and blocks only an oversized diff (%s)', async oversized => {
   const a = await machine(); const b = await machine()
   const { task: t, project } = task(a); reviewer(b)
   b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 2048, maxTokens: 1000 })
   b.projects.adopt(project)
   a.oplog.apply('global', b.oplog.since('global', {}))
   vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
-  a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000) })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1100 : 100))
+  a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000), worktree: machines.at(-2)!.dir })
   await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
   const scope = `project:${project.id}`
   expect(a.projects.reviews(project.id)[0]!.prompt.length).toBeGreaterThan(1024)
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
-  expect(asked).toHaveLength(0)
-  a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
-  await settled(a, t.id)
-  const fresh = a.projects.task(t.id)!
-  expect(reviewCardLine(project.review, fresh)).toBe('Waiting for you: diff too large for m')
-  expect(fresh.reviewRounds).toBeUndefined()
+  expect(asked).toHaveLength(oversized ? 0 : 1)
+  if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for m')
+  else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
 })
 
 
@@ -945,4 +944,43 @@ it('a 131072-token reviewer approves a 40,000-char diff and the host merges it',
   const result = await mergePolicy.mergeReviewedTask(folder, { ...project, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
   expect(result).toContain('Merged by PerkOS Runtime')
   expect(github.mock.calls.some(([args]) => args.includes('PUT'))).toBe(true)
+})
+
+it.each(['x'.repeat(11754), '\"\\\n'.repeat(3918)])('preserves an 11754-character diff and proof identities while trimming output first (%#)', async diff => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  expect(diff).toHaveLength(11754)
+  const prompt = reviewPrompt({ ...t, result: 'r'.repeat(12000), proof: [
+    { label: 'Tests', status: 'passed', at: 1, note: 'output\n'.repeat(8000) },
+    { label: 'Build', status: 'failed', at: 2, note: 'failure'.repeat(8000) },
+  ] }, diff, 65536)
+  const evidence = JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!)
+  expect(evidence.diff).toBe(diff)
+  expect(evidence.result.length).toBeGreaterThan(0)
+  if (evidence.result.length < 12000) expect(evidence.proof.every((proof: { note: string }) => proof.note === '')).toBe(true)
+  expect(evidence.proof.map((proof: { label: string; status: string }) => [proof.label, proof.status])).toEqual([['Tests', 'passed'], ['Build', 'failed']])
+  expect(evidence.proof[0].note.length).toBeLessThan(56000)
+  expect(prompt.length).toBeLessThanOrEqual(32768)
+  expect(prompt).toContain('The diff was not cut.')
+})
+
+it.each([8192, undefined])('fits an 11754-character diff to the final prompt budget for window %s', async window => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const diff = 'x'.repeat(11754)
+  const prompt = reviewPrompt({ ...t, result: 'r'.repeat(12000), proof: [
+    { label: 'Tests', status: 'passed', at: 1, note: 'vitest output\n'.repeat(8000) },
+  ] }, diff, window)
+  const evidence = JSON.parse(prompt.split('\n\n').find(line => line.startsWith('{'))!)
+  expect(prompt.length).toBeLessThanOrEqual(diffBudget(window, 56000))
+  expect(evidence.name).toBe(t.name)
+  expect(evidence.proof[0]).toMatchObject({ label: 'Tests', status: 'passed' })
+  if (window === 8192) {
+    expect(prompt).toContain('The diff was cut to fit the review limit;')
+    expect(evidence.diff.length).toBeLessThan(diffBudget(window))
+    expect(evidence.diff.length).toBeGreaterThan(0)
+    expect(evidence.proof[0].note).toBe('')
+    expect(evidence.result).toBe('')
+  } else {
+    expect(prompt).toContain('The diff was not cut.')
+    expect(evidence.diff).toBe(diff)
+  }
 })
