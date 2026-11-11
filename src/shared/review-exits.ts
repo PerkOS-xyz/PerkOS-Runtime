@@ -31,6 +31,8 @@ const REBASE = 'Rebase onto the latest main and resolve the conflicts without ch
 
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
+  // Sparky is already on it: rethinking the task, or waiting for the person's answer.
+  { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },

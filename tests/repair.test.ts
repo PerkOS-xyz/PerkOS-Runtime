@@ -91,6 +91,8 @@ it('knows a way out of every notice the code writes', () => {
   expect(reviewExit('Waiting for you: checks: Tests, Lint').note).toContain('Failed: Tests, Lint.')
   expect(reviewExit('Merged by PerkOS Runtime after Reviewer\'s review').kind).toBe('none')
   expect(reviewExit('Something new').kind).toBe('person')
+  expect(reviewExit('Sparky is rethinking this task after two send-backs.').kind).toBe('none')
+  expect(reviewExit('Sparky asked you about it.').kind).toBe('none')
 })
 
 it('reviews a task again once when a passing cause has stood for 15 minutes', async () => {
