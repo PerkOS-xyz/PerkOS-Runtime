@@ -239,8 +239,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const failed = checks.filter(line => line.status === 'failed').length
                       return (
                         <li key={task.id} style={{ animationDelay: `${index * 30}ms` }}>
-                          <button
-                            type="button"
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); setDialog({ task }) } }}
                             className="board-card"
                             data-reviewing={pendingReview !== undefined}
                             data-working={run?.state === 'working' || away === 'working'}
@@ -263,8 +265,9 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
+                            {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
                             {linkedPr !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for merge' : task.status === 'Done' ? 'merged' : 'open'}</span>}
+                            <MergeApproval project={project} task={task} />
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
@@ -285,8 +288,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                   </span>
                                 )}
                             </span>
-                          </button>
-                          <MergeApproval project={project} task={task} />
+                          </div>
                         </li>
                       )
                     })}
