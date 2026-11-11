@@ -174,13 +174,19 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     } catch {}
     await sleep(1000);
   }
+  // A live owner may be starting slowly or have remote access disabled. Never roll it back.
+  try {
+    const pid = Number(await fs.readFile(join(require('node:path').dirname(logFile), 'runtime.pid'), 'utf8'));
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    try { process.kill(pid, 0); return; } catch (error) { if (error.code !== 'ESRCH') return; }
+  } catch (error) { if (error.code !== 'ENOENT') return; }
   await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
   for (const folder of folders) {
     await fs.rm(join(root, folder), { recursive: true, force: true });
     await fs.rename(join(temporary, folder), join(root, folder));
   }
   execFileSync('git', ['reset', '--hard', before], { cwd: root });
-  const child = spawn('npm', ['run', 'start'], { cwd: root, detached: true, stdio: 'ignore' });
+  const child = spawn('npm', ['run', 'start'], { cwd: root, detached: true, stdio: 'ignore', env: { ...process.env, PERKOS_DATA_DIR: require('node:path').dirname(logFile), ELECTRON_RUN_AS_NODE: undefined, ELECTRON_RENDERER_URL: undefined } });
   child.unref();
   await fs.rm(temporary, { recursive: true, force: true });
 })().catch(error => { console.error(error); process.exitCode = 1; });
