@@ -9,7 +9,7 @@
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { diffBudget, diffSize, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { diffBudget, diffSize, waitingForReviewer, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -162,6 +162,11 @@ export class Work extends Service {
     super(ctx, 'work')
     ctx.effect(() => () => this.activity.dispose())
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
+    const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
+    ctx.on('bots/changed', retryReviews)
+    ctx.on('nodes/changed', retryReviews)
+    ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') retryReviews() })
+    ctx.on('oplog/changed', scope => { if (scope === 'global') retryReviews() })
     ctx.effect(() => () => { for (const run of this.runs.values()) run.controller.abort() })
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     this.dataDir = config.dataDir
@@ -605,7 +610,7 @@ export class Work extends Service {
       if (project.review !== 'reviewer') continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
         const task = this.ctx.projects.task(snapshot.id)
-        if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || task.reviewNotice !== undefined || task.reviewAttempt !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
+        if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || (task.reviewNotice !== undefined && !waitingForReviewer(task.reviewNotice)) || task.reviewAttempt !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
         this.reviewing.add(task.id)
         try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
       }
@@ -629,7 +634,7 @@ export class Work extends Service {
       const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
       const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
-      const online = new Set(this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id))
+      const online = this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
       const candidates = nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
         .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
@@ -659,11 +664,13 @@ export class Work extends Service {
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
-      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewTree: tree ?? null, reviewDiffCut: prompt.includes('The diff was cut to fit the review limit;') })
+      this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: prompt.includes('The diff was cut to fit the review limit;') })
       this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now() })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
-      if (fresh !== undefined && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: error instanceof Error ? error.message : String(error) })
+      const notice = error instanceof Error ? error.message : String(error)
+      // An unchanged waiting reason must not trigger another tasks/changed retry.
+      if (fresh !== undefined && fresh.reviewNotice !== notice && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice })
     }
   }
 
