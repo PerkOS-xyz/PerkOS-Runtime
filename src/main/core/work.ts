@@ -20,6 +20,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
+import { projectScope, TASK } from './board'
+import { projectChatId } from '../../shared/chats'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { git, hostGithub, gitExclude, gitStatus, gitWorkDiff, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks } from './proof'
@@ -143,7 +145,7 @@ export interface WorkConfig {
 }
 
 export class Work extends Service {
-  static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes']
+  static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes', 'oplog']
 
   private readonly runs = new Map<string, Run>()
   private readonly journal: string
@@ -176,7 +178,7 @@ export class Work extends Service {
     const noted = readJson(this.journal, [])
     this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
     ctx.effect(() => {
-      const timer = setInterval(() => void this.checkMerges().catch(() => undefined), config.mergeCheckMs ?? MERGE_MS)
+      const timer = setInterval(() => { this.notifyStuckReviews(); void this.checkMerges().catch(() => undefined) }, config.mergeCheckMs ?? MERGE_MS)
       timer.unref()
       return () => clearInterval(timer)
     })
@@ -640,6 +642,29 @@ export class Work extends Service {
         this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController() })
         this.push(true)
         this.next(record.agentId)
+      }
+    }
+  }
+
+  /** Owner-only notices; shared markers survive restarts and ownership changes. */
+  notifyStuckReviews(): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (!sparky) return
+    for (const project of this.ctx.projects.list()) {
+      if (project.review !== 'reviewer') continue
+      const scope = projectScope(project.id)
+      const entered = this.ctx.oplog.changedAt(scope, TASK, 'status')
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || this.merging.has(task.id) || this.reviewing.has(task.id) || this.runs.has(task.id) || task.reviewAttempt !== undefined) continue
+        if (task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) continue
+        const minutes = Math.floor((Date.now() - Date.parse(entered.get(task.id) ?? '')) / 60_000)
+        if (!Number.isFinite(minutes) || minutes < 30) continue
+        const reason = task.reviewNotice || 'no reviewer has picked it up'
+        const id = createHash('sha256').update(JSON.stringify([task.id, reason])).digest('hex')
+        if (this.ctx.oplog.get(scope, 'review-stuck', id)) continue
+        this.ctx.chats.post(projectChatId(project.id), sparky.id, `${task.code ?? task.id} ${task.name} has waited in Review for ${minutes} minutes: ${reason}`)
+        this.ctx.oplog.write(scope, 'review-stuck', id, { taskId: task.id, reason, minutes })
+        this.ctx.get('log')?.write('warn', 'review.stuck', { projectId: project.id, taskId: task.id, taskCode: task.code, data: { minutes, reason } })
       }
     }
   }

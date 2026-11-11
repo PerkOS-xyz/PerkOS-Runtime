@@ -22,6 +22,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
 import { sharedData } from './shared-data'
+import { Log } from '../src/main/core/log'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
@@ -1075,4 +1076,50 @@ it('gives subscription reviewers 300 seconds and other runtimes 120 seconds', as
   const timer = vi.spyOn(globalThis, 'setTimeout')
   await ctx.work.reviewAnswer(bot.id, 'Review').catch(() => undefined)
   expect(timer.mock.calls.some(call => call[1] === 300_000)).toBe(true)
+})
+
+it('announces stuck reviews once per reason after 30 minutes, only on the owner and while idle', async () => {
+  const ctx = await machine()
+  ctx.bots.create({ name: 'Sparky', role: 'coordinator', runtime: 'builtin', model: '', instructions: '' })
+  const { task: t, project } = task(ctx)
+  await ctx.plugin(Log, { dataDir: machines[machines.length - 1]!.dir })
+  const start = Date.now()
+  ctx.projects.record(t.id, { status: 'Review', reviewNotice: 'Person decided.' })
+  await ctx.work.reviewTasks()
+  const post = vi.spyOn(ctx.chats, 'post')
+  const now = vi.spyOn(Date, 'now')
+  now.mockReturnValue(start + 29 * 60_000)
+  ctx.work.notifyStuckReviews()
+  expect(post).not.toHaveBeenCalled()
+  now.mockReturnValue(start + 31 * 60_000)
+  ctx.projects.record(t.id, { reviewAttempt: 'pending' })
+  ctx.work.notifyStuckReviews()
+  expect(post).not.toHaveBeenCalled()
+  ctx.projects.record(t.id, { reviewAttempt: null })
+  const board = ctx.projects.board(project.id)
+  const boardSpy = vi.spyOn(ctx.projects, 'board')
+  for (const state of ['queued', 'reviewing'] as const) {
+    boardSpy.mockReturnValue(board.map(item => ({ ...item, reviews: [{ state } as ReviewRecord] })))
+    ctx.work.notifyStuckReviews()
+    expect(post).not.toHaveBeenCalled()
+  }
+  boardSpy.mockRestore()
+  ctx.work.notifyStuckReviews()
+  ctx.work.notifyStuckReviews()
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(ctx.log.query({ eventPrefix: 'review.stuck' })).toMatchObject([{ taskId: t.id, data: { minutes: 31, reason: 'Person decided.' } }])
+  expect(post.mock.calls[0]![2]).toContain('31 minutes: Person decided.')
+  ctx.projects.record(t.id, { reviewNotice: 'Review stopped.' })
+  ctx.work.notifyStuckReviews()
+  expect(post).toHaveBeenCalledTimes(2)
+  ctx.projects.record(t.id, { reviewNotice: 'Person decided.' })
+  ctx.work.notifyStuckReviews()
+  expect(post).toHaveBeenCalledTimes(2)
+  ctx.projects.record(t.id, { reviewNotice: 'Another reason', dispatchState: 'awaiting_merge' })
+  ctx.work.notifyStuckReviews()
+  expect(post).toHaveBeenCalledTimes(2)
+  ctx.projects.record(t.id, { dispatchState: null })
+  ctx.oplog.write(`project:${project.id}`, 'task', t.id, { ownerNode: 'other-computer' })
+  ctx.work.notifyStuckReviews()
+  expect(post).toHaveBeenCalledTimes(2)
 })
