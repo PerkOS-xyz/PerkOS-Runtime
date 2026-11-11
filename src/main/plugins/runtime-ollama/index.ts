@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
-import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
+import type { BotRuntime, RuntimeChatRequest, RuntimeChunk, EngineRoute } from '../../core/runtime'
 import { field } from '../../core/json'
 import { ndjson } from './ndjson'
 
@@ -27,6 +27,7 @@ export interface Config {
 export const RECOMMENDED_MODEL = { id: 'qwen3.5:4b', label: 'Qwen3.5 4B', size: '3.3 GB' }
 const PROBE_TIMEOUT_MS = 1_500
 const POLL_MS = 15_000
+const CONTEXT_CAP = 32768
 
 /**
  * Where an Ollama binary usually lives on this platform, then every PATH entry.
@@ -45,10 +46,12 @@ export function findOllama(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
 
 class OllamaRuntime implements BotRuntime {
   readonly id = 'ollama'
+  readonly chatOnly = true
   private pull: { percent?: number; label: string } | undefined
   private starting = false
+  private readonly contexts = new Map<string, Promise<number>>()
 
-  constructor(private readonly baseUrl: string, private readonly onChange: () => void) {}
+  constructor(private readonly baseUrl: string, private readonly onChange: () => void, private readonly log: (message: string) => void) {}
 
   private async get(path: string): Promise<unknown> {
     const response = await fetch(`${this.baseUrl}${path}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
@@ -62,6 +65,45 @@ class OllamaRuntime implements BotRuntime {
     if (tags === undefined) return undefined
     const list = field(tags, 'models')
     return Array.isArray(list) ? list.map(model => field(model, 'name')).filter((n): n is string => typeof n === 'string') : []
+  }
+
+  /**
+   * The model's real window, read from Ollama and cached per model, including concurrent lookups.
+   * Not named contextWindow: that is the runtime's own synchronous answer, which Ollama cannot give.
+   */
+  private async windowOf(model: string): Promise<number> {
+    let pending = this.contexts.get(model)
+    if (pending === undefined) {
+      pending = this.readContextWindow(model).catch(error => {
+        this.contexts.delete(model)
+        throw error
+      })
+      this.contexts.set(model, pending)
+    }
+    return pending
+  }
+
+  private async readContextWindow(model: string): Promise<number> {
+    const response = await fetch(`${this.baseUrl}/api/show`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model }),
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    })
+    if (!response.ok) throw new Error(`Ollama could not read the context window for ${model} (HTTP ${response.status}).`)
+    const info = field(await response.json(), 'model_info')
+    const lengths = Object.entries(info ?? {}).filter(([key, value]) => key.endsWith('.context_length') && typeof value === 'number' && Number.isSafeInteger(value) && value > 0).map(([, value]) => value as number)
+    if (lengths.length === 0) throw new Error(`Ollama did not report a context length for ${model}. Update Ollama or reinstall the model.`)
+    return Math.min(...lengths)
+  }
+
+  /** The window a chat really gets: what callers size prompts and review diffs for. */
+  private async usable(model: string): Promise<number> {
+    return Math.min(CONTEXT_CAP, await this.windowOf(model))
+  }
+
+  async route(model: string): Promise<EngineRoute> {
+    return { id: this.id, label: 'Ollama', baseURL: `${this.baseUrl}/v1`, apiKey: 'ollama', model, contextWindow: await this.usable(model), maxTokens: 1024 }
   }
 
   async status(): Promise<RuntimeStatus> {
@@ -160,10 +202,19 @@ class OllamaRuntime implements BotRuntime {
       ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
       ...request.messages.map(message => ({ role: message.role, content: message.content })),
     ]
+    const numCtx = await this.usable(request.model)
+    // UTF-8 bytes are a conservative token bound for byte-fallback tokenizers.
+    // Include message framing, template overhead and room for the answer.
+    // Never discard history to make a request fit.
+    const promptBound = messages.reduce((total, message) => total + Buffer.byteLength(message.content, 'utf8') + 32, 256)
+    if (promptBound + 1024 > numCtx) {
+      throw new Error(`The prompt is too large for ${request.model}'s ${numCtx}-token context window. Shorten the conversation or review diff and try again.`)
+    }
+    this.log(`Ollama chat model=${request.model} num_ctx=${numCtx}`)
     const response = await fetch(`${this.baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: request.model, messages, stream: true, think: false }),
+      body: JSON.stringify({ model: request.model, messages, stream: true, think: false, options: { num_ctx: numCtx } }),
       signal: request.signal,
     }).catch((error: unknown) => {
       if (request.signal.aborted) throw error
@@ -195,7 +246,7 @@ class OllamaRuntime implements BotRuntime {
 export function apply(ctx: Context, config: Config = {}): void {
   const runtime = new OllamaRuntime((config.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, ''), () => {
     void ctx.runtimes.refresh()
-  })
+  }, message => ctx.logger.info(message))
   ctx.effect(() => ctx.runtimes.add(runtime))
   ctx.effect(() => {
     const timer = setInterval(() => {

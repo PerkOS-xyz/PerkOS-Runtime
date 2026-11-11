@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as ollama from '../src/main/plugins/runtime-ollama'
 import { ndjson } from '../src/main/plugins/runtime-ollama/ndjson'
@@ -17,7 +17,7 @@ afterEach(async () => {
 })
 
 /** A tiny stand-in for the Ollama API: tags, chat (streamed) and pull. */
-async function fakeOllama(models: string[]): Promise<string> {
+async function fakeOllama(models: string[], contextLength = 262144, calls: { show: string[]; chat: Array<{ options: { num_ctx: number } }> } = { show: [], chat: [] }): Promise<string> {
   server = createServer((request, response) => {
     if (request.url === '/api/tags') {
       response.setHeader('content-type', 'application/json')
@@ -25,14 +25,20 @@ async function fakeOllama(models: string[]): Promise<string> {
       return
     }
     if (request.url === '/api/show') {
-      response.setHeader('content-type', 'application/json')
-      response.end(JSON.stringify({ details: { family: 'qwen3' } }))
+      let body = ''
+      request.on('data', chunk => { body += String(chunk) })
+      request.on('end', () => {
+        calls.show.push(JSON.parse(body).model)
+        response.setHeader('content-type', 'application/json')
+        response.end(JSON.stringify({ details: { family: 'qwen3' }, model_info: { 'qwen3.context_length': contextLength } }))
+      })
       return
     }
     if (request.url === '/api/chat') {
       let body = ''
       request.on('data', chunk => { body += String(chunk) })
       request.on('end', () => {
+        calls.chat.push(JSON.parse(body))
         const parsed = JSON.parse(body) as { model: string; messages: Array<{ role: string; content: string }>; think: boolean }
         response.write(`${JSON.stringify({ message: { role: 'assistant', content: `[${parsed.model}] ` } })}\n`)
         response.write(`${JSON.stringify({ message: { role: 'assistant', content: `${parsed.messages[0]?.role}:${parsed.think}` } })}\n`)
@@ -94,6 +100,99 @@ describe('runtime-ollama', () => {
       if (chunk.type === 'text') text += chunk.delta
     }
     expect(text).toBe('[qwen3.5:4b] system:false')
+  })
+
+  it.each([8192, 262144])('discovers and caches a %i-token window and caps every chat request', async contextLength => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
+    ctx = await boot(await fakeOllama(['test'], contextLength, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const log = vi.spyOn(ctx.logger, 'info')
+    const expected = Math.min(contextLength, 32768)
+    // The route reports the window a chat really gets, so review diffs are sized for it.
+    expect(await Promise.all([runtime.route?.('test').then(route => route.contextWindow), runtime.route?.('test').then(route => route.contextWindow)])).toEqual([expected, expected])
+    // Two lookups at once share one request.
+    expect(calls.show).toEqual(['test'])
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Be brief.', createdAt: 0 }
+    for (let turn = 0; turn < 2; turn++) {
+      for await (const chunk of runtime.chat({ bot, model: 'test', messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal })) void chunk
+    }
+    // One lookup of the window, however many chats; each chat also asks once whether its model exists.
+    expect(calls.show).toEqual(['test', 'test', 'test'])
+    expect(calls.chat.map(call => call.options.num_ctx)).toEqual([expected, expected])
+    expect(log).toHaveBeenCalledTimes(2)
+    expect(log).toHaveBeenCalledWith(`Ollama chat model=test num_ctx=${expected}`)
+    log.mockRestore()
+    await runtime.route?.('another')
+    expect(calls.show).toEqual(['test', 'test', 'test', 'another'])
+  })
+
+  it.each([8192, 262144])('rejects oversized review prompts including instructions with model window %i before sending chat', async contextLength => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
+    ctx = await boot(await fakeOllama(['test'], contextLength, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const numCtx = Math.min(contextLength, 32768)
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'x'.repeat(numCtx), createdAt: 0 }
+    const collect = async () => {
+      for await (const chunk of runtime.chat({ bot, model: 'test', reviewOnly: true, messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal })) void chunk
+    }
+    await expect(collect()).rejects.toThrow(`The prompt is too large for test's ${numCtx}-token context window. Shorten the conversation or review diff and try again.`)
+    expect(calls.chat).toEqual([])
+  })
+
+  it('rejects overflowing history instead of silently dropping older messages', async () => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
+    ctx = await boot(await fakeOllama(['test'], 32768, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Keep these instructions.', createdAt: 0 }
+    const collect = async () => {
+      for await (const chunk of runtime.chat({ bot, model: 'test', messages: [
+        { role: 'user', content: 'a9!'.repeat(11000), at: 0 },
+        { role: 'user', content: 'Newest question', at: 1 },
+      ], signal: new AbortController().signal })) void chunk
+    }
+    await expect(collect()).rejects.toThrow('The prompt is too large')
+    expect(calls.chat).toEqual([])
+  })
+
+  it('counts UTF-8 bytes when checking multibyte prompts', async () => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
+    ctx = await boot(await fakeOllama(['test'], 8192, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: '', createdAt: 0 }
+    const collect = async () => {
+      for await (const chunk of runtime.chat({ bot, model: 'test', messages: [
+        { role: 'user', content: '界'.repeat(3000), at: 0 },
+      ], signal: new AbortController().signal })) void chunk
+    }
+    await expect(collect()).rejects.toThrow("The prompt is too large for test's 8192-token context window.")
+    expect(calls.chat).toEqual([])
+  })
+
+  it.each([false, true])('sends a 30,000-character prompt intact with reviewOnly=%s', async reviewOnly => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number }; messages: Array<{ role: string; content: string }> }> }
+    ctx = await boot(await fakeOllama(['test'], 262144, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Review the complete diff carefully.', createdAt: 0 }
+    const content = 'a9!'.repeat(10000)
+    for await (const chunk of runtime.chat({ bot, model: 'test', reviewOnly, messages: [{ role: 'user', content, at: 0 }], signal: new AbortController().signal })) void chunk
+    expect(calls.chat[0]?.messages).toEqual([{ role: 'system', content: bot.instructions }, { role: 'user', content }])
+    expect(calls.chat[0]?.options.num_ctx).toBe(32768)
+    expect((await ctx!.runtimes.statuses())[0]?.tools).toBeUndefined()
+  })
+
+  it.each(['', 'Keep these instructions.'])('rejects chat when the newest message cannot fit, with instructions %j', async instructions => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
+    ctx = await boot(await fakeOllama(['test'], 8192, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions, createdAt: 0 }
+    const collect = async () => {
+      for await (const chunk of runtime.chat({ bot, model: 'test', messages: [
+        { role: 'assistant', content: 'Old reply', at: 0 },
+        { role: 'user', content: 'x'.repeat(30000), at: 1 },
+      ], signal: new AbortController().signal })) void chunk
+    }
+    await expect(collect()).rejects.toThrow("The prompt is too large for test's 8192-token context window.")
+    expect(calls.chat).toEqual([])
   })
 
   it('says how to fix it when nothing answers', async () => {
