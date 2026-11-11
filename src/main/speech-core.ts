@@ -1,0 +1,41 @@
+import type { Vad } from 'sherpa-onnx-node'
+import { PcmFrames } from '../shared/speech'
+
+const base = 'https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c'
+export const SPEECH_FILES = [
+  { name: 'tiny-encoder.int8.onnx', url: `${base}/tiny-encoder.int8.onnx`, sha256: 'd24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434', bytes: 12937772 },
+  { name: 'tiny-decoder.int8.onnx', url: `${base}/tiny-decoder.int8.onnx`, sha256: 'd2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925', bytes: 89855401 },
+  { name: 'tiny-tokens.txt', url: `${base}/tiny-tokens.txt`, sha256: 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126', bytes: 816730 },
+  { name: 'silero_vad.onnx', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', sha256: '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6', bytes: 643854 },
+] as const
+
+export const vadConfig = (model: string) => ({ sileroVad: { model, threshold: 0.5, minSpeechDuration: 0.25, minSilenceDuration: 1.2, maxSpeechDuration: 60, windowSize: 512 }, sampleRate: 16000, numThreads: 1, provider: 'cpu' })
+
+/** A single bounded recording. Silero owns speech cuts, including manual-stop flush. */
+export class SpeechCut {
+  readonly frames = new PcmFrames()
+  samples = 0
+  lastSpeech = 0
+  constructor(readonly vad: Vad) {}
+  push(pcm: Float32Array): boolean {
+    for (const frame of this.frames.push(pcm)) {
+      this.vad.acceptWaveform(frame)
+      this.samples += frame.length
+      if (this.vad.isDetected()) this.lastSpeech = this.samples
+    }
+    return !this.vad.isEmpty() || this.samples >= 60 * 16000
+  }
+  finish(): Float32Array[] {
+    for (const frame of this.frames.flush()) this.vad.acceptWaveform(frame)
+    this.vad.flush()
+    const segments: Float32Array[] = []
+    while (!this.vad.isEmpty()) {
+      const segment = this.vad.front(false)
+      this.lastSpeech = segment.start + segment.samples.length
+      segments.push(segment.samples)
+      this.vad.pop()
+    }
+    return segments
+  }
+}
+

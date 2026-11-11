@@ -1,3 +1,4 @@
+import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
@@ -75,6 +76,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
         {tab === 'models'
           ? (
             <>
+              <SpeechSetting />
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
               <RuntimeSection
                 id="subscriptions"
