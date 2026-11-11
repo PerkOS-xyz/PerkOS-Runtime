@@ -399,10 +399,12 @@ export class Chats extends Service {
       const messages = shared
         ? [{ role: 'user' as const, content: transcript(history, id => this.ctx.bots.get(id ?? '')?.name ?? 'An agent', bot.name), at: Date.now() }]
         : history.slice(-HISTORY_WINDOW)
+      this.ctx.bots.observe(botId, { model: 'default model' })
       const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
+          if (chunk.type === 'identity') { this.ctx.bots.observe(botId, chunk.identity); continue }
           if (chunk.type === 'text') {
             // Text after a tool call starts a new paragraph.
             const fresh = afterTool && answer !== ''
@@ -520,6 +522,7 @@ export class Chats extends Service {
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
         onApproval: approval => emit({ type: 'turn/approval', botId, chatId, turnId, approval }),
+        onIdentity: model => this.ctx.bots.observe(botId, { model }),
         onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))

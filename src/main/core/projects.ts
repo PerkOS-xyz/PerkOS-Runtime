@@ -61,6 +61,7 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  observedRuntime: Task['observedRuntime'] | null
   reviewRounds: number | null
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
@@ -525,7 +526,7 @@ export class Projects extends Service {
       const request = this.ctx.oplog.authored(scope, 'review', each.id, owner)
       if (request.taskId !== taskId || typeof request.nodeId !== 'string') return []
       const progress = this.ctx.oplog.authored(scope, 'review', each.id, request.nodeId)
-      return [{ ...request, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
+      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
     }).sort((a, b) => a.createdAt - b.createdAt || a.round - b.round)
   }
 
@@ -539,7 +540,7 @@ export class Projects extends Service {
   }
 
   /** Only the reviewer's computer writes progress on a record. */
-  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt'>>): void {
+  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, patch)
     const task = this.task(record.taskId)
@@ -622,7 +623,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

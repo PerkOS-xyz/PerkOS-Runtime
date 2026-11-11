@@ -1,3 +1,4 @@
+import { agentModel } from '../../../shared/model'
 import { MessageSquare, Plus, Users } from 'lucide-react'
 import type { AgentLoad, Bot, Org, RuntimeStatus, WorkState } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
@@ -46,7 +47,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
             const load = loads?.find(item => item.botId === agent.id)
             const run = work.find(item => item.agentId === agent.id && item.state === 'working')
             const busy = run !== undefined || live.has(agent.id)
-            const model = agent.model !== '' ? agent.model : runtime?.defaultModel ?? ''
+            const model = agentModel(agent)
             const doing = run !== undefined
               ? run.activity?.startsWith('Reviewing ') === true ? run.activity : `Working on ${load?.current ?? 'a task'}`
               : live.has(agent.id) ? 'Answering in a chat'

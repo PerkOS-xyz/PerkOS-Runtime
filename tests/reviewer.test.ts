@@ -930,7 +930,7 @@ it('waits for a person on a long review diff', async () => {
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(40_000))
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for m')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for default model')
   expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(true)
 })
@@ -999,7 +999,7 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   if (window === 8192) {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for m')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for default model')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   } else {
     await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
@@ -1028,7 +1028,7 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(asked).toHaveLength(oversized ? 0 : 1)
-  if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for m')
+  if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for default model')
   else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
 })
 
@@ -1239,6 +1239,23 @@ it('gives subscription reviewers 300 seconds and other runtimes 120 seconds', as
   expect(timer.mock.calls.some(call => call[1] === 300_000)).toBe(true)
 })
 
+it('saves the reported review identity independently of later agent changes', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  const reader = reviewer(ctx)
+  vi.spyOn(ctx.runtimes.get('builtin')!, 'chat').mockImplementation(async function* () {
+    yield { type: 'identity', identity: { model: 'default model', cliVersion: 'Claude Code 2.1.126' } }
+    yield { type: 'identity', identity: { model: 'claude-sonnet-4-5' } }
+    yield { type: 'text', delta: 'Checked the diff.\nVERDICT: approve' }
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  const saved = ctx.projects.task(t.id)!
+  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', cliVersion: 'Claude Code 2.1.126' })
+  ctx.bots.update(reader.id, { model: 'opus' })
+  expect(reviewCardLine('reviewer', saved)).toContain('claude-sonnet-4-5 · Claude Code 2.1.126')
+  expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
+})
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
   expect(readVerdict(`Checked.\n${line}`)).toEqual({ kind: 'approve', note: 'Checked.' })
