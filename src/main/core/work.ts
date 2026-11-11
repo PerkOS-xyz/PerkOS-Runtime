@@ -691,7 +691,7 @@ export class Work extends Service {
       const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
       const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
-      const online = this.ctx.nodes.reachable()
+      const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
       const candidates = nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
         .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
