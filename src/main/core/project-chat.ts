@@ -157,7 +157,13 @@ export class ProjectChat extends Service {
   history(projectId: string, botId?: string): ChatMessage[] {
     const project = this.projectOf(projectId)
     if (botId !== undefined) this.memberOf(project, botId)
-    return this.ctx.chats.history(projectChatId(projectId, botId))
+    const messages = this.ctx.chats.history(projectChatId(projectId, botId))
+    if (botId !== undefined) return messages
+    const merges: ChatMessage[] = this.ctx.projects.board(projectId).flatMap(task => {
+      const request = task.mergeRequest
+      return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${request.mergedBy}: ${task.name}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
+    })
+    return [...messages, ...merges].sort((a, b) => a.at - b.at)
   }
 
   /**

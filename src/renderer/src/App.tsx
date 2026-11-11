@@ -262,6 +262,7 @@ export function App() {
     void window.perkos.tasks.list(projectId).then(setTasks)
   }, [projectId])
 
+  const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
   useEffect(() => {
     setProjectHistory([])
     if (projectId === undefined) return
@@ -273,7 +274,7 @@ export function App() {
     return () => {
       alive = false
     }
-  }, [projectId, projectSpeaker])
+  }, [projectId, projectSpeaker, mergeHistoryVersion])
 
   // Cmd+1, 2 and 3 (Ctrl on Windows and Linux) move between the sections from anywhere.
   useEffect(() => {

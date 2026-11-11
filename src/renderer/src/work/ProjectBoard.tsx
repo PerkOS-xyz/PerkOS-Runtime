@@ -388,6 +388,7 @@ function ProjectFolder({ project, onError, crews }: { crews: Crew[]; project: Pr
         const picked = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: agent.name + ' on ' + crew.short }))).find(item => item.nodeId + ':' + item.agentId === event.target.value)
         void window.perkos.projects.setMerger(project.id, picked).catch(fail)
       }}><option value="">You, on GitHub</option>{crews.flatMap(crew => crew.agents.map(agent => <option key={crew.nodeId + ':' + agent.id} value={crew.nodeId + ':' + agent.id}>{agent.name} on {crew.short}</option>))}</select></label>
+      <label className="review-select">After you approve <select aria-label="After you approve" value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => void window.perkos.projects.setMergeAfterApproval(project.id, event.target.value === 'auto').catch(fail)}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select></label>
       <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
         <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
       </select></label>

@@ -228,6 +228,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setMergeAfterApproval': (id, on) => {
+      onThisComputer()
+      return ctx.projects.setMergeAfterApproval(text(id, 'project'), on === true)
+    },
     'projects.setMerger': (id, value) => {
       onThisComputer()
       const merger = value == null ? undefined : { nodeId: text(field(value, 'nodeId'), 'computer'), agentId: text(field(value, 'agentId'), 'agent'), name: text(field(value, 'name'), 'name') }

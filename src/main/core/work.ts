@@ -308,7 +308,7 @@ export class Work extends Service {
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
       return this.ctx.projects.record(taskId, {
-        pr: shipped.pr.url, approvedHead: shipped.head, dispatchState: 'awaiting_merge', feedback: null, error: null,
+        pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       })
     }
@@ -345,12 +345,17 @@ export class Work extends Service {
   private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
 
-  /** Only the window API calls this. No agent tool or chat parser exposes it. */
+  /** The window and host merge loop share this path. No agent tool exposes it. */
   async mergeDecision(taskId: string, requestId: string, accept: boolean): Promise<void> {
+    return this.acceptMerge(taskId, requestId, accept, false)
+  }
+
+  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean): Promise<void> {
     this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
     const project = this.ctx.projects.project(task.projectId)!
+    if (automatic && (!project.mergeAfterApproval || task.approvalBy !== 'person')) return
     const request = task.mergeRequest
     if (!request || request.id !== requestId) return
     if (!accept && request.state === 'dismissed') {
@@ -379,9 +384,9 @@ export class Work extends Service {
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
         }, request.head)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', '') })
+        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) })
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
-      await this.checkMerges()
+      if (!automatic) await this.checkMerges()
     } catch (error) {
       this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', reason: error instanceof Error ? error.message : String(error) })
     } finally { this.mergeBusy.delete(taskId) }
@@ -393,7 +398,7 @@ export class Work extends Service {
     try {
       const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
       if (pr.state === 'closed' && pr.merged === true) {
-        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '' })
+        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) })
         return
       }
       const old = task.mergeRequest
@@ -441,6 +446,10 @@ export class Work extends Service {
       for (const task of this.ctx.projects.board(project.id)) {
         if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
         await this.prepareMerge(project, task).catch(() => undefined)
+        const ready = this.ctx.projects.task(task.id)?.mergeRequest
+        if (ready?.state === 'ready' && project.merger?.nodeId === this.ctx.nodes.self().id && this.ctx.projects.project(project.id)?.mergeAfterApproval) {
+          await this.acceptMerge(task.id, ready.id, true, true)
+        }
         if (!this.ctx.projects.owns(task)) continue
         const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
         if (folder === undefined) continue
