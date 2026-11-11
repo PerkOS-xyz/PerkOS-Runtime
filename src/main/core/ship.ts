@@ -126,8 +126,9 @@ export async function pullRequestText(
 export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number): Promise<Shipped> {
   const existing = task.pushRepo && task.branch ? await pullRequests.find(folder, { github: task.pushRepo, branch: task.branch }) : undefined
   task = { ...task, pr: existing?.url }
-  // The app's own notes in the worktree (its setup's log) never go into the work.
+  // The app's own notes in the worktree (its setup's log) and the agents' proof files never go into the work.
   await gitExclude(folder, '.perkos/')
+  await gitExclude(folder, 'proof/')
   let status = await gitStatus(folder)
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
   if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
