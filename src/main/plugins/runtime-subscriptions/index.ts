@@ -436,6 +436,9 @@ class SubscriptionRuntime implements BotRuntime {
     if (!this.connected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is not connected. Connect it in Settings, under Models, on the computer it runs on.`)
     const binary = findCli(this.vendor.binary)
     if (binary === undefined) throw new Error(`${this.vendor.label} is not installed. ${this.vendor.install.detail}`)
+    const version = await runCli(binary, ['--version']).catch(() => undefined)
+    const cliVersion = version?.code === 0 ? version.stdout.trim() : undefined
+    yield { type: 'identity', identity: { model: 'default model', ...(cliVersion ? { cliVersion } : {}) } }
     const system = request.bot.instructions === '' ? `You are ${request.bot.name}, an agent in PerkOS. Answer the person directly.` : request.bot.instructions
     // In a folder, the vendor's own agent works there with its tools; otherwise it only talks, from an empty workspace.
     const working = request.workspace !== undefined && this.vendor.agent !== undefined ? request.workspace : undefined

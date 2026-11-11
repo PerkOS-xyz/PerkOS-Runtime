@@ -12,7 +12,7 @@ function fixture() {
     if (args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [] })
     return JSON.stringify({ default_branch: 'main' })
   })
-  const work = Object.assign(Object.create(Work.prototype), { ctx: { bots: { get: () => ({ id: 'codex', runtime: 'builtin' }) }, projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
+  const work = Object.assign(Object.create(Work.prototype), { ctx: { get: () => undefined, bots: { get: () => ({ id: 'codex', runtime: 'builtin' }) }, projects: { task: () => task, project: () => project, recordMerge }, nodes: { self: () => ({ id: 'studio' }) } }, mergeBusy: new Set(), github, reviewAnswer: vi.fn(async () => 'Adds a feature. Updates its view.') })
   return { work, task, project, github, recordMerge }
 }
 it('Not now consumes the card and leaves the task waiting', async () => {
@@ -131,7 +131,7 @@ it.each(['sensitive path', 'failed checks'])('%s still blocks before requesting 
   })
   await work.prepareMerge(project, task)
   expect(task.mergeRequest.state).toBe('blocked')
-  expect(task.mergeRequest.reason).toMatch(gate === 'sensitive path' ? /Sensitive path:/ : /Tests/)
+  expect(task.mergeRequest.reason).toMatch(gate === 'sensitive path' ? /Needs a manual merge on GitHub: changes/ : /Tests/)
   expect(work.reviewAnswer).not.toHaveBeenCalled()
 })
 
@@ -168,7 +168,7 @@ it('blocks a card over the person line limit', async () => {
     return JSON.stringify(value)
   })
   await work.prepareMerge(project, task)
-  expect(task.mergeRequest).toMatchObject({ state: 'blocked', reason: 'The pull request is too large' })
+  expect(task.mergeRequest).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: 601 changed lines, over the 600-line limit' })
 })
 
 it('does not start another automatic merge after the setting is turned off', async () => {

@@ -1,3 +1,5 @@
+import { identityLabel } from '../../../shared/model'
+import { ManualMerge } from './ManualMerge'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { TaskChip } from './TaskChip'
@@ -6,7 +8,7 @@ import { SparkyNotes } from './SparkyNotes'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
-import { reviewCardLine } from '../../../shared/review'
+import { manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
@@ -276,8 +278,9 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                 {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
                               </span>
                             )}
-                            {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
+                            {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
                             {linkedPr !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for merge' : task.status === 'Done' ? 'merged' : 'open'}</span>}
+                            <ManualMerge task={task} />
                             <MergeApproval project={project} task={task} />
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
@@ -297,7 +300,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                                   <span className="board-card-agent">
                                     <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
                                     {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-                                    {agentName}
+                                    {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
                                   </span>
                                 )}
                             </span>

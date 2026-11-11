@@ -48,6 +48,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^No reachable reviewer|^Available reviewers cannot guarantee/, kind: 'retry', reason: 'no reviewer was reachable' },
   { match: /Content changed while preparing review|changed after review|changed after you (approved|looked at) it|pull request head changed|during checks|could not read the reviewed diff/i, kind: 'retry', reason: 'the work changed during the review' },
   { match: /diff too large for the reviewer|reviewer approval missing/, kind: 'retry', reason: 'the review must run again before merging' },
+  { match: /GitHub is still checking whether the pull request can merge/, kind: 'retry', reason: 'GitHub was still checking the pull request' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
@@ -57,11 +58,12 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
-  { match: /The pull request has conflicts|conflict with the default branch/, kind: 'send back', reason: 'the pull request has conflicts', note: REBASE },
+  { match: /The pull request has conflicts|conflict with the default branch|^Needs a manual merge on GitHub: the pull request has conflicts/i, kind: 'send back', reason: 'the pull request has conflicts', note: REBASE },
   { match: /checks changed tracked files/, kind: 'send back', reason: 'the checks changed tracked files', note: 'The project checks changed tracked files. Commit what they generate, or fix the check, without changing behavior.' },
   { match: /^Waiting for you: checks: (?!no project checks|dependency setup)/, kind: 'send back', reason: 'checks failed', note: 'These checks failed before the merge. Fix them without changing behavior.' },
   // Only the person.
   { match: /Stopped after 3 reviewer rounds/, kind: 'person', reason: 'the reviewer sent it back three times' },
+  { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
   { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },

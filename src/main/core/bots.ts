@@ -62,7 +62,7 @@ function readBot(value: unknown): Bot | undefined {
   const orgId = typeof bot['orgId'] === 'string' ? bot['orgId'] : undefined
   const daily = bot['dailyTokens']
   const dailyTokens = typeof daily === 'number' && Number.isFinite(daily) && daily > 0 ? Math.floor(daily) : undefined
-  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot.observedRuntime === 'object' && bot.observedRuntime !== null && typeof (bot.observedRuntime as Record<string, unknown>).model === 'string' ? { observedRuntime: bot.observedRuntime as Bot['observedRuntime'] } : {}), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -133,10 +133,19 @@ export class Bots extends Service {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const next: Bot = { ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
+    const next: Bot = { ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     this.items[index] = next
     this.save()
     return next
+  }
+
+  observe(id: string, identity: NonNullable<Bot['observedRuntime']>): void {
+    const bot = this.get(id)
+    if (!bot) return
+    const next = identity.model === 'default model' ? identity : { ...bot.observedRuntime, ...identity }
+    if (JSON.stringify(bot.observedRuntime) === JSON.stringify(next)) return
+    bot.observedRuntime = next
+    this.save()
   }
 
   /** @param id - bot id to delete. */

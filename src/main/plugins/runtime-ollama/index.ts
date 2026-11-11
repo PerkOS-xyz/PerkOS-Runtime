@@ -191,6 +191,13 @@ class OllamaRuntime implements BotRuntime {
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     if (request.model === '') throw new Error('Ollama has no model yet. Download one in Settings, under Models.')
+    // /api/show confirms the selected tag exists; the chat response reports the served model.
+    const shown = await fetch(`${this.baseUrl}/api/show`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: request.model }), signal: request.signal,
+    }).catch(() => undefined)
+    yield { type: 'identity', identity: { model: shown?.ok ? request.model : 'default model' } }
+    let reported: string | undefined
     const messages = [
       ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
       ...request.messages.map(message => ({ role: message.role, content: message.content })),
@@ -218,6 +225,8 @@ class OllamaRuntime implements BotRuntime {
       throw new Error(`Ollama could not answer with ${request.model} (HTTP ${response.status}). ${detail}`.trim())
     }
     for await (const line of ndjson(response.body)) {
+      const model = field(line, 'model')
+      if (typeof model === 'string' && model !== '' && model !== reported) { reported = model; yield { type: 'identity', identity: { model } } }
       const error = field(line, 'error')
       if (typeof error === 'string') throw new Error(error)
       const content = field(field(line, 'message'), 'content')

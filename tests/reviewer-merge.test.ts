@@ -45,9 +45,9 @@ it('checks fail only after merging the default branch', async () => {
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
   advance('break-check', 'yes'); expect(await run()).toContain('Waiting for you: checks:'); expect(merged).toBe(false)
 })
-it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Waiting for you: conflict'); expect(merged).toBe(false) })
-it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Waiting for you: sensitive path:'); expect(merged).toBe(false) })
-it('too large', async () => { write('large', 'line\n'.repeat(601)); commit(); expect(await run()).toContain('Waiting for you: size:'); expect(merged).toBe(false) })
+it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Needs a manual merge on GitHub: conflicts'); expect(merged).toBe(false) })
+it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })
+it('too large', async () => { write('large', 'line\n'.repeat(601)); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: 602 changed lines, over the 600-line limit'); expect(merged).toBe(false) })
 it('secret', async () => { write('credentials', 'api_key = "' + 'sk-' + 'a'.repeat(48) + '"\n'); commit(); expect(await run()).toContain('Waiting for you: secret scan:'); expect(merged).toBe(false) })
 it('person project never merges', async () => { project.review = 'person'; expect(await run()).toContain('Waiting for you: person review required'); expect(merged).toBe(false) })
 it('two computers do not both merge', async () => { const results = await Promise.all([run('other'), run()]); expect(results[0]).toContain('only the owner computer'); expect(results[1]).toContain('Merged by PerkOS Runtime'); expect(merged).toBe(true) })
@@ -84,7 +84,7 @@ it.each(['state', 'finishedAt'])('requires approval %s', async field => {
 it('counts deleted lines', async () => {
   advance('large', 'line\n'.repeat(601))
   sh(repo, 'merge', '-q', 'main'); sh(repo, 'rm', 'large'); commit()
-  expect(await run()).toContain('size:'); expect(merged).toBe(false)
+  expect(await run()).toContain('changed lines, over the 600-line limit'); expect(merged).toBe(false)
 })
 it('allows exactly 600 lines', async () => {
   write('large', 'line\n'.repeat(599)); commit()
@@ -160,7 +160,7 @@ it('requires a check to pass instead of being skipped', async () => {
 
 it('rejects 601 changed lines at the default boundary', async () => {
   write('large', 'line\n'.repeat(600)); commit()
-  expect(await run()).toContain('size: 601'); expect(merged).toBe(false)
+  expect(await run()).toContain('601 changed lines, over the 600-line limit'); expect(merged).toBe(false)
 })
 it('rejects a missing reviewed tree', async () => {
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github)).toContain('changed after review')
@@ -263,6 +263,12 @@ it('person approval still enforces the changed-line limit', async () => {
   write('large', 'line\n'.repeat(600)); commit()
   task.approvedHead = head
   response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
-  expect(await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)).toContain('size: 601')
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', github, approved, head)).toContain('601 changed lines, over the 600-line limit')
+  expect(merged).toBe(false)
+})
+
+it('GitHub conflicts give the manual merge reason', async () => {
+  response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: false } : value
+  expect(await run()).toBe('Needs a manual merge on GitHub: the pull request has conflicts with the default branch')
   expect(merged).toBe(false)
 })

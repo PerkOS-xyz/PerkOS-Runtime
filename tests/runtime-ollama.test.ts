@@ -30,7 +30,7 @@ async function fakeOllama(models: string[], contextLength = 262144, calls: { sho
       request.on('end', () => {
         calls.show.push(JSON.parse(body).model)
         response.setHeader('content-type', 'application/json')
-        response.end(JSON.stringify({ model_info: { 'qwen3.context_length': contextLength } }))
+        response.end(JSON.stringify({ details: { family: 'qwen3' }, model_info: { 'qwen3.context_length': contextLength } }))
       })
       return
     }
@@ -110,17 +110,20 @@ describe('runtime-ollama', () => {
     const expected = Math.min(contextLength, 32768)
     // The route reports the window a chat really gets, so review diffs are sized for it.
     expect(await Promise.all([runtime.route?.('test').then(route => route.contextWindow), runtime.route?.('test').then(route => route.contextWindow)])).toEqual([expected, expected])
+    // Two lookups at once share one request.
+    expect(calls.show).toEqual(['test'])
     const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Be brief.', createdAt: 0 }
     for (let turn = 0; turn < 2; turn++) {
       for await (const chunk of runtime.chat({ bot, model: 'test', messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal })) void chunk
     }
-    expect(calls.show).toEqual(['test'])
+    // One lookup of the window, however many chats; each chat also asks once whether its model exists.
+    expect(calls.show).toEqual(['test', 'test', 'test'])
     expect(calls.chat.map(call => call.options.num_ctx)).toEqual([expected, expected])
     expect(log).toHaveBeenCalledTimes(2)
     expect(log).toHaveBeenCalledWith(`Ollama chat model=test num_ctx=${expected}`)
     log.mockRestore()
     await runtime.route?.('another')
-    expect(calls.show).toEqual(['test', 'another'])
+    expect(calls.show).toEqual(['test', 'test', 'test', 'another'])
   })
 
   it.each([8192, 262144])('rejects oversized review prompts including instructions with model window %i before sending chat', async contextLength => {
@@ -198,4 +201,15 @@ describe('runtime-ollama', () => {
     expect(['unavailable', 'needs-setup']).toContain(status?.state)
     expect(status?.detail).toMatch(/Optional\. If you use Ollama|Ollama is installed but not running/)
   })
+})
+
+
+it('reports the full Ollama tag confirmed by /api/show', async () => {
+  ctx = await boot(await fakeOllama(['qwen3-coder:30b']))
+  const chunks = []
+  for await (const chunk of ctx.runtimes.get('ollama')!.chat({
+    bot: { id: 'b', name: 'Builder', role: 'builder', runtime: 'ollama', model: '', instructions: '', createdAt: 0 },
+    model: 'qwen3-coder:30b', messages: [], signal: AbortSignal.timeout(2000),
+  })) chunks.push(chunk)
+  expect(chunks).toContainEqual({ type: 'identity', identity: { model: 'qwen3-coder:30b' } })
 })

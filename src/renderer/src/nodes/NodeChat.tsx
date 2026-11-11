@@ -1,3 +1,4 @@
+import { agentModel } from '../../../shared/model'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CloudOff, FolderOpen, MonitorSmartphone, X } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, FolderInfo, LiveTurnView, NodeView, QueuedMessage, RuntimeStatus } from '../../../shared/contract'
@@ -23,7 +24,7 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
   const [folder, setFolder] = useState<string | undefined>()
   const online = node.state === 'online'
   const queued = node.queued.filter(item => item.botId === bot.id)
-  const model = bot.model !== '' ? bot.model : runtime?.defaultModel ?? ''
+  const model = agentModel(bot)
   const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
 
   const load = useCallback((): void => {

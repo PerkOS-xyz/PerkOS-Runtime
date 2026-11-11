@@ -1,3 +1,4 @@
+import { identityLabel } from './model'
 import type { Project, ReviewRecord, Task } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
@@ -22,7 +23,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Re
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   if (task.reviewNotice !== undefined) return task.reviewRetry === undefined ? task.reviewNotice : `Review attempt ${task.reviewRetry.attempts} of 3. ${task.reviewNotice}${task.reviewRetry.attempts >= 3 ? ' The person needs to review this task.' : ''}`
-  if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'}`
+  if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
   return task.reviewNotice ?? 'Waiting for you'
 }
@@ -40,3 +41,9 @@ export function diffSize(diff: string): string {
 export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000, 'claude-code': 300_000, default: 120_000 }
 
 export function reviewTimeout(runtime: string): number { return REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default! }
+
+/** The same refusal line on the board, in the dialog and in project chat. */
+export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'>): string | undefined {
+  const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
+  return line?.startsWith('Needs a manual merge on GitHub:') ? line : undefined
+}

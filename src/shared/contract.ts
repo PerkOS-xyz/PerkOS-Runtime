@@ -5,6 +5,9 @@ import type { AgentAvatar } from './avatars'
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
+/** Identity reported by the runtime, never inferred from a configured alias. */
+export interface RuntimeIdentity { model: string; cliVersion?: string }
+
 /** A bot the person created. Stored locally. */
 export interface Bot {
   id: string
@@ -28,6 +31,7 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
   /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
@@ -84,6 +88,7 @@ export interface Project {
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
 export interface ReviewRecord {
+  observedRuntime?: RuntimeIdentity
   id: string
   projectId: string
   /** Reviewed task and ordinal in its history. */
@@ -150,6 +155,7 @@ export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | '
  * computer whose agent does a task is its owner, and only it records the run.
  */
 export interface Task {
+  observedRuntime?: RuntimeIdentity
   cycleId?: string
   code?: string
   id: string
@@ -545,7 +551,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'

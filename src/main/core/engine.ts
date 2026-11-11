@@ -40,6 +40,7 @@ export interface EngineTurn {
   /** The conversation before the folder was set, for a session that starts now. */
   earlier: string
   signal: AbortSignal
+  onIdentity?(model: string): void
   onStatus(text: string): void
   onText(delta: string): void
   onTool(tool: ToolView): void
@@ -133,6 +134,7 @@ export class Engine extends Service {
     for (let attempt = 0; ; attempt++) {
       let produced = false
       const answering = route
+      turn.onIdentity?.(answering.model)
       outcome = await kernel.turn(agent, {
         route: answering,
         access: turn.access,
