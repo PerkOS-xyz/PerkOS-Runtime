@@ -647,7 +647,8 @@ export class Work extends Service {
   private retryableReview(task: Task): boolean {
     if (/stopped|cancelled|Person decided/i.test(task.reviewNotice ?? '')) return false
     const retry = task.reviewRetry
-    if (retry?.source === retrySource(task) && retry.attempts >= 3) return false
+    // Three attempts per app version: an update may have fixed what made the reviews fail.
+    if (retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= 3) return false
     return task.reviewNotice === 'Reviewer timed out.' || task.reviewNotice?.includes('before the deadline') === true
       || retry?.failed === true || task.reviews?.some(record => record.state === 'failed' && record.note === task.reviewNotice && !record.note.includes('stopped') && !record.note.includes('cancelled')) === true || task.reviewNotice?.startsWith('Waiting for you: diff too large') === true
   }
@@ -679,7 +680,7 @@ export class Work extends Service {
       const version = this.ctx.nodes.self().version ?? 'unknown'
       const identity = `${chosen.node.nodeId}:${chosen.agent.id}`
       const key = retrySource({ ...task, reviewTree: tree })
-      const attempts = previous?.source === key ? previous.attempts : 0
+      const attempts = previous?.source === key && previous.version === version ? previous.attempts : 0
       if (attempts >= 3) {
         if (task.reviewNotice === undefined) this.ctx.projects.record(task.id, { reviewNotice: 'Stopped after 3 review attempts. The person needs to review this task.' })
         return

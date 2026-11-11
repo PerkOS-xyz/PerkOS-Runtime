@@ -1075,7 +1075,23 @@ it('retries an oversized diff only after the app version changes', async () => {
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
   await ctx.work.reviewTasks()
-  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 2, version: 'new-version' })
+  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
+})
+
+it('gives a review that used up its attempts three more after the app version changes', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  answer = async () => 'VERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(3)
+  answer = async () => 'Checked the change.\nVERDICT: approve'
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  expect(asked).toHaveLength(4)
+  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
 
 it('gives subscription reviewers 300 seconds and other runtimes 120 seconds', async () => {
