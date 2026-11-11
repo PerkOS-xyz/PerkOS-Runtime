@@ -641,9 +641,15 @@ export class Work extends Service {
         } else if (record.state === 'sent back' && record.finishedAt !== undefined) {
           const rounds = (task.reviewRounds ?? 0) + 1
           this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
+          const coordinator = this.ctx.get('coordinator')
           if (rounds >= 3) {
             this.ctx.projects.record(task.id, { feedback: record.note, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
-            this.ctx.get('coordinator')?.reviewEscalation(task, record.note)
+            coordinator?.reviewEscalation(task, record.note)
+          } else if (rounds === 2 && coordinator !== undefined) {
+            // Before a third round, Sparky may fix the task itself instead.
+            this.ctx.projects.record(task.id, { reviewNotice: 'Sparky is rethinking this task after two send-backs.' })
+            const sendBack = (): void => { try { this.sendBack(task.id, record.note) } catch { /* The task changed meanwhile. */ } }
+            void coordinator.rethink(task.id, record.note).then(handled => { if (!handled) sendBack() }, sendBack)
           } else this.sendBack(task.id, record.note)
         } else if (record.state === 'failed' && record.finishedAt !== undefined) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: record.note, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
