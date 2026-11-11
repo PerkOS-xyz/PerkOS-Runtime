@@ -39,11 +39,12 @@ function Chip({ chip }: { chip: NodeChip }) {
  * this computer's overview and every linked one. Rows open the board; the
  * separate chevron reveals threads from every node, newest first.
  */
-export function RailProjects({ projects, orgs, nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
   openProjectId?: string
   onAllProjects: () => void
   onBoard: (project: JoinedProject) => void
-  orgs: Org[]
+  /** The person's businesses; a row names its business when there is more than one. */
+  orgs?: Org[]
   projects: JoinedProject[]
   nodes: NodeView[]
   /** Open a thread on this computer: the project, and its chat with that speaker (or the project chat). */
