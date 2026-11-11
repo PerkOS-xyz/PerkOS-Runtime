@@ -32,6 +32,8 @@ import { Nodes } from './nodes'
 import { Oplog } from './oplog'
 import { OplogSync } from './oplog-sync'
 import { Coordinator } from './coordinator'
+import { Repair } from './repair'
+import { Health } from './health'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Log } from './log'
@@ -79,6 +81,8 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Work, { dataDir: options.dataDir })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
+  await ctx.plugin(Repair)
+  await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })

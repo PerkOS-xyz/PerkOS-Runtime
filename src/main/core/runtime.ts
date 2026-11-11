@@ -83,6 +83,8 @@ export interface BotRuntime {
    * @returns the endpoint, or throws with a sentence the person can act on.
    */
   route?(model: string, avoid?: string[]): Promise<EngineRoute>
+  /** Known reading window in tokens, including runtimes that have no API route. */
+  contextWindow?(model: string): number | undefined
   /**
    * Rest a route that failed, so the next turns use another one.
    * @param routeId - from `route`.

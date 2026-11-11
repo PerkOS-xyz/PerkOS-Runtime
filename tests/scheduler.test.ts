@@ -79,7 +79,7 @@ describe('a board that runs on its own', () => {
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
-      root: dataDir, version: 'old', enabled: mode !== 'off', busy: () => true,
+      port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', enabled: mode !== 'off', busy: () => true,
       changed: () => {}, relaunch: () => {},
       run: async (_cwd, _command, args) => {
         if (mode === 'off') throw new Error('Disabled updater must not run')

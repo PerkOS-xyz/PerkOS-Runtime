@@ -2,6 +2,7 @@ import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { TaskChip } from './TaskChip'
 import { MergeApproval } from './MergeApproval'
+import { SparkyNotes } from './SparkyNotes'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
@@ -70,6 +71,30 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
 }) {
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
+  const chatRef = useRef<HTMLDivElement>(null)
+  const chatToggleRef = useRef<HTMLButtonElement>(null)
+  const toggleChatRef = useRef(onToggleChat)
+  toggleChatRef.current = onToggleChat
+  useEffect(() => {
+    if (!showChat) return
+    const narrow = window.matchMedia('(min-width: 721px) and (max-width: 1279px)')
+    const focusDrawer = (): void => {
+      if (narrow.matches) chatRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || !narrow.matches || event.defaultPrevented) return
+      event.preventDefault()
+      toggleChatRef.current?.()
+      chatToggleRef.current?.focus()
+    }
+    focusDrawer()
+    narrow.addEventListener('change', focusDrawer)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      narrow.removeEventListener('change', focusDrawer)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [showChat])
   const [closingCycle, setClosingCycle] = useState(false)
   const [planning, setPlanning] = useState(false)
   const [over, setOver] = useState<TaskStatus | undefined>()
@@ -88,7 +113,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   }, [project.id])
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   // What the lead decided lately, said once on the board for half a day.
-  const decided = coordination.messages.filter(message => message.kind === 'escalation' && message.to === 'lead' && message.answer?.startsWith('Sparky gave ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 3)
+  const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
@@ -153,7 +178,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done'}><Zap aria-hidden="true" />{autoRun ? 'Runs on its own' : 'Run on its own'}</button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
-    chat: <button type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
     folderAndPermissions: <ProjectFolder crews={crews} project={project} onError={setError} />,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
@@ -179,30 +204,13 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         </section>
       </header>
       <div className="workspace" data-chat={showChat}>
-        {showChat && chat}
+        {showChat && <div className="project-chat-panel" ref={chatRef}>
+          <button type="button" className="ghost project-chat-close" aria-label="Close project chat" onClick={() => { onToggleChat?.(); chatToggleRef.current?.focus() }}><X size={16} aria-hidden="true" /></button>
+          {chat}
+        </div>}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-          {(questions.length > 0 || decided.length > 0) && !gitOpen && !knowledge && (
-            <section className="lead-notes" aria-label="Sparky needs you">
-              <header>
-                {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
-                {questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}
-              </header>
-              <ul>
-                {questions.map(message => {
-                  const task = tasks.find(item => item.id === message.taskId)
-                  return (
-                    <li key={message.id}>
-                      <span className="lead-note-text">{message.text}</span>
-                      {task !== undefined && <button type="button" className="ghost" onClick={() => setDialog({ task })}>Open the task</button>}
-                      <button type="button" className="ghost" onClick={() => void window.perkos.coordination.done(project.id, message.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))}>Done</button>
-                    </li>
-                  )
-                })}
-                {decided.map(message => <li key={message.id} data-decided="true"><span className="lead-note-text">{message.answer}</span></li>)}
-              </ul>
-            </section>
-          )}
+          {!gitOpen && !knowledge && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : knowledge
@@ -277,6 +285,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
                             {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
+                            {task.repair !== undefined && task.repair.note !== '' && task.status !== 'Done' && <span className="board-card-repair" title={task.repair.note}>{task.repair.note}</span>}
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
@@ -393,6 +402,7 @@ function ProjectFolder({ project, onError, crews }: { crews: Crew[]; project: Pr
         void window.perkos.projects.setMerger(project.id, picked).catch(fail)
       }}><option value="">You, on GitHub</option>{crews.flatMap(crew => crew.agents.map(agent => <option key={crew.nodeId + ':' + agent.id} value={crew.nodeId + ':' + agent.id}>{agent.name} on {crew.short}</option>))}</select></label>
       <label className="review-select">After you approve <select aria-label="After you approve" value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => void window.perkos.projects.setMergeAfterApproval(project.id, event.target.value === 'auto').catch(fail)}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select></label>
+      <label className="review-select">Stuck work <select aria-label="Stuck work" value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => void window.perkos.projects.setSelfRepair(project.id, event.target.value === 'sparky').catch(fail)}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select></label>
       <label className="review-select">Review <select aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => void window.perkos.projects.setReview(project.id, event.target.value as 'person' | 'reviewer').catch(fail)}>
         <option value="person">Person</option><option value="reviewer">Reviewer agent</option>
       </select></label>

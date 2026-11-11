@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
+import { mergeCardState } from '../../../shared/merges'
 
 export function MergeApproval({ project, task }: { project: Project; task: Task }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest
-  if (!request || (!project.merger && !request.mergedBy) || (task.dispatchState !== 'awaiting_merge' && request.state !== 'merged')) return null
+  if (!request || mergeCardState(project, task) === undefined) return null
   const decide = async (accept: boolean) => {
     if (busy) return
     setBusy(true)
