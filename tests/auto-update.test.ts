@@ -1,5 +1,5 @@
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
@@ -209,22 +209,23 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
   expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
 })
 
-it.each([true, false])('watchdog restores and restarts only when startup fails (%s)', async healthy => {
+it.each([[true, false], [false, false], [false, true]])('watchdog recovery: healthy=%s, locked=%s', async (healthy, locked) => {
   let time = 0
   const run = vi.fn()
-  const fs = { access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
+  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
   const child = { unref: vi.fn() }
   const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
   await runInNewContext(script, {
-    require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join } : { execFileSync: run, spawn: run.mockReturnValue(child) },
-    process: { kill: () => { throw Error('exited') } },
+    require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
+    process: { kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
     Date: { now: () => time },
     setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
     fetch: async () => { if (!healthy) throw Error('offline') },
     AbortSignal, console,
   })
-  expect(fs.rename).toHaveBeenCalledTimes(healthy ? 0 : 2)
-  if (!healthy) {
+  if (locked) expect(run).not.toHaveBeenCalled()
+  expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 2)
+  if (!healthy && !locked) {
     expect(time).toBeGreaterThanOrEqual(90000)
     expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
