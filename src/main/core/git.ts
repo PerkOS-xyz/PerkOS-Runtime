@@ -295,6 +295,24 @@ export async function gitPullRequestAt(folder: string, ref: string): Promise<Git
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
+/** Find only an open PR from this repository's exact task branch to its default branch.
+ * Use the host CLI outside the agent-controlled worktree's gh configuration.
+ */
+export async function gitFindPullRequest(_folder: string, destination: { github: string; branch: string }): Promise<GitPullRequest | undefined> {
+  const binary = ghBinary()
+  const base = await run(binary, ['repo', 'view', destination.github, '--json', 'defaultBranchRef'], tmpdir(), NETWORK_MS)
+  if (base.code !== 0) throw failure(base, 'GitHub could not read the default branch.')
+  const branch = (JSON.parse(base.stdout) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name
+  if (!branch) throw new Error('GitHub did not return a default branch.')
+  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'GitHub could not look up the task pull request.')
+  const values = JSON.parse(result.stdout) as Array<{ state: string; headRefName: string; baseRefName: string; isCrossRepository: boolean; headRepository?: { name: string }; headRepositoryOwner?: { login: string } }>
+  const found = values.find(pr => pr.state === 'OPEN' && pr.headRefName === destination.branch && pr.baseRefName === branch
+    && pr.isCrossRepository === false
+    && `${pr.headRepositoryOwner?.login}/${pr.headRepository?.name}`.toLowerCase() === destination.github.toLowerCase())
+  return found === undefined ? undefined : readPullRequest(JSON.stringify(found))
+}
+
 /**
  * Where a task's branch started: the base recorded when its worktree was made,
  * or origin's default branch.
@@ -433,8 +451,7 @@ export async function gitOpenPullRequest(folder: string, title: string, body: st
   if (title.trim() === '') throw new Error('Give the pull request a title.')
   const view = async (): Promise<GitPullRequest | undefined> => {
     if (!destination) return gitPullRequest(folder)
-    const result = await run(ghBinary(), ['pr', 'view', destination.branch, '--repo', destination.github, '--json', 'number,url,state,title'], tmpdir(), NETWORK_MS)
-    return result.code === 0 ? readPullRequest(result.stdout) : undefined
+    return gitFindPullRequest(folder, destination)
   }
   const existing = await view()
   if (existing !== undefined && existing.state === 'OPEN') return existing

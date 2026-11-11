@@ -339,7 +339,15 @@ describe('approving work done in a repository', () => {
 
     const opened: Array<{ folder: string; title: string; body: string }> = []
     const states = new Map<string, string>()
+    let discovered: GitPullRequest | undefined
     const pullRequests: PullRequests = {
+      async find(folder) {
+        if (discovered) return discovered
+        const prior = opened.find(each => each.folder === folder)
+        if (!prior) return undefined
+        const url = 'https://github.com/perkos-test/cafe/pull/1'
+        return states.get(url) === 'OPEN' ? { number: 1, url, state: 'OPEN', title: '' } : undefined
+      },
       async open(folder, title, body) {
         opened.push({ folder, title, body })
         const number = opened.length === 1 || states.get('https://github.com/perkos-test/cafe/pull/1') === 'OPEN' ? 1 : opened.length
@@ -434,6 +442,7 @@ describe('approving work done in a repository', () => {
       await expect.poll(() => ctx.projects.task(menu)?.dispatchState, { timeout: 20_000 }).toBeUndefined()
       expect((await ctx.work.approve(menu)).pr).toBe('https://github.com/perkos-test/cafe/pull/1')
       expect(prompts).toHaveLength(1)
+      expect(opened).toHaveLength(1)
       expect(git(origin, 'rev-parse', branch)).toBe(git(worktree, 'rev-parse', 'HEAD'))
       expect(git(origin, 'rev-list', '--count', `main..${branch}`)).toBe('2')
 
@@ -462,6 +471,19 @@ describe('approving work done in a repository', () => {
       await ctx.work.checkMerges()
       expect(ctx.projects.task(sign)).toMatchObject({ status: 'Review', error: expect.stringMatching(/closed without merging/) })
       expect(ctx.projects.task(sign)?.dispatchState).toBeUndefined()
+
+      // The worker opened its own PR: finishing links it, and Approve only pushes.
+      discovered = { number: 42, url: 'https://github.com/perkos-test/cafe/pull/42', state: 'OPEN', title: 'Agent PR' }
+      const linked = await run('Agent opens a PR')
+      expect(ctx.projects.task(linked)?.pr).toBe(discovered.url)
+      expect(ctx.projects.task(linked)?.dispatchState).not.toBe('awaiting_merge')
+      const opensBefore = opened.length
+      const push = vi.spyOn(gitCore, 'gitPush')
+      expect((await ctx.work.approve(linked)).pr).toBe(discovered.url)
+      expect(opened).toHaveLength(opensBefore)
+      expect(push).toHaveBeenCalledTimes(1)
+      push.mockRestore()
+      discovered = undefined
 
       // Work that changed no file is Done without a pull request.
       write = undefined

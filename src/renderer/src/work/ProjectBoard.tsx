@@ -221,7 +221,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const run = work.find(item => item.taskId === task.id)
                       // Run on a linked computer: its state arrives with the board, its words stay there.
                       const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
-                      const merging = run === undefined && task.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
+                      const linkedPr = run === undefined ? task.pr : undefined
                       const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
@@ -252,7 +252,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               </span>
                             )}
                             {run === undefined && away === undefined && (task.status === 'Review' || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review">{reviewCardLine(project.review, task, pendingReview)}{task.reviewDiffSize && ` · ${task.reviewDiffSize}`}</span>}
-                            {merging !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(merging)} · waiting for merge</span>}
+                            {linkedPr !== undefined && !task.reviewNotice?.startsWith('Merged by PerkOS Runtime') && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for merge' : task.status === 'Done' ? 'merged' : 'open'}</span>}
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                             )}
