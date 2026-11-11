@@ -392,10 +392,11 @@ export class Projects extends Service {
     const scope = projectScope(projectId)
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope)
+    const reviews = this.reviews(projectId)
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
-        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviews(projectId).filter(review => review.taskId === task.id) }]
+        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.filter(review => review.taskId === task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -491,6 +492,18 @@ export class Projects extends Service {
 
   /** Review records are separate entities, never runnable task cards. */
   reviews(projectId: string): ReviewRecord[] {
+    // Every board look reads every task's reviews: read them once until the log changes.
+    const generation = this.ctx.oplog.generation
+    if (typeof generation !== 'number') return this.readReviews(projectId)
+    if (this.reviewsRead?.generation !== generation) this.reviewsRead = { generation, byProject: new Map() }
+    const kept = this.reviewsRead.byProject.get(projectId) ?? this.readReviews(projectId)
+    this.reviewsRead.byProject.set(projectId, kept)
+    return kept.map(record => ({ ...record }))
+  }
+
+  private reviewsRead: { generation: number; byProject: Map<string, ReviewRecord[]> } | undefined
+
+  private readReviews(projectId: string): ReviewRecord[] {
     const scope = projectScope(projectId)
     return this.ctx.oplog.list(scope, 'review').flatMap(each => {
       const taskId = each.fields.taskId
