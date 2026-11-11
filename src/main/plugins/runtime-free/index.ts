@@ -7,9 +7,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
 import type { ActiveConnection } from '../../core/connections'
-import { field, usageOf } from '../../core/json'
+import { field } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
-import { sse } from '../../core/sse'
+import { textChat } from '../../core/text-chat'
 import { FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault } from './catalog'
 
 export const name = 'runtime-free'
@@ -220,47 +220,9 @@ class FreeRuntime implements BotRuntime {
   }
 
   private async *stream({ connection, free, model }: Attempt, request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    const messages = [
-      ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
-      ...request.messages.map(message => ({ role: message.role, content: message.content })),
-    ]
-    let response: Response
-    try {
-      response = await fetch(`${free.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          ...free.headers,
-          'content-type': 'application/json',
-          ...(connection.key === undefined ? {} : { authorization: `Bearer ${connection.key}` }),
-        },
-        body: JSON.stringify({ model, messages, stream: true, ...(free.streamUsage === true ? { stream_options: { include_usage: true } } : {}) }),
-        signal: request.signal,
-      })
-    } catch (error) {
-      if (request.signal.aborted) throw error
-      throw new ProviderError(`Could not reach ${free.label}.`)
-    }
-    if (!response.ok || response.body === null) throw new ProviderError(await errorText(response), response.status, retryAfter(response))
-    let thinking = false
-    let tokens: { prompt: number; output: number } | undefined
-    for await (const event of sse(response.body)) {
-      tokens = usageOf(event) ?? tokens
-      const error = field(event, 'error')
-      if (error !== undefined) throw new ProviderError(String(field(error, 'message') ?? 'The provider stopped the answer.'))
-      const choices = field(event, 'choices')
-      const delta = Array.isArray(choices) ? field(choices[0], 'delta') : undefined
-      const content = field(delta, 'content')
-      if (typeof content === 'string' && content !== '') {
-        yield { type: 'text', delta: content }
-      } else if (!thinking) {
-        const reasoning = field(delta, 'reasoning') ?? field(delta, 'reasoning_content')
-        if (typeof reasoning === 'string' && reasoning !== '') {
-          thinking = true
-          yield { type: 'status', text: 'Thinking…' }
-        }
-      }
-    }
-    if (tokens !== undefined) yield { type: 'usage', ...tokens, route: `free-${free.id}` }
+    yield* textChat({ ...request, model }, { ...free, key: connection.key, id: `free-${free.id}` },
+      async response => new ProviderError(await errorText(response), response.status, retryAfter(response)),
+      message => new ProviderError(message))
   }
 }
 

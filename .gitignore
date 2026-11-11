@@ -9,3 +9,4 @@ coverage/
 .env
 .env.*
 .spike/
+evals/runs/
