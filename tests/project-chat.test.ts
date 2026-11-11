@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -149,4 +149,31 @@ describe('project chat', () => {
     expect(brief).toContain('- Sparky: coordinator (you)')
     expect(brief).toContain('The board is empty.')
   })
+})
+
+it('Sparky posts a manual merge once per pull request, including after restarting the service', async () => {
+  const ctx = await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Manual merge', goal: '' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Update dependencies' })
+  const shipped = { ...task, pr: 'https://github.com/a/b/pull/97' }
+  const line = 'Needs a manual merge on GitHub: changes package.json (a sensitive path)'
+  ctx.projectChat.manualMerge(shipped, line)
+  ctx.projectChat.manualMerge(shipped, line)
+  expect(ctx.projectChat.history(project.id)).toHaveLength(1)
+  await ctx.fiber.dispose()
+  const restarted = await core()
+  expect(restarted.projectChat.history(project.id)).toHaveLength(1)
+  const events: CoreEvent[] = []
+  restarted.on('turn/event', event => events.push(event))
+  restarted.projectChat.manualMerge(shipped, line)
+  const messages = restarted.projectChat.history(project.id)
+  expect(messages).toHaveLength(1)
+  expect(messages[0]).toMatchObject({ source: 'Sparky', content: `${task.name}: ${line}. ${shipped.pr}` })
+  expect(JSON.parse(readFileSync(join(dataDir, 'chats', `${projectChatId(project.id)}.json`), 'utf8'))).toEqual(messages)
+  expect(events).toHaveLength(0)
+  // A different PR for the same task gets its own notice in the restarted store.
+  restarted.projectChat.manualMerge({ ...shipped, pr: 'https://github.com/a/b/pull/98' }, line)
+  expect(restarted.projectChat.history(project.id)).toHaveLength(2)
+  expect(events).toHaveLength(1)
+  await restarted.fiber.dispose()
 })

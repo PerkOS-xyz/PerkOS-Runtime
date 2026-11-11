@@ -383,6 +383,7 @@ export class Work extends Service {
           const fresh = this.ctx.projects.task(taskId)
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
         }, request.head)
+        this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
         this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) })
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
@@ -403,7 +404,7 @@ export class Work extends Service {
       }
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
-      const permanentBlock = old?.state === 'blocked' && /^(Sensitive path:|Added lines may contain a secret|The pull request is too large|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
+      const permanentBlock = old?.state === 'blocked' && /^(Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' })
@@ -415,15 +416,16 @@ export class Work extends Service {
         if (pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase()) throw new Error('The pull request identity changed')
         const repo = JSON.parse(await this.github(['api', `repos/${task.pushRepo}`]))
         if (pr.base.ref !== repo.default_branch) throw new Error('The pull request does not target the default branch')
+        if (pr.mergeable === false) throw new Error('Needs a manual merge on GitHub: the pull request has conflicts with the default branch')
         if (pr.mergeable !== true) throw new Error('The pull request cannot be merged yet')
-        if (pr.additions + pr.deletions > (project.mergeMaxLines ?? 600)) throw new Error('The pull request is too large')
+        if (pr.additions + pr.deletions > (project.mergeMaxLines ?? 600)) throw new Error(`Needs a manual merge on GitHub: ${pr.additions + pr.deletions} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
         await requireGithubChecks(task.pushRepo!, pr.head.sha, this.github)
         const files = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${pr.number ?? task.pr!.split('/').pop()}/files?per_page=100`])) as { filename: string; previous_filename?: string; patch?: string }[]
         if (files.length >= 100) throw new Error('The pull request has too many files')
         for (const file of files) {
           if (!file.patch) throw new Error('A changed file cannot be checked')
           for (const path of [file.filename, file.previous_filename].filter((p): p is string => !!p)) {
-            if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) throw new Error('Sensitive path: ' + path)
+            if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) throw new Error(`Needs a manual merge on GitHub: changes ${path} (a sensitive path)`)
           }
           if (looksSecret(file.patch.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n'))) throw new Error('Added lines may contain a secret')
         }
@@ -437,6 +439,7 @@ export class Work extends Service {
         }
       } catch (error) { request.state = 'blocked'; request.reason = error instanceof Error ? error.message : String(error) }
       this.ctx.projects.recordMerge(task, request)
+      this.ctx.get('projectChat')?.manualMerge(task, request.reason)
     } finally { this.mergeBusy.delete(task.id) }
   }
 
@@ -609,6 +612,7 @@ export class Work extends Service {
               })
               this.ctx.get('log')?.write((/^(Merged|Already merged)/.test(notice)) ? 'info' : 'warn', (/^(Merged|Already merged)/.test(notice)) ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
               this.ctx.projects.record(task.id, { reviewNotice: notice })
+              this.ctx.get('projectChat')?.manualMerge(shipped, notice)
             }
           } catch (error) {
             this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })

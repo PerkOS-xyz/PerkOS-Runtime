@@ -126,7 +126,7 @@ console.log(JSON.stringify(value));
     expect(card.reason).toMatch(/^checks:/)
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
   } else if (sensitive) {
-    expect(card).toMatchObject({ state: 'blocked', reason: 'Sensitive path: package.json' })
+    expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
   } else if (latePush) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'The pull request changed after you approved it. Review it again.' })

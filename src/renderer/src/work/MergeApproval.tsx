@@ -1,3 +1,4 @@
+import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
 
@@ -5,6 +6,7 @@ export function MergeApproval({ project, task }: { project: Project; task: Task 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest
+  if (manualMergeLine(task)) return null
   if (!request || (!project.merger && !request.mergedBy) || (task.dispatchState !== 'awaiting_merge' && request.state !== 'merged')) return null
   const decide = async (accept: boolean) => {
     if (busy) return
