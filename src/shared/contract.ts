@@ -71,6 +71,7 @@ export interface Project {
    */
   allow?: string[]
   mergeSensitivePaths?: string[]
+  mergeAfterApproval?: boolean
   mergeMaxLines?: number
   merger?: { nodeId: string; agentId: string; name: string }
   review?: 'person' | 'reviewer'
@@ -172,11 +173,12 @@ export interface Task {
   /** The pull request the work went to. */
   pr?: string
   /** Commit shipped by Approve, shared with the merger computer. */
+  approvalBy?: string
   approvedHead?: string
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergedBy?: string; mergedAt?: number }
   reviews?: ReviewRecord[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
@@ -809,6 +811,7 @@ export interface PerkosApi {
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
+    setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>

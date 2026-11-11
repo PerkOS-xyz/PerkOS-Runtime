@@ -170,3 +170,24 @@ it('blocks a card over the person line limit', async () => {
   await work.prepareMerge(project, task)
   expect(task.mergeRequest).toMatchObject({ state: 'blocked', reason: 'The pull request is too large' })
 })
+
+it('does not start another automatic merge after the setting is turned off', async () => {
+  const { work, task, project } = fixture()
+  const snapshot = { ...project, mergeAfterApproval: true }
+  work.ctx.projects.list = () => [snapshot]
+  work.ctx.projects.board = () => [task]
+  work.ctx.projects.owns = () => false
+  work.prepareMerge = vi.fn(async () => {})
+  work.acceptMerge = vi.fn()
+  // The loop's project snapshot still says on; the shared setting now says off.
+  await work.lookAtMerges()
+  expect(work.acceptMerge).not.toHaveBeenCalled()
+})
+
+it('reviewer approval cannot use automatic acceptance intended for the person', async () => {
+  const { work, task, project, recordMerge } = fixture()
+  Object.assign(project, { mergeAfterApproval: true })
+  Object.assign(task, { approvalBy: 'reviewer' })
+  await work.acceptMerge(task.id, task.mergeRequest.id, true, true)
+  expect(recordMerge).not.toHaveBeenCalled()
+})

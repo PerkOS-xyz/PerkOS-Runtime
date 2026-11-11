@@ -76,6 +76,7 @@ export type WorkRecord = Partial<{
   pushRepo: string | null
   branch: string | null
   worktree: string | null
+  approvalBy: string | null
   approvedHead: string | null
   pr: string | null
   dispatchState: DispatchState | null
@@ -164,10 +165,10 @@ export class Projects extends Service {
     return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
   }
 
-  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines'> {
+  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
-    return { mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults, mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : 600 }
+    return { mergeAfterApproval: saved?.['mergeAfterApproval'] === true, mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults, mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : 600 }
   }
 
   private seedMergePolicy(id: string): void {
@@ -188,6 +189,12 @@ export class Projects extends Service {
   merger(id: string): Project['merger'] {
     const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as Project['merger']
     return value && typeof value.nodeId === 'string' && typeof value.agentId === 'string' && typeof value.name === 'string' ? value : undefined
+  }
+
+  setMergeAfterApproval(id: string, on: boolean): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeAfterApproval: on })
+    return this.project(id)!
   }
 
   setMerger(id: string, merger: Project['merger']): Project {
@@ -576,7 +583,7 @@ export class Projects extends Service {
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined) fields['status'] = record.status
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'approvalBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
