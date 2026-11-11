@@ -48,11 +48,11 @@ export function ComputerChip({ crews, task }: { crews: readonly Crew[]; task: Ta
   if (task.agentId === undefined && task.ownerNode === undefined) return null
   const crew = crewOf(crews, task)
   const local = crew?.local === true
-  const name = ownerShort(crews, task) ?? 'Another computer'
+  const name = crew?.short ?? ownerShort(crews, task) ?? 'Another computer'
   return (
-    <span className="rail-chip board-computer" data-local={local} data-offline={crew?.offline === true} title={local ? 'Runs on this computer' : `Runs on ${crew?.name ?? task.ownerName ?? name}${crew?.offline === true ? ', offline now' : ''}`}>
+    <span className="rail-chip board-computer" data-local={local} data-offline={crew?.offline === true} title={local ? `Runs on ${name}` : `Runs on ${crew?.name ?? task.ownerName ?? name}${crew?.offline === true ? ', offline now' : ''}`}>
       {local ? <span className="rail-chip-here" aria-hidden="true" /> : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
-      {!local && <span className="rail-chip-name">{name}</span>}
+      <span className="rail-chip-name">{name}</span>
     </span>
   )
 }

@@ -1,3 +1,4 @@
+import { ComputerUpdateSetting } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
@@ -62,6 +63,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
         <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
         {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
       </div>
+      <ComputerUpdateSetting />
       <nav className="settings-tabs" aria-label="Settings">
         {TABS.map(({ id, label, Icon }) => (
           <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>

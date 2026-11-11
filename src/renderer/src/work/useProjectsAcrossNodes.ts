@@ -1,3 +1,4 @@
+import { computerLabel, useComputer } from '../nodes/useComputer'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
 import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
@@ -22,6 +23,7 @@ const SETTLE_MS = 400
  * (this computer's and each node's) and refreshes at most every few seconds.
  */
 export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedProject[]; localName: string; localId: string } {
+  const computer = useComputer()
   const [local, setLocal] = useState<ProjectOverview[]>([])
   const [remote, setRemote] = useState<Record<string, ProjectOverview[]>>({})
   const [localName, setLocalName] = useState<string>('')
@@ -89,14 +91,14 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
 
   const projects = useMemo(() => joinProjectOverviews({
     local,
-    localName,
+    localName: computerLabel(localName, computer),
     remote: nodes.map(node => ({
       nodeId: node.id,
-      nodeName: node.name,
+      nodeName: computerLabel(node.name, node),
       offline: node.state !== 'online',
       overviews: remote[node.id] ?? [],
     })),
-  }), [local, remote, nodes, localName])
+  }), [local, remote, nodes, localName, computer])
 
-  return { projects, localName, localId }
+  return { projects, localName: computerLabel(localName, computer), localId }
 }

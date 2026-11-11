@@ -1,0 +1,33 @@
+import { useEffect, useState } from 'react'
+import type { ComputerVersion } from '../../../shared/contract'
+
+export function computerLabel(name: string, computer: ComputerVersion): string {
+  return `${name}${computer.version ? ` · ${computer.version}` : ''}${computer.updatingTo ? ` · Updating to ${computer.updatingTo}` : ''}`
+}
+
+export function useComputer() {
+  const [computer, setComputer] = useState<ComputerVersion & { name?: string }>({})
+  useEffect(() => {
+    void window.perkos.nodes.self().then(setComputer).catch(() => undefined)
+    return window.perkos.onEvent(event => {
+      if (event.type === 'computer') setComputer(current => ({ ...(current.name === undefined ? {} : { name: current.name }), ...event.computer }))
+    })
+  }, [])
+  return computer
+}
+
+export function ComputerUpdateSetting() {
+  const computer = useComputer()
+  const [error, setError] = useState('')
+  if (!computer.updatesSupported) return null
+  return (
+    <section className="profile-actions">
+      <label>
+        <input type="checkbox" checked={computer.keepLatest === true} onChange={event => {
+          void window.perkos.nodes.keepLatest(event.target.checked).catch(failure => setError(String(failure)))
+        }} /> Keep this computer on the latest main
+      </label>
+      {error && <p role="alert">{error}</p>}
+    </section>
+  )
+}

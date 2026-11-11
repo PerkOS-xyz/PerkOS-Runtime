@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'electron-vite'
@@ -10,8 +11,16 @@ const devCsp: Plugin = {
   transformIndexHtml: html => html.replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/, ''),
 }
 
+let version = 'unknown'
+try {
+  version = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+} catch {
+  // Source archives and machines without git can still build.
+}
+
 export default defineConfig({
   main: {
+    define: { __PERKOS_VERSION__: JSON.stringify(version) },
     build: {
       rollupOptions: { input: resolve('src/main/index.ts') },
     },

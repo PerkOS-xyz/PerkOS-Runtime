@@ -142,7 +142,13 @@ export function App() {
         }
         return { ...seeded, ...current }
       })).catch(() => undefined),
-    ]).finally(() => setLoaded(true))
+    ]).finally(() => {
+      try {
+        const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
+        if (saved) { setActiveOrgId(saved.orgId); setProjectId(saved.id); setView('project') }
+      } catch { /* No saved project. */ }
+      setLoaded(true)
+    })
     const refresh = (): void => void window.perkos.runtimes.refresh()
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
@@ -393,8 +399,14 @@ export function App() {
     setProjectId(current => (projects.some(item => item.id === current && item.orgId === activeOrgId) ? current : undefined))
   }, [activeOrgId, bots, projects])
   useEffect(() => {
-    if (view === 'project' && project === undefined) setView('projects')
-  }, [view, project])
+    if (loaded && view === 'project' && project === undefined) setView('projects')
+  }, [view, project, loaded])
+
+  useEffect(() => {
+    if (!loaded) return
+    if (view === 'project' && projectId) localStorage.setItem('perkos.updateProject', JSON.stringify({ id: projectId, orgId: activeOrgId }))
+    else localStorage.removeItem('perkos.updateProject')
+  }, [loaded, view, projectId, activeOrgId])
 
   const bot = agents.find(item => item.id === selectedId)
   const activeOrg = orgs.find(item => item.id === activeOrgId)
