@@ -5,6 +5,7 @@ import type { Bot, ChatMessage, CoreEvent, FolderInfo, LiveTurnView, NodeView, Q
 import { AgentOrb } from '../avatars/AgentOrb'
 import { AnswerText, Conversation, type LiveTurn } from '../chat/Conversation'
 import { FolderPathField } from '../chat/FolderPath'
+import { useOnDevice } from '../remote/device'
 import { ago } from './useNodes'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -100,7 +101,9 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
     setFolder(await window.perkos.nodes.call<string>(node.id, 'chats.setFolderPath', [bot.id, path]))
     setTyping(undefined)
   }
-  const canChoose = online && runtime?.tools === true && live === undefined
+  // A paired phone or browser sees the folder; it is chosen at a computer.
+  const onDevice = useOnDevice()
+  const canChoose = online && runtime?.tools === true && live === undefined && !onDevice
 
   return (
     <main className="stage node-chat">

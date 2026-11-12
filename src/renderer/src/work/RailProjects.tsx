@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
+import { useOnDevice } from '../remote/device'
 
 import { railProjects } from './rail-projects'
 
@@ -248,6 +249,8 @@ function Folders({ project, nodes, here, editing, onEdit }: {
   onEdit: (key: string | undefined) => void
 }) {
   const [problem, setProblem] = useState<string | undefined>()
+  // A paired phone or browser sees where they work; it is chosen at a computer.
+  const onDevice = useOnDevice()
   const local = project.nodes.find(chip => chip.nodeId === undefined)
   const guess = homeRelative(local?.folder, here?.home)
   // A node that just took the project on shows before its overview is read again.
@@ -288,7 +291,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
               ? <span className="rail-chip-here" aria-hidden="true" />
               : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
             <span className="rail-folder-where" title={chip.nodeId === undefined ? 'This computer' : chip.name}>{chip.nodeId === undefined ? 'This computer' : chip.short}</span>
-            <button
+            {!onDevice && <button
               type="button"
               className="rail-folder-change"
               disabled={chip.offline || editing === keyOf(chip)}
@@ -296,7 +299,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
               title={chip.offline ? `${chip.name} is offline` : `Choose where the project's agents work on ${chip.nodeId === undefined ? 'this computer' : chip.name}`}
             >
               {chip.folder === undefined ? 'Choose' : 'Change'}
-            </button>
+            </button>}
             {chip.folder === undefined
               ? <span className="rail-folder-path" data-none="true" title="No folder yet: its agents only talk">No folder yet: its agents only talk</span>
               : <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>}

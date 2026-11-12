@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, RefreshCw } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Monitor, RefreshCw } from 'lucide-react'
 import type { GitPullRequest as PullRequest, GitStatus, Project } from '../../../shared/contract'
+import { useOnDevice } from '../remote/device'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -16,6 +17,7 @@ function suggestBranch(text: string): string {
  * Git for a project's folder, one click per step: what changed (with its diff),
  * a branch for the work, a commit, a push, and a pull request on GitHub. The
  * base branch is never pushed from here; work reaches it through a pull request.
+ * A paired phone or browser sees what changed and the pull request; the steps are made at a computer.
  */
 export function GitPanel({ project, onChanged }: { project: Project; onChanged?: (status: GitStatus) => void }) {
   const [status, setStatus] = useState<GitStatus | undefined>()
@@ -28,6 +30,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
   const [body, setBody] = useState('')
   const [busy, setBusy] = useState<string | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const onDevice = useOnDevice()
 
   const load = useCallback((): void => {
     window.perkos.projects.git.status(project.id).then(next => {
@@ -112,7 +115,13 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
         </section>
 
         <aside className="git-steps">
-          {onBase && (
+          {onDevice && (
+            <div className="git-step">
+              <h4><Monitor aria-hidden="true" />Done on the computer</h4>
+              <p>Branches, commits, pushes and pull requests are made in PerkOS Runtime on the computer itself. Here you see what changed.</p>
+            </div>
+          )}
+          {!onDevice && onBase && (
             <form className="git-step" onSubmit={event => { event.preventDefault(); act('branch', async () => window.perkos.projects.git.branch(project.id, branch), () => setBranch('')) }}>
               <h4><GitBranch aria-hidden="true" />Start a branch</h4>
               <p>Work goes on a branch and reaches {status.base} through a pull request.</p>
@@ -120,19 +129,19 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
               <button type="submit" className="primary" disabled={busy !== undefined || branch.trim() === '' || branch.endsWith('/')}>{busy === 'branch' ? 'Starting…' : 'Start branch'}</button>
             </form>
           )}
-          <form className="git-step" onSubmit={event => { event.preventDefault(); act('commit', async () => window.perkos.projects.git.commit(project.id, message), () => { if (title === '') setTitle(message.split('\n')[0] ?? ''); setMessage('') }) }}>
+          {!onDevice && <form className="git-step" onSubmit={event => { event.preventDefault(); act('commit', async () => window.perkos.projects.git.commit(project.id, message), () => { if (title === '') setTitle(message.split('\n')[0] ?? ''); setMessage('') }) }}>
             <h4><GitCommitHorizontal aria-hidden="true" />Commit</h4>
             <textarea value={message} placeholder="What the change does, in one line" onChange={event => setMessage(event.target.value)} />
             <button type="submit" className={onBase ? 'ghost' : 'primary'} disabled={busy !== undefined || changed === 0 || message.trim() === ''}>{busy === 'commit' ? 'Committing…' : changed === 0 ? 'Nothing to commit' : `Commit ${changed} ${changed === 1 ? 'change' : 'changes'}`}</button>
-          </form>
-          <div className="git-step git-sync-step">
+          </form>}
+          {!onDevice && <div className="git-step git-sync-step">
             <button type="button" className="ghost icon-label" disabled={busy !== undefined || !canPush} onClick={() => act('push', async () => window.perkos.projects.git.push(project.id))} title={onBase ? `${status.base ?? 'The base branch'} is never pushed from here` : 'Send the commits to GitHub'}>
               <ArrowUpFromLine aria-hidden="true" />{busy === 'push' ? 'Pushing…' : 'Push'}
             </button>
             <button type="button" className="ghost icon-label" disabled={busy !== undefined || status.upstream === undefined} onClick={() => act('pull', async () => window.perkos.projects.git.pull(project.id))} title="Bring the branch up to date from GitHub">
               <ArrowDownToLine aria-hidden="true" />{busy === 'pull' ? 'Pulling…' : 'Pull'}
             </button>
-          </div>
+          </div>}
           {status.github !== undefined && !onBase && (
             pull !== undefined && pull.state === 'OPEN'
               ? (
@@ -142,7 +151,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
                   <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(pull.url)}><ExternalLink aria-hidden="true" />Open on GitHub</button>
                 </div>
               )
-              : (
+              : !onDevice && (
                 <form className="git-step" onSubmit={event => { event.preventDefault(); act('pr', async () => { setPull(await window.perkos.projects.git.openPullRequest(project.id, title, body)) }) }}>
                   <h4><GitPullRequest aria-hidden="true" />Pull request to {status.base ?? 'main'}</h4>
                   <input value={title} placeholder="Title" onChange={event => setTitle(event.target.value)} />

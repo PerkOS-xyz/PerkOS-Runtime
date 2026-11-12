@@ -12,6 +12,7 @@ import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation, type LiveTurn } from './chat/Conversation'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
+import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
@@ -706,6 +707,8 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   }
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const working = runtime?.tools === true && folder !== undefined
+  // A paired phone or browser sees the folder; it is chosen at a computer.
+  const onDevice = useOnDevice()
   const pickFolder = (): void => {
     chooseFolder(
       async () => {
@@ -732,16 +735,16 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           {runtime?.tools === true && typing !== undefined && (
             <FolderPathField example={typing} current={folder} onChoose={typeFolder} onCancel={() => setTyping(undefined)} />
           )}
-          {runtime?.tools === true && typing === undefined && (
-            <div className="folder-chip" data-set={folder !== undefined}>
+          {runtime?.tools === true && typing === undefined && (!onDevice || folder !== undefined) && (
+            <div className="folder-chip" data-set={folder !== undefined} title={onDevice ? `${bot.name} works in this folder. Choose it on the computer.` : undefined}>
               <FolderOpen size={14} aria-hidden="true" />
               {folder === undefined
                 ? <button type="button" className="folder-link" onClick={pickFolder}>Work in a folder</button>
                 : (
                   <>
                     <code title={folder}>{folderName}</code>
-                    <button type="button" className="folder-link" onClick={pickFolder} disabled={live !== undefined}>Change</button>
-                    <button
+                    {!onDevice && <button type="button" className="folder-link" onClick={pickFolder} disabled={live !== undefined}>Change</button>}
+                    {!onDevice && <button
                       type="button"
                       className="folder-clear"
                       aria-label="Stop working in this folder"
@@ -750,7 +753,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
                       onClick={() => void window.perkos.chats.clearFolder(bot.id).then(() => setFolder(undefined))}
                     >
                       <X size={13} aria-hidden="true" />
-                    </button>
+                    </button>}
                   </>
                 )}
             </div>

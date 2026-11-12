@@ -18,7 +18,7 @@ export function folderInfo(): Promise<FolderInfo> {
 
 /**
  * Choose a folder: the native picker on the computer itself, or the path
- * field on a device with none.
+ * field from a linked computer, which has none here.
  * @param pick - opens the native picker.
  * @param typePath - shows the path field, with the computer's example path.
  */
@@ -30,7 +30,7 @@ export async function chooseFolder(pick: () => Promise<void>, typePath: (example
 
 /**
  * A small inline field for a folder's full path, where there is no folder
- * picker (the person's phone, another computer). The computer that owns the
+ * picker (another computer). The computer that owns the
  * folder checks it; its sentence shows under the field when it refuses.
  */
 export function FolderPathField({ example, current, onChoose, onCancel }: {

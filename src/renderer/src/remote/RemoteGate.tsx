@@ -1,6 +1,7 @@
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
 import logoName from '../assets/logo-name.png'
 import { check, ConnectError, connect, forgetToken, type LinkState, pair, savedToken } from './client'
+import { OnDevice } from './device'
 
 /** What another device calls itself until the person renames it. */
 function guessName(): string {
@@ -87,7 +88,7 @@ export function RemoteGate({ children }: { children: ReactNode }) {
   if (phase === 'ready') {
     return (
       <>
-        {children}
+        <OnDevice value={true}>{children}</OnDevice>
         {link === 'reconnecting' && <div className="link-banner" role="status"><span className="gate-dot" aria-hidden="true" />Reconnecting to your computer… Your place is kept.</div>}
         {link === 'open' && looksOnly && <div className="link-banner looks-only" role="status" title="To act from this device, change what it may do on your computer, in Settings, under Devices.">This device can only look</div>}
       </>
