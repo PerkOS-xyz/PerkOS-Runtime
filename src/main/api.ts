@@ -23,6 +23,7 @@ import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
+import type { Initiator } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -44,6 +45,8 @@ export interface ApiHost {
   peer?: string
   /** What a paired phone or browser may do; one paired before there was a choice may act. */
   scope?: DeviceScope
+  /** The name a paired phone or browser was given, for the journal of who set a step going. */
+  device?: string
   /** Show a folder of this computer in the file manager; only the computer's own window can. */
   openFolder?(path: string): Promise<void>
 }
@@ -166,6 +169,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // A paired phone or browser, as opposed to this computer's window or a linked computer.
   const device = !host.local && host.peer === undefined
   const viewOnly = device && host.scope === 'view'
+  // Who is behind this client's calls, kept with each step of a task they set going. A linked computer speaks
+  // for whoever is at it, which is not known here.
+  const by: Initiator = host.local ? { kind: 'person' } : host.peer !== undefined ? { kind: 'computer', nodeId: host.peer } : { kind: 'person', device: host.device ?? 'a paired device' }
   const linkedOnly = (): void => {
     if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
   }
@@ -315,8 +321,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
-    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }),
-    'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch)),
+    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by),
+    'tasks.update': (id, patch) => ctx.projects.updateTask(text(id, 'task'), taskPatch(patch), by),
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch(() => undefined)
@@ -324,10 +330,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.work': () => ctx.work.states(),
     // The run happens on the computer whose agent does the task.
-    'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId)),
+    'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, by)),
     'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
-      ? ctx.work.stop(text(id, 'task'))
-      : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
+      ? ctx.work.stop(text(id, 'task'), by)
+      : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by)),
     // The person asks for another review of a task stuck in Review; its owner starts it.
     'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], taskId => {
       const task = ctx.projects.task(taskId)
@@ -336,7 +342,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
-      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person'))
+      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person', by))
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
@@ -360,8 +366,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true)
     },
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
-      ? ctx.work.approve(text(id, 'task'))
-      : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId))),
+      ? ctx.work.approve(text(id, 'task'), false, by)
+      : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId, false, by))),
     'proof.image': async (id, value) => {
       const taskId = text(id, 'task')
       const hash = text(value, 'image').toLowerCase()

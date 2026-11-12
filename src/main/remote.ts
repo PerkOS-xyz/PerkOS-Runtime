@@ -185,7 +185,7 @@ export class RemoteAccess {
       const nodeId = paired?.nodeId
       const host: ApiHost = {
         local: false,
-        ...(nodeId === undefined ? { scope: paired?.scope ?? 'act' } : { peer: nodeId }),
+        ...(nodeId === undefined ? { scope: paired?.scope ?? 'act', ...(paired === undefined ? {} : { device: paired.name }) } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },
