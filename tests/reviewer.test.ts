@@ -1351,7 +1351,7 @@ it('brings an open pull request up to date with main before reviewing it, and se
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', branch: 'task' })
   // The real send back moves the task out of Review; this stand-in leaves it, so later passes may send again.
   await expect.poll(() => sendBack.mock.calls.length).toBeGreaterThan(0)
-  expect(bring).toHaveBeenCalledWith(t.id)
+  expect(bring).toHaveBeenCalledWith(t.id, true)
   expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
   expect(asked).toHaveLength(0)
 })

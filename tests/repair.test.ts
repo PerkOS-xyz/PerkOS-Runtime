@@ -227,6 +227,20 @@ it('settles a question about a task that got done, on the next look', async () =
   expect(ctx.coordinator.messages(project.id)[0]).toMatchObject({ ok: true, answer: `${task.code} is done.` })
 })
 
+it('asks the builder only to resolve the files when the app left the merge open in its folder', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
+  vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'], kept: true })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  const note = sendBack.mock.calls[0]![1]
+  expect(note).toContain('The app merged the latest main into this folder and stopped at conflicts in src/app.ts')
+  expect(note).toContain('Do not run git')
+  expect(note).not.toContain('git merge origin/main')
+})
+
 it('does nothing when the person turned it off', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   ctx.projects.setSelfRepair(project.id, false)
@@ -245,7 +259,7 @@ it('merges the latest main itself before sending a task with conflicts back', as
   stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
   await ctx.repair.pass()
   await expect.poll(() => review.mock.calls.length).toBe(1)
-  expect(bring).toHaveBeenCalledWith(task.id)
+  expect(bring).toHaveBeenCalledWith(task.id, true)
   expect(review.mock.calls[0]![1].note).toBe('Sparky merged the latest main into it, so it is reviewed again.')
 })
 

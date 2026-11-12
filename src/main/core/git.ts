@@ -247,15 +247,17 @@ export async function gitPush(folder: string, destination?: { github: string; br
 }
 
 /** What bringing a task branch up to date with its base did. */
-export type MergeBaseResult = { kind: 'current' | 'merged' | 'dirty' } | { kind: 'conflicts'; files: string[] }
+export type MergeBaseResult = { kind: 'current' | 'merged' | 'dirty' } | { kind: 'conflicts'; files: string[]; kept?: true }
 
 /**
  * Bring a task's branch up to date with its base by merging the latest base into it. A merge, not a rebase: the
  * pull request is never rewritten, so the push that follows is a plain one. Uncommitted work is never touched, and
  * a merge with conflicts is undone, naming the files.
  * @param folder - a task's worktree.
+ * @param keepConflicts - leave a merge with conflicts open in the folder, its markers in the files, for the builder
+ *   to resolve there; `gitFinishMerge` records it afterwards. A builder often cannot run git itself.
  */
-export async function gitMergeBase(folder: string): Promise<MergeBaseResult> {
+export async function gitMergeBase(folder: string, keepConflicts = false): Promise<MergeBaseResult> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   if (!status.repo) throw new Error('This folder is not a git repository.')
@@ -268,8 +270,44 @@ export async function gitMergeBase(folder: string): Promise<MergeBaseResult> {
   const merged = await git(folder, ['merge', '--no-edit', '-m', `Merge the latest ${base} into this task`, `origin/${base}`])
   if (merged.code === 0) return { kind: 'merged' }
   const files = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
+  if (keepConflicts && files.length > 0) return { kind: 'conflicts', files, kept: true }
   await git(folder, ['merge', '--abort'])
   return { kind: 'conflicts', files }
+}
+
+/** What finishing a merge left open for the builder did. */
+export type MergeFinish = { kind: 'none' | 'merged' } | { kind: 'markers'; files: string[] }
+
+/**
+ * Finish a merge of the base that was left open in a task's worktree. With every conflict resolved it becomes the
+ * merge commit. With a conflict marker left in a file the merge is undone, so the folder never stays half merged,
+ * and the files are named.
+ * @param folder - a task's worktree.
+ */
+export async function gitFinishMerge(folder: string): Promise<MergeFinish> {
+  ensureFolder(folder)
+  if ((await git(folder, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code !== 0) return { kind: 'none' }
+  const unmerged = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
+  const marked: string[] = []
+  for (const file of unmerged) {
+    const text = await readFile(join(folder, file), 'utf8').catch(() => '')
+    if (/^(<{7}|>{7})( |$)/m.test(text)) marked.push(file)
+  }
+  if (marked.length > 0) {
+    await git(folder, ['merge', '--abort'])
+    return { kind: 'markers', files: marked }
+  }
+  // Only the resolved files go into the merge commit: the builder's other changes stay for the task's own commit.
+  const added = await git(folder, ['add', '-A', '--', ...unmerged.map(file => `:(literal)${file}`)])
+  if (added.code !== 0) throw failure(added, 'Git could not stage the merge.')
+  for (const file of unmerged) {
+    const staged = await git(folder, ['diff', '--cached', '--', `:(literal)${file}`])
+    const additions = staged.stdout.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
+    if (looksSecret(additions)) throw new Error(`The merge of ${file} looks like it carries a key, a token or a password. Take it out, then finish the merge.`)
+  }
+  const committed = await git(folder, ['commit', '-q', '--no-edit'])
+  if (committed.code !== 0) throw failure(committed, 'Git could not record the merge.')
+  return { kind: 'merged' }
 }
 
 /**
