@@ -83,7 +83,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   const checks = (task.proof ?? []).filter(line => line.command !== undefined)
   const failed = checks.filter(line => line.status !== 'passed').length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
-    : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^Merged/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
+    : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
     : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky && (task.repair?.count ?? 0) < 2)
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
     : 'Waiting for its review.'
