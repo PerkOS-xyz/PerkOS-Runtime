@@ -2083,3 +2083,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app[data-rail-expanded='true'] .rail-project-body > .rail-tab { display: block; }
   .rail-backdrop { display: block; position: absolute; inset: 0; z-index: 31; border: 0; background: rgba(6, 4, 3, 0.66); }
 }
+
+/* The stand-in chat of the screenshot page. */
+.shot-chat { padding: 24px; }
