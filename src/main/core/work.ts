@@ -49,8 +49,9 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
-/** How often what finished tasks left behind is taken away. */
+/** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
+const TIDY_FIRST_MS = 90_000
 /** Failed runs in a row before a board that runs on its own stops trying a task. */
 export const RETRIES = 2
 /** The most tasks one plan proposes. */
@@ -221,9 +222,13 @@ export class Work extends Service {
     const tidyEvery = config.tidyMs ?? TIDY_MS
     if (tidyEvery > 0) {
       ctx.effect(() => {
-        const timer = setInterval(() => void this.tidy().catch(() => undefined), tidyEvery)
+        const tidy = (): void => { void this.tidy().catch(() => undefined) }
+        // A first look soon after starting: a computer that restarts for every update would otherwise never get to it.
+        const first = setTimeout(tidy, Math.min(tidyEvery, TIDY_FIRST_MS))
+        const timer = setInterval(tidy, tidyEvery)
+        first.unref()
         timer.unref()
-        return () => clearInterval(timer)
+        return () => { clearTimeout(first); clearInterval(timer) }
       })
     }
   }
@@ -248,14 +253,16 @@ export class Work extends Service {
         const folder = statSync(worktreePath, { throwIfNoEntry: false })
         if (folder?.isDirectory() !== true || busy(name)) continue
         const task = this.ctx.projects.task(name)
-        // A folder of a task of another project, or one another computer does, is not this one's to judge.
-        if (task !== undefined && (task.projectId !== project.id || !this.ctx.projects.owns(task))) continue
+        if (task !== undefined && task.projectId !== project.id) continue
+        // A task that moved to another computer left its folder here. Once it is Done the folder goes; the branch
+        // and the task's record are the other computer's.
+        const moved = task !== undefined && !this.ctx.projects.owns(task)
         const what = leftover(task, now, folder.mtimeMs)
         if (what === 'keep') continue
-        const branch = what === 'folder and branch' ? task?.branch : undefined
+        const branch = what === 'folder and branch' && !moved ? task?.branch : undefined
         try {
           await worktreeRemove({ repoPath, worktreePath, ...(branch === undefined ? {} : { branch, deleteBranch: true }) })
-          if (task !== undefined) this.ctx.projects.record(task.id, { worktree: null, ...(branch === undefined ? {} : { branch: null }) })
+          if (task !== undefined && !moved) this.ctx.projects.record(task.id, { worktree: null, ...(branch === undefined ? {} : { branch: null }) })
           gone += 1
           this.ctx.get('log')?.write('info', 'task.tidied', { projectId: project.id, ...(task === undefined ? {} : { taskId: task.id, taskCode: task.code }), msg: task === undefined ? 'Removed the folder of a deleted task' : branch === undefined ? 'Removed the folder of a finished task' : 'Removed the folder and the merged branch of a finished task' })
         } catch (error) {
