@@ -124,45 +124,48 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
       </header>
 
       {agent === undefined && <MergeTray project={project} tasks={tasks} />}
-      {reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
       {who === undefined
         ? <p className="room-missing">Sparky coordinates the project chat. Add an agent named Sparky, or talk to one of the team above.</p>
         : (
-          <Conversation
-            key={speaker ?? 'team'}
-            compact
-            speaker={who}
-            {...(agent === undefined ? { team: [who, ...members] } : {})}
-            history={history}
-            live={live}
-            notice={notice}
-            placeholder={agent === undefined ? 'Message the team or @Name' : `Ask ${agent.name} about this project`}
-            onSend={onSend}
-            onStop={() => void window.perkos.projects.chat.stop(project.id, speaker)}
-            empty={(
-              <div className="room-empty">
-                {agent === undefined
-                  ? (
-                    <span className="room-faces" aria-hidden="true">
-                      <AgentOrb name={who.name} role={who.role} {...faceOf(who)} size={58} />
-                      {members.slice(0, 3).map(bot => <AgentOrb key={bot.id} name={bot.name} role={bot.role} {...faceOf(bot)} size={40} />)}
-                    </span>
-                  )
-                  : <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={64} />}
-                <p>
+          <div className="room-conversation">
+            {/* Conversation renders transcript and composer as sibling DOM nodes. */}
+            <Conversation
+              key={speaker ?? 'team'}
+              compact
+              speaker={who}
+              {...(agent === undefined ? { team: [who, ...members] } : {})}
+              lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
+              history={history}
+              live={live}
+              notice={notice}
+              placeholder={agent === undefined ? 'Message the team or @Name' : `Ask ${agent.name} about this project`}
+              onSend={onSend}
+              onStop={() => void window.perkos.projects.chat.stop(project.id, speaker)}
+              empty={(
+                <div className="room-empty">
                   {agent === undefined
-                    ? `The whole team is here. ${who.name} answers from the board and brings in whoever knows; name someone with @ to hear from them.`
-                    : `${agent.name} answers from the work it does in ${project.name}${own.length === 0 ? ', though it has no tasks here yet' : ''}.`}
-                </p>
-                <div className="room-starters">
-                  {(agent === undefined
-                    ? ['What is left to do?', 'What is waiting for my review?', ...(withTask?.task === undefined ? [] : [`@${withTask.bot.name} how is "${shorten(withTask.task.name)}" going?`])]
-                    : own.length === 0 ? ['What could you take on here?', 'What do you need from me?'] : ['How is your work going?', 'What do you need from me?', 'What will you do next?']
-                  ).map(starter => <button key={starter} type="button" className="room-starter" onClick={() => onSend(starter)}>{starter}</button>)}
+                    ? (
+                      <span className="room-faces" aria-hidden="true">
+                        <AgentOrb name={who.name} role={who.role} {...faceOf(who)} size={58} />
+                        {members.slice(0, 3).map(bot => <AgentOrb key={bot.id} name={bot.name} role={bot.role} {...faceOf(bot)} size={40} />)}
+                      </span>
+                    )
+                    : <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={64} />}
+                  <p>
+                    {agent === undefined
+                      ? `The whole team is here. ${who.name} answers from the board and brings in whoever knows; name someone with @ to hear from them.`
+                      : `${agent.name} answers from the work it does in ${project.name}${own.length === 0 ? ', though it has no tasks here yet' : ''}.`}
+                  </p>
+                  <div className="room-starters">
+                    {(agent === undefined
+                      ? ['What is left to do?', 'What is waiting for my review?', ...(withTask?.task === undefined ? [] : [`@${withTask.bot.name} how is "${shorten(withTask.task.name)}" going?`])]
+                      : own.length === 0 ? ['What could you take on here?', 'What do you need from me?'] : ['How is your work going?', 'What do you need from me?', 'What will you do next?']
+                    ).map(starter => <button key={starter} type="button" className="room-starter" onClick={() => onSend(starter)}>{starter}</button>)}
+                  </div>
                 </div>
-              </div>
-            )}
-          />
+              )}
+            />
+          </div>
         )}
     </section>
   )

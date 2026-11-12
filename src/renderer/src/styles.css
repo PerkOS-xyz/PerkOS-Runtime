@@ -1086,7 +1086,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .workspace[data-chat='true'] .board-columns { grid-template-columns: repeat(4, minmax(164px, 1fr)); gap: 10px; padding: 18px 16px 22px; }
 .workspace[data-chat='true'] .board-error { margin: 12px 20px 0; }
 
-.room { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: linear-gradient(180deg, rgba(236, 27, 105, 0.04), transparent 38%), rgba(13, 10, 9, 0.55); animation: room-in 360ms cubic-bezier(.2,.8,.2,1) both; }
+.room { min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; border-right: 1px solid var(--line); background: linear-gradient(180deg, rgba(236, 27, 105, 0.04), transparent 38%), rgba(13, 10, 9, 0.55); animation: room-in 360ms cubic-bezier(.2,.8,.2,1) both; }
+.room-conversation { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.room-conversation > .transcript { flex: 1 1 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.room-conversation > .transcript > * { flex-shrink: 0; }
+.room-conversation > .composer, .room > .room-head, .room > .room-tabs-wrap { flex-shrink: 0; }
 .room-head { display: flex; align-items: center; gap: 10px; padding: 14px 16px 12px; border-bottom: 1px solid var(--line); }
 .room-head h2 { margin: 0; font-size: 14px; letter-spacing: -0.01em; }
 .room-head p { margin: 1px 0 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
