@@ -141,6 +141,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    health: {
+      report: () => call('health.report'),
+    },
     remote: {
       status: () => call('remote.status'),
       enable: () => call('remote.enable'),

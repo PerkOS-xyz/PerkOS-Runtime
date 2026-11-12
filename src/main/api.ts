@@ -389,6 +389,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
+    'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
     'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),

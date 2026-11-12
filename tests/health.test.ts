@@ -166,3 +166,39 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   expect(questions(ctx, made.id)).toHaveLength(1)
 })
 
+it('reports each computer and what kept failing on it, what still happens first', async () => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  await ctx.roster.announce()
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  expect(ctx.health.report().problems).toEqual([])
+  for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  const report = ctx.health.report()
+  const self = ctx.nodes.self()
+  expect(report.computers).toEqual([expect.objectContaining({ nodeId: self.id, name: self.name, local: true, online: true, reviewers: ['Reader'] })])
+  expect(report.problems).toEqual([expect.objectContaining({
+    nodeId: self.id, computer: self.name, over: false, projects: ['Project'],
+    text: `${self.name} kept finding no reviewer it could reach, so its tasks waited in Review.`,
+    fix: 'Link it to a computer that has a reviewer agent, or add a reviewer agent on it.',
+  })])
+  // Still happening 15 minutes later: the record says when it was last seen.
+  vi.setSystemTime(start + 15 * 60_000)
+  ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
+  expect(ctx.health.report().problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
+  // Once it stops for an hour, it stays in the list as over.
+  vi.setSystemTime(start + 76 * 60_000)
+  expect(ctx.health.settle()).toBe(1)
+  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ over: true })])
+})
+
+it('reads the reports of older versions, which did not name their computer by id', async () => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  const self = ctx.nodes.self()
+  ctx.oplog.write(`project:${made.id}`, 'health', 'old', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, version: '754442b', at: Date.now() - 5 * 60 * 60_000 })
+  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
+  // The same cause told again by a later version is one line, with the latest version.
+  ctx.oplog.write(`project:${made.id}`, 'health', 'newer', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, node: self.id, version: '34ec4e7', at: Date.now() - 4 * 60 * 60_000, quiet: true })
+  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
+})
+
