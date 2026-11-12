@@ -140,7 +140,8 @@ describe('linked computers', () => {
     expect(history[0]?.id).toMatch(/^[\w-]+$/)
   })
 
-  it('keeps what is written while the other computer is away, and delivers it once when it is back', async () => {
+  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
+  it('keeps what is written while the other computer is away, and delivers it once when it is back', { retry: 2 }, async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
     const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })

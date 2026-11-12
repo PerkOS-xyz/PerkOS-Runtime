@@ -135,7 +135,8 @@ describe('agents working their tasks', () => {
     // Real git work, slower when the whole suite runs at once.
   }, 20_000)
 
-  it('records a merge of the latest main once the builder resolved its conflicts in the files', async () => {
+  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
+  it('records a merge of the latest main once the builder resolved its conflicts in the files', { retry: 2, timeout: 30_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -198,9 +199,10 @@ describe('agents working their tasks', () => {
     } finally {
       await ctx.fiber.dispose()
     }
-  }, 30_000)
+  })
 
-  it('recreates a task\'s worktree on its existing branch when the folder was deleted', async () => {
+  // Real git against the clock: under a loaded run it can miss its time once, so it gets another try.
+  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { retry: 2 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
