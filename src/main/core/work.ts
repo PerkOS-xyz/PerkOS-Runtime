@@ -13,7 +13,7 @@ import { diffBudget, diffSize, waitingForReviewer, reviewTimeout, REVIEW_MERGE_D
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
-import { statSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -21,6 +21,7 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
+import { leftover } from '../../shared/leftover'
 import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
@@ -48,6 +49,8 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
+/** How often what finished tasks left behind is taken away. */
+const TIDY_MS = 10 * 60_000
 /** Failed runs in a row before a board that runs on its own stops trying a task. */
 export const RETRIES = 2
 /** The most tasks one plan proposes. */
@@ -143,6 +146,8 @@ export interface WorkConfig {
   pullRequests?: PullRequests
   /** How often approved work's pull requests are looked at. */
   mergeCheckMs?: number
+  /** How often to take away what finished tasks left behind, in milliseconds; 0 only when asked (tests). */
+  tidyMs?: number
   /** How long after the app starts a reviewer's runtime may still be getting ready before a review gives up on it. */
   runtimeGraceMs?: number
 }
@@ -213,6 +218,60 @@ export class Work extends Service {
       timer.unref()
       return () => clearInterval(timer)
     })
+    const tidyEvery = config.tidyMs ?? TIDY_MS
+    if (tidyEvery > 0) {
+      ctx.effect(() => {
+        const timer = setInterval(() => void this.tidy().catch(() => undefined), tidyEvery)
+        timer.unref()
+        return () => clearInterval(timer)
+      })
+    }
+  }
+
+  /**
+   * Take away what finished and deleted tasks left on this computer: the working folder of a task that is Done or
+   * gone, and the local branch of one whose work was merged. A branch that may hold work found nowhere else stays.
+   * @returns how many folders and branches it took away.
+   */
+  async tidy(now = Date.now()): Promise<number> {
+    if (this.braked()) return 0
+    let gone = 0
+    const busy = (taskId: string): boolean => this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)
+    for (const project of this.ctx.projects.list()) {
+      const repoPath = project.folder
+      if (repoPath === undefined || statSync(repoPath, { throwIfNoEntry: false })?.isDirectory() !== true) continue
+      const root = join(this.dataDir, 'worktrees', project.id)
+      let names: string[] = []
+      try { names = readdirSync(root) } catch { /* No task of this project worked in a folder here. */ }
+      for (const name of names) {
+        const worktreePath = join(root, name)
+        const folder = statSync(worktreePath, { throwIfNoEntry: false })
+        if (folder?.isDirectory() !== true || busy(name)) continue
+        const task = this.ctx.projects.task(name)
+        // A folder of a task of another project, or one another computer does, is not this one's to judge.
+        if (task !== undefined && (task.projectId !== project.id || !this.ctx.projects.owns(task))) continue
+        const what = leftover(task, now, folder.mtimeMs)
+        if (what === 'keep') continue
+        const branch = what === 'folder and branch' ? task?.branch : undefined
+        try {
+          await worktreeRemove({ repoPath, worktreePath, ...(branch === undefined ? {} : { branch, deleteBranch: true }) })
+          if (task !== undefined) this.ctx.projects.record(task.id, { worktree: null, ...(branch === undefined ? {} : { branch: null }) })
+          gone += 1
+          this.ctx.get('log')?.write('info', 'task.tidied', { projectId: project.id, ...(task === undefined ? {} : { taskId: task.id, taskCode: task.code }), msg: task === undefined ? 'Removed the folder of a deleted task' : branch === undefined ? 'Removed the folder of a finished task' : 'Removed the folder and the merged branch of a finished task' })
+        } catch (error) {
+          this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, ...(task === undefined ? {} : { taskId: task.id, taskCode: task.code }), data: error })
+        }
+      }
+      // Merged tasks whose folder went at the merge still have their local branch.
+      for (const task of this.ctx.projects.board(project.id)) {
+        if (task.branch === undefined || task.worktree !== undefined || busy(task.id) || !this.ctx.projects.owns(task) || leftover(task, now) !== 'folder and branch') continue
+        // A branch already gone is the same as one deleted now.
+        await git(repoPath, ['branch', '-D', task.branch]).catch(() => undefined)
+        this.ctx.projects.record(task.id, { branch: null })
+        gone += 1
+      }
+    }
+    return gone
   }
 
   /**
