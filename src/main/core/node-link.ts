@@ -54,6 +54,7 @@ export class NodeLink {
   private nextId = 1
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
   private stopped = false
+  private round = 0
 
   /**
    * @param url - the other computer's address, such as http://100.64.0.2:3170.
@@ -125,10 +126,15 @@ export class NodeLink {
     if (this.open) this.socket?.send(JSON.stringify({ activity: event }))
   }
 
-  private target(): string {
+  /**
+   * @param key - what lets this computer in: a ticket, or on an older version there, the token itself.
+   * @returns the address of the other computer's socket.
+   */
+  private target(key: { ticket: string } | { token: string }): string {
     const target = new URL('/ws', this.url)
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
-    target.searchParams.set('token', this.token)
+    if ('ticket' in key) target.searchParams.set('ticket', key.ticket)
+    else target.searchParams.set('token', key.token)
     if (this.lastSeq > 0 && this.boot !== undefined) {
       target.searchParams.set('since', String(this.lastSeq))
       target.searchParams.set('boot', this.boot)
@@ -136,9 +142,46 @@ export class NodeLink {
     return target.toString()
   }
 
+  /**
+   * Ask the other computer for a ticket that opens one connection. The token goes in a header and never in the
+   * address, where logs would keep it.
+   * @returns the ticket; the token for a computer on a version that has no tickets yet; `unpaired` when that
+   *   computer no longer knows this one; undefined when it did not answer.
+   */
+  private async admission(): Promise<{ ticket: string } | { token: string } | 'unpaired' | undefined> {
+    const answer = await fetch(new URL('/ticket', this.url), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${this.token}` },
+      signal: AbortSignal.timeout(15_000),
+    }).catch(() => undefined)
+    if (answer === undefined) return undefined
+    if (answer.status === 401) return 'unpaired'
+    if (answer.status === 404 || answer.status === 405) return { token: this.token }
+    const body = await answer.json().catch(() => ({})) as { ticket?: unknown }
+    return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
+  }
+
   private connect(): void {
     if (this.stopped) return
-    const socket = new WebSocket(this.target(), { handshakeTimeout: 15_000 })
+    // Only the latest try dials: a link stopped and started again while one was asking must not open twice.
+    const round = ++this.round
+    void this.admission().then(key => {
+      if (this.stopped || round !== this.round) return
+      if (key === 'unpaired') {
+        this.stop()
+        this.on.unpaired()
+      } else if (key === undefined) this.schedule()
+      else this.dial(this.target(key), 'token' in key)
+    })
+  }
+
+  /**
+   * @param target - the socket's address.
+   * @param byToken - whether the token itself opens it. A refusal then means this computer is unpaired there; a
+   *   refused ticket only means it was too late, and the next try asks for another.
+   */
+  private dial(target: string, byToken: boolean): void {
+    const socket = new WebSocket(target, { handshakeTimeout: 15_000 })
     let opened = false
     let ended = false
     const end = (): void => {
@@ -167,7 +210,7 @@ export class NodeLink {
     })
     socket.on('unexpected-response', (request, response) => {
       request.destroy()
-      if (response.statusCode === 401) {
+      if (response.statusCode === 401 && byToken) {
         ended = true
         this.stop()
         this.on.unpaired()

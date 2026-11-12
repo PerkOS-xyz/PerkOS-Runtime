@@ -1,6 +1,6 @@
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
 import logoName from '../assets/logo-name.png'
-import { ConnectError, connect, forgetToken, type LinkState, pair, savedToken } from './client'
+import { check, ConnectError, connect, forgetToken, type LinkState, pair, savedToken } from './client'
 
 /** What another device calls itself until the person renames it. */
 function guessName(): string {
@@ -55,13 +55,10 @@ export function RemoteGate({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (phase !== 'unreachable') return
     const timer = setInterval(() => {
-      void fetch('/auth?token=' + encodeURIComponent(savedToken() ?? ''), { cache: 'no-store' }).then(response => {
-        if (response.status === 204) location.reload()
-        if (response.status === 401) {
-          forgetToken()
-          location.reload()
-        }
-      }).catch(() => undefined)
+      void check(savedToken() ?? '').then(answer => {
+        if (answer === 'unpaired') forgetToken()
+        if (answer !== 'unreachable') location.reload()
+      })
     }, 3000)
     return () => clearInterval(timer)
   }, [phase])

@@ -58,9 +58,37 @@ const SILENCE_MS = 25_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 
-function socketUrl(token: string, since: number, boot: string | undefined): string {
-  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`
+function socketUrl(ticket: string, since: number, boot: string | undefined): string {
+  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`
   return since > 0 ? `${base}&since=${since}${boot === undefined ? '' : `&boot=${encodeURIComponent(boot)}`}` : base
+}
+
+// The token goes in a header, never in an address: an address stays in the browser's history and in logs.
+const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` }, cache: 'no-store' })
+
+/**
+ * Whether the computer still knows this device.
+ * @param token - this device's token.
+ * @returns `paired`, `unpaired`, or `unreachable` when the computer did not answer.
+ */
+export async function check(token: string): Promise<'paired' | 'unpaired' | 'unreachable'> {
+  const answer = await fetch('/auth', bearer(token)).catch(() => undefined)
+  if (answer?.status === 204) return 'paired'
+  return answer?.status === 401 ? 'unpaired' : 'unreachable'
+}
+
+/**
+ * Ask the computer for a ticket: it opens one connection, once, within seconds. A browser cannot send a header
+ * with a WebSocket, so the ticket is what goes in the socket's address instead of the token.
+ * @param token - this device's token.
+ * @returns the ticket, `unpaired` when the computer no longer knows this device, or undefined when it did not answer.
+ */
+async function ticketFor(token: string): Promise<{ ticket: string } | 'unpaired' | undefined> {
+  const answer = await fetch('/ticket', { ...bearer(token), method: 'POST' }).catch(() => undefined)
+  if (answer === undefined) return undefined
+  if (answer.status === 401) return 'unpaired'
+  const body = await answer.json().catch(() => ({})) as { ticket?: unknown }
+  return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
 }
 
 /**
@@ -118,30 +146,35 @@ export async function connect(token: string, onState: (state: LinkState) => void
     else waiting.resolve(data.result === null ? undefined : data.result)
   }
 
-  const open = async (): Promise<boolean> => new Promise(resolve => {
-    const next = new WebSocket(socketUrl(token, lastSeq, boot))
-    let opened = false
-    next.onopen = () => {
-      opened = true
-      socket = next
-      heard = Date.now()
-      attempt = 0
-      onState('open')
-      resolve(true)
-    }
-    next.onmessage = receive
-    next.onclose = () => {
-      if (socket === next) socket = undefined
-      for (const waiting of pending.values()) waiting.reject(new Error('Lost the connection to the computer. Try again in a moment.'))
-      pending.clear()
-      if (!opened) {
-        resolve(false)
-        return
+  const open = async (): Promise<'open' | 'unpaired' | 'failed'> => {
+    const granted = await ticketFor(token)
+    if (granted === undefined) return 'failed'
+    if (granted === 'unpaired') return 'unpaired'
+    return new Promise(resolve => {
+      const next = new WebSocket(socketUrl(granted.ticket, lastSeq, boot))
+      let opened = false
+      next.onopen = () => {
+        opened = true
+        socket = next
+        heard = Date.now()
+        attempt = 0
+        onState('open')
+        resolve('open')
       }
-      onState('reconnecting')
-      schedule()
-    }
-  })
+      next.onmessage = receive
+      next.onclose = () => {
+        if (socket === next) socket = undefined
+        for (const waiting of pending.values()) waiting.reject(new Error('Lost the connection to the computer. Try again in a moment.'))
+        pending.clear()
+        if (!opened) {
+          resolve('failed')
+          return
+        }
+        onState('reconnecting')
+        schedule()
+      }
+    })
+  }
 
   const schedule = (): void => {
     if (retry !== undefined) return
@@ -149,11 +182,9 @@ export async function connect(token: string, onState: (state: LinkState) => void
     attempt += 1
     retry = setTimeout(() => {
       retry = undefined
-      void open().then(async ok => {
-        if (ok) return
-        const answer = await fetch(`/auth?token=${encodeURIComponent(token)}`, { cache: 'no-store' }).catch(() => undefined)
-        if (answer?.status === 401) onUnpaired()
-        else schedule()
+      void open().then(result => {
+        if (result === 'unpaired') onUnpaired()
+        else if (result === 'failed') schedule()
       })
     }, pause)
   }
@@ -175,10 +206,8 @@ export async function connect(token: string, onState: (state: LinkState) => void
     if (socket !== undefined && Date.now() - heard > SILENCE_MS) socket.close()
   }, 5_000)
 
-  if (!await open()) {
-    const answer = await fetch(`/auth?token=${encodeURIComponent(token)}`, { cache: 'no-store' }).catch(() => undefined)
-    throw new ConnectError(answer?.status === 401 ? 'unpaired' : 'unreachable')
-  }
+  const first = await open()
+  if (first !== 'open') throw new ConnectError(first === 'unpaired' ? 'unpaired' : 'unreachable')
 
   const call = async <T,>(name: string, ...args: unknown[]): Promise<T> => new Promise<T>((resolve, reject) => {
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) {

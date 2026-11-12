@@ -30,6 +30,10 @@ declare module '@deepseek-ai/cordis' {
 export const REMOTE_PORT = 3170
 const PAIR_TTL_MS = 10 * 60_000
 const PAIR_TRIES = 5
+/** How long a ticket for one connection is good for: long enough to open a socket, too short to be worth stealing. */
+export const TICKET_TTL_MS = 30_000
+/** Tickets waiting to be used, at most: a device asks for one per connection. */
+const MAX_TICKETS = 256
 const MAX_BODY = 4096
 /** Events kept so a device that drops can catch up when it reconnects. */
 const RECENT_EVENTS = 4000
@@ -126,6 +130,8 @@ export class RemoteAccess {
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
   private pairing: { code: string; expiresAt: number; tries: number } | undefined
+  /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
+  private readonly tickets = new Map<string, { deviceId: string; expiresAt: number }>()
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
@@ -282,6 +288,7 @@ export class RemoteAccess {
   /** Unpair a device and close its connection. */
   revoke(deviceId: string): RemoteStatus {
     writeJson(this.devicesFile, this.devices().filter(device => device.id !== deviceId))
+    for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     for (const client of this.sockets.clients) {
       if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.close(4401, 'Unpaired')
     }
@@ -299,12 +306,12 @@ export class RemoteAccess {
     if (this.server !== undefined) return
     const server = createServer((request, response) => void this.handle(request, response))
     server.on('upgrade', (request, socket, head) => {
-      const deviceId = this.authorize(request)
+      const params = new URL(request.url ?? '/', 'http://local').searchParams
+      const deviceId = this.admit(request, params)
       if (deviceId === undefined) {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
         return
       }
-      const params = new URL(request.url ?? '/', 'http://local').searchParams
       const since = Number(params.get('since'))
       const boot = params.get('boot') ?? undefined
       this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
@@ -352,6 +359,7 @@ export class RemoteAccess {
   async stop(): Promise<void> {
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
+    this.tickets.clear()
     for (const client of this.sockets.clients) client.close(1001, 'Closed on the computer')
     for (const [deviceId, session] of this.sessions) {
       if (session.idle !== undefined) clearTimeout(session.idle)
@@ -367,16 +375,60 @@ export class RemoteAccess {
     await closed
   }
 
-  /** @returns the device a connection belongs to, or undefined when it may not connect. */
-  private authorize(request: IncomingMessage): string | undefined {
-    if (!nearby(request.socket.remoteAddress)) return undefined
-    const token = new URL(request.url ?? '/', 'http://local').searchParams.get('token')
-    if (token === null || token === '') return undefined
+  private deviceOf(token: string | null | undefined): Device | undefined {
+    if (token === null || token === undefined || token === '') return undefined
     const wanted = Buffer.from(hash(token))
     return this.devices().find(device => {
       const stored = Buffer.from(device.tokenHash)
       return stored.length === wanted.length && timingSafeEqual(stored, wanted)
-    })?.id
+    })
+  }
+
+  /**
+   * Who a request comes from. The token travels in a header, never in the address: addresses end up in a browser's
+   * history and in logs, and this token does not expire.
+   * @returns the device, or undefined when the request names none.
+   */
+  private authorize(request: IncomingMessage): string | undefined {
+    if (!nearby(request.socket.remoteAddress)) return undefined
+    const header = request.headers.authorization
+    return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)?.id
+  }
+
+  /** @returns a ticket that opens one connection for this device, soon. */
+  private ticket(deviceId: string): { ticket: string; expiresAt: number } {
+    const now = Date.now()
+    for (const [key, each] of this.tickets) if (each.expiresAt <= now) this.tickets.delete(key)
+    // The oldest go first: a device that asks again has no use for the one it asked for before.
+    while (this.tickets.size >= MAX_TICKETS) this.tickets.delete(this.tickets.keys().next().value as string)
+    const ticket = randomBytes(24).toString('base64url')
+    const expiresAt = now + TICKET_TTL_MS
+    this.tickets.set(hash(ticket), { deviceId, expiresAt })
+    return { ticket, expiresAt }
+  }
+
+  /**
+   * Who may open a connection: the holder of a ticket, which a browser asks for first because it cannot send a
+   * header with a WebSocket, or a program that sends its token in the header.
+   * @returns the device the connection belongs to, or undefined when it may not connect.
+   */
+  private admit(request: IncomingMessage, params: URLSearchParams): string | undefined {
+    if (!nearby(request.socket.remoteAddress)) return undefined
+    const ticket = params.get('ticket')
+    if (ticket !== null && ticket !== '') {
+      const key = hash(ticket)
+      const found = this.tickets.get(key)
+      this.tickets.delete(key)
+      if (found === undefined || found.expiresAt <= Date.now()) return undefined
+      // Unpaired since it asked: the ticket goes with the device.
+      return this.devices().some(device => device.id === found.deviceId) ? found.deviceId : undefined
+    }
+    const named = this.authorize(request)
+    if (named !== undefined) return named
+    // A linked computer on an older version still names its token in the address. Only a computer may: a browser
+    // always runs the page this version serves.
+    const older = this.deviceOf(params.get('token'))
+    return older?.nodeId === undefined ? undefined : older.id
   }
 
   private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
@@ -451,6 +503,13 @@ export class RemoteAccess {
     // Lets a device tell an unpaired token from a computer it cannot reach.
     if (url.pathname === '/auth') {
       response.writeHead(this.authorize(request) === undefined ? 401 : 204, { 'cache-control': 'no-store' }).end()
+      return
+    }
+    if (request.method === 'POST' && url.pathname === '/ticket') {
+      const deviceId = this.authorize(request)
+      const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
+      if (deviceId === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
+      else response.writeHead(200, headers).end(JSON.stringify(this.ticket(deviceId)))
       return
     }
     if (request.method === 'POST' && url.pathname === '/pair') {
