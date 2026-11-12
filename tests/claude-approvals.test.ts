@@ -156,7 +156,9 @@ describe('Claude Code permission arguments', () => {
     expect(settings.permissions.allow).toEqual([...CLAUDE_SAFE_ALLOW])
     expect(settings.permissions.ask).toEqual([...CLAUDE_ASK_FROM_HOST])
     const mcp = JSON.parse(args[args.indexOf('--mcp-config') + 1]!) as { mcpServers: { perkos: { type: string; url: string; headers: Record<string, string> } } }
-    expect(mcp.mcpServers.perkos).toEqual({ type: 'http', url: 'http://127.0.0.1:12345/mcp', headers: { authorization: 'Bearer abc' } })
+    // The token is named, not written: arguments show in the process list, so the CLI reads it from its environment.
+    expect(mcp.mcpServers.perkos).toEqual({ type: 'http', url: 'http://127.0.0.1:12345/mcp', headers: { authorization: 'Bearer ${PERKOS_APPROVAL_MCP_BEARER}' } })
+    expect(claudePermissionArgs('ask', { url: 'http://127.0.0.1:12345/mcp', token: 'secret-approval-bearer', toolName: 'mcp__perkos__approval_prompt' }).join(' ')).not.toContain('secret-approval-bearer')
     expect(args).toContain('--permission-prompt-tool')
     expect(args[args.indexOf('--permission-prompt-tool') + 1]).toBe('mcp__perkos__approval_prompt')
   })
