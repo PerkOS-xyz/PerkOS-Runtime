@@ -66,7 +66,9 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   // The person's PerkOS account, when they sign in. The app works the same without one.
-  await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
+  // PERKOS_ACCOUNT_ISSUER points the sign-in at another service, such as one running on this computer for a trial.
+  const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
+  await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
   ctx.log.write('info', 'node.online')
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })

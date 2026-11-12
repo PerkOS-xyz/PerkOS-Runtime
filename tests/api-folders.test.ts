@@ -230,6 +230,24 @@ describe('what only a computer does', () => {
   })
 })
 
+it('lets anyone who can look see who is signed in, and signs in or out only from the computer\'s own window', async () => {
+  const { Account } = await import('../src/main/core/account')
+  await ctx.plugin(Account, { dataDir, issuer: 'http://127.0.0.1:9' })
+  const here = 'Sign in to PerkOS, or out of it, in PerkOS Runtime on the computer itself.'
+  for (const host of [device, linkedComputer, { ...device, scope: 'view' as const }]) {
+    const { handlers } = createApi(ctx, host)
+    expect(await call(handlers, 'account.status')).toEqual({ canSignIn: false, signingIn: false })
+    await expect(call(handlers, 'account.signIn')).rejects.toThrow()
+    await expect(call(handlers, 'account.signOut')).rejects.toThrow()
+    await expect(call(handlers, 'account.cancelSignIn')).rejects.toThrow()
+  }
+  await expect(call(createApi(ctx, device).handlers, 'account.signIn')).rejects.toThrow(here)
+  await expect(call(createApi(ctx, linkedComputer).handlers, 'account.signOut')).rejects.toThrow(here)
+  // The window gets as far as the service itself, which has no browser to open in this test.
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'account.signIn')).rejects.toThrow('This computer cannot open a browser to sign in.')
+  await call(createApi(ctx, windowHost(site)).handlers, 'account.signOut')
+})
+
 it('refuses merge acceptance from a remote caller including a linked agent', async () => {
   for (const host of [device, { ...device, peer: 'linked-node' }]) {
     const { handlers } = createApi(ctx, host)

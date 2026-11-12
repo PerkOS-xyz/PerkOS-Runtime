@@ -3,6 +3,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { CoreEvent } from '../shared/contract'
+import type {} from './core/account'
 import type {} from './core/knowledge'
 import type {} from './core/nodes'
 import type {} from './core/oplog'
@@ -19,6 +20,7 @@ import type {} from './remote'
 export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): () => void {
   const disposers = [
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
+    ctx.on('account/changed', account => send({ type: 'account', ...(account === undefined ? {} : { account }) })),
     ctx.on('runtimes/changed', runtimes => send({ type: 'runtimes', runtimes })),
     ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
     ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),
