@@ -719,8 +719,7 @@ export class Work extends Service {
       const avoid = task.repair?.avoid
       if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
-      const chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
-      this.ctx.get('log')?.write(chosen ? 'info' : 'warn', chosen ? 'reviewer.chosen' : 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen?.agent.id, data: { reviewerNode: chosen?.node.nodeId } })
+      let chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
@@ -735,9 +734,35 @@ export class Work extends Service {
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
-      const picked = chosen.node.nodeId === self.id ? await this.ctx.chats.pick(chosen.agent as Bot) : undefined
-      if (picked && 'error' in picked) throw new Error(picked.error)
-      const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow : undefined
+      const resolve = async (candidate: (typeof candidates)[number]) => {
+        const picked = candidate.node.nodeId === self.id ? await this.ctx.chats.pick(candidate.agent as Bot) : undefined
+        if (picked && 'error' in picked) return undefined
+        const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
+          : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
+        if (!picked && window === undefined) return undefined
+        return { candidate, picked, window, prompt: reviewPrompt(task, diff, window, candidate.agent.runtime) }
+      }
+      let selected = await resolve(chosen)
+      let largest = selected?.window ?? 0
+      if (selected === undefined || reviewDiffWasCut(selected.prompt)) {
+        const alternatives = []
+        for (const candidate of candidates) {
+          if (candidate === chosen || !supportsReview(candidate.agent.runtime ?? '')) continue
+          const option = await resolve(candidate).catch(() => undefined)
+          if (option) alternatives.push(option)
+        }
+        alternatives.sort((a, b) => (b.window ?? 0) - (a.window ?? 0))
+        largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
+        selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
+      }
+      if (selected === undefined) {
+        if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
+        source = reviewSource(this.ctx.projects.task(task.id)!)
+        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; largest window ${largest} tokens). Split the task or review it yourself.`)
+      }
+      chosen = selected.candidate
+      this.ctx.get('log')?.write('info', 'reviewer.chosen', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen.agent.id, data: { reviewerNode: chosen.node.nodeId } })
+      const { picked, window, prompt } = selected
       const version = this.ctx.nodes.self().version ?? 'unknown'
       const identity = `${chosen.node.nodeId}:${chosen.agent.id}`
       const key = retrySource({ ...task, reviewTree: tree })
@@ -746,25 +771,12 @@ export class Work extends Service {
         if (task.reviewNotice === undefined) this.ctx.projects.record(task.id, { reviewNotice: 'Stopped after 3 review attempts. The person needs to review this task.' })
         return
       }
-      if (task.reviewNotice?.startsWith('Waiting for you: diff too large') && previous?.source === key && previous.version === version && previous.reviewer === identity && previous.model === picked?.model && previous.contextWindow === window) {
-        if (previous.attempts < 3) this.ctx.projects.record(task.id, { reviewRetry: { ...previous, attempts: previous.attempts + 1 } })
-        return
-      }
       this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, model: picked?.model, contextWindow: window } })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const budget = diffBudget(window)
       if (reviewSource(this.ctx.projects.task(task.id) ?? task) !== source) return
       this.ctx.projects.record(task.id, { reviewDiffSize: diffSize(diff) })
       source = reviewSource(this.ctx.projects.task(task.id)!)
-      const prompt = reviewPrompt(task, diff, window, chosen.agent.runtime)
-      // For local reviewers the context window is known; fail fast if the diff won't fit.
-      // For remote reviewers (picked === undefined) the window is unknown: store the full
-      // diff so the reviewing machine can size it properly at run time.
-      if (reviewDiffWasCut(prompt) && picked !== undefined) {
-        this.ctx.projects.record(task.id, { reviewDiffCut: true })
-        source = reviewSource(this.ctx.projects.task(task.id)!)
-        throw new Error('Waiting for you: diff too large for default model')
-      }
       const fresh = this.ctx.projects.task(task.id)
       if (fresh === undefined || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
       const round = Math.min(3, (task.reviewRounds ?? 0) + 1)
@@ -772,9 +784,7 @@ export class Work extends Service {
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
       this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
-      // For remote reviewers (picked === undefined), window is unknown at scheduling time, so use
-      // REVIEW_MERGE_DIFF_CAP as the merge gate limit — the reviewing machine enforces its own budget.
-      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: picked !== undefined ? Math.min(budget, REVIEW_MERGE_DIFF_CAP) : REVIEW_MERGE_DIFF_CAP, state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)

@@ -26,17 +26,19 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof item !== 'object' || item === null) return []
     const raw = item as Record<string, unknown>
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
-    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
+    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
   return { nodeId, name: fields['name'], agents, reachable, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
-  static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work']
+  static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
+
 
   constructor(ctx: Context) {
     super(ctx, 'roster')
+    ctx.on('runtimes/changed', () => this.announce())
     ctx.on('bots/changed', () => this.announce())
     ctx.on('orgs/changed', () => this.announce())
     ctx.on('nodes/changed', () => this.announce())
@@ -47,14 +49,23 @@ export class Roster extends Service {
   }
 
   /** Write this computer's agents and load; a value that did not change is not written again. */
-  announce(): void {
+  async announce(): Promise<void> {
     const self = this.ctx.nodes.self()
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
-    const agents = this.ctx.bots.list().map(bot => {
+    const bots = this.ctx.bots.list()
+    const publish = (agents: RosterNode['agents']): void => {
+      this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length })
+    }
+    const cached = new Map(this.list().find(node => node.nodeId === self.id)?.agents.map(agent => [agent.id, agent.contextWindow]))
+    publish(bots.map(bot => ({ id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}), contextWindow: cached.get(bot.id) })))
+    const agents = await Promise.all(bots.map(async bot => {
+      const picked = bot.role.trim().toLowerCase() === 'reviewer' ? await this.ctx.chats.pick(bot).catch(() => undefined) : undefined
+      const contextWindow = picked && !('error' in picked) ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model).catch(() => undefined))?.contextWindow : undefined
       const business = bot.orgId === undefined ? undefined : orgs.get(bot.orgId)
-      return { id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
-    })
-    this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length })
+      return { id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, ...(contextWindow === undefined ? {} : { contextWindow }), ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
+    }))
+    if (JSON.stringify(bots) !== JSON.stringify(this.ctx.bots.list())) return
+    publish(agents)
   }
 
   /** Review records and verdicts relay through the existing shared project log. */
