@@ -251,7 +251,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   return (
-    <Frame title={task === undefined ? 'New task' : 'Edit task'} onClose={onClose}>
+    <Frame title={task === undefined ? 'New task' : task.code === undefined ? 'Edit task' : `Edit ${task.code}`} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       <form onSubmit={event => { event.preventDefault(); save() }}>
         <div className="field">

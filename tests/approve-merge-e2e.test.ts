@@ -141,7 +141,7 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
-    expect(ctx.projectChat.history(project.id).at(-1)?.content).toBe('Merged by Test merger after your approval: Add feature')
+    expect(ctx.projectChat.history(project.id).at(-1)?.content).toMatch(/^TASK-\d+ Add feature: Merged by Test merger after your approval \(PR #\d+\)$/)
   } else {
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
