@@ -985,13 +985,15 @@ export class Work extends Service {
    * and any approval waiting to merge, and review the task again.
    * @param taskId - a task in Review that this computer owns.
    * @param repair - what Sparky did, kept on the task.
+   * @param fresh - the person asked for it: the reviewer gets its three rounds again.
    * @returns whether the task will be reviewed again.
    */
-  repairReview(taskId: string, repair: TaskRepair): boolean {
+  repairReview(taskId: string, repair: TaskRepair, fresh = false): boolean {
     const task = this.ctx.projects.task(taskId)
     if (this.braked() || task === undefined || !this.ctx.projects.owns(task) || task.status !== 'Review' || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
     this.ctx.projects.record(taskId, {
       repair, reviewNotice: null, reviewAttempt: null, reviewRetry: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewDiffCut: null,
+      ...(fresh ? { reviewRounds: null } : {}),
       ...(task.dispatchState === 'awaiting_merge' ? { dispatchState: null } : {}),
     })
     queueMicrotask(() => void this.reviewTasks().catch(() => undefined))

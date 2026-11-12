@@ -101,7 +101,8 @@ export class Repair extends Service {
     if (!this.ctx.projects.owns(task)) return false
     const version = this.version()
     const current = task.repair?.version === version ? task.repair : this.fresh(version)
-    return this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' })
+    // The person's own ask is a new start: a task stopped after three rounds is read again.
+    return this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' }, true)
   }
 
   private look(): void {

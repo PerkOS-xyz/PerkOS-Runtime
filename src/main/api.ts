@@ -281,13 +281,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
       ? ctx.work.stop(text(id, 'task'))
       : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
+    // The person asks for another review of a task stuck in Review; its owner starts it.
+    'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (task === undefined) throw new Error('That task no longer exists.')
+      if (ctx.get('repair')?.reviewAgain(task) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
+    }),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
       return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), true))
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
-      onThisComputer()
+      // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.
+      if (!host.local) throw new Error('Accept a merge in PerkOS Runtime on the computer itself, not from a browser or a phone.')
       const taskId = text(id, 'task')
       const request = text(requestId, 'request')
       const task = ctx.projects.task(taskId)
