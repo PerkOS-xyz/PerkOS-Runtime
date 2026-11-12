@@ -1,4 +1,5 @@
 import { AppShell } from './AppShell'
+import { ProjectChat } from './work/ProjectChat'
 import { ProjectBoard } from './work/ProjectBoard'
 import { TopBar } from './nav/TopBar'
 import type { Bot, Org, PerkosApi, Project, Task } from '../../shared/contract'
@@ -8,6 +9,7 @@ const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', go
 const agents: Bot[] = ['Sparky', 'Codex', 'Claude'].map((name, i) => ({ id: `agent-${i}`, name, role: i ? 'builder' : 'assistant', runtime: 'builtin', model: '', instructions: '', createdAt: 0 }))
 const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local: true, offline: false, agents }]
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
+const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
 const noop = () => {}
 // The isolated screenshot page has no connection to real data or agents.
 if (new URLSearchParams(location.search).get('shot') === 'board') window.perkos = {
@@ -19,6 +21,6 @@ if (new URLSearchParams(location.search).get('shot') === 'board') window.perkos 
 export function ShotBoard() {
   return <AppShell railExpanded={false} onRailExpanded={noop} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard project={project} tasks={tasks} agents={agents} crews={crews} work={[]} onEdit={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<aside className="shot-chat"><h2>Project chat</h2><p>Sparky</p><p>The team is working on the next release. Layout changes are ready for review.</p></aside>} />
+      <ProjectBoard project={project} tasks={tasks} agents={agents} crews={crews} work={[]} onEdit={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
   </AppShell>
 }

@@ -26,6 +26,38 @@ if (!size || !option('--out') || option('--view') !== 'board' || (option('--chat
       await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: 'board', chat: option('--chat') || 'open' } })
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (rendererErrors.length) throw new Error(`Board renderer errors: ${rendererErrors.join('\n')}`)
+      if (option('--chat') !== 'closed') {
+        const layout = await window.webContents.executeJavaScript(`(async () => {
+          const transcript = document.querySelector('.room-conversation > .transcript')
+          const composer = document.querySelector('.room-conversation > .composer')
+          const room = document.querySelector('.room')
+          const check = (ok, message) => { if (!ok) throw new Error(message) }
+          check(transcript && composer && room, 'Real project conversation must render')
+          check(transcript.querySelectorAll('.board-card-live').length === 24, 'Review notices must be inside transcript')
+          const bounds = () => { const r = composer.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height } }
+          const before = bounds()
+          check(before.height > 0 && before.top >= 0 && before.bottom <= innerHeight && before.left >= 0 && before.right <= innerWidth, 'Composer must be fully visible')
+          check(transcript.scrollHeight > transcript.clientHeight, 'Fixture must overflow transcript')
+          check(['auto', 'scroll'].includes(getComputedStyle(transcript).overflowY), 'Transcript must scroll')
+          const ancestors = []
+          for (let node = transcript.parentElement; node; node = node.parentElement) {
+            ancestors.push([node, node.scrollTop])
+            check(node.scrollHeight <= node.clientHeight + 1, 'Conversation ancestor overflows: ' + node.className)
+          }
+          transcript.scrollTop = 0
+          const first = transcript.firstElementChild.getBoundingClientRect().top
+          transcript.scrollTop = transcript.scrollHeight
+          await new Promise(resolve => requestAnimationFrame(resolve))
+          check(transcript.scrollTop > 0 && transcript.firstElementChild.getBoundingClientRect().top < first, 'Transcript contents must move')
+          check(JSON.stringify(bounds()) === JSON.stringify(before), 'Scrolling must not move composer')
+          check(ancestors.every(([node, top]) => node.scrollTop === top), 'Only transcript may scroll')
+          transcript.scrollTop = 0
+          return { composer: before, transcript: { height: transcript.clientHeight, scrollHeight: transcript.scrollHeight, scrollTop: transcript.scrollTop }, reviewNotices: 24, onlyTranscriptScrolls: true }
+        })()`)
+        await mkdir(dirname(resolve(option('--out'))), { recursive: true })
+        await writeFile(resolve(option('--out') + '.layout.json'), JSON.stringify(layout, null, 2))
+        console.log('Chat layout assertions passed:', JSON.stringify(layout))
+      }
       const image = await window.webContents.capturePage()
       if (image.isEmpty()) throw new Error('Board capture returned an empty image')
       const captured = image.getSize()

@@ -2,13 +2,15 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Terminals } from '../src/main/core/terminals'
 
 let ctx: Context
 let folder: string
 
 beforeEach(async () => {
+  // Exercise a real login shell without loading the host's personal zsh setup.
+  vi.stubEnv('SHELL', '/bin/sh')
   folder = mkdtempSync(join(tmpdir(), 'perkos-terminal-'))
   ctx = new Context()
   await ctx.plugin(Terminals)
@@ -16,6 +18,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await ctx.fiber.dispose()
+  vi.unstubAllEnvs()
   rmSync(folder, { recursive: true, force: true })
 })
 
