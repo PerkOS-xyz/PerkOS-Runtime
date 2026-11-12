@@ -207,7 +207,7 @@ describe('a board that runs on its own', () => {
 
     // The person sending it back starts a new attempt.
     stopped()
-    ctx.work.sendBack(task.id, 'Add the prices.', true)
+    ctx.work.sendBack(task.id, 'Add the prices.', 'person')
     expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
     await expect.poll(() => took, { timeout: 5000 }).toEqual(['Menu', 'Menu'])
     releases.get('Menu')?.()
