@@ -258,6 +258,27 @@ it.each([[true, false], [false, false], [false, true]])('watchdog recovery: heal
   }
 })
 
+it('does not count looking for an update as updating', async () => {
+  const f = await setup()
+  // This computer already runs the newest version.
+  await f.git('reset', '--hard', f.target)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const real = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd: string, command: string, args: string[]) => {
+    if (command === 'git' && args[0] === 'fetch') await held
+    return real(cwd, command, args)
+  })
+  const check = f.updater.check(true)
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledWith(f.root, 'git', ['fetch', 'origin']))
+  // The fetch is still in flight: the person can start or send back a task meanwhile.
+  expect(f.updater.updating).toBe(false)
+  release()
+  await check
+  expect(f.updater.updating).toBe(false)
+  expect(f.updater.status.updatingTo).toBeUndefined()
+})
+
 it('restores the old build if the relaunch callback fails', async () => {
   const f = await setup(true)
   f.relaunch.mockImplementation(() => { throw new Error('launcher failed') })

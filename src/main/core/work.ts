@@ -908,6 +908,9 @@ export class Work extends Service {
   sendBack(taskId: string, note: string): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+    // Refuse before recording anything: a note saved without the restart leaves the task in Review, half sent back.
+    if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
+    this.available()
     this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
