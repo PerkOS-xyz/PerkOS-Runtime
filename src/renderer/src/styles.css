@@ -2134,3 +2134,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 /* The fields of a finished task, folded under the summary. */
 .task-edit { margin: 0 0 14px; }
 .task-edit > summary { cursor: pointer; font-size: 13px; color: var(--text-muted); padding: 4px 0 10px; }
+
+/* What would stop the board, before it is turned on to run by itself. */
+.auto-run-problems { list-style: none; margin: 12px 0 16px; padding: 0; display: flex; flex-direction: column; gap: 10px; max-height: 50vh; overflow-y: auto; }
+.auto-run-problems li { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); }
+.auto-run-problems strong { font-size: 13.5px; line-height: 1.4; }
+.auto-run-problems span { font-size: 13px; line-height: 1.45; color: var(--text-muted); }
+.auto-run-problems small { font-family: var(--font-mono); font-size: 11px; color: var(--ember-soft); overflow-wrap: anywhere; }

@@ -2,6 +2,8 @@ import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
+import { AutoRunCheck } from './AutoRunCheck'
+import { type AutoRunProblem, autoRunProblems } from '../../../shared/auto-run-check'
 import { TaskChip } from './TaskChip'
 import { MergeApproval } from './MergeApproval'
 import { SparkyNotes } from './SparkyNotes'
@@ -161,9 +163,17 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
-  const toggleAutoRun = (): void => {
+  const setAutoRun = (value: boolean): void => {
     setError(undefined)
-    window.perkos.projects.setAutoRun(project.id, !autoRun).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+    window.perkos.projects.setAutoRun(project.id, value).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+  /** What would stop the board, shown before it is turned on; nothing when it is ready. */
+  const [stoppers, setStoppers] = useState<AutoRunProblem[] | undefined>()
+  const toggleAutoRun = (): void => {
+    if (autoRun) return setAutoRun(false)
+    const problems = autoRunProblems(project, cycleTasks(project, tasks), crews)
+    if (problems.length === 0) setAutoRun(true)
+    else setStoppers(problems)
   }
   const startReady = (): void => {
     setError(undefined)
@@ -357,6 +367,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           onClose={() => setDialog(undefined)}
         />
       )}
+      {stoppers !== undefined && <AutoRunCheck problems={stoppers} onCancel={() => setStoppers(undefined)} onConfirm={() => { setStoppers(undefined); setAutoRun(true) }} />}
       {closingCycle && <CloseCycleConfirm number={cycle?.number ?? 1}
         onCancel={() => setClosingCycle(false)}
         onConfirm={() => {
