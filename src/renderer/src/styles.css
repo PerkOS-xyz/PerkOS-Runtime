@@ -2117,3 +2117,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 /* The task a merge in the chat's tray belongs to. */
 .merge-task-code { margin-right: 6px; font-family: var(--font-mono); font-weight: 600; color: var(--ember-soft); }
+
+/* How many times the same notice was reported, on its one row. */
+.sparky-note-times { flex: none; font-family: var(--font-mono); font-size: 11px; color: var(--warn); border: 1px solid rgba(242, 192, 99, 0.35); border-radius: 999px; padding: 0 6px; }

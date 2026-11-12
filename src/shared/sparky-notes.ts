@@ -26,7 +26,9 @@ export function noticeKind(message: Pick<CoordinationMessage, 'taskId' | 'action
 
 function sentence(text: string): string {
   const trimmed = text.trim().replace(/[\s:.]+$/, '')
-  return trimmed === '' ? '' : trimmed[0]!.toUpperCase() + trimmed.slice(1)
+  // A name that carries its own capitals, such as "zkNexus's Mac mini", is left as its owner wrote it.
+  const first = /^\S+/.exec(trimmed)?.[0] ?? ''
+  return trimmed === '' || /[A-Z]/.test(first.slice(1)) ? trimmed : trimmed[0]!.toUpperCase() + trimmed.slice(1)
 }
 
 /** The parts of a message, without repeating the task the row already names. */
@@ -115,3 +117,43 @@ export function repairLine(task: Pick<Task, 'id' | 'status' | 'repair'>, open: R
   if (note === '' || task.status === 'Done') return undefined
   return note === ASKED && !open.some(message => message.taskId === task.id) ? undefined : note
 }
+
+/** Notices that say the same thing about the same task or computer, shown as one row. */
+export interface NoticeGroup<T> {
+  /** The newest of them, which the row shows. */
+  message: T
+  /** All of them, the newest first: Done settles every one. */
+  all: T[]
+}
+
+type Grouped = Pick<CoordinationMessage, 'taskId' | 'from' | 'text' | 'action' | 'ts'>
+
+/** The same sentence with other numbers, such as "20 times" and "28 times", is the same news. */
+const sameNews = (message: Grouped): string => [message.taskId ?? `computer:${message.from}`, message.action?.kind ?? '', message.text.replace(/\d+/g, '#').trim()].join('\u0000')
+
+/**
+ * Put together the notices that repeat each other, keeping the order of the first of each group.
+ * A computer that reported the same trouble in three versions is one row, not three.
+ */
+export function groupNotices<T extends Grouped>(messages: readonly T[]): NoticeGroup<T>[] {
+  const groups = new Map<string, NoticeGroup<T>>()
+  for (const message of messages) {
+    const key = sameNews(message)
+    const group = groups.get(key)
+    if (group === undefined) groups.set(key, { message, all: [message] })
+    else {
+      group.all.push(message)
+      group.all.sort((a, b) => b.ts - a.ts)
+      group.message = group.all[0]!
+    }
+  }
+  return [...groups.values()]
+}
+
+/** How many tasks and computers the notices are about, such as "2 tasks · 1 computer". */
+export function noticeSummary(messages: readonly Pick<CoordinationMessage, 'taskId' | 'from'>[]): string {
+  const tasks = new Set(messages.flatMap(message => message.taskId === undefined ? [] : [message.taskId])).size
+  const computers = new Set(messages.flatMap(message => message.taskId === undefined ? [message.from] : [])).size
+  return [tasks > 0 ? `${tasks} ${tasks === 1 ? 'task' : 'tasks'}` : '', computers > 0 ? `${computers} ${computers === 1 ? 'computer' : 'computers'}` : ''].filter(Boolean).join(' · ')
+}
+
