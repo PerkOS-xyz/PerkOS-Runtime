@@ -651,6 +651,49 @@ export interface UsageRow {
   turns: number
 }
 
+/** How one of the person's computers is doing, as Settings shows it under Health. */
+export interface HealthComputer {
+  nodeId: string
+  name: string
+  /** This computer, the one the window runs on. */
+  local: boolean
+  online: boolean
+  version?: string
+  /** The version it is updating to, while it does. */
+  updatingTo?: string
+  updateError?: string
+  /** Why it cannot be used now, such as when it no longer knows this computer. */
+  problem?: string
+  /** How many agents it announced, and the names of its reviewer agents. */
+  agents: number
+  reviewers: string[]
+}
+
+/** A failure that kept coming back on a computer, which no single task shows. */
+export interface HealthProblem {
+  id: string
+  nodeId: string
+  computer: string
+  /** What happened, in one sentence. */
+  text: string
+  /** What to do about it. */
+  fix: string
+  /** The latest app version it happened in, when it was last seen, and in how many versions it was told. */
+  version: string
+  at: number
+  times: number
+  /** It has not come back for an hour. */
+  over: boolean
+  /** The projects it was told in. */
+  projects: string[]
+}
+
+/** Settings, Health: every computer and what kept failing on them lately. */
+export interface HealthReport {
+  computers: HealthComputer[]
+  problems: HealthProblem[]
+}
+
 /** What agents used: today against each one's daily limit, and the last seven days. */
 export interface UsageReport {
   today: Array<{ botId: string; tokens: number; turns: number; limit?: number }>
@@ -1017,6 +1060,10 @@ export interface PerkosApi {
   }
   usage: {
     report(): Promise<UsageReport>
+  }
+  health: {
+    /** Every computer of the person and what kept failing on them lately. */
+    report(): Promise<HealthReport>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {

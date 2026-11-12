@@ -1,18 +1,20 @@
 import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
+import { Activity, ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { DevicesSection } from './DevicesSection'
+import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection } from './RuntimeSection'
 import { UsageSection } from './UsageSection'
 
-export type SettingsTab = 'models' | 'usage' | 'devices' | 'profile'
+export type SettingsTab = 'models' | 'usage' | 'health' | 'devices' | 'profile'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
+  { id: 'health', label: 'Health', Icon: Activity },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
@@ -87,7 +89,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )

@@ -2157,3 +2157,27 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 /* A word under a field when what it says would not work as written. */
 .field-hint.field-warn { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); color: var(--warn); line-height: 1.45; }
 
+/* ── Settings, Health: each computer, and what kept failing on them ── */
+.health-computers, .health-problems { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.health-computers li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raised); }
+.health-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(127, 214, 163, 0.12); }
+.health-computers li[data-level='warn'] .health-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(242, 192, 99, 0.14); }
+.health-computers li[data-level='off'] .health-dot { background: var(--off); box-shadow: none; }
+.health-computers li[data-level='warn'] { border-color: rgba(242, 192, 99, 0.35); }
+.health-who { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.health-who b { font-size: 14px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.health-who b small { font-family: var(--font-mono); font-size: 10px; font-weight: 400; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ember-soft); }
+.health-who span { font-size: 12.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+.health-who .health-trouble { color: var(--warn); }
+.health-count { font-family: var(--font-mono); font-size: 11px; color: var(--ok); white-space: nowrap; }
+.health-computers li[data-level='warn'] .health-count { color: var(--warn); }
+.health-computers li[data-level='off'] .health-count { color: var(--text-faint); }
+.health-problems li { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid rgba(242, 192, 99, 0.35); border-left-width: 3px; border-radius: 12px; background: rgba(242, 192, 99, 0.05); }
+.health-problems li[data-over='true'] { border-color: var(--line); background: var(--bg-raised); }
+.health-problems b { font-size: 13.5px; line-height: 1.45; font-weight: 600; overflow-wrap: anywhere; }
+.health-problems li[data-over='true'] b { color: var(--text-muted); font-weight: 500; }
+.health-problems span { font-size: 13px; line-height: 1.45; color: var(--text); }
+.health-problems small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); overflow-wrap: anywhere; }
+.health-problems li:not([data-over='true']) small { color: var(--warn); }
+@media (max-width: 640px) { .health-computers li { grid-template-columns: 10px minmax(0, 1fr); } .health-count { grid-column: 2; } }
+

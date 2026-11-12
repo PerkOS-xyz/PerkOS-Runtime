@@ -15,13 +15,14 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Project } from '../../shared/contract'
+import type { HealthComputer, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { projectScope } from './board'
 import type { LogEntry } from './log'
 import type {} from './coordinator'
 import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
+import type {} from './roster'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -38,6 +39,8 @@ export interface HealthConfig {
 }
 
 const RECORD = 'health'
+/** How often a cause that keeps happening after it was told is noted again. */
+const STILL_MS = 10 * 60_000
 
 /** One kind of repeated failure and when it is worth a word. */
 interface Rule {
@@ -50,6 +53,9 @@ interface Rule {
   perTask?: boolean
   /** What the person reads. */
   text(computer: string, cause: string, count: number): string
+  /** The same without the count, for the Health view: what happened, and what to do about it. */
+  line(computer: string, cause: string): string
+  fix(cause: string): string
   /** Whether it is a problem in the app worth a task in its own project. */
   appTask: boolean
 }
@@ -74,6 +80,8 @@ export const RULES: readonly Rule[] = [
     cause: entry => entry.event === 'reviewer.none_reachable' ? 'no reviewer reachable' : undefined,
     limit: 20,
     text: (computer, _cause, count) => `${computer} found no reviewer it could reach ${count} times in the last hour, so its tasks wait in Review. Link it to a computer that has a reviewer agent, or add a reviewer agent on it.`,
+    line: computer => `${computer} kept finding no reviewer it could reach, so its tasks waited in Review.`,
+    fix: () => 'Link it to a computer that has a reviewer agent, or add a reviewer agent on it.',
     appTask: false,
   },
   {
@@ -84,6 +92,8 @@ export const RULES: readonly Rule[] = [
     },
     limit: 3,
     text: (computer, vendor, count) => `Reviews on ${computer} failed ${count} times in the last hour because ${vendor} read as signed out. Open Settings, Models, and press Test connection for ${vendor}; sign in again if it fails.`,
+    line: (computer, vendor) => `Reviews on ${computer} kept failing because ${vendor} read as signed out.`,
+    fix: vendor => `On that computer, open Settings, Models, and press Test connection for ${vendor}; sign in again if it fails.`,
     appTask: true,
   },
   {
@@ -96,6 +106,8 @@ export const RULES: readonly Rule[] = [
     limit: 3,
     perTask: true,
     text: (computer, cause, count) => `The same failure stopped reviews of ${count} different tasks on ${computer} in the last hour: ${cause}`,
+    line: (computer, cause) => `The same failure stopped reviews of several tasks on ${computer}: ${cause.replace(/^Waiting for you:\s*/i, '')}`,
+    fix: () => 'Read the notes on those tasks. When it is a fault of the app, updating that computer may already have fixed it.',
     appTask: true,
   },
 ]
@@ -169,6 +181,59 @@ export class Health extends Service {
     this.since = oldest
   }
 
+  /**
+   * Settings, Health: every computer of the person with its version, whether
+   * it is reachable and who reviews on it, and what kept failing on them in
+   * the projects this computer has, the latest first.
+   */
+  report(now = Date.now()): HealthReport {
+    const window = this.config.windowMs ?? 60 * 60_000
+    const self = this.ctx.nodes.self()
+    const roster = this.ctx.get('roster')?.list() ?? []
+    const crew = (nodeId: string): Pick<HealthComputer, 'agents' | 'reviewers'> => {
+      const agents = roster.find(node => node.nodeId === nodeId)?.agents ?? []
+      return { agents: agents.length, reviewers: agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer').map(agent => agent.name) }
+    }
+    const version = (each: { version?: string; updatingTo?: string; updateError?: string }): Pick<HealthComputer, 'version' | 'updatingTo' | 'updateError'> => ({
+      ...(each.version === undefined ? {} : { version: each.version }), ...(each.updatingTo === undefined ? {} : { updatingTo: each.updatingTo }), ...(each.updateError === undefined ? {} : { updateError: each.updateError }),
+    })
+    const computers: HealthComputer[] = [
+      { nodeId: self.id, name: self.name, local: true, online: true, ...version(self), ...crew(self.id) },
+      ...this.ctx.nodes.list().map(node => ({ nodeId: node.id, name: node.name, local: false, online: node.state === 'online', ...version(node), ...(node.problem === undefined ? {} : { problem: node.problem }), ...crew(node.id) })),
+    ]
+    const problems = new Map<string, HealthProblem>()
+    const told = new Set<string>()
+    for (const project of this.ctx.projects.list()) {
+      for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
+        const fields = record.fields
+        const rule = RULES.find(each => each.id === fields['rule'])
+        if (rule === undefined || typeof fields['cause'] !== 'string' || typeof fields['at'] !== 'number') continue
+        // Records from before they named their computer by id are matched by its name.
+        const found = computers.find(each => each.nodeId === fields['node']) ?? computers.find(each => each.name === fields['computer'])
+        const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
+        const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
+        // Over once its notice settled, or when it was not seen again for two windows.
+        const over = fields['quiet'] === true || now - at >= 2 * window
+        const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
+        // One line per cause on a computer: each app version tells it again, and the view shows the latest.
+        const key = `${found?.nodeId ?? computer}\0${rule.id}\0${fields['cause']}`
+        const before = problems.get(key)
+        if (before === undefined) {
+          told.add(`${key}\0${version}`)
+          problems.set(key, { id: record.id, nodeId: found?.nodeId ?? (typeof fields['node'] === 'string' ? fields['node'] : ''), computer, text: rule.line(computer, fields['cause']), fix: rule.fix(fields['cause']), version, at, times: 1, over, projects: [project.name] })
+          continue
+        }
+        if (!before.projects.includes(project.name)) before.projects.push(project.name)
+        if (!told.has(`${key}\0${version}`)) before.times += 1
+        if (at > before.at) { before.at = at; before.version = version; before.id = record.id }
+        before.over = before.over && over
+        told.add(`${key}\0${version}`)
+      }
+    }
+    // What still happens first, then the latest: the view shows what needs the person at the top.
+    return { computers, problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30) }
+  }
+
   private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
     const now = Date.parse(entry.ts)
@@ -180,11 +245,11 @@ export class Health extends Service {
       const recent = [...(this.seen.get(key) ?? []), { at: now, ...(entry.taskId ? { taskId: entry.taskId } : {}) }].filter(each => now - each.at < window).slice(-200)
       this.seen.set(key, recent)
       const count = rule.perTask === true ? new Set(recent.map(each => each.taskId).filter(Boolean)).size : recent.length
-      if (tell && count >= rule.limit) this.report(rule, cause, count, recent)
+      if (tell && count >= rule.limit) this.raise(rule, cause, count, recent)
     }
   }
 
-  private report(rule: Rule, cause: string, count: number, recent: ReadonlyArray<{ taskId?: string }>): void {
+  private raise(rule: Rule, cause: string, count: number, recent: ReadonlyArray<{ taskId?: string }>): void {
     const self = this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
     const signature = createHash('sha256').update(JSON.stringify([rule.id, cause, version, self.id])).digest('hex').slice(0, 16)
@@ -195,7 +260,12 @@ export class Health extends Service {
       const scope = projectScope(project.id)
       // Once per cause and version, and again when it came back after its notice was settled as over.
       const before = this.ctx.oplog.get(scope, RECORD, signature)
-      if (before !== undefined && before['quiet'] !== true) continue
+      if (before !== undefined && before['quiet'] !== true) {
+        // Already told: only note, now and then, that it still happens, so the Health view does not call it over.
+        const last = Math.max(typeof before['at'] === 'number' ? before['at'] : 0, typeof before['seenAt'] === 'number' ? before['seenAt'] : 0)
+        if (Date.now() - last >= STILL_MS) this.ctx.oplog.write(scope, RECORD, signature, { seenAt: Date.now() })
+        continue
+      }
       this.ctx.oplog.write(scope, RECORD, signature, { rule: rule.id, cause, computer: self.name, node: self.id, version, at: Date.now(), quiet: false })
       told = true
       if (rule.appTask && this.isApp(project)) {
