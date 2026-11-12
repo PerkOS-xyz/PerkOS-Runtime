@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { ASKED, noticeParts, plainNote, repairLine, settledBy } from '../src/shared/sparky-notes'
+import { ASKED, groupNotices, noticeParts, noticeSummary, plainNote, repairLine, settledBy } from '../src/shared/sparky-notes'
 
 const title = { code: 'TASK-69', name: 'Let the project title win over header buttons' }
 
@@ -71,3 +71,25 @@ it('shows "asked you" on a card only while that question is open', () => {
   expect(repairLine({ ...asked, status: 'Done' }, [{ taskId: 't' }])).toBeUndefined()
   expect(repairLine({ id: 't', status: 'Backlog' }, [])).toBeUndefined()
 })
+
+it('shows a notice that repeats itself as one row, and counts tasks and computers, not messages', () => {
+  const health = (count: number, ts: number, from = 'mini') => ({ id: `h${ts}`, from, text: `zkNexus’s Mac mini found no reviewer it could reach ${count} times in the last hour, so its tasks wait in Review.`, ts })
+  const notices = [
+    health(20, 3), health(28, 2), health(20, 1),
+    { id: 'a', from: 'studio', taskId: 't1', text: 'Stopped after 3 reviewer rounds', ts: 5 },
+    { id: 'b', from: 'studio', taskId: 't1', text: 'Needs you', action: { kind: 'review-again' as const, label: 'Review it again' }, ts: 4 },
+    health(22, 6, 'studio'),
+  ]
+  const rows = groupNotices(notices)
+  // Three reports of the same trouble on one computer are one row; another computer's is its own.
+  expect(rows.map(row => [row.message.id, row.all.length])).toEqual([['h3', 3], ['a', 1], ['b', 1], ['h6', 1]])
+  expect(rows[0]!.all.map(each => each.id)).toEqual(['h3', 'h2', 'h1'])
+  expect(noticeSummary(notices)).toBe('1 task · 2 computers')
+  expect(noticeSummary(notices.slice(0, 3))).toBe('1 computer')
+})
+
+it('keeps a name that carries its own capitals as its owner wrote it', () => {
+  expect(noticeParts({ text: 'zkNexus’s Mac mini found no reviewer it could reach 20 times in the last hour.' }).headline).toBe('zkNexus’s Mac mini found no reviewer it could reach 20 times in the last hour')
+  expect(noticeParts({ taskId: 't', text: 'waits for the reviewer.' }).headline).toBe('Waits for the reviewer')
+})
+

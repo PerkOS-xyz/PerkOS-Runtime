@@ -1,7 +1,7 @@
 import { useId, useState } from 'react'
 import { Check, ChevronDown, CircleAlert, Hourglass, MonitorSmartphone, Undo2 } from 'lucide-react'
 import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
-import { noticeParts, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
+import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
@@ -16,9 +16,11 @@ function remember(projectId: string, value: boolean): void {
 }
 
 /** One thing Sparky needs from the person: what, why in a line, the long part folded, and what to do. */
-function Note({ projectId, message, task, index, onOpen, onError }: {
+function Note({ projectId, message, same, task, index, onOpen, onError }: {
   projectId: string
   message: CoordinationMessage
+  /** Every notice this row stands for, itself included. */
+  same: readonly CoordinationMessage[]
   task: Task | undefined
   index: number
   onOpen: (task: Task) => void
@@ -40,6 +42,7 @@ function Note({ projectId, message, task, index, onOpen, onError }: {
         <div className="sparky-note-title">
           {task !== undefined && task.code !== undefined && <button type="button" className="sparky-note-code" onClick={() => onOpen(task)} title="Open the task">{task.code}</button>}
           <span className="sparky-note-task">{task?.name ?? 'Computer health'}</span>
+          {same.length > 1 && <span className="sparky-note-times" title={`Reported ${same.length} times`}>×{same.length}</span>}
         </div>
         <p className="sparky-note-headline" title={headline}>{headline}</p>
         {detail !== undefined && (
@@ -54,7 +57,7 @@ function Note({ projectId, message, task, index, onOpen, onError }: {
       <div className="sparky-note-actions">
         {message.action !== undefined && <button type="button" className="sparky-note-primary" disabled={busy} onClick={() => run(() => window.perkos.coordination.act(projectId, message.id))}>{message.action.label}</button>}
         {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>Open</button>}
-        <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label="Done" title="Done: I dealt with it" onClick={() => run(() => window.perkos.coordination.done(projectId, message.id))}><Check aria-hidden="true" /></button>
+        <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label="Done" title="Done: I dealt with it" onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
       </div>
     </li>
   )
@@ -76,15 +79,16 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   const [isFolded, setFolded] = useState(() => folded(projectId))
   const listId = useId()
   if (questions.length === 0 && handled.length === 0) return null
-  const computers = questions.filter(message => message.taskId === undefined).length
-  const summary = [questions.length - computers > 0 ? `${questions.length - computers} ${questions.length - computers === 1 ? 'task' : 'tasks'}` : '', computers > 0 ? `${computers} ${computers === 1 ? 'computer' : 'computers'}` : ''].filter(Boolean).join(' · ')
+  // Notices that repeat each other are one row, and the count is of what needs the person, not of messages.
+  const rows = groupNotices(questions)
+  const summary = noticeSummary(questions)
   const fold = (): void => { setFolded(value => { remember(projectId, !value); return !value }) }
   return (
     <section className="sparky-notes" aria-label={questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'} data-folded={isFolded}>
       <header>
         {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...(sparky.avatar === undefined ? {} : { avatar: sparky.avatar })} size={22} />}
         <strong>{questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}</strong>
-        {questions.length > 0 && <span className="sparky-notes-count">{questions.length}</span>}
+        {questions.length > 0 && <span className="sparky-notes-count">{rows.length}</span>}
         {summary !== '' && <span className="sparky-notes-summary">{summary}</span>}
         {questions.length > 0 && (
           <button type="button" className="ghost sparky-notes-fold" aria-expanded={!isFolded} aria-controls={listId} onClick={fold} title={isFolded ? 'Show what Sparky needs' : 'Fold away'}>
@@ -94,7 +98,7 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
       </header>
       {!isFolded && questions.length > 0 && (
         <ol id={listId} className="sparky-notes-list">
-          {questions.map((message, index) => <Note key={message.id} projectId={projectId} message={message} task={tasks.find(item => item.id === message.taskId)} index={index} onOpen={onOpen} onError={onError} />)}
+          {rows.map(({ message, all }, index) => <Note key={message.id} projectId={projectId} message={message} same={all} task={tasks.find(item => item.id === message.taskId)} index={index} onOpen={onOpen} onError={onError} />)}
         </ol>
       )}
       {handled.length > 0 && (
