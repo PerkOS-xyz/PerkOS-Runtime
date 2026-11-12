@@ -731,6 +731,8 @@ button { cursor: pointer; }
 .board-card-error { font-size: 12px; color: var(--danger); line-height: 1.4; }
 /* With a computer chip the foot can run out of room: the agent moves to its own line rather than being cut. */
 .board-card-foot:has(.board-computer) { flex-wrap: wrap; row-gap: 6px; }
+/* On a narrow card the agent goes under the priority whole, instead of breaking its name word by word. */
+.board-card-foot { flex-wrap: wrap; row-gap: 6px; }
 .board-computer { flex: none; }
 /* Changed on two computers at once: ember, like everything that waits for the person's hand. */
 .board-card[data-conflict='true'] { border-color: rgba(255, 106, 43, 0.4); }
@@ -2037,6 +2039,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .project-settings { max-height: calc(100dvh - 100px); padding: 14px; }
   .project-head-primary { flex-wrap: wrap; }
   .project-head .project-control-description { flex-basis: 100%; }
+  /* On a phone the header keeps to three lines so the board starts on the first screen: the title with + Task,
+     the cycle with the switch, and the views. The goal is read in Project settings. */
+  .project-head .project-control-title { order: 0; }
+  .project-head .project-control-task { order: 1; }
+  .project-head .project-control-progress { order: 2; }
+  .project-head .project-control-autoRun { order: 3; }
+  .project-head .project-control-startReady { order: 4; }
+  .project-head .project-control-description { display: none; }
+  .project-head-secondary { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .project-head-secondary::-webkit-scrollbar { display: none; }
+  .project-head-secondary .icon-label svg { display: none; }
 }
 
 /* Sidebar labels stay readable at every width. */
@@ -2105,6 +2118,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .user-version-full { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-version-short { display: none; }
 .user-version:hover { color: var(--text-muted); }
+/* On a phone the bar gives its five places the same width, and the version is read in Settings, under Health. */
+@media (max-width: 720px) {
+  .rail-tabs-home { flex: 2; }
+  .user-version { display: none; }
+}
 @media (720px < width < 1100px) {
   .app[data-rail-expanded='false'] .user-version { padding: 0 0 4px; text-align: center; }
   .app[data-rail-expanded='false'] .user-version-full { display: none; }
