@@ -1,7 +1,8 @@
+import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { X } from 'lucide-react'
-import type { Project } from '../../../shared/contract'
+import type { Project, Task } from '../../../shared/contract'
 import type { Crew } from './crews'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 
@@ -42,7 +43,7 @@ function Setting({ label, hint, children }: { label: string; hint: string; child
   </div>
 }
 
-export function ProjectSettings({ project, crews, readOnly, onCloseCycle }: { project: Project; crews: Crew[]; readOnly: boolean; onCloseCycle: () => void }) {
+export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; readOnly: boolean; onCloseCycle: () => void }) {
   const [typing, setTyping] = useState<string>()
   const access = project.access ?? 'ask'
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
@@ -78,6 +79,9 @@ export function ProjectSettings({ project, crews, readOnly, onCloseCycle }: { pr
       <Setting label="Review limit" hint="With this many tasks waiting in Review, computers start no new task on their own. 0 means no limit.">{(save, id) => <input id={id} type="number" min="0" max={REVIEW_LIMIT_MAX} key={project.reviewLimit} defaultValue={project.reviewLimit ?? REVIEW_LIMIT} onBlur={event => { const value = Number(event.target.value); if (value !== (project.reviewLimit ?? REVIEW_LIMIT)) save(() => window.perkos.projects.setReviewLimit(project.id, value)) }} />}</Setting>
       <Setting label="Task code prefix" hint={`Cards show ${project.key ?? 'TASK'}-12`}>{(save, id) => <input id={id} key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { const value = event.target.value; if (value !== project.key) save(() => window.perkos.projects.update(project.id, { key: value })) }} />}</Setting>
       <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>
+    </section>
+    <section className="project-settings-section project-stats" aria-labelledby="project-stats-title"><h2 id="project-stats-title">How this cycle is going</h2>
+      <ul>{statLines(boardStats(tasks)).map(line => <li key={line}>{line}</li>)}</ul>
     </section>
   </>
 }

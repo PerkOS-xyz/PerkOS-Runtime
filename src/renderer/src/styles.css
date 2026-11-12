@@ -2037,6 +2037,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-merge-summary { margin: 18px 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .project-merge-limits > summary { cursor: pointer; padding: 6px 0; }
 .project-cycle { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; }
+/* How the cycle is going: a few sentences, not a chart. */
+.project-stats ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.project-stats li { font-size: 12.5px; line-height: 1.5; color: var(--text-muted); }
+.project-stats li:first-child { color: var(--text); }
 .project-settings .setting-danger { color: var(--danger); border: 1px solid var(--line-strong); }
 .project-settings-about p { margin: 6px 0; font-size: 11px; color: var(--text-faint); }
 .project-head-secondary { flex-wrap: wrap; }
@@ -2204,5 +2208,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .health-problems span { font-size: 13px; line-height: 1.45; color: var(--text); }
 .health-problems small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); overflow-wrap: anywhere; }
 .health-problems li:not([data-over='true']) small { color: var(--warn); }
+.health-day { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.health-day li { font-size: 13px; line-height: 1.5; color: var(--text-muted); }
+.health-causes td:first-child { white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 640px) { .health-computers li { grid-template-columns: 10px minmax(0, 1fr); } .health-count { grid-column: 2; } }
 

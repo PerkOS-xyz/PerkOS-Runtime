@@ -15,7 +15,7 @@ import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { HealthComputer, HealthProblem, HealthReport, Project } from '../../shared/contract'
+import type { HealthComputer, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { projectScope } from './board'
 import type { LogEntry } from './log'
 import type {} from './coordinator'
@@ -41,6 +41,7 @@ export interface HealthConfig {
 const RECORD = 'health'
 /** How often a cause that keeps happening after it was told is noted again. */
 const STILL_MS = 10 * 60_000
+const DAY_MS = 24 * 60 * 60_000
 
 /** One kind of repeated failure and when it is worth a word. */
 interface Rule {
@@ -231,7 +232,38 @@ export class Health extends Service {
       }
     }
     // What still happens first, then the latest: the view shows what needs the person at the top.
-    return { computers, problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30) }
+    return { computers, problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30), day: this.day(now) }
+  }
+
+  /**
+   * This computer's last day, counted from its event log: the register of what
+   * worked and what stopped, which otherwise somebody has to put together by hand.
+   */
+  private day(now: number): HealthDay {
+    const day: HealthDay = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0, causes: [] }
+    const causes = new Map<string, { count: number; tasks: Set<string> }>()
+    const stopped = (entry: LogEntry): void => {
+      const data = entry.data as Record<string, unknown> | null
+      const raw = [data?.['reason'], data?.['message'], entry.msg].find((each): each is string => typeof each === 'string' && each.trim() !== '') ?? 'No reason recorded'
+      const text = causeOf(raw.replace(/^Waiting for you:\s*/i, ''))
+      const cause = causes.get(text) ?? { count: 0, tasks: new Set<string>() }
+      cause.count += 1
+      if (entry.taskId) cause.tasks.add(entry.taskId)
+      causes.set(text, cause)
+    }
+    for (const entry of this.ctx.get('log')?.query({ from: new Date(now - DAY_MS).toISOString().slice(0, 10) }) ?? []) {
+      const at = Date.parse(entry.ts)
+      if (!Number.isFinite(at) || at > now || now - at >= DAY_MS) continue
+      if (entry.event === 'task.finished') day.finished += 1
+      else if (entry.event === 'task.approved') day.approved += 1
+      else if (entry.event === 'task.sent_back') day.sentBack += 1
+      else if (entry.event === 'review.failed') { day.reviewsFailed += 1; stopped(entry) }
+      else if (entry.event === 'merge.blocked') { day.mergesStopped += 1; stopped(entry) }
+      else if (['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned'].includes(entry.event)) day.moved += 1
+      else if (entry.event === 'repair.asked' || entry.event === 'review.asked_person') day.asked += 1
+    }
+    day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
+    return day
   }
 
   private note(entry: LogEntry, tell = true): void {
