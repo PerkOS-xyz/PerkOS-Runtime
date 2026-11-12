@@ -25,6 +25,9 @@ const device: ApiHost = {
   openExternal: async () => undefined,
 }
 
+/** A linked computer: no folder picker either, but it is a computer. */
+const linkedComputer: ApiHost = { ...device, peer: 'linked-node' }
+
 /** The computer's own window, with a picker that returns the given folder. */
 const windowHost = (picked: string): ApiHost => ({ local: true, pickFolder: async () => picked, openExternal: async () => undefined })
 
@@ -68,9 +71,9 @@ describe('folders by their path', () => {
     expect(info.example.startsWith(homedir())).toBe(true)
   })
 
-  it('sets a project\'s folder from a typed path on another device', async () => {
+  it('sets a project\'s folder from a path typed on a linked computer', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, linkedComputer)
     await expect(call(handlers, 'projects.pickFolder', project.id)).rejects.toThrow('Choose a folder on the computer itself.')
     expect(await call(handlers, 'projects.setFolderPath', project.id, `${site}/`)).toBe(site)
     expect(ctx.projects.project(project.id)?.folder).toBe(site)
@@ -79,7 +82,7 @@ describe('folders by their path', () => {
   it('refuses a project path that is not a folder there, and keeps the folder it had', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     ctx.projects.setFolder(project.id, site)
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, linkedComputer)
     await expect(call(handlers, 'projects.setFolderPath', project.id, 'cafe-site')).rejects.toThrow(/full path from the top/)
     await expect(call(handlers, 'projects.setFolderPath', project.id, join(dataDir, 'gone'))).rejects.toThrow(/There is no folder at/)
     await expect(call(handlers, 'projects.setFolderPath', project.id, join(dataDir, 'notes.txt'))).rejects.toThrow(/is a file, not a folder/)
@@ -90,7 +93,7 @@ describe('folders by their path', () => {
 
   it('sets an agent chat\'s folder from a typed path', async () => {
     const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, linkedComputer)
     await expect(call(handlers, 'chats.pickFolder', bot.id)).rejects.toThrow('Choose a folder on the computer itself.')
     expect(await call(handlers, 'chats.setFolderPath', bot.id, site)).toBe(site)
     expect(ctx.chats.folder(bot.id)).toBe(site)
@@ -191,6 +194,30 @@ describe('what only a computer does', () => {
     expect(await call(handlers, 'chats.access', bot.id)).toBe('ask')
     const task = await call(handlers, 'tasks.create', { projectId: project.id, name: 'Write the menu' }) as { id: string }
     expect(ctx.projects.task(task.id)?.name).toBe('Write the menu')
+  })
+
+  it('keeps where agents work and what the repository sends away from a paired device', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' })
+    ctx.projects.setFolder(project.id, site)
+    await ctx.chats.setFolder(bot.id, site)
+    const { handlers } = createApi(ctx, device)
+    // Pointing an agent at another folder decides what it can write: the home folder, say.
+    await expect(call(handlers, 'projects.setFolderPath', project.id, homedir())).rejects.toThrow(refused)
+    await expect(call(handlers, 'chats.setFolderPath', bot.id, homedir())).rejects.toThrow(refused)
+    await expect(call(handlers, 'projects.clearFolder', project.id)).rejects.toThrow(refused)
+    await expect(call(handlers, 'chats.clearFolder', bot.id)).rejects.toThrow(refused)
+    for (const [name, ...args] of [['projects.git.branch', 'feat/menu'], ['projects.git.commit', 'Add the menu'], ['projects.git.push'], ['projects.git.pull'], ['projects.git.openPullRequest', 'Add the menu', '']] as const) {
+      await expect(call(handlers, name, project.id, ...args), name).rejects.toThrow(refused)
+    }
+    // Nor on another computer it can reach from here.
+    await expect(call(handlers, 'nodes.call', 'studio', 'projects.setFolderPath', [project.id, homedir()])).rejects.toThrow(refused)
+    await expect(call(handlers, 'nodes.call', 'studio', 'projects.git.push', [project.id])).rejects.toThrow(refused)
+    expect(ctx.projects.project(project.id)?.folder).toBe(site)
+    expect(ctx.chats.folder(bot.id)).toBe(site)
+    // It still sees what changed there.
+    expect(await call(handlers, 'projects.git.status', project.id)).toMatchObject({ repo: false })
+    expect(await call(handlers, 'projects.git.diff', project.id)).toBe('')
   })
 
   it('lets the computer itself and a linked computer do both', async () => {

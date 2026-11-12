@@ -52,12 +52,16 @@ export type Handler = (...args: unknown[]) => unknown
 
 /**
  * Calls that widen what an agent can reach or change who the agents are: how far a chat or a project reaches, the
- * commands a project allows without asking, and the agents themselves. A computer makes them, from its own window
- * or from a linked computer; a paired phone or browser never does, since whoever holds it would hold the computer.
+ * commands a project allows without asking, and the agents themselves. So is the folder an agent works in, which
+ * decides what it can write, and what a project's repository keeps and sends to GitHub. A computer makes them, from
+ * its own window or from a linked computer; a paired phone or browser never does, since whoever holds it would hold
+ * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'bots.create', 'bots.update', 'bots.remove',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
+  'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
+  'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
@@ -254,7 +258,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.setFolder(projectId, folder)
       return folder
     },
-    // A device with no folder picker types the folder's path; it is checked here, on the computer that owns it.
+    // A linked computer has no folder picker here: it types the folder's path, checked on the computer that owns it.
     'projects.setFolderPath': (id, path) => {
       const projectId = text(id, 'project')
       if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
