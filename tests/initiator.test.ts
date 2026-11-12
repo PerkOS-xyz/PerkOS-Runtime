@@ -90,8 +90,11 @@ it('keeps who set each step of a task going: the window, a paired device, a link
 
   await call(tablet, 'tasks.start', task.id)
   await inReview(task)
+  // The task itself keeps who added it and who started it last, for every computer that works on the project.
+  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person', startedBy: 'person:Kitchen tablet' })
   await call(studio, 'tasks.sendBack', task.id, 'Add the prices.')
   await inReview(task)
+  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person', startedBy: 'computer:node-studio' })
   await call(windowHost, 'tasks.approve', task.id)
 
   expect(ctx.projects.task(task.id)?.status).toBe('Done')
@@ -121,8 +124,12 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await expect.poll(() => ctx.work.states().length).toBe(0)
   expect(steps(task)).toEqual(['task.created null', 'task.started sparky', 'task.stopped person', 'task.run_finished sparky'])
 
+  expect(ctx.projects.task(task.id)?.createdBy).toBeUndefined()
+  expect(ctx.projects.task(task.id)?.startedBy).toBe('sparky')
   hold = undefined
+  // Started again with nobody named: the last starter is not kept as if it were this one's.
   ctx.work.start(task.id)
+  expect(ctx.projects.task(task.id)?.startedBy).toBeUndefined()
   await inReview(task)
   ctx.work.sendBack(task.id, 'Add the prices.', 'reviewer')
   await inReview(task)

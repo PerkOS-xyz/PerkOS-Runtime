@@ -234,6 +234,13 @@ export interface Task {
   /** The note the work was sent back with, and who sent it: the person, the reviewer agent, or Sparky. */
   feedback?: string
   feedbackBy?: FeedbackBy
+  /**
+   * Who added the task and who had it started last, as the journal writes them: `person`, `person:<device>`,
+   * `computer:<node id>`, `reviewer` or `sparky`. Absent when nobody is known, never guessed. Every computer that
+   * works on the project reads the same, so each can tell work a person set going from work that runs on its own.
+   */
+  createdBy?: string
+  startedBy?: string
   /** GitHub owner/repo recorded by the host before the task's agent starts. */
   pushRepo?: string
   /** The branch and working copy kept for this task's runs. */
