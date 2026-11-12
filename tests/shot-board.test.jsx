@@ -21,7 +21,10 @@ it('renders the screenshot board without console errors', async () => {
   try {
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
-    expect(host.querySelector('[data-shot-ready]')).toBeTruthy()
+    expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe('false')
+    expect(host.querySelector('.app > .frame')).toBeTruthy()
+    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
   } finally {
     await act(async () => root.unmount())
