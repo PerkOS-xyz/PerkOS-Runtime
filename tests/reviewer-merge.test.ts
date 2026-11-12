@@ -25,7 +25,10 @@ const github = async (args: string[]) => {
   if (route.endsWith('/pulls/1')) return JSON.stringify(response(route, { state: merged ? 'closed' : 'open', number: 1, head: { ref: 'task', sha: head, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } }))
   return JSON.stringify({ default_branch: 'main' })
 }
-const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved) }
+/** What the merge reported while it ran; pauses between tries are skipped. */
+let pauses: number[], retries: string[], failures: string[][]
+const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ label: string; note?: string }>) => { failures.push(checks.map(check => `${check.label}: ${check.note ?? ''}`)) } }
+const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
   sh(dir, 'init', '-q', '--bare', '-b', 'main', origin); sh(dir, 'clone', '-q', origin, repo)
@@ -33,6 +36,7 @@ beforeEach(() => {
   write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); base = head
   sh(repo, 'push', '-qu', 'origin', 'main'); sh(repo, 'switch', '-qc', 'task'); write('feature', 'new\n'); commit()
   merged = false; response = (_route, value) => value; approved = () => true
+  pauses = []; retries = []; failures = []
   project = { id: 'p', orgId: 'o', name: 'P', goal: '', review: 'reviewer', access: 'full', createdAt: 1, updatedAt: 1 }
   task = { id: 't', projectId: 'p', name: 'T', prompt: '', agentId: 'author', ownerNode: 'owner', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 1 }
   review = { id: 'r', projectId: 'p', taskId: 't', round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: 'other', nodeName: 'Other', state: 'approved', note: '', createdAt: 1, finishedAt: 2, source: '', prompt: '' }
@@ -125,6 +129,54 @@ it('rechecks person decision after checks', async () => {
 it('rechecks the default branch after checks', async () => {
   response = (route, value) => route.includes('/git/ref/') ? { object: { sha: 'moved' } } : value
   expect(await run()).toContain('default branch changed'); expect(merged).toBe(false)
+  // It keeps moving: three tries in all, then the person hears about it.
+  expect(retries).toEqual(['default branch changed during checks', 'default branch changed during checks'])
+})
+it('tries again by itself when another merge moved the default branch during the checks', async () => {
+  let moved = true
+  response = (route, value) => {
+    if (!route.includes('/git/ref/') || !moved) return value
+    moved = false
+    return { object: { sha: 'moved' } }
+  }
+  expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(merged).toBe(true)
+  expect(retries).toEqual(['default branch changed during checks'])
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
+})
+it('runs a check that failed once more, and reports what it printed', async () => {
+  // A check that fails the first time it runs and passes after, like a test that fails now and then.
+  const script = join(dir, 'flaky.cjs')
+  writeFileSync(script, `const fs = require('fs'); const seen = ${JSON.stringify(join(dir, 'seen'))}; if (!fs.existsSync(seen)) { fs.writeFileSync(seen, '1'); console.error('boom: 1 test failed'); process.exit(1) }`)
+  advance('perkos.json', JSON.stringify({ checks: [`node ${JSON.stringify(script)}`] }))
+  expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(retries).toHaveLength(1)
+  expect(retries[0]).toMatch(/^checks: /)
+  expect(failures).toHaveLength(1)
+  expect(failures[0]![0]).toContain('boom: 1 test failed')
+})
+it('asks the person when a check fails twice in a row', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "console.error(\'still broken\'); process.exit(1)"'] }))
+  expect(await run()).toMatch(/^Waiting for you: checks: /)
+  expect(merged).toBe(false)
+  expect(retries).toHaveLength(1)
+  expect(failures).toHaveLength(2)
+  expect(failures[1]![0]).toContain('still broken')
+})
+it('waits for GitHub to work out whether a pull request can merge', async () => {
+  project.review = 'person'
+  let asked = 0
+  const slowGithub = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    // Right after the default branch moves, GitHub answers "not known yet" for a few seconds.
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = ++asked > 2 ? true : null
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', slowGithub, approved, head, options)).toContain('Merged by')
+  expect(merged).toBe(true)
+  expect(pauses).toEqual([4000, 4000])
 })
 it('requires setup permission', async () => {
   vi.spyOn(setup, 'runWorktreeSetup').mockResolvedValue('skipped')
