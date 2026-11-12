@@ -470,7 +470,7 @@ class SubscriptionRuntime implements BotRuntime {
           yield* this.vendor.read(line, state)
         }
       } else {
-        yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, github ? { [GITHUB_TOKEN_ENV]: github.token, PERKOS_APPROVAL_MCP_BEARER: approvals.server.token } : {})
+        yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, { PERKOS_APPROVAL_MCP_BEARER: approvals.server.token, ...(github ? { [GITHUB_TOKEN_ENV]: github.token } : {}) })
       }
       if (this.lapsed) {
         this.lapsed = false

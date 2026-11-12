@@ -39,7 +39,7 @@ export interface AgentInput extends ChatInput {
    * absent (a board task), the vendor refuses anything outside the allow list
    * without asking.
    */
-  approvals?: { url: string; token: string; toolName: string; github?: { url: string } }
+  approvals?: { url: string; /** Reaches the CLI through its environment (`PERKOS_APPROVAL_MCP_BEARER`), never its arguments. */ token: string; toolName: string; github?: { url: string } }
   /** Commands the person also allows in Ask first, such as `npm run e2e`. */
   allow?: readonly string[]
 }
@@ -377,8 +377,10 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
     // for anything else. `ask: CLAUDE_ASK_FROM_HOST` wins over `allow`, so
     // every bash and write call reaches the host; read and search sit on
     // `allow` and run free.
+    // Neither endpoint's token is written here: arguments show in the computer's process list. The CLI reads
+    // them from its environment, where the host puts them for this one turn.
     const settings = { permissions: { allow: [...CLAUDE_SAFE_ALLOW, ...(approvals.github ? ['mcp__perkos_github__github_status', 'mcp__perkos_github__pr_status', 'mcp__perkos_github__pr_threads'] : [])], ask: CLAUDE_ASK_FROM_HOST as unknown as string[] } }
-    const mcp = { mcpServers: { ...(approvals.github ? { perkos_github: { type: 'http', url: approvals.github.url, headers: { authorization: 'Bearer ${PERKOS_GITHUB_MCP_BEARER}' } } } : {}), perkos: { type: 'http', url: approvals.url, headers: { authorization: approvals.github ? 'Bearer ${PERKOS_APPROVAL_MCP_BEARER}' : `Bearer ${approvals.token}` } } } }
+    const mcp = { mcpServers: { ...(approvals.github ? { perkos_github: { type: 'http', url: approvals.github.url, headers: { authorization: 'Bearer ${PERKOS_GITHUB_MCP_BEARER}' } } } : {}), perkos: { type: 'http', url: approvals.url, headers: { authorization: 'Bearer ${PERKOS_APPROVAL_MCP_BEARER}' } } } }
     return [
       '--permission-mode', 'default',
       '--settings', JSON.stringify(settings),

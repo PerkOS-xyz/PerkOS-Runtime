@@ -65,7 +65,9 @@ function arg(name) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] :
 const mcpConfig = JSON.parse(arg('--mcp-config') ?? '{}')
 const server = Object.values(mcpConfig.mcpServers ?? {})[0]
 const url = server.url
-const headers = { 'content-type': 'application/json', ...(server.headers ?? {}) }
+// As the real CLI does, a header may name a variable of its environment instead of holding the value.
+const named = Object.fromEntries(Object.entries(server.headers ?? {}).map(([key, value]) => [key, value.replace(/\\$\\{(\\w+)\\}/g, (_, name) => env[name] ?? '')]))
+const headers = { 'content-type': 'application/json', ...named }
 const calls = JSON.parse(env.PERKOS_FAKE_CALLS ?? '[]')
 let nextId = 0
 async function rpc(body) {
