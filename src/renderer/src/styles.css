@@ -1111,7 +1111,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 /* ── chats beside a project: the project chat first, then each agent ─ */
 
-.room-tabs { display: flex; flex-wrap: nowrap; gap: 5px; padding: 9px 10px 7px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 24px), transparent); }
+.room-tabs-wrap { position: relative; min-width: 0; }
+.room-tabs { display: flex; flex-wrap: nowrap; gap: 5px; padding: 9px 10px 7px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; --fade-left: #000 0px; --fade-right: #000 100%; -webkit-mask-image: linear-gradient(90deg, var(--fade-left), var(--fade-right)); mask-image: linear-gradient(90deg, var(--fade-left), var(--fade-right)); }
+.room-tabs[data-fade-left='true'] { --fade-left: transparent 0px, #000 28px; }
+.room-tabs[data-fade-right='true'] { --fade-right: #000 calc(100% - 28px), transparent 100%; }
+.room-tabs > .room-pick { flex-shrink: 0; max-width: calc(100% - 56px); }
+.room-tabs-more { position: absolute; z-index: 1; top: 0; bottom: 1px; width: 28px; padding: 0; border: 0; background: transparent; color: var(--text-muted); font-size: 11px; cursor: pointer; }
+.room-tabs-before { left: 0; }
+.room-tabs-after { right: 0; }
 .room-picker::-webkit-scrollbar { display: none; }
 .room-pick { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 10px 4px 5px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--text-muted); font-size: 12.5px; font-weight: 600; transition: color 160ms ease, border-color 160ms ease, background 160ms ease; }
 .room-pick > span:not(.room-pick-team):not(.room-pick-count) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
