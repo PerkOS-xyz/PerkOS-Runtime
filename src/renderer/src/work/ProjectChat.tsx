@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Users } from 'lucide-react'
 import type { Bot, ChatMessage, Project, Task, WorkState } from '../../../shared/contract'
@@ -38,25 +39,73 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   const withTask = members.map(bot => ({ bot, task: tasks.find(task => task.agentId === bot.id && task.status !== 'Done') })).find(item => item.task !== undefined)
   const reviewing = agent === undefined ? [] : tasks.filter(task => task.reviews?.some(review => review.agentId === agent.id && review.id === task.reviewAttempt))
   const who = agent ?? sparky
+  const tabsRef = useRef<HTMLDivElement>(null)
+  const [overflow, setOverflow] = useState({ left: false, right: false, before: 0, after: 0 })
+  const tabLayout = JSON.stringify(members.map(bot => [bot.id, bot.name, tasks.filter(task => task.agentId === bot.id).length]))
+
+  useLayoutEffect(() => {
+    const strip = tabsRef.current
+    if (strip === null) return
+    const tabs = Array.from(strip.querySelectorAll<HTMLElement>('[role="tab"]'))
+    const measure = () => {
+      const bounds = strip.getBoundingClientRect()
+      const left = strip.scrollLeft > 1
+      const right = strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 1
+      const start = bounds.left + (left ? 28 : 0)
+      const end = bounds.left + strip.clientWidth - (right ? 28 : 0)
+      const before = tabs.filter(tab => tab.getBoundingClientRect().left < start - 1).length
+      const after = tabs.filter(tab => tab.getBoundingClientRect().right > end + 1).length
+      setOverflow(previous => previous.left === left && previous.right === right && previous.before === before && previous.after === after
+        ? previous : { left, right, before, after })
+    }
+    const reveal = () => {
+      const selected = strip.querySelector<HTMLElement>('[aria-selected="true"]')
+      if (selected !== null && strip.clientWidth > 0) {
+        const bounds = strip.getBoundingClientRect()
+        const tab = selected.getBoundingClientRect()
+        const available = strip.clientWidth - 56
+        // An oversized tab is aligned to its start so its label stays visible.
+        if (tab.left < bounds.left + 28 || tab.width > available) {
+          strip.scrollLeft += tab.left - bounds.left - 28
+        } else if (tab.right > bounds.left + strip.clientWidth - 28) {
+          strip.scrollLeft += tab.right - bounds.left - strip.clientWidth + 28
+        }
+      }
+      measure()
+    }
+    reveal()
+    strip.addEventListener('scroll', measure, { passive: true })
+    const observer = new ResizeObserver(reveal)
+    observer.observe(strip)
+    tabs.forEach(tab => observer.observe(tab))
+    return () => {
+      strip.removeEventListener('scroll', measure)
+      observer.disconnect()
+    }
+  }, [project.id, speaker, tabLayout])
 
   return (
     <section className="room" aria-label={agent === undefined ? 'Project chat' : `Chat with ${agent.name} about ${project.name}`}>
-      <div className="room-picker room-tabs" role="tablist" aria-label="Who to talk to">
-        <button type="button" role="tab" className="room-pick" aria-selected={agent === undefined} onClick={() => onSpeaker(undefined)}>
-          <span className="room-pick-team" aria-hidden="true"><Users /></span>
-          <span>Project chat</span>
-          {sparky !== undefined && busy(sparky.id) && <i className="room-pick-busy" aria-label="answering" />}
-        </button>
-        {members.map(bot => {
-          const count = tasks.filter(task => task.agentId === bot.id).length
-          return (
-            <button key={bot.id} type="button" role="tab" className="room-pick" aria-selected={bot.id === speaker} title={`${bot.name}: ${count === 0 ? 'no tasks here yet' : `${count} ${count === 1 ? 'task' : 'tasks'} here`}`} onClick={() => onSpeaker(bot.id)}>
-              <AgentOrb name={bot.name} role={bot.role} {...faceOf(bot)} size={22} thinking={busy(bot.id)} />
-              <span>{bot.name}</span>
-              {count > 0 && <span className="room-pick-count">{count}</span>}
-            </button>
-          )
-        })}
+      <div className="room-tabs-wrap">
+        {overflow.left && <button type="button" className="room-tabs-more room-tabs-before" aria-label={`${overflow.before} tabs hidden to the left. Scroll left`} onClick={() => tabsRef.current?.scrollBy({ left: -tabsRef.current.clientWidth * 0.75, behavior: 'smooth' })}>‹{overflow.before}</button>}
+        <div ref={tabsRef} className="room-picker room-tabs" data-fade-left={overflow.left} data-fade-right={overflow.right} role="tablist" aria-label="Who to talk to">
+          <button type="button" role="tab" className="room-pick" aria-selected={agent === undefined} onClick={() => onSpeaker(undefined)}>
+            <span className="room-pick-team" aria-hidden="true"><Users /></span>
+            <span>Project chat</span>
+            {sparky !== undefined && busy(sparky.id) && <i className="room-pick-busy" aria-label="answering" />}
+          </button>
+          {members.map(bot => {
+            const count = tasks.filter(task => task.agentId === bot.id).length
+            return (
+              <button key={bot.id} type="button" role="tab" className="room-pick" aria-selected={bot.id === speaker} title={`${bot.name}: ${count === 0 ? 'no tasks here yet' : `${count} ${count === 1 ? 'task' : 'tasks'} here`}`} onClick={() => onSpeaker(bot.id)}>
+                <AgentOrb name={bot.name} role={bot.role} {...faceOf(bot)} size={22} thinking={busy(bot.id)} />
+                <span>{bot.name}</span>
+                {count > 0 && <span className="room-pick-count">{count}</span>}
+              </button>
+            )
+          })}
+        </div>
+        {overflow.right && <button type="button" className="room-tabs-more room-tabs-after" aria-label={`${overflow.after} tabs hidden to the right. Scroll right`} onClick={() => tabsRef.current?.scrollBy({ left: tabsRef.current.clientWidth * 0.75, behavior: 'smooth' })}>{overflow.after}›</button>}
       </div>
 
       <header className="room-head">
