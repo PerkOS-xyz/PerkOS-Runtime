@@ -190,9 +190,13 @@ it('shows what Sparky says about the work on every linked computer, and a repeat
   ctx.projectChat.note(project.id, 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.')
   expect(events).toHaveLength(1)
   expect(events[0]).toMatchObject({ type: 'turn/done', chatId: projectChatId(project.id), message: { source: 'Sparky', content: 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.' } })
+  // Each line is written at its own moment: lines of the same millisecond have no order in time to check.
+  const later = async (): Promise<void> => { const before = Date.now(); while (Date.now() === before) await new Promise(resolve => setTimeout(resolve, 1)) }
+  await later()
   // The same line arrives from a linked computer through the shared log: the open window hears of it too.
-  ctx.oplog.write(`project:${project.id}`, 'chat-note', 'from-the-mini', { text: 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.', at: Date.now() + 1, from: 'mini', fromName: 'Mac mini' })
+  ctx.oplog.write(`project:${project.id}`, 'chat-note', 'from-the-mini', { text: 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.', at: Date.now(), from: 'mini', fromName: 'Mac mini' })
   expect(events).toHaveLength(2)
+  await later()
   ctx.projectChat.note(project.id, 'TASK-8 Prices: Sparky sent it back: checks failed.')
   const history = ctx.projectChat.history(project.id)
   expect(history.map(line => line.content)).toEqual([

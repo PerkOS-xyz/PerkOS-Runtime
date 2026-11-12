@@ -187,7 +187,8 @@ export class ProjectChat extends Service {
       .flatMap(each => typeof each.fields['text'] === 'string' && typeof each.fields['at'] === 'number'
         ? [{ id: each.id, role: 'assistant' as const, content: each.fields['text'], at: each.fields['at'], source: 'Sparky', ...(sparky ? { botId: sparky.id } : {}) }]
         : [])
-      .sort((a, b) => a.at - b.at)
+      // Two lines written in the same millisecond keep one order, the same on every computer.
+      .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1))
       .slice(-NOTES_SHOWN)
   }
 
