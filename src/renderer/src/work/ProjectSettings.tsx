@@ -5,6 +5,7 @@ import { X } from 'lucide-react'
 import type { Project, Task } from '../../../shared/contract'
 import type { Crew } from './crews'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
+import { useOnDevice } from '../remote/device'
 
 export function reviewMergeSummary(review: Project['review'], automatic: boolean, merger?: string): string {
   const reviewer = review === 'reviewer' ? 'the Reviewer agent reviews' : 'you review'
@@ -45,6 +46,8 @@ function Setting({ label, hint, children }: { label: string; hint: string; child
 
 export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; readOnly: boolean; onCloseCycle: () => void }) {
   const [typing, setTyping] = useState<string>()
+  // A paired phone or browser sees the folder; it is chosen at a computer.
+  const onDevice = useOnDevice()
   const access = project.access ?? 'ask'
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
   const merger = candidates.find(item => item.nodeId === project.merger?.nodeId && item.agentId === project.merger?.agentId)
@@ -53,12 +56,12 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
   return <>
     <section className="project-settings-section"><h2>Workspace</h2>
-      <Setting label="Folder" hint="Agents work in this folder on this computer.">{(save, id) => typing !== undefined
+      <Setting label="Folder" hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{(save, id) => typing !== undefined
         ? <FolderPathField example={typing} current={project.folder} onChoose={path => save(async () => { await window.perkos.projects.setFolderPath(project.id, path); setTyping(undefined) })} onCancel={() => setTyping(undefined)} />
         : <div className="folder-chip" id={id}>
           <code title={project.folder}>{project.folder ?? 'No folder selected'}</code>
-          <button type="button" className="folder-link" onClick={() => { void chooseFolder(async () => { await save(() => window.perkos.projects.pickFolder(project.id)) }, setTyping).catch(failure => save(() => Promise.reject(failure))) }}>{project.folder ? 'Change' : 'Choose'}</button>
-          {project.folder && <button type="button" className="folder-clear" aria-label="Stop working in this folder" onClick={() => save(() => window.perkos.projects.clearFolder(project.id))}><X size={13} /></button>}
+          {!onDevice && <button type="button" className="folder-link" onClick={() => { void chooseFolder(async () => { await save(() => window.perkos.projects.pickFolder(project.id)) }, setTyping).catch(failure => save(() => Promise.reject(failure))) }}>{project.folder ? 'Change' : 'Choose'}</button>}
+          {!onDevice && project.folder && <button type="button" className="folder-clear" aria-label="Stop working in this folder" onClick={() => save(() => window.perkos.projects.clearFolder(project.id))}><X size={13} /></button>}
         </div>}
       </Setting>
       {project.folder !== undefined && <Setting label="Access" hint="Ask first limits commands. Full access allows any command on this computer.">{(save, id) => <select id={id} aria-describedby={`${id}-hint`} value={access} onChange={event => { const value = event.target.value as 'ask' | 'full'; save(() => window.perkos.projects.setAccess(project.id, value)) }}><option value="ask">Ask first</option><option value="full">Full access</option></select>}</Setting>}

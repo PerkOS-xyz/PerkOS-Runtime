@@ -892,7 +892,7 @@ export type CoreEvent =
 
 /** How a device chooses a folder on the computer that owns it. */
 export interface FolderInfo {
-  /** True for the computer's own window, which has the native folder picker; other devices type a path. */
+  /** True for the computer's own window, which has the native folder picker; a linked computer types a path. */
   picker: boolean
   /** The computer's home folder. */
   home: string
