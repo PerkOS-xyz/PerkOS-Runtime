@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type ApiHost, createApi, type Handler } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -212,4 +212,66 @@ it('refuses merge acceptance from a remote caller including a linked agent', asy
 it('does not expose forwarded merge decisions to an ordinary remote client', async () => {
   const { handlers } = createApi(ctx, device)
   await expect(call(handlers, 'tasks.windowMergeDecision', 'task', 'request', true)).rejects.toThrow('linked desktop window')
+})
+
+describe('a device that may only look', () => {
+  const looking: ApiHost = { ...device, scope: 'view' }
+
+  it('reads the agents, the board and the chats, and changes nothing', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: 'Cook well.' })
+    const { handlers } = createApi(ctx, looking)
+    expect(await call(handlers, 'bots.list')).toHaveLength(ctx.bots.list().length)
+    expect((await call(handlers, 'projects.list') as Array<{ id: string }>).map(each => each.id)).toContain(project.id)
+    expect(await call(handlers, 'tasks.list', project.id)).toEqual([])
+    expect(await call(handlers, 'chats.history', bot.id)).toEqual([])
+    expect(await call(handlers, 'remote.me')).toEqual({ scope: 'view' })
+
+    await expect(call(handlers, 'tasks.create', { projectId: project.id, name: 'Write the menu' })).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'chats.send', bot.id, 'Delete the menu')).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'projects.chat.send', project.id, 'Ship it')).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'tasks.approve', 'task')).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'tasks.sendBack', 'task', 'Again')).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'projects.setAutoRun', project.id, true)).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'projects.remove', project.id)).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'projects.git.push', project.id)).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'projects.setFolderPath', project.id, site)).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'knowledge.write', 'global', 'note.md', 'x')).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'brakes.stop')).rejects.toThrow(VIEW_ONLY)
+    expect(await call(handlers, 'tasks.list', project.id)).toEqual([])
+    expect(ctx.projects.project(project.id)?.folder).toBeUndefined()
+  })
+
+  it('cannot act through another computer either', async () => {
+    const { handlers } = createApi(ctx, looking)
+    await expect(call(handlers, 'nodes.call', 'studio', 'tasks.create', [{ projectId: 'p', name: 'Write the menu' }])).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'nodes.call', 'studio', 'chats.send', ['bot', 'Hello'])).rejects.toThrow(VIEW_ONLY)
+    // Not by asking that computer to pass the call on, where nothing would know it came from this device.
+    await expect(call(handlers, 'nodes.call', 'studio', 'nodes.call', ['mini', 'tasks.create', []])).rejects.toThrow(VIEW_ONLY)
+    await expect(call(handlers, 'nodes.send', 'studio', 'bot', 'Hello')).rejects.toThrow(VIEW_ONLY)
+    // Looking there is let through: only the missing link stops it here.
+    await expect(call(handlers, 'nodes.call', 'studio', 'tasks.list', ['p'])).rejects.not.toThrow(VIEW_ONLY)
+  })
+
+  it('names only calls that exist, and none that a computer keeps to itself', () => {
+    const { handlers } = createApi(ctx, windowHost(site))
+    for (const name of VIEW_CALLS) {
+      expect(Object.hasOwn(handlers, name), name).toBe(true)
+      expect(COMPUTER_ONLY.has(name) || WINDOW_ONLY.has(name), name).toBe(false)
+      // What only reads never sets, sends, makes or removes. The one exception is where the person is looking.
+      if (name === 'orgs.setActive') continue
+      expect(name, name).not.toMatch(/\.(set\w*|send|create|update|remove|write|approve|start|stop|clear|act|apply|link|unlink|pair|revoke|enable|disable)$/)
+    }
+  })
+
+  it('leaves a device that may act, a linked computer and the window as they were', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    for (const host of [device, { ...device, scope: 'act' as const }, { ...device, peer: 'linked-node', scope: 'view' as const }, windowHost(site)]) {
+      const task = await call(createApi(ctx, host).handlers, 'tasks.create', { projectId: project.id, name: 'Write the menu' }) as { id: string }
+      expect(ctx.projects.task(task.id)?.name).toBe('Write the menu')
+    }
+    expect(await call(createApi(ctx, device).handlers, 'remote.me')).toEqual({ scope: 'act' })
+    expect(await call(createApi(ctx, windowHost(site)).handlers, 'remote.me')).toBeUndefined()
+    expect(await call(createApi(ctx, { ...device, peer: 'linked-node' }).handlers, 'remote.me')).toBeUndefined()
+  })
 })

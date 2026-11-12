@@ -14,7 +14,7 @@ import { networkInterfaces } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
-import type { CoreEvent, DeviceView, RemoteStatus } from '../shared/contract'
+import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared/contract'
 import { type ApiHost, createApi } from './api'
 import type {} from './core/nodes'
 import { readJson, writeJson } from './core/store'
@@ -65,6 +65,8 @@ interface Device {
   lastSeenAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
+  /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
+  scope?: DeviceScope
 }
 
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
@@ -173,10 +175,11 @@ export class RemoteAccess {
     let session = this.sessions.get(deviceId)
     if (session === undefined) {
       // Another computer with PerkOS Runtime says which node it is when it links; a phone does not.
-      const nodeId = this.devices().find(device => device.id === deviceId)?.nodeId
+      const paired = this.devices().find(device => device.id === deviceId)
+      const nodeId = paired?.nodeId
       const host: ApiHost = {
         local: false,
-        ...(nodeId === undefined ? {} : { peer: nodeId }),
+        ...(nodeId === undefined ? { scope: paired?.scope ?? 'act' } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },
@@ -231,7 +234,7 @@ export class RemoteAccess {
         pairedAt: device.pairedAt,
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
-        ...(device.nodeId === undefined ? {} : { computer: true }),
+        ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -290,6 +293,31 @@ export class RemoteAccess {
       if (session.idle !== undefined) clearTimeout(session.idle)
       session.api.dispose()
       this.sessions.delete(deviceId)
+    }
+    this.changed()
+    return this.status()
+  }
+
+  /**
+   * Change what a paired phone or browser may do. Its connection is closed so that it comes back with the new
+   * limits: the calls it may make are decided when its session starts.
+   * @param deviceId - the device.
+   * @param scope - `view` to only look, `act` to also talk to the agents and approve their work.
+   */
+  setScope(deviceId: string, scope: DeviceScope): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    writeJson(this.devicesFile, this.devices().map(each => (each.id === deviceId ? { ...each, scope } : each)))
+    const session = this.sessions.get(deviceId)
+    if (session !== undefined) {
+      if (session.idle !== undefined) clearTimeout(session.idle)
+      session.api.dispose()
+      this.sessions.delete(deviceId)
+    }
+    for (const client of this.sockets.clients) {
+      // Ended at once, not asked to close: until it closes, a connection still answers with its old limits.
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
     }
     this.changed()
     return this.status()
