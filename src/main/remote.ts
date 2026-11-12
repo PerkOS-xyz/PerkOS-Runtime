@@ -307,11 +307,21 @@ export class RemoteAccess {
     const server = createServer((request, response) => void this.handle(request, response))
     server.on('upgrade', (request, socket, head) => {
       const params = new URL(request.url ?? '/', 'http://local').searchParams
-      const deviceId = this.admit(request, params)
-      if (deviceId === undefined) {
+      const admitted = this.admit(request, params)
+      if (admitted === undefined) {
         socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
         return
       }
+      if (admitted.reload) {
+        // A page loaded before this version: it gets nothing but the word to load the page again, which then asks
+        // for a ticket. Refusing it would read there as "unpaired", and the device would forget its token.
+        this.sockets.handleUpgrade(request, socket, head, client => {
+          client.send(JSON.stringify({ reset: true, seq: this.seq, boot: this.boot }))
+          client.close(4426, 'Load the page again')
+        })
+        return
+      }
+      const deviceId = admitted.deviceId
       const since = Number(params.get('since'))
       const boot = params.get('boot') ?? undefined
       this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
@@ -410,9 +420,10 @@ export class RemoteAccess {
   /**
    * Who may open a connection: the holder of a ticket, which a browser asks for first because it cannot send a
    * header with a WebSocket, or a program that sends its token in the header.
-   * @returns the device the connection belongs to, or undefined when it may not connect.
+   * @returns the device the connection belongs to, and whether all it may be told is to load the page again;
+   *   undefined when it may not connect.
    */
-  private admit(request: IncomingMessage, params: URLSearchParams): string | undefined {
+  private admit(request: IncomingMessage, params: URLSearchParams): { deviceId: string; reload: boolean } | undefined {
     if (!nearby(request.socket.remoteAddress)) return undefined
     const ticket = params.get('ticket')
     if (ticket !== null && ticket !== '') {
@@ -421,14 +432,15 @@ export class RemoteAccess {
       this.tickets.delete(key)
       if (found === undefined || found.expiresAt <= Date.now()) return undefined
       // Unpaired since it asked: the ticket goes with the device.
-      return this.devices().some(device => device.id === found.deviceId) ? found.deviceId : undefined
+      return this.devices().some(device => device.id === found.deviceId) ? { deviceId: found.deviceId, reload: false } : undefined
     }
     const named = this.authorize(request)
-    if (named !== undefined) return named
-    // A linked computer on an older version still names its token in the address. Only a computer may: a browser
-    // always runs the page this version serves.
+    if (named !== undefined) return { deviceId: named, reload: false }
+    // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
+    // served; a page a device loaded before this version is only told to load the page again. Both can go once no
+    // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older?.nodeId === undefined ? undefined : older.id
+    return older === undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {

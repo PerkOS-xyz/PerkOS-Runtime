@@ -132,7 +132,7 @@ describe('remote access', () => {
 
     expect((await fetch(`${base}/ticket`, { method: 'POST' })).status).toBe(401)
     expect((await fetch(`${base}/ticket`, { ...bearer('wrong'), method: 'POST' })).status).toBe(401)
-    expect(await refused(`${ws}?token=${token}`)).toBe(401)
+    expect(await refused(`${ws}?token=wrong`)).toBe(401)
     expect(await refused(`${ws}?ticket=made-up`)).toBe(401)
     expect(await refused(ws)).toBe(401)
 
@@ -170,7 +170,17 @@ describe('remote access', () => {
     const computer = await pairAs({ name: 'Studio', node: { id: 'node-studio' } })
     const phone = await pairAs({ name: 'Phone' })
     expect(await refused(`ws://127.0.0.1:${port}/ws?token=${computer}`)).toBe(101)
-    expect(await refused(`ws://127.0.0.1:${port}/ws?token=${phone}`)).toBe(401)
+
+    // A page the phone loaded before this version still names its token: it is told to load the page again, and
+    // is not served. Refusing it would make that page forget its token.
+    const old = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${phone}`)
+    const heard: Array<Record<string, unknown>> = []
+    old.on('message', raw => heard.push(JSON.parse(String(raw)) as Record<string, unknown>))
+    old.on('open', () => old.send(JSON.stringify({ id: 1, method: 'bots.list', args: [] })))
+    await new Promise(resolve => old.once('close', resolve))
+    expect(heard).toHaveLength(1)
+    expect(heard[0]).toMatchObject({ reset: true })
+    expect(remote.status().devices.find(device => device.name === 'Phone')?.online).toBe(false)
   })
 
   it('stops letting codes through after five wrong ones', async () => {
