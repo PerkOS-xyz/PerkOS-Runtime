@@ -316,7 +316,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'brakes.stop': () => ctx.brakes.stop(),
     'brakes.resume': () => ctx.brakes.resume(),
     'coordination.done': (projectId, messageId) => ctx.coordinator.done(text(projectId, 'project'), text(messageId, 'message')),
-    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message')),
+    'coordination.act': (projectId, messageId) => ctx.coordinator.act(text(projectId, 'project'), text(messageId, 'message'), by),
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
@@ -338,7 +338,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], taskId => {
       const task = ctx.projects.task(taskId)
       if (task === undefined) throw new Error('That task no longer exists.')
-      if (ctx.get('repair')?.reviewAgain(task) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
+      if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
@@ -358,12 +358,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true])
         })()
       }
-      return ctx.work.mergeDecision(taskId, request, accept === true)
+      return ctx.work.mergeDecision(taskId, request, accept === true, by)
     },
     // Internal forwarding from a linked desktop window. Never offered as an agent tool.
     'tasks.windowMergeDecision': (id, requestId, accept) => {
       if (host.peer === undefined) throw new Error('Only a linked desktop window can forward a merge decision.')
-      return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true)
+      return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true, by)
     },
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
       ? ctx.work.approve(text(id, 'task'), false, by)

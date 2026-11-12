@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
 import { settledBy } from '../../shared/sparky-notes'
+import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
@@ -291,8 +292,9 @@ export class Coordinator extends Service {
    * The person pressed a message's button: do what it says, then settle it.
    * @param projectId - the project.
    * @param messageId - the message.
+   * @param by - who pressed it, for the journal.
    */
-  act(projectId: string, messageId: string): void {
+  act(projectId: string, messageId: string, by?: Initiator): void {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
     if (message.ok === true) return
@@ -301,13 +303,13 @@ export class Coordinator extends Service {
     const scope = projectScope(projectId)
     if (message.action.kind === 'drop-wait') {
       const parentId = message.action.parentId
-      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) })
+      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
       const parent = this.ctx.projects.task(parentId)
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }
     // Only the owner computer reviews its task; another one carries the request to it.
-    const started = this.ctx.get('repair')?.reviewAgain(task) === true
+    const started = this.ctx.get('repair')?.reviewAgain(task, by) === true
     this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `Sparky is reviewing ${task.name} again.`, ...(started ? {} : { carry: true }) })
   }
 
