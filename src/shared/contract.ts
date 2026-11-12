@@ -179,6 +179,8 @@ export interface Task {
   ownerName?: string
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
+  /** The smaller tasks Sparky split it into: it is done when they are. */
+  splitInto?: string[]
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
