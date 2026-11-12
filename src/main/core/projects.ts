@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
@@ -79,6 +79,7 @@ export type WorkRecord = Partial<{
   result: string | null
   error: string | null
   feedback: string | null
+  feedbackBy: FeedbackBy | null
   pushRepo: string | null
   branch: string | null
   worktree: string | null
@@ -647,7 +648,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

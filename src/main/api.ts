@@ -289,7 +289,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
-      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), true))
+      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person'))
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {

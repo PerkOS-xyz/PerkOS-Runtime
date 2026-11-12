@@ -209,6 +209,26 @@ it('send back reruns the author and counts rounds', async () => {
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(1)
   expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('Add the missing test.')
+  // The builder is told it was the reviewer, not the person.
+  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
+  expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
+})
+
+it('tells the builder who sent its work back', async () => {
+  const ctx = await machine(); const { task: t, author, project } = task(ctx)
+  const prompt = (by?: 'person' | 'reviewer' | 'sparky'): string => workPrompt({ project, business: 'Cafe', task: { ...t, feedback: 'Add the prices.', ...(by === undefined ? {} : { feedbackBy: by }) }, agent: author })
+  expect(prompt('person')).toContain('The person sent your last attempt back with this note: Add the prices.')
+  expect(prompt('reviewer')).toContain('The reviewer agent sent your last attempt back with this note: Add the prices.')
+  expect(prompt('sparky')).toContain('Sparky, who coordinates the project, sent your last attempt back with this note: Add the prices.')
+  // A note saved before this was recorded reads as it always did.
+  expect(prompt()).toContain('The person sent your last attempt back')
+  // The person's own send back and the app's are recorded as such.
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  ctx.work.sendBack(t.id, 'Shorter, please.', 'person')
+  expect(ctx.projects.task(t.id)?.feedbackBy).toBe('person')
+  await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
+  ctx.work.sendBack(t.id, 'These checks failed before the merge.')
+  expect(ctx.projects.task(t.id)?.feedbackBy).toBe('sparky')
 })
 it('third reviewer round stays for the person', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)

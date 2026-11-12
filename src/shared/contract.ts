@@ -156,6 +156,9 @@ export interface TaskConflict {
  * `failed` after two failed runs in a row. A board that runs on its own does
  * not start held or failed tasks again; the person does.
  */
+/** Who sent a task's work back to its builder. */
+export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
+
 export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 /**
@@ -228,8 +231,9 @@ export interface Task {
   result?: string
   /** Why the last run stopped without a result. */
   error?: string
-  /** The person's note when they sent the work back. */
+  /** The note the work was sent back with, and who sent it: the person, the reviewer agent, or Sparky. */
   feedback?: string
+  feedbackBy?: FeedbackBy
   /** GitHub owner/repo recorded by the host before the task's agent starts. */
   pushRepo?: string
   /** The branch and working copy kept for this task's runs. */

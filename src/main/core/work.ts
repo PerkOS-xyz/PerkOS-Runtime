@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
@@ -70,6 +70,13 @@ const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot
  * @param input - the project, its business's name, the task, and the agent.
  * @returns the prompt.
  */
+/** Who the builder is told sent its work back: a note from the reviewer or from the app is not the person's word. */
+export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
+  person: 'The person',
+  reviewer: 'The reviewer agent',
+  sparky: 'Sparky, who coordinates the project,',
+}
+
 export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): string {
   const { project, business, task } = input
   return [
@@ -77,7 +84,7 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     project.goal === '' ? '' : `Project goal: ${project.goal}`,
     `Your task: ${task.name}`,
     task.prompt === '' ? '' : `What to do: ${task.prompt}`,
-    task.feedback === undefined ? '' : `The person sent your last attempt back with this note: ${task.feedback}`,
+    task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.knowledge ?? '',
     input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
@@ -818,14 +825,14 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
           const coordinator = this.ctx.get('coordinator')
           if (rounds >= 3) {
-            this.ctx.projects.record(task.id, { feedback: record.note, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+            this.ctx.projects.record(task.id, { feedback: record.note, feedbackBy: 'reviewer', reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
             coordinator?.reviewEscalation(task, record.note)
           } else if (rounds === 2 && coordinator !== undefined) {
             // Before a third round, Sparky may fix the task itself instead.
             this.ctx.projects.record(task.id, { reviewNotice: 'Sparky is rethinking this task after two send-backs.' })
-            const sendBack = (): void => { try { this.sendBack(task.id, record.note) } catch { /* The task changed meanwhile. */ } }
+            const sendBack = (): void => { try { this.sendBack(task.id, record.note, 'reviewer') } catch { /* The task changed meanwhile. */ } }
             void coordinator.rethink(task.id, record.note).then(handled => { if (!handled) sendBack() }, sendBack)
-          } else this.sendBack(task.id, record.note)
+          } else this.sendBack(task.id, record.note, 'reviewer')
         } else if (record.state === 'asked the person' && record.finishedAt !== undefined) {
           // Nothing for the builder to change: running it again would only repeat the work. The person looks.
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewRetry: null, reviewNotice: `${ASKS_THE_PERSON} ${record.note}` })
@@ -1087,14 +1094,18 @@ export class Work extends Service {
     return result
   }
 
-  sendBack(taskId: string, note: string, person = false): void {
+  /**
+   * Return the work to its builder with a note, and have it done again.
+   * @param by - who sends it back; the builder is told, and the person's own send back starts the reviewer's rounds again.
+   */
+  sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky'): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
     // Refuse before recording anything: a note saved without the restart leaves the task in Review, half sent back.
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
     // The person's own send back is a new start: the reviewer gets its three rounds again.
-    this.ctx.projects.record(taskId, { ...(person ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
     this.start(taskId)

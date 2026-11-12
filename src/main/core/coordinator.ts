@@ -365,7 +365,7 @@ export class Coordinator extends Service {
     const told = (answer: string): void => { this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer }) }
     // When the builder cannot be started now (everything is stopped), the changed task is reviewed again later instead of waiting forever.
     const back = (text: string): void => {
-      try { this.ctx.work.sendBack(task.id, text) } catch { this.ctx.projects.record(task.id, { feedback: text.slice(0, 4_000), reviewNotice: null }) }
+      try { this.ctx.work.sendBack(task.id, text) } catch { this.ctx.projects.record(task.id, { feedback: text.slice(0, 4_000), feedbackBy: 'sparky', reviewNotice: null }) }
     }
     if (decision.action === 'rewrite') {
       this.ctx.projects.updateTask(task.id, { prompt: decision.prompt, acceptance: decision.acceptance })
@@ -404,13 +404,13 @@ export class Coordinator extends Service {
         // A reviewer agent never builds: with it as the builder, nobody is left to review.
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
       if (found === undefined) return false
-      this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: null, reviewAttempt: null })
+      this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: null, reviewAttempt: null })
       this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name })
       told(`Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}: ${decision.note}`)
       this.ctx.get('log')?.write('info', 'repair.reassigned', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
       return true
     }
-    this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: 'Sparky asked you about it.' })
+    this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: 'Sparky asked you about it.' })
     this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: decision.question, review: true })
     return true
   }
