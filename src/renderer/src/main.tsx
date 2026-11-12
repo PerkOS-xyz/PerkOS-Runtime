@@ -6,6 +6,7 @@ import '@fontsource/ibm-plex-mono/500.css'
 import './styles.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { ShotBoard } from './ShotBoard'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
@@ -16,7 +17,7 @@ if (root !== null) {
     <StrictMode>
       <QuitConfirm />
       {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+      {new URLSearchParams(location.search).get('shot') === 'board' ? <ShotBoard /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
     </StrictMode>,
   )
 }
