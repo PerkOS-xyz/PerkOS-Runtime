@@ -20,8 +20,11 @@ export interface FreeProvider {
   keyCheckUrl?: string
   /** A prefix the model list adds to ids that chat requests leave out. */
   stripPrefix?: string
-  /** Keeps only the models that are free, for providers that also list paid ones. */
-  freeOnly?: (model: string) => boolean
+  /**
+   * Keeps only the models that are free, for providers that also list paid ones. It reads the model's id and
+   * the provider's own entry for it, which says more than a name does: a price, or a free flag.
+   */
+  freeOnly?: (model: string, entry: unknown) => boolean
   /** Preferred default models, best first. An entry matches exactly, or else as part of an id. */
   prefer: string[]
   headers?: Record<string, string>
@@ -36,6 +39,30 @@ export const NOT_CHAT = /whisper|tts|guard|embed|rerank|moderation|transcri|spee
 
 const endsFree = (model: string): boolean => model.endsWith(':free')
 
+const part = (value: unknown, key: string): unknown => (typeof value === 'object' && value !== null ? (value as Record<string, unknown>)[key] : undefined)
+
+/** @returns whether a provider's entry prices both the prompt and the answer at zero. */
+export function zeroPrice(entry: unknown): boolean {
+  const pricing = part(entry, 'pricing')
+  const zero = (value: unknown): boolean => value === 0 || (typeof value === 'string' && value.trim() !== '' && Number(value) === 0)
+  return zero(part(pricing, 'prompt')) && zero(part(pricing, 'completion'))
+}
+
+/** @returns false for a model whose entry says it answers with more than text, such as music or images. */
+export function answersInText(entry: unknown): boolean {
+  const out = part(part(entry, 'architecture'), 'output_modalities')
+  return !Array.isArray(out) || (out.length === 1 && out[0] === 'text')
+}
+
+/**
+ * @returns the context window a provider's entry gives for a model, in tokens; undefined when it gives none.
+ * Each provider names it its own way.
+ */
+export function windowOf(entry: unknown): number | undefined {
+  const candidates = [part(entry, 'context_length'), part(entry, 'context_window'), part(entry, 'max_context_length'), part(part(entry, 'top_provider'), 'context_length'), part(entry, 'inputTokenLimit'), part(part(entry, 'limit'), 'context')]
+  return candidates.find((value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0)
+}
+
 export const FREE_PROVIDERS: FreeProvider[] = [
   {
     id: 'kilo',
@@ -45,7 +72,8 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     baseUrl: 'https://api.kilo.ai/api/gateway/v1',
     modelsUrl: 'https://api.kilo.ai/api/gateway/models',
     anonymousKey: 'anonymous',
-    freeOnly: endsFree,
+    // Kilo marks its free models itself; the suffix covers an entry that lacks the mark.
+    freeOnly: (model, entry) => part(entry, 'isFree') === true || endsFree(model),
     prefer: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'nvidia/nemotron-3.5-lightning:free'],
   },
   {
@@ -98,7 +126,8 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     keyPlaceholder: 'sk-or-…',
     baseUrl: 'https://openrouter.ai/api/v1',
     keyCheckUrl: 'https://openrouter.ai/api/v1/key',
-    freeOnly: endsFree,
+    // By its price, so a free model or router that drops the suffix is still listed.
+    freeOnly: (model, entry) => endsFree(model) || zeroPrice(entry),
     prefer: ['meta-llama/llama-3.3-70b-instruct:free', ':free'],
     headers: { 'HTTP-Referer': 'https://perkos.xyz', 'X-Title': 'PerkOS Agent' },
   },
