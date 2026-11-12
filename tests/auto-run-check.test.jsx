@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
-import { autoRunProblems } from '../src/shared/auto-run-check'
+import { autoRunProblems, beyondAnAgent } from '../src/shared/auto-run-check'
+import { AsksTooMuch } from '../src/renderer/src/work/Dialogs'
 import { AutoRunCheck } from '../src/renderer/src/work/AutoRunCheck'
 
 const builder = { id: 'codex', name: 'Codex', role: 'builder' }
@@ -53,3 +54,19 @@ it('shows the problems before turning the board on, with the choice to go on any
   expect(markup).toContain('>Not yet</button>')
   expect(markup).toMatch(/<button[^>]*class="primary"[^>]*>Turn it on anyway<\/button>/)
 })
+
+it('says what to ask for instead, and never promises what the app does not do', () => {
+  expect(beyondAnAgent('Change the menu and add a test.')).toEqual([])
+  expect(beyondAnAgent('Fix the header, then attach a screenshot.').map(each => each.what)).toEqual(['a look at the running app'])
+  const [git] = beyondAnAgent('Run git push when done.')
+  expect(git).toEqual({ what: 'git commands', instead: 'The app commits, pushes and merges the work itself: ask only for the change.' })
+  for (const each of beyondAnAgent('git merge main, redeploy, and confirm by eye')) expect(each.instead).not.toMatch(/takes the screenshots/)
+})
+
+it('warns under the task text while it is written', () => {
+  expect(renderToStaticMarkup(<AsksTooMuch text="Change the menu." />)).toBe('')
+  const markup = renderToStaticMarkup(<AsksTooMuch text="Deploy it to the server." />)
+  expect(markup).toContain('This seems to ask the agent for a deploy. A deploy is yours to do: ask for the change, and deploy once it is merged.')
+  expect(markup).toContain('role="status"')
+})
+

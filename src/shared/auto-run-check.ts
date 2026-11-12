@@ -26,12 +26,28 @@ export interface AutoRunProblem {
 
 type CheckTask = Pick<Task, 'id' | 'name' | 'status' | 'agentId' | 'ownerNode' | 'prompt'> & Partial<Pick<Task, 'code' | 'dispatchState' | 'parents' | 'acceptance'>>
 
-/** What an agent's sandbox does not let it do, as tasks tend to ask for it. */
-const BEYOND_AN_AGENT: ReadonlyArray<{ what: string; match: RegExp }> = [
-  { what: 'git commands', match: /\bgit (merge|rebase|push|pull|fetch|commit)\b/i },
-  { what: 'a deploy', match: /\b(re)?deploy(ed|s|ing|ment)?\b/i },
-  { what: 'a look at the running app', match: /\b(visual(ly)? (inspection|confirm\w*|check)|by eye|look at the app)\b/i },
+/** What an agent's sandbox does not let it do, as tasks tend to ask for it, and what to ask for instead. */
+const BEYOND_AN_AGENT: ReadonlyArray<{ what: string; match: RegExp; instead: string }> = [
+  { what: 'git commands', match: /\bgit (merge|rebase|push|pull|fetch|commit)\b/i, instead: 'The app commits, pushes and merges the work itself: ask only for the change.' },
+  { what: 'a deploy', match: /\b(re)?deploy(ed|s|ing|ment)?\b/i, instead: 'A deploy is yours to do: ask for the change, and deploy once it is merged.' },
+  { what: 'a look at the running app', match: /\b(screenshots?|screen captures?|visual(ly)? (inspection|confirm\w*|check)|by eye|look at the app)\b/i, instead: 'An agent cannot open the app or take a screenshot: ask for the change and a test, and look at it yourself.' },
 ]
+
+/** What a task's words seem to ask an agent for that it cannot do. */
+export interface BeyondAnAgent {
+  /** Such as "git commands". */
+  what: string
+  /** What to ask for instead. */
+  instead: string
+}
+
+/**
+ * @param text - what a task asks for: its prompt, and what it is done when.
+ * @returns what it seems to ask an agent for that an agent cannot do; empty when nothing.
+ */
+export function beyondAnAgent(text: string): BeyondAnAgent[] {
+  return BEYOND_AN_AGENT.filter(({ match }) => match.test(text)).map(({ what, instead }) => ({ what, instead }))
+}
 
 const named = (tasks: readonly CheckTask[]): string[] => tasks.map(task => task.code ?? task.name)
 const isReviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
@@ -71,9 +87,9 @@ export function autoRunProblems(project: Pick<Project, 'review' | 'merger'>, tas
   const nobody = open.filter(task => (task.agentId ?? '') === '' && (task.ownerNode ?? '') === '')
   if (nobody.length > 0) problems.push({ text: `${nobody.length === 1 ? 'A task has' : `${nobody.length} tasks have`} no agent.`, fix: 'Open each one and choose an agent or a computer.', tasks: named(nobody) })
 
-  for (const { what, match } of BEYOND_AN_AGENT) {
+  for (const { what, match, instead } of BEYOND_AN_AGENT) {
     const asking = open.filter(task => match.test(`${task.prompt}\n${task.acceptance ?? ''}`))
-    if (asking.length > 0) problems.push({ text: `${asking.length === 1 ? 'A task seems' : `${asking.length} tasks seem`} to ask an agent for ${what}, which it cannot do.`, fix: 'Reword what the task asks for: the app runs the checks, merges and takes the screenshots itself.', tasks: named(asking) })
+    if (asking.length > 0) problems.push({ text: `${asking.length === 1 ? 'A task seems' : `${asking.length} tasks seem`} to ask an agent for ${what}, which it cannot do.`, fix: instead, tasks: named(asking) })
   }
 
   return problems
