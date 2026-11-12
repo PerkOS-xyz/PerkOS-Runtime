@@ -940,6 +940,7 @@ export interface PerkosApi {
     /** The person pressed the message's action button. */
     act(projectId: string, messageId: string): Promise<void>
   }
+  proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
     create(draft: TaskDraft): Promise<Task>

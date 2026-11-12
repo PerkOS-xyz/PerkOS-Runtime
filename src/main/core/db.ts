@@ -161,12 +161,14 @@ export function transactor(database: DatabaseSync): Transaction {
 }
 
 export class Db extends Service {
+  readonly dataDir: string
   readonly database: DatabaseSync
   /** Run writes together; see `transactor`. */
   readonly transaction: Transaction
 
   constructor(ctx: Context, config: DbConfig) {
     super(ctx, 'db')
+    this.dataDir = config.dataDir
     this.database = openDatabase(config.file ?? join(config.dataDir, 'perkos.db'))
     this.transaction = transactor(this.database)
     ctx.effect(() => () => {

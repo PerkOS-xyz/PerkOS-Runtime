@@ -1213,7 +1213,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const evidence = {
     name: task.name, prompt: task.prompt, acceptance: task.acceptance,
     result: task.result?.slice(0, 12_000),
-    proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(proof => ({ ...proof })),
+    proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image }) => ({ status, label, command, note, at, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
     diff: diff.slice(0, budget),
   }
   const render = (): string => [
