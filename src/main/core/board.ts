@@ -1,3 +1,4 @@
+import { validProofImage } from '../../shared/proof'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -57,7 +58,7 @@ function readProof(value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
-    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }

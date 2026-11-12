@@ -96,6 +96,17 @@ it('splits a task into smaller ones in order and holds the original', async () =
   expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: expect.stringContaining('Split by Sparky into') })
 })
 
+it('asks Sparky for parts that change code, never for a part that only verifies or gathers proof', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"continue"}')
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
+  await ctx.coordinator.rethink(task.id, 'The result says 1,043 passed and the proof says 1,047.')
+  const prompt = consult.mock.calls[0]![0]
+  expect(prompt).toContain('Each one must change code and stand on its own for review.')
+  expect(prompt).toContain('Never make a task that only verifies, tests, documents or gathers proof')
+  expect(prompt).toContain('Do not split or rewrite because the result gives other test numbers than the proof')
+})
+
 it('finishes a split task once its parts are done, so what waited for it starts', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })

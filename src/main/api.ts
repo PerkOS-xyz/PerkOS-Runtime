@@ -5,6 +5,9 @@
  * can do (a folder picker, opening a browser) comes from the host.
  */
 import { statSync } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
@@ -280,7 +283,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
-      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note')))
+      return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), true))
     },
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
@@ -305,6 +308,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
       ? ctx.work.approve(text(id, 'task'))
       : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId))),
+    'proof.image': async (id, value) => {
+      const taskId = text(id, 'task')
+      const hash = text(value, 'image').toLowerCase()
+      if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Image id must be 64 hex characters.')
+      const task = ctx.projects.task(taskId)
+      if (!task?.proof?.some(line => line.image?.id === hash)) throw new Error('That image is not proof of this task.')
+      const folder = join(ctx.db.dataDir, 'proof-images')
+      const path = join(folder, `${hash}.png`)
+      try { return (await readFile(path)).toString('base64') }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (!task.ownerNode || ctx.projects.owns(task) || host.peer !== undefined) throw new Error('Proof image is unavailable on this computer.')
+      const data = await ctx.nodes.call(task.ownerNode, 'proof.image', [taskId, hash])
+      if (typeof data !== 'string' || data.length > 12 * 1024 * 1024) throw new Error('Invalid proof image.')
+      const png = Buffer.from(data, 'base64')
+      if (png.length > 8 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || createHash('sha256').update(png).digest('hex') !== hash) throw new Error('Invalid proof image.')
+      await mkdir(folder, { recursive: true })
+      await writeFile(path, png)
+      return png.toString('base64')
+    },
     'tasks.diff': id => onOwner(id, 'tasks.diff', [], taskId => {
       const worktree = ctx.projects.task(taskId)?.worktree
       return worktree === undefined || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true ? '' : gitWorkDiff(worktree)

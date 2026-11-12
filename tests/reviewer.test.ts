@@ -10,7 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { PROOF_IS_THE_APPS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { reviewExit } from '../src/shared/review-exits'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -1368,6 +1368,12 @@ it('tells builders where proof goes and how to bring in main, and treats a revie
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = workPrompt({ project, business: 'Cafe', task: t, agent: author, folder: '/work' })
   expect(prompt).toContain('Keep logs, screenshots and other proof in .perkos/proof/')
-  expect(prompt).toContain('run git merge origin/main; never copy files from main')
+  expect(prompt).toContain('Never copy files from main and do not merge it yourself')
+  // The builder's own test run is not the proof: the app's run is, and a sandbox fails some tests.
+  expect(prompt).toContain('the app runs the project\'s checks itself and attaches their output as the proof')
+  expect(prompt).toContain('the app merges it into this folder and asks you to resolve the conflict markers in the files')
+  const review = reviewPrompt({ ...t, status: 'Review', result: '1,043 passed, 4 failed', proof: [{ status: 'passed', label: 'Tests', at: 1, command: 'npm test', note: '1047 passed' }] }, 'diff')
+  expect(review).toContain(PROOF_IS_THE_APPS)
+  expect(review).toContain('go by the proof and do not send back for that alone')
   expect(reviewExit('diff is larger than 64 KB.')).toMatchObject({ kind: 'another reviewer' })
 })
