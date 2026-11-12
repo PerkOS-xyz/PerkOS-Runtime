@@ -168,7 +168,9 @@ it('Sparky posts a manual merge once per pull request, including after restartin
   restarted.projectChat.manualMerge(shipped, line)
   const messages = restarted.projectChat.history(project.id)
   expect(messages).toHaveLength(1)
-  expect(messages[0]).toMatchObject({ source: 'Sparky', content: `${task.name}: ${line}. ${shipped.pr}` })
+  // The line names the task by its code, so two tasks with the same trouble read as two lines.
+  expect(task.code).toMatch(/^TASK-\d+$/)
+  expect(messages[0]).toMatchObject({ source: 'Sparky', content: `${task.code} ${task.name}: ${line}. ${shipped.pr}` })
   expect(JSON.parse(readFileSync(join(dataDir, 'chats', `${projectChatId(project.id)}.json`), 'utf8'))).toEqual(messages)
   expect(events).toHaveLength(0)
   // A different PR for the same task gets its own notice in the restarted store.

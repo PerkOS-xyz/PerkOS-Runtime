@@ -11,6 +11,7 @@ import { cycleTasks, pastCycleLine } from '../../shared/cycles'
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { projectChatId } from '../../shared/chats'
+import { pullLabel, taskLabel } from '../../shared/tasks'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type {} from './knowledge'
@@ -161,7 +162,9 @@ export class ProjectChat extends Service {
     if (botId !== undefined) return messages
     const merges: ChatMessage[] = this.ctx.projects.board(projectId).flatMap(task => {
       const request = task.mergeRequest
-      return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${request.mergedBy}: ${task.name}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
+      // Every line names its task and pull request: the same sentence about another task is otherwise the same line.
+      const pull = pullLabel(request?.pr)
+      return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
     })
     return [...messages, ...merges].sort((a, b) => a.at - b.at)
   }
@@ -171,7 +174,7 @@ export class ProjectChat extends Service {
     const sparky = sparkyOf(this.ctx.bots.list())
     this.ctx.chats.postOnce(projectChatId(task.projectId), {
       id: `manual-merge:${task.id}:${task.pr}`,
-      role: 'assistant', content: `${task.name}: ${line}. ${task.pr}`, at: Date.now(),
+      role: 'assistant', content: `${taskLabel(task)}: ${line}. ${task.pr}`, at: Date.now(),
       source: 'Sparky', ...(sparky ? { botId: sparky.id } : {}),
     })
   }

@@ -66,3 +66,14 @@ export function finishedSplits<T extends Split>(board: readonly T[]): Array<{ ta
     return parts.length > 0 && parts.every(part => part.status === 'Done') ? [{ task, parts }] : []
   })
 }
+
+/** How a message names a task so the reader knows which one it is about: its code, then its name. */
+export function taskLabel(task: Pick<Task, 'code' | 'name'>): string {
+  return task.code === undefined || task.code === '' ? task.name : `${task.code} ${task.name}`
+}
+
+/** A pull request as a message names it, such as `PR #148`, from its address. */
+export function pullLabel(url: string | undefined): string {
+  const number = url === undefined ? undefined : /\/pull\/(\d+)/.exec(url)?.[1]
+  return number === undefined ? '' : `PR #${number}`
+}

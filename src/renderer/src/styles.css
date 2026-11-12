@@ -2112,3 +2112,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .proof-shot { margin: 8px 0 8px 23px; display: grid; gap: 6px; overflow-wrap: anywhere; font-size: 12px; }
 .proof-shot a { display: grid; gap: 6px; }
 .proof-thumbnail { display: block; max-width: 100%; width: 240px; max-height: 160px; object-fit: contain; border-radius: 6px; }
+
+/* The task a merge in the chat's tray belongs to. */
+.merge-task-code { margin-right: 6px; font-family: var(--font-mono); font-weight: 600; color: var(--ember-soft); }

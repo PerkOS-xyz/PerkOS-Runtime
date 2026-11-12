@@ -33,7 +33,7 @@ export function MergeTray({ project, tasks }: { project: Project; tasks: readonl
         {ready > 0 && <span className="merge-tray-ready">{ready} {ready === 1 ? 'waits' : 'wait'} for you</span>}
         <ChevronDown aria-hidden="true" className="merge-tray-chevron" />
       </button>
-      {!shut && <div id={listId} className="merge-tray-list">{pending.map(task => <MergeApproval key={task.id} project={project} task={task} />)}</div>}
+      {!shut && <div id={listId} className="merge-tray-list">{pending.map(task => <MergeApproval key={task.id} project={project} task={task} named />)}</div>}
     </section>
   )
 }
