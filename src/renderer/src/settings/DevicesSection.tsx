@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
-import type { CoreEvent, RemoteStatus } from '../../../shared/contract'
+import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -10,6 +10,9 @@ function ago(at: number | undefined): string {
   const hours = Math.round(minutes / 60)
   return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
 }
+
+/** What a paired phone or browser may do, as the person chooses it. */
+const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], ['view', 'Only look']]
 
 /**
  * Settings, Devices: let the person's phone or another computer reach the
@@ -94,7 +97,7 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
-          <p className="devices-warning">Anyone with a paired device can use your agents and a terminal on this computer. Pair only your own devices.</p>
+          <p className="devices-warning">Anyone holding a paired device can talk to your agents and approve their work. Pair only your own devices, and set one you share to Only look.</p>
         </>
       )}
 
@@ -107,6 +110,13 @@ export function DevicesSection() {
                 <b>{device.name}</b>
                 <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>
               </div>
+              {device.scope !== undefined && (
+                <div className="segmented devices-scope" role="radiogroup" aria-label={`What ${device.name} may do`}>
+                  {SCOPES.map(([scope, label]) => (
+                    <button key={scope} type="button" role="radio" aria-checked={device.scope === scope} onClick={() => device.scope !== scope && run(async () => window.perkos.remote.setScope(device.id, scope))}>{label}</button>
+                  ))}
+                </div>
+              )}
               <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
             </li>
           ))}
