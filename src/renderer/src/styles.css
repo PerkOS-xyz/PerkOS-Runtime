@@ -1102,6 +1102,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .room-head h2 { margin: 0; font-size: 14px; letter-spacing: -0.01em; }
 .room-head p { margin: 1px 0 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-faint); }
 .room-clear { margin-left: auto; padding: 4px 9px; font-size: 12px; }
+/* What the app did, apart from the conversation: off until asked for, with how many lines wait there. */
+.room-activity { margin-left: auto; padding: 4px 9px; font-size: 12px; gap: 5px; }
+.room-activity svg { width: 13px; height: 13px; }
+.room-activity b { font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; color: var(--text-faint); }
+.room-activity[aria-pressed='true'] { color: var(--ember-soft); border-color: rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.08); }
+.room-activity[aria-pressed='true'] b { color: var(--ember-soft); }
+.room-activity + .room-clear { margin-left: 0; }
 .room-empty { margin: auto 0; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 0 6px; text-align: center; font-size: 13.5px; line-height: 1.5; color: var(--text-muted); }
 .room-empty p { margin: 0; max-width: 30ch; }
 .room-starters { width: 100%; display: flex; flex-direction: column; gap: 6px; }

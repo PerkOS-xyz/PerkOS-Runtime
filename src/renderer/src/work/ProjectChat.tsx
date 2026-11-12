@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
-import { Users } from 'lucide-react'
+import { Activity, Users } from 'lucide-react'
+import { isActivity } from '../../../shared/chats'
 import type { Bot, ChatMessage, Project, Task, WorkState } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
@@ -39,6 +40,10 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   const withTask = members.map(bot => ({ bot, task: tasks.find(task => task.agentId === bot.id && task.status !== 'Done') })).find(item => item.task !== undefined)
   const reviewing = agent === undefined ? [] : tasks.filter(task => task.reviews?.some(review => review.agentId === agent.id && review.id === task.reviewAttempt))
   const who = agent ?? sparky
+  // What the app did (merges, retries, send backs) stays out of the conversation until the person asks for it.
+  const [showActivity, setShowActivity] = useState(false)
+  const activity = agent === undefined ? history.filter(isActivity) : []
+  const shown = agent !== undefined || showActivity ? history : history.filter(message => !isActivity(message))
   const tabsRef = useRef<HTMLDivElement>(null)
   const [overflow, setOverflow] = useState({ left: false, right: false, before: 0, after: 0 })
   const tabLayout = JSON.stringify(members.map(bot => [bot.id, bot.name, tasks.filter(task => task.agentId === bot.id).length]))
@@ -118,6 +123,11 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               : `${agent.role === '' ? 'Generalist' : agent.role} · ${own.length === 0 ? 'no tasks here yet' : `${own.length} ${own.length === 1 ? 'task' : 'tasks'} here`}`}
           </p>
         </div>
+        {activity.length > 0 && (
+          <button type="button" className="ghost icon-label room-activity" aria-pressed={showActivity} onClick={() => setShowActivity(show => !show)} title={showActivity ? 'Hide what the app did, and leave the conversation' : 'Show what the app did with the tasks, in between the conversation'}>
+            <Activity aria-hidden="true" />Activity<b>{activity.length}</b>
+          </button>
+        )}
         {history.length > 0 && live === undefined && (
           <button type="button" className="ghost room-clear" onClick={() => void window.perkos.projects.chat.clear(project.id, speaker).then(onCleared)}>Clear</button>
         )}
@@ -135,7 +145,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               speaker={who}
               {...(agent === undefined ? { team: [who, ...members] } : {})}
               lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of 3</p>)}
-              history={history}
+              history={shown}
               live={live}
               notice={notice}
               placeholder={agent === undefined ? 'Message the team or @Name' : `Ask ${agent.name} about this project`}

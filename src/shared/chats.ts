@@ -18,6 +18,12 @@ interface Line { role: 'user' | 'assistant'; content: string; at: number; source
 const fromTheApp = (line: Line): boolean => line.role === 'assistant' && (line.source === 'Sparky' || line.source === 'PerkOS Runtime')
 
 /**
+ * @returns whether a line of a project chat is activity: something the app or Sparky wrote about the work (a merge,
+ * a retry, a send back), as opposed to something somebody said in the conversation.
+ */
+export const isActivity = (line: { role: 'user' | 'assistant'; source?: string }): boolean => fromTheApp({ content: '', at: 0, ...line })
+
+/**
  * Show a line the app repeats in a row once, with how many times it said it and the time of the last one.
  * "Sparky reviews it again" five times for the same task is one line, not five.
  * @param lines - a conversation, oldest first.
