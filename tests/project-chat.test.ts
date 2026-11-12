@@ -171,7 +171,9 @@ it('Sparky posts a manual merge once per pull request, including after restartin
   // The line names the task by its code, so two tasks with the same trouble read as two lines.
   expect(task.code).toMatch(/^TASK-\d+$/)
   expect(messages[0]).toMatchObject({ source: 'Sparky', content: `${task.code} ${task.name}: ${line}. ${shipped.pr}` })
-  expect(JSON.parse(readFileSync(join(dataDir, 'chats', `${projectChatId(project.id)}.json`), 'utf8'))).toEqual(messages)
+  // It lives in the project's shared log, not in this computer's chat file, so linked computers read it too.
+  expect(existsSync(join(dataDir, 'chats', `${projectChatId(project.id)}.json`))).toBe(false)
+  expect(restarted.oplog.list(`project:${project.id}`, 'chat-note')).toHaveLength(1)
   expect(events).toHaveLength(0)
   // A different PR for the same task gets its own notice in the restarted store.
   restarted.projectChat.manualMerge({ ...shipped, pr: 'https://github.com/a/b/pull/98' }, line)
@@ -179,3 +181,26 @@ it('Sparky posts a manual merge once per pull request, including after restartin
   expect(events).toHaveLength(1)
   await restarted.fiber.dispose()
 })
+
+it('shows what Sparky says about the work on every linked computer, and a repeated line once', async () => {
+  const ctx = await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared lines', goal: '' })
+  const events: CoreEvent[] = []
+  ctx.on('turn/event', event => events.push(event))
+  ctx.projectChat.note(project.id, 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.')
+  expect(events).toHaveLength(1)
+  expect(events[0]).toMatchObject({ type: 'turn/done', chatId: projectChatId(project.id), message: { source: 'Sparky', content: 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.' } })
+  // The same line arrives from a linked computer through the shared log: the open window hears of it too.
+  ctx.oplog.write(`project:${project.id}`, 'chat-note', 'from-the-mini', { text: 'TASK-7 Menu: Sparky reviews it again: the reviewer timed out.', at: Date.now() + 1, from: 'mini', fromName: 'Mac mini' })
+  expect(events).toHaveLength(2)
+  ctx.projectChat.note(project.id, 'TASK-8 Prices: Sparky sent it back: checks failed.')
+  const history = ctx.projectChat.history(project.id)
+  expect(history.map(line => line.content)).toEqual([
+    'TASK-7 Menu: Sparky reviews it again: the reviewer timed out. (2 times)',
+    'TASK-8 Prices: Sparky sent it back: checks failed.',
+  ])
+  // Nothing was written to this computer's own chat file.
+  expect(ctx.chats.history(projectChatId(project.id))).toEqual([])
+  await ctx.fiber.dispose()
+})
+

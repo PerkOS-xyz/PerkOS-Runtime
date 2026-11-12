@@ -10,7 +10,9 @@ import { cycleTasks, pastCycleLine } from '../../shared/cycles'
  * others under the ids from `projectChatId`.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { projectChatId } from '../../shared/chats'
+import { createHash, randomUUID } from 'node:crypto'
+import { groupRepeats, projectChatId } from '../../shared/chats'
+import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
@@ -23,6 +25,11 @@ declare module '@deepseek-ai/cordis' {
     projectChat: ProjectChat
   }
 }
+
+/** Sparky's lines about a project's work, kept in the project's shared log so every linked computer shows them. */
+const NOTE = 'chat-note'
+/** The most of those lines a chat shows. */
+const NOTES_SHOWN = 200
 
 /** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40
@@ -144,10 +151,56 @@ export function mentioned(team: readonly Bot[], texts: readonly string[]): strin
 }
 
 export class ProjectChat extends Service {
-  static readonly inject = ['chats', 'projects', 'bots', 'orgs']
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs', 'oplog', 'nodes']
+
+  /** The shared lines each project's chat already showed, to announce only the new ones. */
+  private readonly announced = new Map<string, Set<string>>()
 
   constructor(ctx: Context) {
     super(ctx, 'projectChat')
+    // A line written on a linked computer arrives with the shared log: open windows show it at once.
+    ctx.on('oplog/changed', scope => {
+      const projectId = scopeProject(scope)
+      if (projectId !== undefined && this.ctx.projects.project(projectId) !== undefined) this.announce(projectId)
+    })
+  }
+
+  /**
+   * Say something about the project's work as Sparky, in the project chat of every linked computer.
+   * @param projectId - the project.
+   * @param text - the line; it should name its task.
+   * @param id - a stable id for a line that must be written only once.
+   */
+  note(projectId: string, text: string, id: string = randomUUID()): void {
+    const scope = projectScope(projectId)
+    if (this.ctx.oplog.get(scope, NOTE, id) !== undefined) return
+    const self = this.ctx.nodes.self()
+    // What was there before this computer wrote its first line is not news.
+    if (!this.announced.has(projectId)) this.announced.set(projectId, new Set(this.notes(projectId).map(each => each.id!)))
+    this.ctx.oplog.write(scope, NOTE, id, { text: text.slice(0, 2_000), at: Date.now(), from: self.id, fromName: self.name })
+  }
+
+  /** @returns Sparky's shared lines for the project, oldest first. */
+  private notes(projectId: string): ChatMessage[] {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    return this.ctx.oplog.list(projectScope(projectId), NOTE)
+      .flatMap(each => typeof each.fields['text'] === 'string' && typeof each.fields['at'] === 'number'
+        ? [{ id: each.id, role: 'assistant' as const, content: each.fields['text'], at: each.fields['at'], source: 'Sparky', ...(sparky ? { botId: sparky.id } : {}) }]
+        : [])
+      .sort((a, b) => a.at - b.at)
+      .slice(-NOTES_SHOWN)
+  }
+
+  /** Tell open windows about the shared lines that arrived since the last look. */
+  private announce(projectId: string): void {
+    const notes = this.notes(projectId)
+    const seen = this.announced.get(projectId)
+    if (seen === undefined) { this.announced.set(projectId, new Set(notes.map(each => each.id!))); return }
+    for (const message of notes) {
+      if (seen.has(message.id!)) continue
+      seen.add(message.id!)
+      this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId: projectChatId(projectId), turnId: message.id!, message })
+    }
   }
 
   /**
@@ -166,17 +219,15 @@ export class ProjectChat extends Service {
       const pull = pullLabel(request?.pr)
       return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
     })
-    return [...messages, ...merges].sort((a, b) => a.at - b.at)
+    // Sparky's lines come from the shared log, so they read the same on every computer; repeats show once.
+    return groupRepeats([...messages, ...merges, ...this.notes(projectId)].sort((a, b) => a.at - b.at))
   }
 
   manualMerge(task: Task, line: string): void {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
-    const sparky = sparkyOf(this.ctx.bots.list())
-    this.ctx.chats.postOnce(projectChatId(task.projectId), {
-      id: `manual-merge:${task.id}:${task.pr}`,
-      role: 'assistant', content: `${taskLabel(task)}: ${line}. ${task.pr}`, at: Date.now(),
-      source: 'Sparky', ...(sparky ? { botId: sparky.id } : {}),
-    })
+    // Once per task and pull request, whichever computer says it first.
+    const id = `manual-merge-${createHash('sha256').update(`${task.id}:${task.pr}`).digest('hex').slice(0, 24)}`
+    this.note(task.projectId, `${taskLabel(task)}: ${line}. ${task.pr}`, id)
   }
 
   /**

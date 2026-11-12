@@ -245,7 +245,10 @@ export class Repair extends Service {
   private tell(project: Project, task: Task, note: string): void {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) return
-    this.ctx.chats.post(projectChatId(project.id), sparky.id, `${label(task)}: ${note}`)
+    // In the project's shared log when the chat service is there, so every linked computer reads it.
+    const chat = this.ctx.get('projectChat')
+    if (chat !== undefined) chat.note(project.id, `${label(task)}: ${note}`)
+    else this.ctx.chats.post(projectChatId(project.id), sparky.id, `${label(task)}: ${note}`)
   }
 
   private version(): string {
