@@ -8,8 +8,9 @@
  * question with a button. A task that waits for a parent stuck for hours asks
  * the person whether to drop the wait.
  *
- * Rules: one action per task, reason and app version; at most two repairs per
- * task in a version and twenty per project a day, then the person is asked.
+ * Rules: one action each time a notice appears; a cause that comes back after
+ * Sparky moved the task is acted on again. At most two repairs per task in a
+ * version and twenty per project a day, then the person is asked.
  * Merge gates are never skipped: a review again still goes through every gate.
  * Each repair shows on the card, in the project chat and in the event log, and
  * the project setting "Stuck work" turns it off.
@@ -67,7 +68,7 @@ const EVENT: Record<'retry' | 'another reviewer' | 'send back', string> = {
   'send back': 'repair.sent_back',
 }
 
-/** @returns a short, stable id for one cause on one task in one version. */
+/** @returns a short, stable id for one appearance of a cause on one task in one version. */
 export function repairSignature(...parts: string[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
 }
@@ -135,7 +136,8 @@ export class Repair extends Service {
     if (exit.kind === 'none') return
     const version = this.version()
     const repair = task.repair?.version === version ? task.repair : this.fresh(version)
-    const signature = repairSignature(task.id, exit.kind, exit.reason, version)
+    // One action per time the notice appeared: the same cause coming back later is a new one to act on.
+    const signature = repairSignature(task.id, exit.kind, exit.reason, version, new Date(since).toISOString())
     if (repair.done.includes(signature)) return
     // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
     if (waitingForReviewer(notice)) {

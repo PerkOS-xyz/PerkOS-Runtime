@@ -112,11 +112,34 @@ it('reviews a task again once when a passing cause has stood for 15 minutes', as
   expect(ctx.projects.task(task.id)?.repair).toMatchObject({ count: 1, note: 'Sparky reviews it again: the review was cancelled.' })
   const chat = ctx.chats.history(projectChatId(project.id))
   expect(chat.at(-1)?.content).toContain('Sparky reviews it again')
-  // The same cause in the same version is never acted on twice.
+  // Looking again at the same notice does nothing more.
   ctx.projects.record(task.id, { reviewedBy: null, reviewNotice: 'Review cancelled because the task or project changed. The person needs to review.' })
   now.mockReturnValue(start + 3 * STUCK_MS)
   await ctx.repair.pass()
-  expect(ctx.projects.task(task.id)?.repair?.count).toBe(1)
+  await ctx.repair.pass()
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  // The cause came back after Sparky moved the task: Sparky acts once more.
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(2)
+})
+
+it('asks the person when the same cause comes back a third time', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const notice = 'Review cancelled because the task or project changed. The person needs to review.'
+  const start = Date.now()
+  const now = vi.spyOn(Date, 'now')
+  for (const round of [1, 2, 3]) {
+    ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewedBy: null, reviewNotice: notice })
+    now.mockReturnValue(start + round * 2 * STUCK_MS)
+    await ctx.repair.pass()
+    if (round < 3) await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  }
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ count: 2, note: 'Sparky asked you about it.' })
+  const [question] = questions(ctx, project.id)
+  expect(question?.text).toBe('Still stuck: the review was cancelled')
+  expect(question?.action).toEqual({ kind: 'review-again', label: 'Review it again' })
+  // The question stands: looking again asks nothing new.
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
 })
 
 it('asks another reviewer after an invalid verdict, putting the last one last', async () => {
