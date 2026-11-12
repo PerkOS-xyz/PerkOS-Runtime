@@ -2151,3 +2151,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 @keyframes step-now { 0%, 100% { border-top-color: var(--ember); } 50% { border-top-color: rgba(255, 106, 43, 0.35); } }
 @media (prefers-reduced-motion: reduce) { .board-card-steps li[data-state='now'] { animation: none; } }
 
+/* A word under a field when what it says would not work as written. */
+.field-hint.field-warn { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(242, 192, 99, 0.35); background: rgba(242, 192, 99, 0.06); color: var(--warn); line-height: 1.45; }
+

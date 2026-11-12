@@ -1,3 +1,4 @@
+import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { type ReactNode, useEffect, useState } from 'react'
@@ -182,6 +183,15 @@ function TaskChanges({ taskId }: { taskId: string }) {
 /** One choice of the agent picker: a computer and one of its agents. */
 const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
 
+/** A word under a task's text when it seems to ask an agent for what an agent cannot do, with what to ask for instead. */
+export function AsksTooMuch({ text }: { text: string }) {
+  const beyond = beyondAnAgent(text)
+  if (beyond.length === 0) return null
+  return <p className="field-hint field-warn" role="status">
+    {beyond.map(each => <span key={each.what}>This seems to ask the agent for {each.what}. {each.instead}</span>)}
+  </p>
+}
+
 /**
  * Create or edit a task on a project's board, have its agent do it, and review
  * the work: approve it to Done, or send it back with a note. The agent can be
@@ -281,6 +291,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         <div className="field">
           <label htmlFor="task-prompt">What to do</label>
           <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
+          <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
         </div>
         <div className="field">
           <label htmlFor="task-agent">Agent</label>
