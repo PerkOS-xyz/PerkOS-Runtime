@@ -137,6 +137,30 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   ])
 })
 
+it('keeps who set each step of a merge and of a review going', async () => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
+  const self = ctx.nodes.self()
+  const lines = (prefix: string): string[] => ctx.log.query({ taskCode: task.code, eventPrefix: prefix }).map(entry => `${entry.event} ${String(entry.by)}`)
+
+  ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: cook.id, name: 'Cook' })
+  const card = { id: 'merge-1', head: 'head', pr: 'https://github.com/cafe/site/pull/1', summary: '', reason: '' }
+  ctx.projects.recordMerge(task, { ...card, state: 'ready' }, { kind: 'sparky' })
+  ctx.projects.recordMerge(task, { ...card, state: 'merging' }, { kind: 'person' })
+  ctx.projects.recordMerge(task, { ...card, state: 'merged' }, { kind: 'person' })
+  expect(lines('merge.')).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person', 'merge.merged person'])
+
+  ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
+  const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
+  ctx.projects.createReview(record)
+  ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
+  // The person stops the review from a paired device. What the app then records on its own names nobody.
+  await call(tablet, 'tasks.stop', task.id)
+  expect(lines('review.').slice(0, 3)).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet'])
+  expect(lines('review.').slice(3).every(line => line.endsWith(' null'))).toBe(true)
+})
+
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
   const port = 4800 + Math.floor(Math.random() * 400)

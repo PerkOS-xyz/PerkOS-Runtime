@@ -191,3 +191,20 @@ it('reviewer approval cannot use automatic acceptance intended for the person', 
   await work.acceptMerge(task.id, task.mergeRequest.id, true, true)
   expect(recordMerge).not.toHaveBeenCalled()
 })
+
+it('tells the journal who decided a merge: the person who pressed, or the app when it merges on its own', async () => {
+  const { work, task, project, recordMerge } = fixture()
+  // The third argument of each record is who set that step going.
+  const who = (state: string): unknown => (recordMerge.mock.calls as unknown[][]).find(each => (each[1] as { state: string }).state === state)?.[2]
+  await work.mergeDecision('task', 'request', false, { kind: 'person' })
+  expect(who('dismissed')).toEqual({ kind: 'person' })
+  // Asked again from a linked computer's window: the card is prepared again by the app itself.
+  await work.mergeDecision('task', 'request', false, { kind: 'computer', nodeId: 'laptop' })
+  expect(who('retry')).toEqual({ kind: 'computer', nodeId: 'laptop' })
+  expect(who('ready')).toEqual({ kind: 'sparky' })
+  // Merging after the person's approval, with nobody pressing Merge.
+  Object.assign(project, { mergeAfterApproval: true })
+  Object.assign(task, { approvalBy: 'person' })
+  await work.acceptMerge(task.id, task.mergeRequest.id, true, true)
+  expect(who('merging')).toEqual({ kind: 'sparky' })
+})

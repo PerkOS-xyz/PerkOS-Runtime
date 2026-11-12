@@ -23,6 +23,7 @@ import { mergeMainNote, resolveConflictsNote, reviewExit, type ReviewExit } from
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED } from '../../shared/sparky-notes'
+import type { Initiator } from '../../shared/initiator'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './chats'
@@ -96,14 +97,17 @@ export class Repair extends Service {
 
   /**
    * The person asked for a review again, from a message or the card.
+   * @param by - who asked, for the journal.
    * @returns whether this computer started it; another owner picks it up.
    */
-  reviewAgain(task: Task): boolean {
+  reviewAgain(task: Task, by?: Initiator): boolean {
     if (!this.ctx.projects.owns(task)) return false
     const version = this.version()
     const current = task.repair?.version === version ? task.repair : this.fresh(version)
     // The person's own ask is a new start: a task stopped after three rounds is read again.
-    return this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' }, true)
+    const started = this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' }, true)
+    if (started) this.ctx.get('log')?.write('info', 'review.asked_again', { projectId: task.projectId, taskId: task.id, taskCode: task.code, by })
+    return started
   }
 
   private look(): void {

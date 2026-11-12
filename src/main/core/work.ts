@@ -59,6 +59,11 @@ export const RETRIES = 2
 const PLAN_LIMIT = 8
 const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
 
+/** The app looking at the merges on its own, with nobody pressing anything. */
+const LOOKING: Initiator = { kind: 'sparky' }
+/** The reviewer agent, for the steps of its own review. */
+const REVIEWER: Initiator = { kind: 'reviewer' }
+
 interface Run {
   state: WorkState
   controller: AbortController
@@ -425,6 +430,7 @@ export class Work extends Service {
     if (subject?.reviewAttempt !== undefined) {
       this.ctx.projects.decide(taskId, {})
       this.ctx.projects.record(taskId, { reviewNotice: 'Review stopped. The person needs to review this task.' })
+      this.ctx.get('log')?.write('info', 'review.stopped', { taskId, taskCode: subject.code, projectId: subject.projectId, reviewId: subject.reviewAttempt, by })
       this.runs.get(subject.reviewAttempt)?.controller.abort()
     }
     const run = this.runs.get(taskId)
@@ -438,7 +444,7 @@ export class Work extends Service {
     this.note()
     // The person stopped it: a board that runs on its own leaves it until they start it again.
     const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === taskId)
-    if (review !== undefined) this.ctx.projects.recordReview(review, { state: 'failed', note: 'Review stopped.', finishedAt: Date.now() })
+    if (review !== undefined) this.ctx.projects.recordReview(review, { state: 'failed', note: 'Review stopped.', finishedAt: Date.now() }, by)
     else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held' })
     this.push(true)
   }
@@ -518,12 +524,15 @@ export class Work extends Service {
   private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
 
-  /** The window and host merge loop share this path. No agent tool exposes it. */
-  async mergeDecision(taskId: string, requestId: string, accept: boolean): Promise<void> {
-    return this.acceptMerge(taskId, requestId, accept, false)
+  /**
+   * The window and host merge loop share this path. No agent tool exposes it.
+   * @param by - who decides, for the journal.
+   */
+  async mergeDecision(taskId: string, requestId: string, accept: boolean, by?: Initiator): Promise<void> {
+    return this.acceptMerge(taskId, requestId, accept, false, by)
   }
 
-  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean): Promise<void> {
+  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: Initiator | undefined = automatic ? { kind: 'sparky' } : undefined): Promise<void> {
     if (accept && this.braked()) return
     if (accept && await this.ctx.nodes.updater?.beforeWork()) return
     this.available()
@@ -534,14 +543,14 @@ export class Work extends Service {
     const request = task.mergeRequest
     if (!request || request.id !== requestId) return
     if (!accept && request.state === 'dismissed') {
-      this.ctx.projects.recordMerge(task, { ...request, state: 'retry' })
+      this.ctx.projects.recordMerge(task, { ...request, state: 'retry' }, by)
       await this.prepareMerge(project, this.ctx.projects.task(taskId)!)
       return
     }
     if (request.state !== 'ready') return
     if (project.merger?.nodeId !== this.ctx.nodes.self().id) throw new Error('Open PerkOS on the selected merger computer to accept this merge.')
     this.mergeBusy.add(taskId)
-    this.ctx.projects.recordMerge(task, { ...request, state: accept ? 'merging' : 'dismissed' })
+    this.ctx.projects.recordMerge(task, { ...request, state: accept ? 'merging' : 'dismissed' }, by)
     try {
       if (!accept) return
       if (task.dispatchState !== 'awaiting_merge' || task.pr !== request.pr) throw new Error('The task is no longer waiting for this pull request')
@@ -560,11 +569,11 @@ export class Work extends Service {
         }, request.head, this.mergeOptions(task)))
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) })
+        this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
       } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
-      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', reason: error instanceof Error ? error.message : String(error) })
+      this.ctx.projects.recordMerge(task, { ...request, state: 'blocked', reason: error instanceof Error ? error.message : String(error) }, by)
     } finally { this.mergeBusy.delete(taskId) }
   }
 
@@ -574,7 +583,7 @@ export class Work extends Service {
     try {
       const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
       if (pr.state === 'closed' && pr.merged === true) {
-        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) })
+        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) }, LOOKING)
         return
       }
       const old = task.mergeRequest
@@ -582,7 +591,7 @@ export class Work extends Service {
       const permanentBlock = old?.state === 'blocked' && /^(Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
-        this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' })
+        this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
         return
       }
       const request = { id: sameHead ? old!.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'ready', reason: '' }
@@ -613,7 +622,7 @@ export class Work extends Service {
           } catch { /* The summary is optional; the gates above decide readiness. */ }
         }
       } catch (error) { request.state = 'blocked'; request.reason = error instanceof Error ? error.message : String(error) }
-      this.ctx.projects.recordMerge(task, request)
+      this.ctx.projects.recordMerge(task, request, LOOKING)
       this.ctx.get('projectChat')?.manualMerge(task, request.reason)
     } finally { this.mergeBusy.delete(task.id) }
   }
@@ -981,7 +990,7 @@ export class Work extends Service {
   }
 
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
-    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } })
+    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } }, REVIEWER)
     try {
       const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }))
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
@@ -995,7 +1004,7 @@ export class Work extends Service {
         verdict = readVerdict(followUp)
       }
       if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
-      this.ctx.projects.recordReview(record, { state: verdict.kind === 'approve' ? 'approved' : verdict.kind === 'ask the person' ? 'asked the person' : 'sent back', note: verdict.note, finishedAt: Date.now() })
+      this.ctx.projects.recordReview(record, { state: verdict.kind === 'approve' ? 'approved' : verdict.kind === 'ask the person' ? 'asked the person' : 'sent back', note: verdict.note, finishedAt: Date.now() }, REVIEWER)
     } catch (error) {
       this.ctx.projects.recordReview(record, { state: 'failed', note: error instanceof Error ? error.message : String(error), finishedAt: Date.now() })
     }

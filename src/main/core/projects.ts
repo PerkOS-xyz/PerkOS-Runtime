@@ -217,12 +217,13 @@ export class Projects extends Service {
     return value as Task['mergeRequest']
   }
 
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>): void {
+  /** @param by - who set this step of the merge going, for the journal. */
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, value)
-    if (!previous) this.event(task, 'merge.prepared')
-    if (previous?.state !== value.state || previous?.reason !== value.reason) this.event(task, `merge.${value.state}`, { reason: value.reason })
+    if (!previous) this.event(task, 'merge.prepared', undefined, undefined, task.agentId, by)
+    if (previous?.state !== value.state || previous?.reason !== value.reason) this.event(task, `merge.${value.state}`, { reason: value.reason }, undefined, task.agentId, by)
   }
 
   private review(id: string): 'person' | 'reviewer' {
@@ -565,12 +566,15 @@ export class Projects extends Service {
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
 
-  /** Only the reviewer's computer writes progress on a record. */
-  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>): void {
+  /**
+   * Only the reviewer's computer writes progress on a record.
+   * @param by - who set this step of the review going, for the journal.
+   */
+  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, patch)
     const task = this.task(record.taskId)
-    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : patch.state === 'queued' ? 'review.resumed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId)
+    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : patch.state === 'queued' ? 'review.resumed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId, by)
   }
 
   /**
