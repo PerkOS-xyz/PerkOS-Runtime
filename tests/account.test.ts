@@ -24,6 +24,8 @@ let jwk: Record<string, unknown>
 let identity: Record<string, unknown>
 /** The key the fake service signs with; a test swaps it for one the service never published. */
 let signer: KeyObject
+/** What the fake service says about itself; a test changes it to a service with no sign-in page. */
+let metadata: Record<string, unknown>
 /** What the token endpoint was sent, by code. */
 const exchanged: Array<Record<string, string>> = []
 /** Codes the fake page handed out, with the challenge each was asked with. */
@@ -47,6 +49,7 @@ beforeEach(async () => {
   service = createServer((request, response) => {
     const send = (status: number, body: unknown): void => { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(body)) }
     if (request.url === '/jwks.json') return send(200, { keys: [jwk] })
+    if (request.url === '/.well-known/oauth-authorization-server') return send(200, metadata)
     if (request.url !== '/oauth2/token' || request.method !== 'POST') return send(404, { error: 'not_found' })
     let raw = ''
     request.on('data', chunk => { raw += String(chunk) })
@@ -65,6 +68,7 @@ beforeEach(async () => {
   await new Promise<void>(resolve => service.listen(0, '127.0.0.1', () => resolve()))
   issuer = `http://127.0.0.1:${(service.address() as AddressInfo).port}`
   identity = { iss: issuer, aud: ACCOUNT_CLIENT, sub: EVM, wallet_chain: 'evm', exp: Math.floor(Date.now() / 1000) + 600 }
+  metadata = { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code'] }
   ctx = new Context()
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
 })
@@ -211,4 +215,68 @@ it('says so when the person leaves the page, when the code is refused, and when 
   stop.abort()
   await expect(one).rejects.toThrow('The sign-in was cancelled.')
   expect(service.get()).toBeUndefined()
+})
+
+it('offers to sign in only where the service says it has a sign-in page, and goes to the page it names', async () => {
+  const asked: URL[] = []
+  // No page is configured here: the app learns it from the service.
+  await ctx.plugin(Account, { dataDir, issuer, openUrl: url => { const parsed = new URL(url); asked.push(parsed); signsIn(parsed) } })
+  expect(await ctx.account.status()).toEqual({ canSignIn: true, signingIn: false })
+  const signedIn = await ctx.account.signIn()
+  expect(`${asked[0]!.origin}${asked[0]!.pathname}`).toBe(`${issuer}/authorize`)
+  expect(await ctx.account.status()).toEqual({ account: signedIn, canSignIn: true, signingIn: false })
+})
+
+it.each([
+  ['lists no page', () => { metadata = { issuer, grant_types_supported: ['refresh_token'] } }],
+  ['names a page but not the grant', () => { metadata = { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token'] } }],
+  ['answers something that is not its description', () => { metadata = { hello: 'world' } }],
+])('does not offer to sign in when the service %s', async (_name, change) => {
+  change()
+  await ctx.plugin(Account, { dataDir, issuer, openUrl: () => undefined })
+  expect(await ctx.account.status()).toEqual({ canSignIn: false, signingIn: false })
+  await expect(ctx.account.signIn()).rejects.toThrow('Signing in to PerkOS is not available right now. Try again later.')
+})
+
+it('does not offer to sign in with no connection or no browser, and still says who signed in', async () => {
+  const first = await account(signsIn)
+  const signedIn = await first.signIn()
+  await ctx.fiber.dispose()
+  ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  await ctx.plugin(Account, { dataDir, issuer: 'http://127.0.0.1:9', openUrl: () => undefined })
+  expect(await ctx.account.status()).toEqual({ account: signedIn, canSignIn: false, signingIn: false })
+  await ctx.fiber.dispose()
+  ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  // The service is there, but this computer has no way to open a browser.
+  await ctx.plugin(Account, { dataDir, issuer })
+  expect((await ctx.account.status()).canSignIn).toBe(false)
+})
+
+it('never takes a sign-in page over an unencrypted address from a service on the network', async () => {
+  // The same answer a far service would give: only its own claim that the page is plain http.
+  const far = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ authorization_endpoint: 'http://auth.example.test/authorize', grant_types_supported: ['authorization_code'] }))
+  })
+  await new Promise<void>(resolve => far.listen(0, '127.0.0.1', () => resolve()))
+  try {
+    // Reached by a name, so it does not count as a service on this computer.
+    await ctx.plugin(Account, { dataDir, issuer: `http://localhost:${(far.address() as AddressInfo).port}`, openUrl: () => undefined })
+    expect((await ctx.account.status()).canSignIn).toBe(false)
+  } finally {
+    await new Promise(resolve => far.close(resolve))
+  }
+})
+
+it('gives up a waiting sign-in when the person cancels it, and says it is waiting meanwhile', async () => {
+  const service = await account(() => undefined)
+  const waiting = service.signIn()
+  expect((await service.status()).signingIn).toBe(true)
+  service.cancelSignIn()
+  await expect(waiting).rejects.toThrow('The sign-in was cancelled.')
+  expect((await service.status()).signingIn).toBe(false)
+  // Cancelling with nothing waiting does nothing.
+  service.cancelSignIn()
 })

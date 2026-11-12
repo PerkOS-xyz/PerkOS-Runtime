@@ -19,6 +19,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import type { AccountStatus, AccountView, WalletChain } from '../../shared/contract'
 import { field } from './json'
 import type {} from './secrets'
 import { readJson, writeJson } from './store'
@@ -31,20 +32,14 @@ export const SIGN_IN_WAIT_MS = 5 * 60_000
 const REFRESH = 'account/refresh'
 
 /** The wallet families a person signs in with. Only an EVM address ignores case; the others are kept as written. */
-export const WALLET_CHAINS = ['evm', 'solana', 'stellar'] as const
-export type WalletChain = typeof WALLET_CHAINS[number]
-
-/** Who is signed in on this computer. */
-export interface AccountView {
-  /** The wallet address, exactly as the sign-in service wrote it. */
-  wallet: string
-  chain: WalletChain
-  signedInAt: number
-}
+export const WALLET_CHAINS: readonly WalletChain[] = ['evm', 'solana', 'stellar']
+export type { AccountStatus, AccountView, WalletChain }
+/** How long what the service says about its sign-in page is believed before it is asked again. */
+const PAGE_KNOWN_MS = 5 * 60_000
 
 export interface AccountConfig {
   dataDir: string
-  /** The page the person signs in on. */
+  /** The page the person signs in on. When absent it is the one the issuer's own metadata names, if it names one. */
   authorizeUrl?: string
   /** Who issues the session: its token endpoint and its public keys. */
   issuer?: string
@@ -80,8 +75,11 @@ function described(body: unknown): string | undefined {
 export class Account extends Service {
   static readonly inject = ['secrets']
   private readonly file: string
-  private readonly authorizeUrl: string
   private readonly issuer: string
+  /** What the issuer last said about its sign-in page, and when. */
+  private page: { url: string | undefined; at: number } | undefined
+  /** Gives up the sign-in that is waiting, when the person cancels it. */
+  private giveUp: AbortController | undefined
   private current: AccountView | undefined
   private waiting: Promise<AccountView> | undefined
   /** Ends a sign-in that is still waiting for the browser when the app closes. */
@@ -90,7 +88,6 @@ export class Account extends Service {
   constructor(ctx: Context, private readonly config: AccountConfig) {
     super(ctx, 'account')
     this.file = join(config.dataDir, 'account.json')
-    this.authorizeUrl = config.authorizeUrl ?? 'https://auth.perkos.xyz/authorize'
     this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
@@ -112,13 +109,56 @@ export class Account extends Service {
   }
 
   /**
+   * Who is signed in, and whether this computer can sign in now. Asking never fails: with no connection the
+   * answer is who signed in before, and that signing in is not possible at the moment.
+   */
+  async status(): Promise<AccountStatus> {
+    const account = this.get()
+    const canSignIn = this.config.openUrl !== undefined && (await this.signInPage()) !== undefined
+    return { ...(account === undefined ? {} : { account }), canSignIn, signingIn: this.waiting !== undefined }
+  }
+
+  /**
+   * The page a person signs in on, as the issuer's own metadata names it. The service lists it only where the
+   * page really answers, so the app offers to sign in only when it can be done.
+   * @returns the page's address, or undefined while there is none or the service cannot be reached.
+   */
+  private async signInPage(): Promise<string | undefined> {
+    if (this.config.authorizeUrl !== undefined) return this.config.authorizeUrl
+    if (this.page !== undefined && Date.now() - this.page.at < PAGE_KNOWN_MS) return this.page.url
+    let url: string | undefined
+    try {
+      const metadata: unknown = await (await fetch(`${this.issuer}/.well-known/oauth-authorization-server`, { signal: AbortSignal.timeout(8_000) })).json()
+      const endpoint = field(metadata, 'authorization_endpoint')
+      const grants = field(metadata, 'grant_types_supported')
+      // A page reached without encryption could be anyone's. Only a service on this computer is taken that way.
+      const safe = typeof endpoint === 'string' && (new URL(endpoint).protocol === 'https:' || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(this.issuer))
+      if (safe && Array.isArray(grants) && grants.includes('authorization_code')) url = endpoint
+    } catch { /* Not reachable, or not a sign-in service: there is no page to offer. */ }
+    this.page = { url, at: Date.now() }
+    return url
+  }
+
+  /**
    * Sign in through the system browser. One sign-in waits at a time; asking again while one waits joins it.
-   * @param signal - gives up, such as when the person closes the sign-in card.
+   * @param signal - gives up, such as when the app closes.
    * @returns who signed in.
    */
   signIn(signal?: AbortSignal): Promise<AccountView> {
-    this.waiting ??= this.browserSignIn(signal).finally(() => { this.waiting = undefined })
+    if (this.waiting === undefined) {
+      const giveUp = new AbortController()
+      this.giveUp = giveUp
+      this.waiting = this.browserSignIn(signal === undefined ? giveUp.signal : AbortSignal.any([signal, giveUp.signal])).finally(() => {
+        this.waiting = undefined
+        if (this.giveUp === giveUp) this.giveUp = undefined
+      })
+    }
     return this.waiting
+  }
+
+  /** Give up the sign-in that is waiting in the browser, if one is. */
+  cancelSignIn(): void {
+    this.giveUp?.abort()
   }
 
   /** Forget the session on this computer. Nothing else the app keeps is removed. */
@@ -133,13 +173,15 @@ export class Account extends Service {
   private async browserSignIn(signal?: AbortSignal): Promise<AccountView> {
     const open = this.config.openUrl
     if (open === undefined) throw new Error('This computer cannot open a browser to sign in.')
+    const page = await this.signInPage()
+    if (page === undefined) throw new Error('Signing in to PerkOS is not available right now. Try again later.')
     // The challenge: the page only ever sees the digest, and the code it hands back is useless without the verifier.
     const verifier = base64url(randomBytes(32))
     const challenge = base64url(createHash('sha256').update(verifier).digest())
     const state = base64url(randomBytes(16))
     const back = await this.listen(state, signal)
     try {
-      const url = new URL(this.authorizeUrl)
+      const url = new URL(page)
       for (const [name, value] of Object.entries({ response_type: 'code', client_id: ACCOUNT_CLIENT, redirect_uri: back.redirect, code_challenge: challenge, code_challenge_method: 'S256', state, scope: 'openid' })) url.searchParams.set(name, value)
       open(url.toString())
       const code = await back.code

@@ -119,6 +119,12 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       get: () => call('profile.get'),
       update: patch => call('profile.update', patch),
     },
+    account: {
+      status: () => call('account.status'),
+      signIn: () => call('account.signIn'),
+      cancelSignIn: () => call('account.cancelSignIn'),
+      signOut: () => call('account.signOut'),
+    },
     connections: {
       list: () => call('connections.list'),
       connect: (providerId, key) => call('connections.connect', providerId, key),

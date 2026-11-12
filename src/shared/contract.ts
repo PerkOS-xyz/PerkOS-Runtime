@@ -858,8 +858,30 @@ export interface ChatMessage {
 }
 
 /** Events the core pushes to clients. */
+/** The wallet families a person signs in with. Only an EVM address ignores case; the others are kept as written. */
+export type WalletChain = 'evm' | 'solana' | 'stellar'
+
+/** Who is signed in to PerkOS on this computer. */
+export interface AccountView {
+  /** The wallet address, exactly as the sign-in service wrote it. */
+  wallet: string
+  chain: WalletChain
+  signedInAt: number
+}
+
+export interface AccountStatus {
+  /** Who is signed in; absent when nobody is. */
+  account?: AccountView
+  /** True when this computer can sign in now: it can open a browser, and PerkOS offers its sign-in page. */
+  canSignIn: boolean
+  /** True while a sign-in waits for the person in the browser. */
+  signingIn: boolean
+}
+
 export type CoreEvent =
   | { type: 'bots'; bots: Bot[] }
+  // Someone signed in to PerkOS or out of it on this computer.
+  | { type: 'account'; account?: AccountView }
   | { type: 'runtimes'; runtimes: RuntimeStatus[] }
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
@@ -1062,6 +1084,16 @@ export interface PerkosApi {
   profile: {
     get(): Promise<Profile>
     update(patch: Partial<Profile>): Promise<Profile>
+  }
+  /** The person's PerkOS account on this computer. Optional: the app works the same without one. */
+  account: {
+    status(): Promise<AccountStatus>
+    /** Sign in through the system browser, from the computer's own window. Resolves once the person finished there. */
+    signIn(): Promise<AccountView>
+    /** Give up a sign-in that is still waiting in the browser. */
+    cancelSignIn(): Promise<void>
+    /** Forget the session on this computer. Nothing else the app keeps is removed. */
+    signOut(): Promise<void>
   }
   connections: {
     list(): Promise<ConnectionView[]>

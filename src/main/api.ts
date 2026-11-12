@@ -15,6 +15,7 @@ import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, DeviceScope, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitWorkDiff } from './core/git'
+import type {} from './core/account'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -80,7 +81,7 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'home.summary', 'usage.report', 'health.report',
+  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.work', 'tasks.diff', 'proof.image', 'checks.list',
@@ -169,6 +170,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // A paired phone or browser, as opposed to this computer's window or a linked computer.
   const device = !host.local && host.peer === undefined
   const viewOnly = device && host.scope === 'view'
+  const accountHere = (): void => {
+    if (!host.local) throw new Error('Sign in to PerkOS, or out of it, in PerkOS Runtime on the computer itself.')
+  }
   // Who is behind this client's calls, kept with each step of a task they set going. A linked computer speaks
   // for whoever is at it, which is not known here.
   const by: Initiator = host.local ? { kind: 'person' } : host.peer !== undefined ? { kind: 'computer', nodeId: host.peer } : { kind: 'person', device: host.device ?? 'a paired device' }
@@ -394,6 +398,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
     'home.summary': () => ctx.home.summary(),
+    // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
+    // computer's browser, and it says whose computer this is.
+    'account.status': () => ctx.account.status(),
+    'account.signIn': () => { accountHere(); return ctx.account.signIn() },
+    'account.cancelSignIn': () => { accountHere(); ctx.account.cancelSignIn() },
+    'account.signOut': () => { accountHere(); ctx.account.signOut() },
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
