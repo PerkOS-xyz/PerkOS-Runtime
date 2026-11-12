@@ -10,7 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { PROOF_IS_THE_APPS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { reviewExit } from '../src/shared/review-exits'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -53,6 +53,7 @@ async function machine(existing = false): Promise<Context> {
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
       id,
+      route: async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 60000, maxTokens: 1000 }),
       status: async () => ({ id, label: id, where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
       async *chat(request) { asked.push(request); if (asked.length > 20) throw new Error('Fake-agent run cap'); yield { type: 'text', delta: request.reviewOnly ? await answer(request) : 'Author result' } },
     }
@@ -138,6 +139,7 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   const a = await machine(); const b = await machine()
   const { task: t, project } = task(a, 'reviewer'); const remote = reviewer(b)
   b.projects.adopt(project)
+  await b.roster.announce()
   a.oplog.apply('global', b.oplog.since('global', {}))
   expect(a.nodes.list()).toHaveLength(0)
   a.projects.record(t.id, { status: 'Review', result: 'Result' })
@@ -257,6 +259,7 @@ it('uses a shared record on the linked reviewer queue without a linked call', as
   const a = await machine(); const b = await machine()
   const { task: t, project } = task(a); const remote = reviewer(b)
   b.projects.adopt(project)
+  await b.roster.announce()
   a.oplog.apply('global', b.oplog.since('global', {}))
   vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
   const call = vi.spyOn(a.nodes, 'call').mockRejectedValue(new Error('No linked model calls allowed'))
@@ -384,6 +387,7 @@ it('review endpoint checks the role', async () => {
 })
 it('a pre-aborted review never reaches the runtime', async () => {
   const ctx = await machine(); const r = reviewer(ctx)
+  await ctx.roster.announce()
   const pick = vi.spyOn(ctx.chats, 'pick')
   const controller = new AbortController(); controller.abort()
   await expect(ctx.work.reviewAnswer(r.id, 'Review', controller.signal)).rejects.toThrow('stopped')
@@ -931,7 +935,7 @@ it('waits for a person on a long review diff', async () => {
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(40_000))
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for default model')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
   expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(true)
 })
@@ -1000,7 +1004,8 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   if (window === 8192) {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for default model')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('largest window 8192 tokens')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   } else {
     await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
@@ -1019,56 +1024,43 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   const { task: t, project } = task(a); reviewer(b)
   b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 2048, maxTokens: 1000 })
   b.projects.adopt(project)
+  await b.roster.announce()
   a.oplog.apply('global', b.oplog.since('global', {}))
   vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1100 : 100))
   a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000), worktree: machines.at(-2)!.dir })
+  if (oversized) {
+    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('largest window 2048 tokens')
+    expect(a.projects.reviews(project.id)).toHaveLength(0)
+    return
+  }
   await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
   const scope = `project:${project.id}`
-  expect(a.projects.reviews(project.id)[0]!.prompt.length).toBeGreaterThan(1024)
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(asked).toHaveLength(oversized ? 0 : 1)
-  if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for default model')
+  if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for every reviewer')
   else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
 })
 
 
 it('schedules a remote review when the diff exceeds the fallback budget but fits the reviewer window', async () => {
-  // Before the fix: `picked === undefined` for a remote reviewer means `window` is unknown at
-  // scheduling time. The fallback budget is 30_000 chars. reviewDiffWasCut fires on the 40_000-char
-  // diff, the unconditional throw runs, and no review record is ever created.
-  // After the fix: the guard is `reviewDiffWasCut(prompt) && picked !== undefined`, so the
-  // scheduling check is skipped for remote reviewers. The full diff is stored on the record so
-  // the reviewing machine can rebuild the prompt with its actual window.
   const a = await machine()
   const b = await machine()
   const { task: t, project } = task(a)
   reviewer(b)
-  // B's route is on B's runtime only. A never calls B's route — A uses picked === undefined.
-  // If the route somehow leaked to A (e.g. shared runtime object), window would be 131_072 and
-  // the old unconditional throw would not fire even without the fix. The assertion
-  // reviewDiffWasCut(record.prompt) === true below catches that: a 131_072-token window would
-  // produce a 65_536-char budget under which 40_000 chars is not cut.
   b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131_072, maxTokens: 1000 })
   b.projects.adopt(project)
+  await b.roster.announce()
   a.oplog.apply('global', b.oplog.since('global', {}))
   vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(40_000))
   a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-2)!.dir })
-  // The fix: a review record is created instead of an unconditional throw.
   await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
   const record = a.projects.reviews(project.id)[0]!
-  // The scheduling-time prompt was built with the 30_000-char fallback (window unknown), so the
-  // diff was cut. This assertion distinguishes the fix from a window leak: if the route were
-  // shared, the prompt would use the 65_536-char budget and would NOT be cut.
-  expect(reviewDiffWasCut(record.prompt)).toBe(true)
-  // The full diff is stored separately so the reviewing machine can rebuild at its actual budget.
+  expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(40_000))
-  // diffLimit is the cap so the owner merge gate does not reject a diff the reviewer approved.
-  // Before the fix this would have been Math.min(30_000, 60_000) = 30_000.
   expect(record.diffLimit).toBe(REVIEW_MERGE_DIFF_CAP)
-  // The task is not marked as blocked (reviewDiffCut stays false; the review is pending).
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
   b.oplog.apply(scope, a.oplog.since(scope, {}))
@@ -1182,19 +1174,35 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
   expect(readVerdict(`${'x'.repeat(2500)}\nVERDICT: approve`)).toEqual({ kind: 'approve', note: `${'x'.repeat(599)}…` })
 })
 
-it('counts each guard-blocked retry for an oversized diff and resets after the app version changes', async () => {
+it('keeps an oversized diff waiting without spending review attempts', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  // Guard firings increment attempts; retryableReview returns false once attempts reaches 3
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100000 characters; largest window 60000 tokens')
   await ctx.work.reviewTasks()
-  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(3)
-  const self = ctx.nodes.self.bind(ctx.nodes)
-  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
-  // Version change resets the counter: the next explicit pass makes a fresh attempt
-  await ctx.work.reviewTasks()
-  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
+  expect(ctx.projects.task(t.id)?.reviewRetry).toBeUndefined()
+  expect(asked).toHaveLength(0)
+})
+
+it.each([false, true])('uses the largest remote window and skips missing windows (oversized: %s)', async oversized => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.contextWindow = () => 8192
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'remote', name: 'Remote', busy: 0, agents: [
+    { id: 'unknown', name: 'Unknown', role: 'reviewer', runtime: 'builtin' },
+    { id: 'medium', name: 'Medium', role: 'reviewer', runtime: 'builtin', contextWindow: 32000 },
+    { id: 'large', name: 'Large', role: 'reviewer', runtime: 'builtin', contextWindow: 131072 },
+  ] }])
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(oversized ? 100000 : 5000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  if (oversized) {
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100000 characters; largest window 131072 tokens')
+    expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+    return
+  }
+  await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ nodeId: 'remote', agentId: 'large' })
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBeUndefined()
 })
 
 it('when the diff is too large for one reviewer, tries the other reviewer next', async () => {
@@ -1204,7 +1212,7 @@ it('when the diff is too large for one reviewer, tries the other reviewer next',
   reviewer(ctx, 'LargeContext', 'ollama')
   // builtin has a small context window: budget = 4096 chars (8192 / 2)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
-  // ollama has no route: default budget = 30 000 chars
+  // The larger reviewer's window fits the diff.
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(5_000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('LargeContext')
@@ -1351,7 +1359,7 @@ it('brings an open pull request up to date with main before reviewing it, and se
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', branch: 'task' })
   // The real send back moves the task out of Review; this stand-in leaves it, so later passes may send again.
   await expect.poll(() => sendBack.mock.calls.length).toBeGreaterThan(0)
-  expect(bring).toHaveBeenCalledWith(t.id)
+  expect(bring).toHaveBeenCalledWith(t.id, true)
   expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
   expect(asked).toHaveLength(0)
 })
@@ -1368,6 +1376,12 @@ it('tells builders where proof goes and how to bring in main, and treats a revie
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = workPrompt({ project, business: 'Cafe', task: t, agent: author, folder: '/work' })
   expect(prompt).toContain('Keep logs, screenshots and other proof in .perkos/proof/')
-  expect(prompt).toContain('run git merge origin/main; never copy files from main')
+  expect(prompt).toContain('Never copy files from main and do not merge it yourself')
+  // The builder's own test run is not the proof: the app's run is, and a sandbox fails some tests.
+  expect(prompt).toContain('the app runs the project\'s checks itself and attaches their output as the proof')
+  expect(prompt).toContain('the app merges it into this folder and asks you to resolve the conflict markers in the files')
+  const review = reviewPrompt({ ...t, status: 'Review', result: '1,043 passed, 4 failed', proof: [{ status: 'passed', label: 'Tests', at: 1, command: 'npm test', note: '1047 passed' }] }, 'diff')
+  expect(review).toContain(PROOF_IS_THE_APPS)
+  expect(review).toContain('go by the proof and do not send back for that alone')
   expect(reviewExit('diff is larger than 64 KB.')).toMatchObject({ kind: 'another reviewer' })
 })

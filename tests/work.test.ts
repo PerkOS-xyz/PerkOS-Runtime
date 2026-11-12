@@ -135,6 +135,71 @@ describe('agents working their tasks', () => {
     // Real git work, slower when the whole suite runs at once.
   }, 20_000)
 
+  it('records a merge of the latest main once the builder resolved its conflicts in the files', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(repo, 'shared.txt'), 'original\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    try {
+      const { task } = setup(ctx)
+      const first = task('First')
+      ctx.projects.setFolder(first.projectId, repo)
+      ctx.projects.setAccess(first.projectId, 'full')
+      const write = (text: string) => async function* (request: RuntimeChatRequest): AsyncGenerator<string> {
+        if (text !== '') writeFileSync(join(request.workspace!.folder, 'shared.txt'), text)
+        yield 'Finished'
+      }
+      const inReview = (): Promise<void> => until(() => ctx.projects.task(first.id)?.status === 'Review' && ctx.work.states().length === 0)
+      const mainMoves = (text: string): void => {
+        writeFileSync(join(repo, 'shared.txt'), text)
+        git(repo, 'commit', '-qam', 'Main moved')
+        git(repo, 'push', '-q', 'origin', 'main')
+      }
+      // The builder does the task, and its work is committed on the task's branch as shipping does.
+      reply = write('task change\n')
+      ctx.work.start(first.id)
+      await inReview()
+      const tree = ctx.projects.task(first.id)!.worktree!
+      git(tree, 'add', '-A')
+      git(tree, 'commit', '-qm', 'Task')
+      ctx.projects.record(first.id, { pushRepo: 'owner/repo' })
+
+      // Main changes the same line: the app merges it, leaves the conflict in the file and sends the task back.
+      mainMoves('main change\n')
+      expect(await ctx.work.bringUpToDate(first.id, true)).toEqual({ kind: 'conflicts', files: ['shared.txt'], kept: true })
+      expect(readFileSync(join(tree, 'shared.txt'), 'utf8')).toContain('<<<<<<<')
+      // The builder only edits the file; the app records the merge when it finishes.
+      reply = write('task change\nmain change\n')
+      ctx.work.sendBack(first.id, 'Resolve the conflict in shared.txt.')
+      await inReview()
+      expect(ctx.projects.task(first.id)?.proof?.[0]).toMatchObject({ status: 'passed', label: 'Latest main' })
+      expect(git(tree, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ')).toHaveLength(3)
+      expect(git(tree, 'show', 'HEAD:shared.txt')).toBe('task change\nmain change')
+      expect(git(tree, 'status', '--porcelain')).toBe('')
+
+      // A builder that leaves the markers gets the merge undone, and the proof says so.
+      mainMoves('main changed again\n')
+      const before = git(tree, 'rev-parse', 'HEAD')
+      expect(await ctx.work.bringUpToDate(first.id, true)).toMatchObject({ kind: 'conflicts', kept: true })
+      reply = write('')
+      ctx.work.sendBack(first.id, 'Resolve the conflict in shared.txt.')
+      await inReview()
+      expect(ctx.projects.task(first.id)?.proof?.[0]).toMatchObject({ status: 'failed', label: 'Latest main', note: expect.stringContaining('shared.txt') })
+      expect(git(tree, 'rev-parse', 'HEAD')).toBe(before)
+      expect(git(tree, 'status', '--porcelain')).toBe('')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  }, 30_000)
+
   it('recreates a task\'s worktree on its existing branch when the folder was deleted', async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')

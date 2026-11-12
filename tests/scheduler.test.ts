@@ -190,6 +190,36 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it('gives the reviewer its rounds again when the person sends a task back or starts it again', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: claude.id })
+    const stopped = (): void => { ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 3, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }) }
+
+    // Sparky or a reviewer sending it back keeps the count: three rounds is the limit of one attempt.
+    stopped()
+    ctx.work.sendBack(task.id, 'Merge the latest main.')
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBe(3)
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['Menu'])
+    releases.get('Menu')?.()
+    await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5000 }).toBe('Review')
+
+    // The person sending it back starts a new attempt.
+    stopped()
+    ctx.work.sendBack(task.id, 'Add the prices.', true)
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['Menu', 'Menu'])
+    releases.get('Menu')?.()
+    await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5000 }).toBe('Review')
+
+    // So does the person starting it by hand.
+    ctx.projects.record(task.id, { status: 'Backlog', reviewRounds: 3 })
+    await ctx.work.assignAndStart(task.id)
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
   it('tries a failed task once more, then leaves it to the person, and never starts again what the person stopped', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
