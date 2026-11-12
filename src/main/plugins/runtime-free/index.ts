@@ -10,7 +10,7 @@ import type { ActiveConnection } from '../../core/connections'
 import { field } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { textChat } from '../../core/text-chat'
-import { FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault } from './catalog'
+import { answersInText, FREE_PROVIDERS, type FreeProvider, NOT_CHAT, pickDefault, windowOf } from './catalog'
 
 export const name = 'runtime-free'
 export const inject = ['runtimes', 'connections']
@@ -83,14 +83,38 @@ export async function listModels(provider: FreeProvider, key: string | undefined
   if (refused(response.status)) throw new ProviderError(keyRefused, response.status)
   if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response)}. Try again in a minute.`, response.status)
   const data = field(await response.json().catch(() => undefined), 'data')
+  const sizes = new Map<string, number>()
   const ids = (Array.isArray(data) ? data : [])
-    .map(entry => field(entry, 'id'))
-    .filter((id): id is string => typeof id === 'string')
-    .map(id => (provider.stripPrefix !== undefined && id.startsWith(provider.stripPrefix) ? id.slice(provider.stripPrefix.length) : id))
-    .filter(id => (provider.freeOnly?.(id) ?? true) && !NOT_CHAT.test(id))
+    .flatMap(entry => {
+      const raw = field(entry, 'id')
+      if (typeof raw !== 'string') return []
+      const id = provider.stripPrefix !== undefined && raw.startsWith(provider.stripPrefix) ? raw.slice(provider.stripPrefix.length) : raw
+      if (!(provider.freeOnly?.(id, entry) ?? true) || NOT_CHAT.test(id) || !answersInText(entry)) return []
+      const size = windowOf(entry)
+      if (size !== undefined) sizes.set(id, size)
+      return [id]
+    })
   const models = [...new Set(ids)]
   if (models.length === 0) throw new ProviderError(`${provider.label} lists no free chat models right now. Try again later.`)
+  windows.set(provider.id, { at: Date.now(), sizes })
   return models
+}
+
+/** The context window each provider gave for its models, from the last time its list was read. */
+const windows = new Map<string, { at: number; sizes: Map<string, number> }>()
+/** How long a list of windows is good for before it is read again. */
+const WINDOWS_MS = 6 * 60 * 60_000
+/** What a free model is given when its provider says nothing about its window. */
+export const UNKNOWN_WINDOW = 131072
+
+/**
+ * @returns a model's context window as its provider gives it. The list is read again when it is old or was
+ * never read on this run, and a provider that cannot be reached leaves the default.
+ */
+export async function modelWindow(provider: FreeProvider, key: string | undefined, model: string): Promise<number> {
+  const known = windows.get(provider.id)
+  if (known === undefined || Date.now() - known.at > WINDOWS_MS) await listModels(provider, key, AbortSignal.timeout(5_000)).catch(() => undefined)
+  return windows.get(provider.id)?.sizes.get(model) ?? UNKNOWN_WINDOW
 }
 
 interface Attempt {
@@ -176,8 +200,8 @@ class FreeRuntime implements BotRuntime {
       baseURL: attempt.free.baseUrl,
       apiKey: key,
       model: attempt.model,
-      // Free models list no window here; this is a floor the providers above all exceed.
-      contextWindow: 131072,
+      // The model's own window when its provider gives one: free models run from 65 thousand to a million tokens.
+      contextWindow: await modelWindow(attempt.free, attempt.connection.key, attempt.model),
       maxTokens: 8192,
       ...(attempt.free.headers === undefined ? {} : { headers: attempt.free.headers }),
     }

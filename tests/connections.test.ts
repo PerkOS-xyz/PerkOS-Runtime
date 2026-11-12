@@ -11,7 +11,7 @@ import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { type SecretBox, Secrets } from '../src/main/core/secrets'
 import * as free from '../src/main/plugins/runtime-free'
-import type { FreeProvider } from '../src/main/plugins/runtime-free/catalog'
+import { answersInText, FREE_PROVIDERS, type FreeProvider, windowOf, zeroPrice } from '../src/main/plugins/runtime-free/catalog'
 
 let dir: string
 const servers: Server[] = []
@@ -33,7 +33,7 @@ const box: SecretBox = {
 }
 
 /** An OpenAI-compatible provider on localhost. `key` undefined means keyless. */
-async function fakeProvider(options: { key?: string; models: string[]; reply?: string; status?: number }): Promise<string> {
+async function fakeProvider(options: { key?: string; models: string[]; reply?: string; status?: number; entries?: Array<Record<string, unknown>> }): Promise<string> {
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     const authorized = options.key === undefined || request.headers.authorization === `Bearer ${options.key}`
     if (!authorized) {
@@ -41,7 +41,7 @@ async function fakeProvider(options: { key?: string; models: string[]; reply?: s
       return
     }
     if (request.url === '/v1/models') {
-      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: options.models.map(id => ({ id })) }))
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: options.entries ?? options.models.map(id => ({ id })) }))
       return
     }
     if (options.status !== undefined) {
@@ -196,3 +196,52 @@ describe('connections', () => {
     await ctx.fiber.dispose()
   })
 })
+
+describe('free models as each provider describes them', () => {
+  const text = { output_modalities: ['text'] }
+  const entries = [
+    { id: 'lab/small:free', context_length: 65536, pricing: { prompt: '0', completion: '0' }, architecture: text },
+    { id: 'lab/huge:free', context_length: 1048576, pricing: { prompt: '0', completion: '0' }, architecture: text },
+    // Free by its price, with no suffix to say so.
+    { id: 'router/free-pick', context_length: 200000, pricing: { prompt: '0', completion: '0' }, architecture: text },
+    // Free, but it answers with music: not a chat model.
+    { id: 'lab/music-preview', pricing: { prompt: '0', completion: '0' }, architecture: { output_modalities: ['text', 'audio'] } },
+    { id: 'lab/paid', context_length: 400000, pricing: { prompt: '0.000003', completion: '0.000015' }, architecture: text },
+    // Marked free by the provider itself, and it gives no window.
+    { id: 'lab/flagged', isFree: true, pricing: { prompt: '0.000001', completion: '0.000001' } },
+  ]
+  const priced = (id: string, baseUrl: string): FreeProvider => ({ ...provider(id, baseUrl, false), anonymousKey: 'anonymous', freeOnly: (model, entry) => model.endsWith(':free') || zeroPrice(entry) || (entry as { isFree?: boolean }).isFree === true })
+
+  it('reads a price, a text-only answer and a window from the entry, whatever the provider calls them', () => {
+    expect(zeroPrice({ pricing: { prompt: '0', completion: '0' } })).toBe(true)
+    expect(zeroPrice({ pricing: { prompt: 0, completion: 0 } })).toBe(true)
+    expect(zeroPrice({ pricing: { prompt: '0', completion: '0.00001' } })).toBe(false)
+    expect(zeroPrice({ pricing: { prompt: '', completion: '' } })).toBe(false)
+    expect(zeroPrice({ id: 'no-prices' })).toBe(false)
+    expect(answersInText({ architecture: { output_modalities: ['text', 'audio'] } })).toBe(false)
+    expect(answersInText({ id: 'says-nothing' })).toBe(true)
+    expect([{ context_length: 262144 }, { context_window: 131072 }, { max_context_length: 32768 }, { top_provider: { context_length: 8192 } }, { inputTokenLimit: 1048576 }, { limit: { context: 200000 } }, { context_length: '9' }, {}].map(windowOf))
+      .toEqual([262144, 131072, 32768, 8192, 1048576, 200000, undefined, undefined])
+    // The two shipped providers that list paid models too tell free ones by the provider's own data.
+    const byId = new Map(FREE_PROVIDERS.map(each => [each.id, each]))
+    expect(byId.get('openrouter')?.freeOnly?.('router/free-pick', entries[2])).toBe(true)
+    expect(byId.get('openrouter')?.freeOnly?.('lab/paid', entries[4])).toBe(false)
+    expect(byId.get('kilo')?.freeOnly?.('lab/flagged', entries[5])).toBe(true)
+    expect(byId.get('kilo')?.freeOnly?.('lab/paid', entries[4])).toBe(false)
+  })
+
+  it('lists the free chat models and gives the agent engine each one\'s own window', async () => {
+    const url = await fakeProvider({ models: [], entries })
+    const ctx = await core([priced('lab', url)])
+    const view = await ctx.connections.connect('lab')
+    expect(view.models).toEqual(['lab/small:free', 'lab/huge:free', 'router/free-pick', 'lab/flagged'])
+    const runtime = ctx.runtimes.get('free')!
+    expect((await runtime.route!('lab/lab/small:free')).contextWindow).toBe(65536)
+    expect((await runtime.route!('lab/lab/huge:free')).contextWindow).toBe(1048576)
+    expect((await runtime.route!('lab/router/free-pick')).contextWindow).toBe(200000)
+    // A provider that says nothing about a model's window leaves the default.
+    expect((await runtime.route!('lab/lab/flagged')).contextWindow).toBe(free.UNKNOWN_WINDOW)
+    await ctx.fiber.dispose()
+  })
+})
+
