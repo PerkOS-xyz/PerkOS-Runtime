@@ -7,7 +7,7 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
-import { fromJson, nearby, RemoteAccess, snapshotKey } from '../src/main/remote'
+import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -68,6 +68,8 @@ describe('remote access', () => {
     rmSync(dataDir, { recursive: true, force: true })
   })
 
+  const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
+  const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
 
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
@@ -82,10 +84,12 @@ describe('remote access', () => {
     expect(paired.status).toBe(200)
     const { token } = await paired.json() as { token: string }
     expect((await pairWith(code)).status).toBe(410)
-    expect((await fetch(`${base}/auth?token=${token}`)).status).toBe(204)
-    expect((await fetch(`${base}/auth?token=wrong`)).status).toBe(401)
+    expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(204)
+    expect((await fetch(`${base}/auth`, bearer('wrong'))).status).toBe(401)
+    // The token in the address opens nothing: addresses end up in histories and logs.
+    expect((await fetch(`${base}/auth?token=${token}`)).status).toBe(401)
 
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
     const reply = new Promise<{ id: number; result?: unknown; error?: string }>(resolve => socket.on('message', raw => {
       const message = JSON.parse(String(raw)) as { id?: number; result?: unknown }
       if (message.id === 1) resolve(message as { id: number })
@@ -105,7 +109,78 @@ describe('remote access', () => {
     const closed = new Promise(resolve => socket.once('close', resolve))
     remote.revoke(remote.status().devices[0]?.id ?? '')
     await closed
-    expect((await fetch(`${base}/auth?token=${token}`)).status).toBe(401)
+    expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(401)
+  })
+
+  const refused = async (address: string, headers?: Record<string, string>): Promise<number> => new Promise(resolve => {
+    const socket = new WebSocket(address, headers === undefined ? {} : { headers })
+    socket.on('unexpected-response', (request, response) => {
+      request.destroy()
+      resolve(response.statusCode ?? 0)
+    })
+    socket.on('open', () => {
+      socket.close()
+      resolve(101)
+    })
+    socket.on('error', () => undefined)
+  })
+
+  it('opens a connection with a ticket that works once, and never with the token in the address', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const ws = `ws://127.0.0.1:${port}/ws`
+
+    expect((await fetch(`${base}/ticket`, { method: 'POST' })).status).toBe(401)
+    expect((await fetch(`${base}/ticket`, { ...bearer('wrong'), method: 'POST' })).status).toBe(401)
+    expect(await refused(`${ws}?token=wrong`)).toBe(401)
+    expect(await refused(`${ws}?ticket=made-up`)).toBe(401)
+    expect(await refused(ws)).toBe(401)
+
+    const ticket = await ticketFor(token)
+    expect(ticket).not.toBe(token)
+    expect(await refused(`${ws}?ticket=${ticket}`)).toBe(101)
+    expect(await refused(`${ws}?ticket=${ticket}`)).toBe(401)
+    // A program, which can send a header with its socket, needs no ticket.
+    expect(await refused(ws, { authorization: `Bearer ${token}` })).toBe(101)
+  })
+
+  it('lets a ticket run out, and takes it back when the device is unpaired', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const ws = `ws://127.0.0.1:${port}/ws`
+    const now = Date.now
+    try {
+      const late = await ticketFor(token)
+      Date.now = () => now() + TICKET_TTL_MS + 1
+      expect(await refused(`${ws}?ticket=${late}`)).toBe(401)
+    } finally {
+      Date.now = now
+    }
+    const unused = await ticketFor(token)
+    remote.revoke(remote.status().devices[0]?.id ?? '')
+    expect(await refused(`${ws}?ticket=${unused}`)).toBe(401)
+  })
+
+  it('still lets in a linked computer on an older version, which names its token in the address', async () => {
+    await remote.enable()
+    const pairAs = async (body: Record<string, unknown>): Promise<string> => {
+      const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
+      return (await response.json() as { token: string }).token
+    }
+    const computer = await pairAs({ name: 'Studio', node: { id: 'node-studio' } })
+    const phone = await pairAs({ name: 'Phone' })
+    expect(await refused(`ws://127.0.0.1:${port}/ws?token=${computer}`)).toBe(101)
+
+    // A page the phone loaded before this version still names its token: it is told to load the page again, and
+    // is not served. Refusing it would make that page forget its token.
+    const old = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${phone}`)
+    const heard: Array<Record<string, unknown>> = []
+    old.on('message', raw => heard.push(JSON.parse(String(raw)) as Record<string, unknown>))
+    old.on('open', () => old.send(JSON.stringify({ id: 1, method: 'bots.list', args: [] })))
+    await new Promise(resolve => old.once('close', resolve))
+    expect(heard).toHaveLength(1)
+    expect(heard[0]).toMatchObject({ reset: true })
+    expect(remote.status().devices.find(device => device.name === 'Phone')?.online).toBe(false)
   })
 
   it('stops letting codes through after five wrong ones', async () => {
@@ -121,7 +196,7 @@ describe('remote access', () => {
     const code = remote.pair().pairing?.code ?? ''
     const { token } = await (await pairWith(code)).json() as { token: string }
     const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
       const messages: Array<Record<string, unknown>> = []
       socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
       await new Promise(resolve => socket.once('open', resolve))
@@ -175,7 +250,7 @@ describe('remote access', () => {
     const code = remote.pair().pairing?.code ?? ''
     const { token } = await (await pairWith(code)).json() as { token: string }
     const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
       const messages: Array<Record<string, unknown>> = []
       socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
       await new Promise(resolve => socket.once('open', resolve))
