@@ -37,6 +37,10 @@ it('says which step stopped', () => {
   const manual = taskSteps('reviewer', { ...review, reviewNotice: 'Needs a manual merge on GitHub: the change is larger than the project allows.' })
   expect(states(manual)).toBe('work:done checks:done review:done merge:stopped')
   expect(manual[3].note).toBe('It needs a merge by hand on GitHub.')
+  // The reviewer handed a look at the app to the person.
+  expect(taskSteps('reviewer', { ...review, reviewNotice: 'The reviewer asks you to look: check the header at 800 px.' })[2]).toMatchObject({ state: 'stopped', note: 'The reviewer asks you to look at it.' })
+  // The person approved it: their decision stops nothing, the merge is next.
+  expect(states(taskSteps('reviewer', { ...review, dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.', pr: 'https://github.com/acme/app/pull/3' }))).toBe('work:done checks:done review:done merge:now')
   expect(states(taskSteps('reviewer', { status: 'Review', result: 'Done', proof: [passed, failed], ...repo }))).toBe('work:done checks:stopped review:now merge:todo')
   expect(states(taskSteps('reviewer', { status: 'In progress', dispatchState: 'failed', error: 'No model', ...repo }))).toBe('work:stopped checks:todo review:todo merge:todo')
 })

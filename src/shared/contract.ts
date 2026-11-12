@@ -105,7 +105,8 @@ export interface ReviewRecord {
   nodeId: string
   nodeName: string
   /** Progress and verdict, written only by the reviewing computer. */
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'failed'
+  /** `asked the person`: the change reads right, and what is left only a person can confirm by looking at the running app. */
+  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
   /** Queue, start and completion times in milliseconds since the epoch. */

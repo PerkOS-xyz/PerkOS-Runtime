@@ -46,14 +46,15 @@ export function taskSteps(mode: Project['review'], task: StepTask, pending?: Pic
   }
 
   // A notice after an approval is about the merge; before one, it is about the review.
-  const notice = task.reviewNotice !== undefined && !/^(Merged|Already merged)/.test(task.reviewNotice) ? task.reviewNotice : undefined
+  // News of a merge, or of the person's own decision, stops nothing.
+  const notice = task.reviewNotice !== undefined && !/^(Merged|Already merged|Person decided)/.test(task.reviewNotice) ? task.reviewNotice : undefined
   const manual = manualMergeLine(task) !== undefined
   const approved = task.reviewedBy !== undefined || task.dispatchState === 'awaiting_merge' || manual
   const mergeNotice = notice !== undefined && (approved || notice.startsWith('Waiting for you:'))
   const review: TaskStep = working ? { id: 'review', label: 'Review', state: 'todo', note: mode === 'person' ? 'You review it when the work is finished.' : 'A reviewer agent reads it when the work is finished.' }
     : pending !== undefined ? { id: 'review', label: 'Review', state: 'now', note: `${pending.agentName} ${pending.state === 'queued' ? 'is queued to review it' : 'is reviewing it'}.` }
     : approved || mergeNotice ? { id: 'review', label: 'Review', state: 'done', note: task.reviewedBy === undefined ? 'Approved.' : `Approved by ${task.reviewedBy}.` }
-    : notice !== undefined && !waitingForReviewer(notice) ? { id: 'review', label: 'Review', state: 'stopped', note: 'The review stopped.' }
+    : notice !== undefined && !waitingForReviewer(notice) ? { id: 'review', label: 'Review', state: 'stopped', note: notice.startsWith('The reviewer asks you to look:') ? 'The reviewer asks you to look at it.' : 'The review stopped.' }
     : { id: 'review', label: 'Review', state: 'now', note: mode === 'person' ? 'Waiting for your review.' : notice === undefined ? 'Waiting for its review.' : 'Waiting for a reviewer.' }
   steps.push(review)
 

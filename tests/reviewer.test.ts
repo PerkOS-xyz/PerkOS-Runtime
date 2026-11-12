@@ -10,8 +10,9 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
-import { reviewExit } from '../src/shared/review-exits'
+import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { noticeLine, reviewExit } from '../src/shared/review-exits'
+import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -1469,3 +1470,42 @@ it('tells builders where proof goes and how to bring in main, and treats a revie
   expect(review).toContain('go by the proof and do not send back for that alone')
   expect(reviewExit('diff is larger than 64 KB.')).toMatchObject({ kind: 'another reviewer' })
 })
+
+it('hands a look at the running app to the person without running the builder again', async () => {
+  const ctx = await machine(); const { task: t, author, project } = task(ctx); reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  answer = async () => 'The code and tests are right. Check that the header keeps one line at 800 px.\nVERDICT: ask the person'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  const now = ctx.projects.task(t.id)!
+  expect(now.status).toBe('Review')
+  expect(now.reviewNotice).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px.')
+  // Not a send back: no round is used and the builder does not run.
+  expect(now.reviewRounds).toBeUndefined()
+  expect(now.reviews?.[0]?.state).toBe('asked the person')
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  // It waits for the person: another pass does not review it again.
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(1)
+  // The person hears about it at once, with what to look at, and the card says what to do.
+  const [question] = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.ok !== true)
+  expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to look at it', detail: 'The code and tests are right. Check that the header keeps one line at 800 px.' })
+  expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to look' })
+  expect(noticeLine(now.reviewNotice!)).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px. Look at it in the running app, then approve it or send it back with your note.')
+})
+
+it('reads the third verdict, and offers it only to a reviewer with room for it', () => {
+  expect(readVerdict('Look at the header at 800 px.\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Look at the header at 800 px.' })
+  expect(readVerdict('Look at the header.\n**VERDICT: ask the person**')).toEqual({ kind: 'ask the person', note: 'Look at the header.' })
+  expect(readVerdict(`${'x'.repeat(900)}\nVERDICT: ask the person`)?.note).toHaveLength(600)
+  expect(readVerdict('VERDICT: ask the person')).toBeUndefined()
+  const t = { id: 't', projectId: 'p', name: 'Change', prompt: 'Do the change', status: 'Review' as const, priority: 'Medium' as const, result: 'Result', createdAt: 1, updatedAt: 1 }
+  const roomy = reviewPrompt(t, 'diff')
+  expect(roomy).toContain(A_LOOK_IS_THE_PERSONS)
+  expect(roomy).toContain('VERDICT: approve, VERDICT: send back or VERDICT: ask the person')
+  // A very small window keeps its words for the diff.
+  const small = reviewPrompt(t, 'diff', 2048)
+  expect(small).not.toContain('ask the person')
+  expect(small).toContain('VERDICT: approve or VERDICT: send back')
+})
+

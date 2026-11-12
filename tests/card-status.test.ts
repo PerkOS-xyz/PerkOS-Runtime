@@ -58,6 +58,8 @@ it('opens a task in Review or Done on where it stands and how its checks went', 
   expect(taskSummary({ status: 'Review', reviewNotice: 'Waiting for you: checks: Tests', proof: [{ ...checks[1]!, status: 'failed' }] }))
     .toEqual({ line: 'Checks failed before the merge: Tests. Sparky sends it back to its builder.', checks: '1 of 1 check failed', failed: true })
   expect(taskSummary({ status: 'Review', dispatchState: 'awaiting_merge', pr })?.line).toBe('Approved. Waiting for its merge.')
+  // The person's own approval is not a stop.
+  expect(taskSummary({ status: 'Review', dispatchState: 'awaiting_merge', pr, reviewNotice: 'Person decided.' })?.line).toBe('Approved. Waiting for its merge.')
   expect(taskSummary({ status: 'Review', reviewedBy: 'Reviewer', reviewedOn: 'PerkOS' })?.line).toBe('Approved by Reviewer on PerkOS.')
   expect(taskSummary({ status: 'Review' })?.line).toBe('Waiting for its review.')
   // Nothing to report before the work is in.
