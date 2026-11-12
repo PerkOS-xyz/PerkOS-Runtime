@@ -1,0 +1,66 @@
+import type { ReactNode } from 'react'
+import { House, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
+import type { Org } from '../../shared/contract'
+import { BusinessTile } from './nav/TopBar'
+import logoName from './assets/logo-name.png'
+
+/** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
+export const TABS = [
+  { id: 'home', label: 'Home', Icon: House, key: '1' },
+  { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
+  { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
+  { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
+] as const
+/** Sections that span every business, above the open business's sections. */
+const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])
+const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
+
+type ShellProps = {
+  railExpanded: boolean
+  onRailExpanded: (expanded: boolean) => void
+  tab: string
+  onNavigate: (tab: typeof TABS[number]['id']) => void
+  activeOrg: Org | undefined
+  agentCount: number
+  projectCount: number
+  nodeCount: number
+  onlineNodeCount: number
+  projects?: ReactNode
+  userMenu?: ReactNode
+  overlays?: ReactNode
+  shotReady?: boolean
+  children: ReactNode
+}
+
+/** Shared visual shell; callers own navigation, data and sidebar state. */
+export function AppShell({ railExpanded, onRailExpanded, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projects, userMenu, overlays, shotReady, children }: ShellProps) {
+  const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
+    <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
+      <Icon aria-hidden="true" />
+      <span>{label}</span>
+      {id === 'agents' && <span className="rail-count">{agentCount}</span>}
+      {id === 'projects' && <span className="rail-count">{projectCount}</span>}
+      {id === 'nodes' && nodeCount > 0 && <span className="rail-count" title={`${onlineNodeCount} of ${nodeCount} online`}>{onlineNodeCount}/{nodeCount}</span>}
+    </button>
+  )
+  return (
+    <div className="app" data-rail-expanded={railExpanded} data-shot-ready={shotReady || undefined}>
+      {railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => onRailExpanded(false)} />}
+      <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
+        <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => onRailExpanded(!railExpanded)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
+        <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
+        {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
+        <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
+        <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
+          <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span title={activeOrg?.name ?? 'This business'}>{activeOrg?.name ?? 'This business'}</span></div>
+          <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
+        </div>
+        {projects}
+        <div className="rail-fill" />
+        {userMenu}
+      </nav>
+      <div className="frame">{children}</div>
+      {overlays}
+    </div>
+  )
+}

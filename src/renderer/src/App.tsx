@@ -3,7 +3,7 @@ import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { FolderOpen, House, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, ShieldAlert, ShieldCheck, SquareKanban, SquareTerminal, Users, X } from 'lucide-react'
+import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -15,11 +15,11 @@ import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { TerminalPanel } from './chat/TerminalPanel'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
-import logoName from './assets/logo-name.png'
+import { AppShell, TABS } from './AppShell'
 import { Embers } from './welcome/Embers'
 import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
-import { BusinessTile, TopBar } from './nav/TopBar'
+import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
@@ -38,17 +38,6 @@ import type { Crew } from './work/crews'
 type LiveAnswer = LiveTurn & { botId: string }
 
 type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
-
-/** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
-const TABS = [
-  { id: 'home', label: 'Home', Icon: House, key: '1' },
-  { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
-  { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
-  { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
-] as const
-/** Sections that span every business, above the open business's sections. */
-const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])
-const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -470,15 +459,6 @@ export function App() {
     if (view === 'project') setView('projects')
     else if (view === 'chat' && bot?.orgId !== undefined) setView('agents')
   }
-  const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
-    <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => setView(id)}>
-      <Icon aria-hidden="true" />
-      <span>{label}</span>
-      {id === 'agents' && <span className="rail-count">{agents.length}</span>}
-      {id === 'projects' && <span className="rail-count">{orgProjects.length}</span>}
-      {id === 'nodes' && nodes.length > 0 && <span className="rail-count" title={`${nodes.filter(item => item.state === 'online').length} of ${nodes.length} online`}>{nodes.filter(item => item.state === 'online').length}/{nodes.length}</span>}
-    </button>
-  )
   const runtimeOf = useCallback((item: Bot) => runtimes.find(runtime => runtime.id === item.runtime), [runtimes])
   const openSettings = (tab: SettingsTab): void => {
     setSettingsTab(tab)
@@ -511,18 +491,12 @@ export function App() {
   }
 
   return (
-    <div className="app" data-rail-expanded={railExpanded}>
-      {railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => setRailExpanded(false)} />}
-      <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
-        <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => setRailExpanded(value => !value)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
-        <button type="button" className="wordmark" title="Back to Home" onClick={() => setView('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
-        {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
-        <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
-        <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
-          <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span title={activeOrg?.name ?? 'This business'}>{activeOrg?.name ?? 'This business'}</span></div>
-          <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
-        </div>
-        {/* A project's work can live on several of the person's computers; this list joins them, per project id. */}
+    <AppShell
+      railExpanded={railExpanded} onRailExpanded={setRailExpanded}
+      tab={tab} onNavigate={setView} activeOrg={activeOrg}
+      agentCount={agents.length} projectCount={orgProjects.length}
+      nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
+      projects={(
         <RailProjects
           projects={allProjects}
           orgs={orgs}
@@ -539,11 +513,49 @@ export function App() {
           onOpenRemote={openRemoteThread}
           onAdopt={adoptOnNode}
         />
-        <div className="rail-fill" />
-        <UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />
-      </nav>
+      )}
+      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />}
+      overlays={<>
+        {businessDialog !== undefined && (
+          <BusinessDialog
+            {...(businessDialog.org === undefined ? {} : { name: businessDialog.org.name })}
+            onSubmit={name => (businessDialog.org === undefined ? window.perkos.orgs.create(name) : window.perkos.orgs.rename(businessDialog.org.id, name))}
+            onClose={() => setBusinessDialog(undefined)}
+          />
+        )}
 
-      <div className="frame">
+        {projectDialog !== undefined && (
+          <ProjectDialog
+            {...(projectDialog.project === undefined ? {} : { project: projectDialog.project })}
+            orgId={activeOrgId}
+            onClose={() => setProjectDialog(undefined)}
+            onSaved={saved => {
+              setProjectDialog(undefined)
+              if (saved === undefined) {
+                setProjectId(undefined)
+                setView('projects')
+                return
+              }
+              setProjectId(saved.id)
+              setView('project')
+            }}
+          />
+        )}
+
+        {dialog !== undefined && (
+          <BotDialog
+            {...(dialog.bot === undefined ? {} : { bot: dialog.bot })}
+            runtimes={runtimes}
+            onClose={() => setDialog(undefined)}
+            onSaved={saved => {
+              setDialog(undefined)
+              setSelectedId(saved.id)
+              setView('chat')
+            }}
+          />
+        )}
+      </>}
+    >
         <EmergencyStopBanner state={brakes} />
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
@@ -653,47 +665,7 @@ export function App() {
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.chatId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
-      </div>
-
-      {businessDialog !== undefined && (
-        <BusinessDialog
-          {...(businessDialog.org === undefined ? {} : { name: businessDialog.org.name })}
-          onSubmit={name => (businessDialog.org === undefined ? window.perkos.orgs.create(name) : window.perkos.orgs.rename(businessDialog.org.id, name))}
-          onClose={() => setBusinessDialog(undefined)}
-        />
-      )}
-
-      {projectDialog !== undefined && (
-        <ProjectDialog
-          {...(projectDialog.project === undefined ? {} : { project: projectDialog.project })}
-          orgId={activeOrgId}
-          onClose={() => setProjectDialog(undefined)}
-          onSaved={saved => {
-            setProjectDialog(undefined)
-            if (saved === undefined) {
-              setProjectId(undefined)
-              setView('projects')
-              return
-            }
-            setProjectId(saved.id)
-            setView('project')
-          }}
-        />
-      )}
-
-      {dialog !== undefined && (
-        <BotDialog
-          {...(dialog.bot === undefined ? {} : { bot: dialog.bot })}
-          runtimes={runtimes}
-          onClose={() => setDialog(undefined)}
-          onSaved={saved => {
-            setDialog(undefined)
-            setSelectedId(saved.id)
-            setView('chat')
-          }}
-        />
-      )}
-    </div>
+    </AppShell>
   )
 }
 
