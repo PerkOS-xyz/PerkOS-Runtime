@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronUp, Cpu, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
+import { version as appVersion } from '../../../../package.json'
+import { useComputer } from '../nodes/useComputer'
 import type { Profile } from '../../../shared/contract'
 import type { SettingsTab } from './SettingsView'
 
@@ -26,6 +28,11 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
   onSettings: (tab: SettingsTab) => void
   onRunSetup: () => void
 }) {
+  const computer = useComputer()
+  const commit = computer.version ?? 'unknown'
+  const shortCommit = commit === 'unknown' ? commit : commit.slice(0, 7)
+  const label = computer.updatingTo ? `Updating to ${computer.updatingTo.slice(0, 7)}` : `v${appVersion} · ${shortCommit}`
+  const title = `${computer.versionCommit ?? commit}${computer.versionDate ? ` · ${computer.versionDate}` : ''}${computer.updatingTo ? ` · Updating to ${computer.updatingTo}` : ''} · Click to copy ${shortCommit}`
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
 
@@ -70,6 +77,10 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
           <span className="user-meta" title="Settings">Settings</span>
         </span>
         <ChevronUp className="user-chevron" aria-hidden="true" />
+      </button>
+      <button type="button" className="user-version" title={title} aria-label={`${label}. Copy commit`} onClick={() => { void navigator.clipboard.writeText(shortCommit).catch(() => undefined) }}>
+        <span className="user-version-full">{label}</span>
+        <span className="user-version-short">{shortCommit}</span>
       </button>
     </div>
   )

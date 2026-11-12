@@ -42,7 +42,7 @@ it('keeps sidebar labels on one line with ellipsis, including empty folder paths
 })
 it('gives the open project a visible rail icon and every sidebar button a tooltip', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  window.perkos = { folders: { info: vi.fn().mockResolvedValue({}) } }
+  window.perkos = { nodes: { self: vi.fn().mockResolvedValue({}) }, onEvent: () => () => {}, folders: { info: vi.fn().mockResolvedValue({}) } }
   const container = document.createElement('div')
   const root = createRoot(container)
   const project = { projectId: 'p', orgId: 'o', name: 'A long project name', nodes: [{ name: 'This computer', short: 'Here', state: 'idle' }], threads: [{chatId: 't', title: 'Long thread title', state: 'idle', nodeName: 'This computer'}], waiting: 0, working: 0 }

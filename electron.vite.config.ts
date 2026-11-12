@@ -12,7 +12,11 @@ const devCsp: Plugin = {
 }
 
 let version = 'unknown'
+let versionCommit = 'unknown'
+let versionDate = ''
 try {
+  versionCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  versionDate = execFileSync('git', ['show', '-s', '--format=%cI', 'HEAD'], { encoding: 'utf8' }).trim()
   version = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
 } catch {
   // Source archives and machines without git can still build.
@@ -20,7 +24,7 @@ try {
 
 export default defineConfig({
   main: {
-    define: { __PERKOS_VERSION__: JSON.stringify(version) },
+    define: { __PERKOS_VERSION__: JSON.stringify(version), __PERKOS_COMMIT__: JSON.stringify(versionCommit), __PERKOS_DATE__: JSON.stringify(versionDate) },
     build: {
       rollupOptions: { input: resolve('src/main/index.ts') },
     },

@@ -42,6 +42,8 @@ function accountName(): string {
 }
 
 declare const __PERKOS_VERSION__: string
+declare const __PERKOS_COMMIT__: string
+declare const __PERKOS_DATE__: string
 
 async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
@@ -117,11 +119,11 @@ async function main(): Promise<void> {
     stopApprovals()
     stopWork()
   }
+  ctx.nodes.version = { version: __PERKOS_VERSION__, versionCommit: __PERKOS_COMMIT__, versionDate: __PERKOS_DATE__ }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
-  ctx.nodes.version = { version: __PERKOS_VERSION__ }
   if (!app.isPackaged) {
     const root = resolve(import.meta.dirname, '../..')
     try {
@@ -145,6 +147,7 @@ async function main(): Promise<void> {
           },
         })
         ctx.nodes.updater = updater
+        Object.assign(updater.status, ctx.nodes.version)
         ctx.nodes.version = updater.status
         // The emergency stop holds updates too.
         const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
