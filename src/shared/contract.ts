@@ -127,7 +127,10 @@ export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 export type TaskPriority = 'High' | 'Medium' | 'Low'
 
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
+export interface ProofImage { id: string; name: string; width: number; height: number }
+
 export interface TaskProof {
+  image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** The command that ran, such as `npm test`. */

@@ -15,3 +15,10 @@ export const checksOf = (proof: readonly TaskProof[] | undefined): TaskProof[] =
 
 /** @returns a pull request's number from its address, such as `12` from `…/pull/12`. */
 export const pullNumber = (url: string): string => /\/pull\/(\d+)/.exec(url)?.[1] ?? ''
+
+/** Validate image metadata from shared records. */
+export function validProofImage(value: unknown): value is import('./contract').ProofImage {
+  if (!value || typeof value !== 'object') return false
+  const v = value as Record<string, unknown>
+  return typeof v.name === 'string' && v.name.length < 1024 && typeof v.id === 'string' && /^[a-f0-9]{64}$/.test(v.id) && [v.width, v.height].every(n => typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 8192)
+}
