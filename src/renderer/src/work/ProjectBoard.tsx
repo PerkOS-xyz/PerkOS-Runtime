@@ -224,7 +224,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         </section>
         <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
-          <ProjectSettings key={project.id} project={project} crews={crews} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
+          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(layout.settings)}</section>
         </section>
       </header>
