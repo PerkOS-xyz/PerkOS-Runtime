@@ -10,7 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { PROOF_IS_THE_APPS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { reviewExit } from '../src/shared/review-exits'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -674,9 +674,59 @@ it('three prior send-backs prevent a fourth reviewer round', async () => {
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked).toHaveLength(0)
 })
-it('recover fails a reviewing record with no local run', async () => {
+it('waits for a reviewer with a growing pause instead of trying at every change of the board', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const tries = vi.spyOn(ctx.work as unknown as { reviewTask(): Promise<void> }, 'reviewTask')
+  vi.useFakeTimers()
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+    expect(tries).toHaveBeenCalledTimes(1)
+    // The board keeps changing: none of that is another try.
+    for (const name of ['One', 'Two', 'Three']) ctx.projects.createTask({ projectId: t.projectId, name })
+    await vi.advanceTimersByTimeAsync(200)
+    expect(tries).toHaveBeenCalledTimes(1)
+    // It looks again after 15 seconds, then after 30.
+    await vi.advanceTimersByTimeAsync(REVIEWER_WAIT_MS)
+    expect(tries).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(REVIEWER_WAIT_MS)
+    expect(tries).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(REVIEWER_WAIT_MS + 200)
+    expect(tries).toHaveBeenCalledTimes(3)
+  } finally { vi.useRealTimers() }
+  // A reviewer arrives: the wait ends at once.
+  const arrived = reviewer(ctx)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(arrived.name)
+})
+it('waits for a reviewer runtime that is still starting, and gives up on it once the app has been up a while', async () => {
+  const ctx = await machine(); const r = reviewer(ctx)
+  const work = ctx.work as unknown as { runtimeGraceMs: number; started: number }
+  const pick = ctx.chats.pick.bind(ctx.chats)
+  let ready = false
+  vi.spyOn(ctx.chats, 'pick').mockImplementation(async bot => ready ? pick(bot) : { error: "This agent's runtime is not available. Open Settings at the bottom left, under Models." })
+  // Long after the app started, a missing runtime fails the review at once.
+  await expect(ctx.work.reviewAnswer(r.id, 'Review this.')).rejects.toThrow('runtime is not available')
+  // Right after it started, the review waits for the runtime to come up.
+  work.runtimeGraceMs = 2_000; work.started = Date.now()
+  setTimeout(() => { ready = true }, 60)
+  expect(await ctx.work.reviewAnswer(r.id, 'Review this.')).toContain('VERDICT: approve')
+})
+it('resumes a review that a restart cut, once, and fails it the second time', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'reviewing' })
+  ctx.work.recover()
+  // Back in this computer's queue instead of failed: the owner does not spend another attempt on it.
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'queued', note: REVIEW_RESUMED })
+  // Cut again while it ran the second time: now it is a failure.
+  ctx.projects.recordReview(ctx.projects.reviews(t.projectId)[0]!, { state: 'reviewing' })
+  ctx.work.recover()
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'failed', note: expect.stringContaining('Review was interrupted') })
+})
+it('does not resume a review its owner has already given up on', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id, createdAt: Date.now() - 25 * 60_000 })
   ctx.projects.recordReview(record, { state: 'reviewing' })
   ctx.work.recover()
   expect(ctx.projects.reviews(t.projectId)[0]?.state).toBe('failed')
