@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { doneLine, reviewCardLine } from '../src/shared/review'
+import { doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS } from '../src/shared/review-exits'
 import type { Task } from '../src/shared/contract'
 
@@ -47,3 +47,21 @@ it('gives a finished card one line: merged, its pull request and who merged it',
   // Done by hand or through its parts: the column already says it.
   expect(doneLine({})).toBeUndefined()
 })
+
+it('opens a task in Review or Done on where it stands and how its checks went', () => {
+  const pr = 'https://github.com/a/b/pull/148'
+  const checks = [{ status: 'passed' as const, label: 'Typecheck', command: 'npm run typecheck', at: 1 }, { status: 'passed' as const, label: 'Tests', command: 'npm test', at: 2 }, { status: 'passed' as const, label: 'Pull request #148', note: pr, at: 3 }]
+  expect(taskSummary({ status: 'Done', pr, reviewNotice: "Merged by PerkOS Runtime after Reviewer's review", proof: checks }))
+    .toEqual({ line: "Merged · PR #148 · by PerkOS Runtime after Reviewer's review", checks: 'All 2 checks passed', failed: false })
+  // Done by hand: no merge to report.
+  expect(taskSummary({ status: 'Done' })).toEqual({ line: 'Done.', failed: false })
+  expect(taskSummary({ status: 'Review', reviewNotice: 'Waiting for you: checks: Tests', proof: [{ ...checks[1]!, status: 'failed' }] }))
+    .toEqual({ line: 'Checks failed before the merge: Tests. Sparky sends it back to its builder.', checks: '1 of 1 check failed', failed: true })
+  expect(taskSummary({ status: 'Review', dispatchState: 'awaiting_merge', pr })?.line).toBe('Approved. Waiting for its merge.')
+  expect(taskSummary({ status: 'Review', reviewedBy: 'Reviewer', reviewedOn: 'PerkOS' })?.line).toBe('Approved by Reviewer on PerkOS.')
+  expect(taskSummary({ status: 'Review' })?.line).toBe('Waiting for its review.')
+  // Nothing to report before the work is in.
+  expect(taskSummary({ status: 'Backlog' })).toBeUndefined()
+  expect(taskSummary({ status: 'In progress' })).toBeUndefined()
+})
+

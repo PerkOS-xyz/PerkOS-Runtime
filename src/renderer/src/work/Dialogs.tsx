@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
+import { taskSummary } from '../../../shared/review'
 import { waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -118,6 +119,11 @@ export function ProofThumbnail({ taskId, image }: { taskId: string; image: NonNu
     {src && !failed && <a href={src} download={image.name}><img className="proof-thumbnail" src={src} alt={image.name} onError={() => setFailed(true)} />Download PNG</a>}
     <span>{image.name} · {image.width} × {image.height} px{failed ? ' · Preview unavailable' : ''}</span>
   </div>
+}
+
+/** The fields of a task: open to edit, or folded under "Edit the task" when the task is finished and is mostly read. */
+function EditFields({ folded, children }: { folded: boolean; children: ReactNode }) {
+  return folded ? <details className="task-edit"><summary>Edit the task</summary>{children}</details> : <>{children}</>
 }
 
 /** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
@@ -248,12 +254,25 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  // A task in Review or Done opens on where it stands; a finished one keeps its fields folded under it.
+  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   return (
-    <Frame title={task === undefined ? 'New task' : task.code === undefined ? 'Edit task' : `Edit ${task.code}`} onClose={onClose}>
+    <Frame title={task === undefined ? 'New task' : task.code === undefined ? 'Edit task' : summary === undefined ? `Edit ${task.code}` : `${task.code} · ${task.status}`} onClose={onClose}>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+      {task !== undefined && summary !== undefined && (
+        <div className="task-summary" data-status={task.status} data-failed={summary.failed}>
+          <strong className="task-summary-name">{task.name}</strong>
+          <p className="task-summary-line" role="status">{summary.line}</p>
+          <div className="task-summary-foot">
+            {summary.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
+            {task.pr !== undefined && <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}><GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}</button>}
+          </div>
+        </div>
+      )}
       <form onSubmit={event => { event.preventDefault(); save() }}>
+        <EditFields folded={task?.status === 'Done'}>
         <div className="field">
           <label htmlFor="task-name">Task</label>
           <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
@@ -343,6 +362,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             </select>
           </div>
         </div>
+        </EditFields>
         {run !== undefined && (
           <div className="work-box" data-live="true">
             <div className="work-head">
@@ -387,7 +407,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         {(task?.reviews?.length ?? 0) > 0 && <section aria-label="Review rounds">
           <h3>Review rounds</h3>
           {task?.reviews?.map(review => <div key={review.id}>
-            <p>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {identityLabel(review.observedRuntime)} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString()}</p>
+            <p title={identityLabel(review.observedRuntime)}>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</p>
             {review.note !== '' && <pre className="work-text">{review.note}</pre>}
             {(review.state === 'queued' || review.state === 'reviewing') && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>}
           </div>)}

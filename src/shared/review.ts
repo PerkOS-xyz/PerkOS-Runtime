@@ -65,3 +65,31 @@ export function doneLine(task: Pick<Task, 'pr' | 'mergeRequest' | 'reviewNotice'
   return ['Merged', number === undefined ? undefined : `PR #${number}`, by === undefined ? undefined : by.replace(/^Merged /, '')].filter(part => part !== undefined).join(' · ')
 }
 
+/** What the top of an open task says about where it stands. */
+export interface TaskSummaryView {
+  /** One sentence: merged and by whom, why it stopped and what happens next, or who reviews it. */
+  line: string
+  /** How its checks went, such as "All 3 checks passed"; none when it has no checks. */
+  checks?: string
+  failed: boolean
+}
+
+/**
+ * The summary an open task shows first, for a task in Review or Done: where it stands and how its checks went.
+ * @returns undefined for a task that has nothing to report yet (Backlog, In progress).
+ */
+export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 'reviewNotice' | 'reviewedBy' | 'reviewedOn' | 'repair' | 'proof' | 'dispatchState'>, sparky = true): TaskSummaryView | undefined {
+  if (task.status !== 'Review' && task.status !== 'Done') return undefined
+  const checks = (task.proof ?? []).filter(line => line.command !== undefined)
+  const failed = checks.filter(line => line.status !== 'passed').length
+  const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
+    : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^Merged/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
+    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky && (task.repair?.count ?? 0) < 2)
+    : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
+    : 'Waiting for its review.'
+  return {
+    line, failed: failed > 0,
+    ...(checks.length === 0 ? {} : { checks: failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Its check' : `All ${checks.length} checks`} passed` }),
+  }
+}
+
