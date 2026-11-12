@@ -124,7 +124,8 @@ export class Scheduler extends Service {
           // One task at a time per agent: the next one starts when it is free.
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) continue
           taken.add(agentId)
-          this.ctx.work.start(task.id)
+          // The board that runs on its own: nobody pressed Start.
+          this.ctx.work.start(task.id, { kind: 'sparky' })
           started.push(task.id)
         } catch (error) {
           // A task that cannot start here waits for the person instead of being tried on every look.

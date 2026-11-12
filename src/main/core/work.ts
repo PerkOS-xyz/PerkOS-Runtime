@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
+import type { Initiator } from '../../shared/initiator'
 import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
@@ -61,6 +62,8 @@ const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
 interface Run {
   state: WorkState
   controller: AbortController
+  /** Who had the task started, kept from the moment it was queued until its run begins. */
+  by?: Initiator
 }
 
 const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
@@ -391,8 +394,9 @@ export class Work extends Service {
    * Have the task's agent do it. Each agent works one task at a time; later ones wait their turn.
    * Only the computer that owns the task runs it.
    * @param taskId - the task.
+   * @param by - who has it started, for the journal.
    */
-  start(taskId: string): void {
+  start(taskId: string, by?: Initiator): void {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
     if (this.runs.has(taskId)) return
@@ -406,14 +410,17 @@ export class Work extends Service {
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
     this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
-    this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
+    this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
     this.next(task.agentId)
   }
 
-  /** @param taskId - the task to stop, working or waiting. */
-  stop(taskId: string): void {
+  /**
+   * @param taskId - the task to stop, working or waiting.
+   * @param by - who stops it, for the journal.
+   */
+  stop(taskId: string, by?: Initiator): void {
     const subject = this.ctx.projects.task(taskId)
     if (subject?.reviewAttempt !== undefined) {
       this.ctx.projects.decide(taskId, {})
@@ -422,6 +429,7 @@ export class Work extends Service {
     }
     const run = this.runs.get(taskId)
     if (run === undefined) return
+    this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject?.code, projectId: run.state.projectId, agentId: run.state.agentId, by })
     if (run.state.state === 'working') {
       run.controller.abort()
       return
@@ -440,26 +448,27 @@ export class Work extends Service {
    * as a pull request, and the task waits in Review until it is merged; other
    * work moves to Done at once and keeps its result.
    * @param taskId - the task.
+   * @param by - who accepts it, for the journal; the reviewer agent when `reviewer` is true.
    * @returns the task.
    */
-  async approve(taskId: string, reviewer = false): Promise<Task> {
+  async approve(taskId: string, reviewer = false, by: Initiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (await this.ctx.nodes.updater?.beforeWork()) throw new Error('This computer is updating. Try again after it restarts.')
     this.available()
     this.shipping += 1
     try {
-      return await this.ship(taskId, reviewer)
+      return await this.ship(taskId, reviewer, by)
     } finally {
       this.shipping -= 1
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (!reviewer) this.ctx.projects.decide(taskId, {})
     const worktree = task.worktree
-    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return reviewer ? task : this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }))
+    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return reviewer ? task : this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
     const agent = sparkyOf(this.ctx.bots.list())
     let window: number | undefined
@@ -474,13 +483,13 @@ export class Work extends Service {
       return this.ctx.projects.record(taskId, {
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
-      })
+      }, by)
     }
     if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
-    }))
+    }, by))
   }
 
   /** Approved work becomes what the project knows. */
@@ -644,12 +653,13 @@ export class Work extends Service {
    * but no agent was: Sparky picks, among this computer's agents of the
    * project's business, the one whose role fits.
    * @param taskId - the task.
+   * @param by - who has it started, for the journal.
    */
-  async assignAndStart(taskId: string): Promise<void> {
+  async assignAndStart(taskId: string, by?: Initiator): Promise<void> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId)
-    this.start(taskId)
+    this.start(taskId, by)
     // The person started it again: reviewer rounds counted on an earlier attempt do not stop the next review.
     if ((task.reviewRounds ?? 0) > 0 && this.ctx.projects.owns(task)) this.ctx.projects.record(taskId, { reviewRounds: null })
   }
@@ -1097,8 +1107,9 @@ export class Work extends Service {
   /**
    * Return the work to its builder with a note, and have it done again.
    * @param by - who sends it back; the builder is told, and the person's own send back starts the reviewer's rounds again.
+   * @param from - who set it going, for the journal, when it is more exact than `by`: a paired device, a linked computer.
    */
-  sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky'): void {
+  sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: Initiator = { kind: by }): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
     // Refuse before recording anything: a note saved without the restart leaves the task in Review, half sent back.
@@ -1107,8 +1118,8 @@ export class Work extends Service {
     // The person's own send back is a new start: the reviewer gets its three rounds again.
     this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
-    this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
-    this.start(taskId)
+    this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from })
+    this.start(taskId, from)
   }
 
   /**
@@ -1178,7 +1189,7 @@ export class Work extends Service {
     this.push(true)
     const runId = randomUUID()
     const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === run.state.taskId)
-    const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id }
+    const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
     if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
     void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
       if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { reason: this.ctx.projects.task(run.state.taskId)?.error } })
@@ -1250,7 +1261,8 @@ export class Work extends Service {
           this.ctx.projects.record(taskId, { pr: pr.url })
         }
       }
-      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) })
+      // The agent's own step: it hands the work in.
+      this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) }, { kind: 'agent', agentId: agent.id })
     } catch (error) {
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.

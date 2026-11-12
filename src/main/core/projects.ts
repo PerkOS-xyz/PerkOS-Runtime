@@ -14,6 +14,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
+import type { Initiator } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -498,7 +499,7 @@ export class Projects extends Service {
    * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
    * @returns the new task.
    */
-  createTask(draft: TaskDraft): Task {
+  createTask(draft: TaskDraft, by?: Initiator): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
@@ -516,7 +517,7 @@ export class Projects extends Service {
       ...assignee,
       createdAt: Date.now(),
     })
-    this.event(this.task(id)!, 'task.created')
+    this.step(this.task(id)!, 'task.created', by)
     return this.task(id) as Task
   }
 
@@ -579,7 +580,7 @@ export class Projects extends Service {
    *   `ownerNode` leaves the agent to that computer.
    * @returns the updated task.
    */
-  updateTask(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Task {
+  updateTask(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     const project = this.items.find(item => item.id === current.projectId)
@@ -598,7 +599,7 @@ export class Projects extends Service {
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
     })
-    this.transition(current, this.task(id)!)
+    this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
   }
 
@@ -638,7 +639,7 @@ export class Projects extends Service {
    * @param record - the new column, result, error or note.
    * @returns the updated task.
    */
-  record(id: string, record: WorkRecord): Task {
+  record(id: string, record: WorkRecord, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
@@ -652,7 +653,7 @@ export class Projects extends Service {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
-    this.transition(current, this.task(id)!)
+    this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
   }
 
@@ -662,7 +663,7 @@ export class Projects extends Service {
    * @param decision - the new column and note.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null }): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
@@ -670,7 +671,7 @@ export class Projects extends Service {
       ...(decision.status === undefined ? {} : { status: decision.status }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
-    this.transition(current, this.task(id)!)
+    this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
   }
 
@@ -746,15 +747,21 @@ export class Projects extends Service {
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
   }
 
-  private event(task: Task, event: string, data?: unknown, reviewId?: string, agentId = task.agentId): void {
-    this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data })
+  private event(task: Task, event: string, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
+    this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data, by })
   }
 
-  private transition(before: Task, after: Task): void {
-    if (before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.event(after, 'task.approved')
+  /** A step of the task itself, with who set it going when the caller says. */
+  private step(task: Task, event: string, by?: Initiator): void {
+    this.event(task, event, undefined, undefined, task.agentId, by)
+  }
+
+  /** @param by - who made the change, when the caller says; the journal keeps it with the step. */
+  private transition(before: Task, after: Task, by?: Initiator): void {
+    if (before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.step(after, 'task.approved', by)
     if (before.status !== after.status) {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.approved' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
-      if (event) this.event(after, event)
+      if (event) this.step(after, event, by)
     }
   }
 

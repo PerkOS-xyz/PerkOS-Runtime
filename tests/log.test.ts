@@ -30,7 +30,7 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   await ctx.fiber.dispose()
   const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(entries).toHaveLength(3)
-  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'msg', 'data'].sort())
+  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
 })
 it('redacts nested secrets, short prompt and diff bodies, and long strings', async () => {

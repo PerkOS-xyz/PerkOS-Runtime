@@ -3,12 +3,13 @@ import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { looksSecret } from './knowledge/note'
+import { type Initiator, initiatorText } from '../../shared/initiator'
 
 export const LOG_RETENTION = { days: 30, bytes: 200 * 1024 * 1024 }
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 const ids = ['projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId'] as const
-export type LogFields = Partial<Record<typeof ids[number], string | null>> & { msg?: string; data?: unknown }
-export interface LogEntry extends LogFields { ts: string; level: LogLevel; event: string; nodeId: string; computer: string }
+export type LogFields = Partial<Record<typeof ids[number], string | null>> & { msg?: string; data?: unknown; /** Who set the step going, when the caller knows. */ by?: Initiator | undefined }
+export interface LogEntry extends Omit<LogFields, 'by'> { ts: string; level: LogLevel; event: string; nodeId: string; computer: string; /** Who set the step going (see `initiatorText`), or null when nobody is known. */ by: string | null }
 export interface LogQuery { from?: string; to?: string; level?: LogLevel; eventPrefix?: string; taskCode?: string }
 
 /** Sanitize recursively, including metadata. Never retain prompt or diff bodies. */
@@ -58,6 +59,7 @@ export class Log extends Service {
       const self = this.ctx.get('nodes')?.self()
       const entry: Record<string, unknown> = { ts, level, event, nodeId: self?.id ?? '', computer: self?.name ?? hostname(), msg: '', data: null }
       for (const id of ids) entry[id] = fields[id] ?? null
+      entry.by = fields.by === undefined ? null : initiatorText(fields.by)
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
       const clean = redact(entry) as LogEntry

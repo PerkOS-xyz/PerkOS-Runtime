@@ -1,0 +1,169 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
+import { type ApiHost, createApi, type Handler } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Log } from '../src/main/core/log'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { RemoteAccess } from '../src/main/remote'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { initiatorText } from '../src/shared/initiator'
+import type { Task } from '../src/shared/contract'
+import { sharedData } from './shared-data'
+
+let dataDir: string
+let ctx: Context
+/** Lets the agent's answer through; a test holds it to stop a task while it works. */
+let release: () => void = () => undefined
+let hold: Promise<void> | undefined
+
+const fake: BotRuntime = {
+  id: 'fake',
+  status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+  async *chat(request) {
+    await Promise.race([hold, new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))])
+    request.signal.throwIfAborted()
+    yield { type: 'text', delta: 'The menu is written.' }
+  },
+}
+
+const remote = { pickFolder: async () => undefined, openExternal: async () => undefined }
+const windowHost: ApiHost = { local: true, ...remote }
+const tablet: ApiHost = { local: false, scope: 'act', device: 'Kitchen tablet', ...remote }
+const studio: ApiHost = { local: false, peer: 'node-studio', ...remote }
+
+async function call(host: ApiHost, name: string, ...args: unknown[]): Promise<unknown> {
+  const handler: Handler | undefined = createApi(ctx, host).handlers[name]
+  if (handler === undefined) throw new Error(`No handler ${name}`)
+  return await handler(...args)
+}
+
+/** The journal's lines for the steps of one task, as `event by`. */
+const steps = (task: Task): string[] => ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' }).map(entry => `${entry.event} ${String(entry.by)}`)
+
+const inReview = async (task: Task): Promise<void> => {
+  await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
+  await expect.poll(() => ctx.work.states().length).toBe(0)
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-initiator-'))
+  hold = undefined
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Log, { dataDir })
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  ctx.effect(() => ctx.runtimes.add(fake))
+})
+
+afterEach(async () => {
+  release()
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('names each kind of initiator in one word', () => {
+  expect(initiatorText({ kind: 'person' })).toBe('person')
+  expect(initiatorText({ kind: 'person', device: 'Kitchen tablet' })).toBe('person:Kitchen tablet')
+  expect(initiatorText({ kind: 'computer', nodeId: 'node-studio' })).toBe('computer:node-studio')
+  expect(initiatorText({ kind: 'agent', agentId: 'cook' })).toBe('agent:cook')
+  expect(initiatorText({ kind: 'reviewer' })).toBe('reviewer')
+  expect(initiatorText({ kind: 'sparky' })).toBe('sparky')
+})
+
+it('keeps who set each step of a task going: the window, a paired device, a linked computer, the agent', async () => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: 'Open on Friday.' })
+  const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
+
+  await call(tablet, 'tasks.start', task.id)
+  await inReview(task)
+  await call(studio, 'tasks.sendBack', task.id, 'Add the prices.')
+  await inReview(task)
+  await call(windowHost, 'tasks.approve', task.id)
+
+  expect(ctx.projects.task(task.id)?.status).toBe('Done')
+  expect(steps(task)).toEqual([
+    'task.created person',
+    'task.started person:Kitchen tablet',
+    `task.finished agent:${cook.id}`,
+    'task.run_finished person:Kitchen tablet',
+    'task.sent_back computer:node-studio',
+    'task.started computer:node-studio',
+    `task.finished agent:${cook.id}`,
+    'task.run_finished computer:node-studio',
+    'task.approved person',
+  ])
+})
+
+it('says who stopped a task, and names Sparky and the reviewer when they act on their own', async () => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
+  // Made by the app with nobody named: the journal says nobody, never a guess.
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
+  hold = new Promise(resolve => { release = resolve })
+  // The board that runs on its own starts it; the person stops it from the window.
+  ctx.work.start(task.id, { kind: 'sparky' })
+  await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
+  await call(windowHost, 'tasks.stop', task.id)
+  await expect.poll(() => ctx.work.states().length).toBe(0)
+  expect(steps(task)).toEqual(['task.created null', 'task.started sparky', 'task.stopped person', 'task.run_finished sparky'])
+
+  hold = undefined
+  ctx.work.start(task.id)
+  await inReview(task)
+  ctx.work.sendBack(task.id, 'Add the prices.', 'reviewer')
+  await inReview(task)
+  expect(steps(task).slice(4)).toEqual([
+    'task.started null',
+    `task.finished agent:${cook.id}`,
+    'task.run_finished null',
+    'task.sent_back reviewer',
+    'task.started reviewer',
+    `task.finished agent:${cook.id}`,
+    'task.run_finished reviewer',
+  ])
+})
+
+it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
+  const port = 4800 + Math.floor(Math.random() * 400)
+  const base = `http://127.0.0.1:${port}`
+  const access = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+  await access.enable()
+  try {
+    /** Pair, connect as the page or the other computer does, and add one task. */
+    const add = async (pairing: Record<string, unknown>, name: string): Promise<Task> => {
+      const paired = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: access.pair().pairing?.code, ...pairing }) })
+      const { token } = await paired.json() as { token: string }
+      const ticket = await fetch(`${base}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${(await ticket.json() as { ticket: string }).ticket}`)
+      await new Promise(resolve => socket.once('open', resolve))
+      const answer = new Promise<{ result?: Task; error?: string }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; result?: Task; error?: string }
+        if (message.id === 1) resolve(message)
+      }))
+      socket.send(JSON.stringify({ id: 1, method: 'tasks.create', args: [{ projectId: project.id, name }] }))
+      const made = (await answer).result
+      socket.close()
+      if (made === undefined) throw new Error('The task was not made.')
+      return made
+    }
+    expect(steps(await add({ name: 'Kitchen tablet' }, 'Write the menu'))).toEqual(['task.created person:Kitchen tablet'])
+    expect(steps(await add({ name: 'Studio', node: { id: 'node-studio' } }, 'Print the menu'))).toEqual(['task.created computer:node-studio'])
+  } finally {
+    await access.stop()
+  }
+})
