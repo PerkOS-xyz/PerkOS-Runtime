@@ -241,6 +241,20 @@ it('asks the builder only to resolve the files when the app left the merge open 
   expect(note).not.toContain('git merge origin/main')
 })
 
+it('sends a task back for a failed merge check with what the check printed', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { mergeCheckOutput: 'Tests (npm test)\n× keeps the composer on screen\nAssertionError: expected 86 to be 90' })
+  stuck(ctx, task.id, 'Waiting for you: checks: Tests', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  const note = sendBack.mock.calls[0]![1]
+  expect(note).toContain('These checks failed before the merge.')
+  expect(note).toContain('Failed: Tests.')
+  expect(note).toContain('What the failed check printed:')
+  expect(note).toContain('AssertionError: expected 86 to be 90')
+})
+
 it('does nothing when the person turned it off', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   ctx.projects.setSelfRepair(project.id, false)

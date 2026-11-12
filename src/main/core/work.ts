@@ -25,7 +25,7 @@ import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitPush, git
 import { isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { mergeMainNote, resolveConflictsNote } from '../../shared/review-exits'
-import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
+import { DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
@@ -156,6 +156,8 @@ export class Work extends Service {
   private readonly pullRequests: PullRequests
   private readonly activity = new ActivityThrottle((taskId, value) => this.ctx.emit('work/activity', taskId, value?.text, value === undefined ? 0 : Date.now() - value.at))
   private readonly merging = new Set<string>()
+  /** Merges on this computer, one after another: two at once move the default branch under each other. */
+  private mergeLine: Promise<unknown> = Promise.resolve()
   private readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   private lastPush = 0
@@ -220,6 +222,27 @@ export class Work extends Service {
     return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
+  /** Run a merge after the ones already under way on this computer. */
+  private inMergeLine<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.mergeLine.then(job, job)
+    this.mergeLine = run.catch(() => undefined)
+    return run
+  }
+
+  /** What a merge reports as it goes: each try that gave way to another, and what a failed check printed. */
+  private mergeOptions(task: Task): MergeOptions {
+    const about = { taskId: task.id, taskCode: task.code, projectId: task.projectId }
+    return {
+      retried: (reason, attempt) => this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } }),
+      failed: checks => {
+        const output = checks.map(check => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(check.note ?? '').slice(-2_000)}`).join('\n\n').slice(-4_000)
+        this.ctx.get('log')?.write('warn', 'merge.checks_failed', { ...about, msg: checks.map(check => check.label).join(', '), data: { output } })
+        const current = this.ctx.projects.task(task.id)
+        if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { mergeCheckOutput: output })
+      },
+    }
+  }
+
   private available(): void {
     if (this.ctx.nodes.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
   }
@@ -247,7 +270,7 @@ export class Work extends Service {
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController() })
     this.note()
     this.push(true)
@@ -387,10 +410,10 @@ export class Work extends Service {
       if (added.code !== 0) throw new Error('Could not prepare the merge folder')
       try {
         const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as ReviewRecord
-        const notice = await mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
+        const notice = await this.inMergeLine(() => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           const fresh = this.ctx.projects.task(taskId)
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
-        }, request.head)
+        }, request.head, this.mergeOptions(task)))
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
         this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) })
@@ -642,13 +665,14 @@ export class Work extends Service {
             const shipped = await this.approve(task.id, true)
             if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge') {
               const source = reviewSource(shipped)
-              const notice = await mergeReviewedTask(shipped.worktree, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
+              const folder = shipped.worktree
+              const notice = await this.inMergeLine(() => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
                 const current = this.ctx.projects.task(task.id)
                 const settings = this.ctx.projects.project(project.id)
                 return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current) && reviewSource(current) === source && current.reviewedAt === record.finishedAt && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
-              })
+              }, undefined, this.mergeOptions(shipped)))
               this.ctx.get('log')?.write((/^(Merged|Already merged)/.test(notice)) ? 'info' : 'warn', (/^(Merged|Already merged)/.test(notice)) ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
-              this.ctx.projects.record(task.id, { reviewNotice: notice })
+              this.ctx.projects.record(task.id, { reviewNotice: notice, ...(/^(Merged|Already merged)/.test(notice) ? { mergeCheckOutput: null } : {}) })
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
             }
           } catch (error) {
@@ -1239,12 +1263,13 @@ export function reviewDiffWasCut(prompt: string): boolean {
 }
 
 /**
- * Task fields alone, excluding review history, the owner's pending pointer and the merge request. The merge
- * request is written by the computer that merges, while another one may be reviewing or checking the same task:
- * counted as the work, it cancelled reviews and merges that were under way.
+ * Task fields alone, excluding review history, the owner's pending pointer, the merge request and what a failed
+ * merge check printed. Those are written while a review or a merge of the same task is under way: counted as the
+ * work, they cancelled it.
  */
 export function reviewSource(task: Task): string {
-  const { reviews: _history, reviewAttempt: _pending, mergeRequest: _merge, ...source } = task
+  // `updatedAt` moves with every write, even one that changes nothing a reviewer looked at.
+  const { reviews: _history, reviewAttempt: _pending, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, ...source } = task
   return createHash('sha256').update(JSON.stringify(source)).digest('hex')
 }
 

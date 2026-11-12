@@ -168,7 +168,9 @@ export class Repair extends Service {
     }
     if (exit.kind === 'send back') {
       this.ctx.projects.record(task.id, { repair: next })
-      try { this.ctx.work.sendBack(task.id, exit.note ?? exit.reason) } catch (error) {
+      // A builder asked to fix a failed check needs what the check printed, not only its name.
+      const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
+      try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
         return false
       }
