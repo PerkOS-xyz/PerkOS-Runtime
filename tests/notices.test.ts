@@ -46,6 +46,28 @@ describe('what the person is told', () => {
     expect(look([task({ id: 'far', ownerNode: 'studio' }), task({ id: 'mine', ownerNode: 'laptop' })], false, false).map(each => each.key)).toEqual(['review:mine'])
   })
 
+  it('names the task by its code, and tells about a stop only when it is the person\'s to settle', () => {
+    const told = new Told()
+    const look = (tasks: Task[], extra: { sparky?: boolean; review?: 'person' | 'reviewer' } = {}) => reviewNotices({ projectId: 'p', projectName: 'Launch day', tasks, self: 'laptop', hub: true, told, seeding: false, review: 'reviewer', ...extra })
+    // A reviewer agent reads finished work first: nothing for the person yet.
+    expect(look([task({ code: 'TASK-7' })])).toEqual([])
+    // What Sparky moves by itself is not news.
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Waiting for you: checks: Tests' })])).toEqual([])
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Review was interrupted. The person needs to review this task.' })])).toEqual([])
+    // The person's own approval is not a stop either.
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Person decided.', dispatchState: 'awaiting_merge' })])).toEqual([])
+    // What only the person can settle is told once, with what to do.
+    const stop = task({ code: 'TASK-7', reviewNotice: 'The reviewer asks you to look: check the header at 800 px.' })
+    expect(look([stop])).toEqual([{ key: `merge:t1:${stop.reviewNotice}`, projectId: 'p', title: 'TASK-7 Price the menu needs you', body: 'The reviewer asks you to look: check the header at 800 px. Look at it in the running app, then approve it or send it back with your note.' }])
+    expect(look([stop])).toEqual([])
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Needs a manual merge on GitHub: it changes a sensitive path' })])[0]).toMatchObject({ title: 'TASK-7 Price the menu needs you', body: 'It needs a manual merge on GitHub. Open the pull request and merge it yourself.' })
+    // With Sparky off in the project, every stop is the person's.
+    expect(look([task({ id: 't2', code: 'TASK-8', reviewNotice: 'Waiting for you: checks: Tests' })], { sparky: false })[0]).toMatchObject({ title: 'TASK-8 Price the menu needs you', body: 'Checks failed before the merge: Tests. Needs you: review it yourself or send it back.' })
+    // News of a merge, and work ready for the person in a project they review, carry the code too.
+    expect(look([task({ id: 't3', code: 'TASK-9', status: 'Done', reviewNotice: 'Merged by PerkOS Runtime after Reviewer\'s review' })])[0]).toMatchObject({ title: 'TASK-9 Price the menu' })
+    expect(look([task({ id: 't4', code: 'TASK-10' })], { review: 'person' })[0]).toMatchObject({ title: 'Chef finished TASK-10 Price the menu' })
+  })
+
   it('tells about the lead Sparky\'s open questions once', () => {
     const told = new Told()
     const message = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'q1', kind: 'question', from: 'studio', fromName: 'Mac Studio', to: 'person', text: 'Stripe or Square?', ts: 1, ...fields })
@@ -54,6 +76,10 @@ describe('what the person is told', () => {
     expect(look([message({})])).toEqual([])
     expect(look([message({ id: 'q2', ok: true }), message({ id: 'q3', to: 'lead' })])).toEqual([])
     expect(look([message({ id: 'q4' })], false)).toEqual([])
+    // A question about a task starts with its code, unless it already names it.
+    const about = (text: string, id: string) => questionNotices({ projectId: 'p', projectName: 'Launch day', messages: [message({ id, taskId: 't1', text })], self: 'laptop', hub: true, told, seeding: false, tasks: [{ id: 't1', code: 'TASK-7' }] })[0]?.body
+    expect(about('Stopped after 3 reviewer rounds', 'q5')).toBe('TASK-7: Stopped after 3 reviewer rounds')
+    expect(about('TASK-7 waits for TASK-3, stuck for 3 hours', 'q6')).toBe('TASK-7 waits for TASK-3, stuck for 3 hours')
   })
 })
 

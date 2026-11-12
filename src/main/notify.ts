@@ -56,29 +56,29 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
       showNotice(window, each.title, each.body)
     }
   }
-  const look = (projectId: string): { name: string; self: string; hub: boolean; seeding: boolean } | undefined => {
+  const look = (projectId: string): { name: string; self: string; hub: boolean; seeding: boolean; review: 'person' | 'reviewer' | undefined; sparky: boolean } | undefined => {
     const project = ctx.projects.project(projectId)
     if (project === undefined) return undefined
-    return { name: project.name, self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, seeding: false }
+    return { name: project.name, self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, seeding: false, review: project.review, sparky: project.selfRepair !== false }
   }
   // What already waits when the app starts was seen before: remember it without telling.
   for (const project of ctx.projects.list()) {
     seeded.add(project.id)
     const self = ctx.nodes.self().id
     const hub = ctx.nodes.list().length > 0
-    reviewNotices({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), self, hub, told, seeding: true })
+    reviewNotices({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), self, hub, told, seeding: true, review: project.review, sparky: project.selfRepair !== false })
     questionNotices({ projectId: project.id, projectName: project.name, messages: ctx.coordinator.messages(project.id), self, hub, told, seeding: true })
   }
   const offTasks = ctx.on('tasks/changed', (projectId, tasks) => {
     const seen = look(projectId)
     if (seen === undefined) return
-    tell(reviewNotices({ projectId, projectName: seen.name, tasks, self: seen.self, hub: seen.hub, told, seeding: !seeded.has(projectId) }))
+    tell(reviewNotices({ projectId, projectName: seen.name, tasks, self: seen.self, hub: seen.hub, told, seeding: !seeded.has(projectId), review: seen.review, sparky: seen.sparky }))
     seeded.add(projectId)
   })
   const offQuestions = ctx.on('coordination/changed', (projectId, _lead, messages) => {
     const seen = look(projectId)
     if (seen === undefined) return
-    tell(questionNotices({ projectId, projectName: seen.name, messages, self: seen.self, hub: seen.hub, told, seeding: false }))
+    tell(questionNotices({ projectId, projectName: seen.name, messages, self: seen.self, hub: seen.hub, told, seeding: false, tasks: ctx.projects.board(projectId) }))
   })
   return () => {
     offTasks()
