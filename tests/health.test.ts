@@ -36,9 +36,11 @@ async function machine(): Promise<{ ctx: Context; dir: string }> {
   await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
-  await ctx.plugin(Health, { dataDir: dir })
+  health = await ctx.plugin(Health, { dataDir: dir })
   return { ctx, dir }
 }
+/** The health service of the last machine made, to stop and start it as a restart of the app does. */
+let health: { dispose(): Promise<void> | void }
 
 function project(ctx: Context, pushRepo?: string) {
   const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
@@ -138,3 +140,29 @@ it('keeps one open notice per cause when a new version reports it again', async 
   expect(open[0]!.id).not.toBe(first[0]!.id)
   expect(ctx.coordinator.messages(made.id).find(message => message.id === first[0]!.id)).toMatchObject({ ok: true, answer: 'A newer notice replaced it.' })
 })
+
+it('keeps its clock across a restart, so a cause long gone still settles', async () => {
+  const { ctx, dir } = await machine(); const { project: made } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const none = (times: number): void => { for (let n = 0; n < times; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id }) }
+  none(20)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  // The app restarts 30 minutes in, as it does after every update.
+  vi.setSystemTime(start + 30 * 60_000)
+  none(1)
+  await health.dispose()
+  vi.setSystemTime(start + 40 * 60_000)
+  await ctx.plugin(Health, { dataDir: dir })
+  // What it saw before the restart still counts: the cause was there 31 minutes ago.
+  vi.setSystemTime(start + 61 * 60_000)
+  expect(ctx.health.settle()).toBe(0)
+  // An hour without the cause, most of it watched before the restart.
+  vi.setSystemTime(start + 91 * 60_000)
+  expect(ctx.health.settle()).toBe(1)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  // Coming back, it is told again, counting what the log already held.
+  none(20)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+})
+

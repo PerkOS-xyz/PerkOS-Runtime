@@ -105,10 +105,11 @@ export class Health extends Service {
 
   private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
-  private readonly since = Date.now()
+  private since = Date.now()
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
+    try { this.remember() } catch { /* Watching must never interrupt work. */ }
     ctx.on('log/entry', entry => { try { this.note(entry) } catch { /* Watching must never interrupt work. */ } })
     const every = config.everyMs ?? 5 * 60_000
     if (every > 0) {
@@ -148,7 +149,27 @@ export class Health extends Service {
     return settled
   }
 
-  private note(entry: LogEntry): void {
+  /**
+   * Take up the watch where the last run of the app left it: what this
+   * computer's event log holds of the last window counts as seen, and as
+   * watched. Without it every restart, such as an update, started the hour
+   * again, and a notice about a cause long gone never settled.
+   */
+  private remember(now = Date.now()): void {
+    const log = this.ctx.get('log')
+    if (log === undefined) return
+    const window = this.config.windowMs ?? 60 * 60_000
+    let oldest = now
+    for (const entry of log.query({ from: new Date(now - window).toISOString().slice(0, 10) })) {
+      const at = Date.parse(entry.ts)
+      if (!Number.isFinite(at) || at > now || now - at >= window) continue
+      oldest = Math.min(oldest, at)
+      this.note(entry, false)
+    }
+    this.since = oldest
+  }
+
+  private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
     const now = Date.parse(entry.ts)
     const window = this.config.windowMs ?? 60 * 60_000
@@ -159,7 +180,7 @@ export class Health extends Service {
       const recent = [...(this.seen.get(key) ?? []), { at: now, ...(entry.taskId ? { taskId: entry.taskId } : {}) }].filter(each => now - each.at < window).slice(-200)
       this.seen.set(key, recent)
       const count = rule.perTask === true ? new Set(recent.map(each => each.taskId).filter(Boolean)).size : recent.length
-      if (count >= rule.limit) this.report(rule, cause, count, recent)
+      if (tell && count >= rule.limit) this.report(rule, cause, count, recent)
     }
   }
 
