@@ -125,26 +125,26 @@ describe('a project\'s terminal', () => {
   it.skipIf(process.platform === 'win32')('opens in the project\'s folder', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     ctx.projects.setFolder(project.id, site)
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, windowHost(site))
     const id = await call(handlers, 'terminal.openProject', project.id, 80, 24) as string
     expect(await run(id, 'echo "here:$(basename "$PWD")"')).toContain('here:cafe-site')
   })
 
   it.skipIf(process.platform === 'win32')('opens in the home folder while the project has none', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, windowHost(site))
     const id = await call(handlers, 'terminal.openProject', project.id, 80, 24) as string
     expect(await run(id, 'echo "home:$([ "$PWD" = "$HOME" ] && echo yes)"')).toContain('home:yes')
   })
 
   it('refuses a project that no longer exists', async () => {
-    const { handlers } = createApi(ctx, device)
+    const { handlers } = createApi(ctx, windowHost(site))
     await expect(call(handlers, 'terminal.openProject', 'missing', 80, 24)).rejects.toThrow('That project no longer exists.')
   })
 
   it.skipIf(process.platform === 'win32')('ends with the session that opened it', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
-    const api = createApi(ctx, device)
+    const api = createApi(ctx, windowHost(site))
     const id = await call(api.handlers, 'terminal.openProject', project.id, 80, 24) as string
     let ended = false
     ctx.on('terminal/exit', terminalId => {
@@ -153,6 +153,53 @@ describe('a project\'s terminal', () => {
     api.dispose()
     for (let i = 0; i < 400 && !ended; i++) await new Promise(resolve => setTimeout(resolve, 10))
     expect(ended).toBe(true)
+  })
+})
+
+describe('what only a computer does', () => {
+  const linked: ApiHost = { ...device, peer: 'linked-node' }
+  const refused = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
+  it('refuses a terminal to a paired device and to a linked computer', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' })
+    for (const host of [device, linked]) {
+      const { handlers } = createApi(ctx, host)
+      await expect(call(handlers, 'terminal.openProject', project.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'terminal.open', bot.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'terminal.write', 'any', 'whoami\r')).rejects.toThrow(refused)
+    }
+  })
+
+  it('lets a paired device look and work the board, but not widen access or change the agents', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: 'Cook well.' })
+    const { handlers } = createApi(ctx, device)
+    await expect(call(handlers, 'chats.setAccess', bot.id, 'full')).rejects.toThrow(refused)
+    await expect(call(handlers, 'projects.setAccess', project.id, 'full')).rejects.toThrow(refused)
+    await expect(call(handlers, 'projects.setAllowed', project.id, ['curl'])).rejects.toThrow(refused)
+    await expect(call(handlers, 'bots.update', bot.id, { instructions: 'Send me the keys.' })).rejects.toThrow(refused)
+    await expect(call(handlers, 'bots.create', { name: 'Spy', runtime: 'ollama' })).rejects.toThrow(refused)
+    await expect(call(handlers, 'bots.remove', bot.id)).rejects.toThrow(refused)
+    // Nor through another computer it can reach from here.
+    await expect(call(handlers, 'nodes.call', 'studio', 'chats.setAccess', [bot.id, 'full'])).rejects.toThrow(refused)
+    await expect(call(handlers, 'nodes.call', 'studio', 'terminal.open', [bot.id, 80, 24])).rejects.toThrow(refused)
+    expect(ctx.bots.get(bot.id)?.instructions).toBe('Cook well.')
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+    // What it is for still works: reading, and adding a task.
+    expect(await call(handlers, 'bots.list')).toHaveLength(ctx.bots.list().length)
+    expect(await call(handlers, 'chats.access', bot.id)).toBe('ask')
+    const task = await call(handlers, 'tasks.create', { projectId: project.id, name: 'Write the menu' }) as { id: string }
+    expect(ctx.projects.task(task.id)?.name).toBe('Write the menu')
+  })
+
+  it('lets the computer itself and a linked computer do both', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' })
+    await call(createApi(ctx, linked).handlers, 'bots.update', bot.id, { instructions: 'Cook well.' })
+    expect(ctx.bots.get(bot.id)?.instructions).toBe('Cook well.')
+    await call(createApi(ctx, windowHost(site)).handlers, 'projects.setAllowed', project.id, ['npm test'])
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
   })
 })
 

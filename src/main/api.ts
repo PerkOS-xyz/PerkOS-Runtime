@@ -48,6 +48,22 @@ export interface ApiHost {
 
 export type Handler = (...args: unknown[]) => unknown
 
+/**
+ * Calls that widen what an agent can reach or change who the agents are: how far a chat or a project reaches, the
+ * commands a project allows without asking, and the agents themselves. A computer makes them, from its own window
+ * or from a linked computer; a paired phone or browser never does, since whoever holds it would hold the computer.
+ */
+export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
+  'bots.create', 'bots.update', 'bots.remove',
+  'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
+])
+
+/** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+
+/** What a paired phone or browser is told when it asks for one of those. */
+export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} must be text.`)
   return value
@@ -459,7 +475,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
-    'nodes.call': (nodeId, method, args) => ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : []),
+    'nodes.call': (nodeId, method, args) => {
+      // A paired device cannot do through another computer what it cannot do on this one.
+      if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [])
+    },
     'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message')),
     'nodes.cancel': (nodeId, messageId) => ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message')),
     'remote.status': () => remoteOf(host).status(),
@@ -473,6 +493,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return host.openExternal(target.toString())
     },
   }
+  // The same rule for every such call, in one place: a new handler only has to be named in the list.
+  const device = !host.local && host.peer === undefined
+  const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
+  for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
+  for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
   return {
     handlers,
     dispose: () => {

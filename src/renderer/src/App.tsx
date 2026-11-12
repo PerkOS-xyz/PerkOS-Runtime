@@ -696,8 +696,13 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
     void window.perkos.chats.access(bot.id).then(setAccess)
   }, [bot.id])
   const changeAccess = async (next: AccessMode): Promise<void> => {
-    await window.perkos.chats.setAccess(bot.id, next)
-    setAccess(next)
+    // A paired phone or browser is refused: say why instead of leaving the switch where it was.
+    try {
+      await window.perkos.chats.setAccess(bot.id, next)
+      setAccess(next)
+    } catch (error) {
+      onNotice(reason(error))
+    }
   }
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const working = runtime?.tools === true && folder !== undefined

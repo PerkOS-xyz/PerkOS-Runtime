@@ -88,6 +88,10 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
       }
       id = opened
       for (const data of waiting.splice(0)) void window.perkos.terminal.write(opened, data)
+    }, (failure: unknown) => {
+      // No shell came: a paired phone or browser has none. Say so in the panel itself.
+      term.write(`\x1b[2m${failure instanceof Error ? failure.message : String(failure)}\x1b[0m\r\n`)
+      setEnded(true)
     })
     const sizes = new ResizeObserver(() => {
       fit.fit()
