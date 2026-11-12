@@ -66,6 +66,7 @@ export type WorkRecord = Partial<{
   reviewRounds: number | null
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
+  splitInto: string[] | null
   reviewNotice: string | null
   reviewAttempt: string | null
   reviewDiffSize: string | null
@@ -645,7 +646,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

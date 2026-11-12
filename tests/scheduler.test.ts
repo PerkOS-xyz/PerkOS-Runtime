@@ -171,6 +171,25 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it('refuses to send a task back while the computer updates, without leaving it half sent back', async () => {
+    const ctx = await core()
+    const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: claude.id })
+    ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: 'Waiting for you.' })
+    ctx.nodes.updater = { updating: true } as never
+    expect(() => ctx.work.sendBack(task.id, 'Add the prices.')).toThrow('This computer is updating')
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', reviewNotice: 'Waiting for you.' })
+    expect(ctx.projects.task(task.id)?.feedback).toBeUndefined()
+    expect(took).toEqual([])
+    // Once it is not updating, the same send back goes through.
+    ctx.nodes.updater = undefined
+    ctx.work.sendBack(task.id, 'Add the prices.')
+    await expect.poll(() => took, { timeout: 5000 }).toEqual(['Menu'])
+    expect(ctx.projects.task(task.id)?.feedback).toBe('Add the prices.')
+    await ctx.fiber.dispose()
+  })
+
   it('tries a failed task once more, then leaves it to the person, and never starts again what the person stopped', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

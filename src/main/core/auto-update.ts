@@ -45,8 +45,13 @@ export class AutoUpdate {
   }) {
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
   }
+  /**
+   * True while an update waits for the computer to be free or is being put in
+   * place. Looking for one does not count: it takes seconds and every board
+   * change asks for it, so it must not turn the person's own actions away.
+   */
   get updating(): boolean {
-    return this.running || (this.status.keepLatest === true && this.status.updatingTo !== undefined)
+    return this.status.updatingTo !== undefined && (this.running || this.status.keepLatest === true)
   }
   private checking?: Promise<void>
   private lastFetch = -Infinity

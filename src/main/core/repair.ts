@@ -108,7 +108,8 @@ export class Repair extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
-      // Questions whose cause ended are settled here too, for the ones no board change announces.
+      // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
+      this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
       if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
