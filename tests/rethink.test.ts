@@ -85,15 +85,71 @@ it('rethinks a task at the second send-back, once, and rewrites what the tools c
   expect(consult).toHaveBeenCalledTimes(1)
 })
 
-it('splits a task into smaller ones in order and holds the original', async () => {
+it('splits a task without losing its work: it goes on as the first part and the rest wait for it', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
-  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"The reviewer says it is only half done."}')
+  const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"},{"name":"Part three","prompt":"The rest","acceptance":"Tests pass"}],"note":"The reviewer says it is only half done."}')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: '/work/1', branch: 'task-1' })
+  expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
+  // The task keeps its code, folder and branch, and reads as its first part.
+  const first = ctx.projects.task(task.id)!
+  expect(first).toMatchObject({ code: task.code, name: 'Part one', prompt: 'First half', acceptance: 'Tests pass', worktree: '/work/1', branch: 'task-1' })
+  expect(first.splitInto).toBeUndefined()
+  expect(first.dispatchState).not.toBe('held')
+  // A smaller task gets its three reviewer rounds again.
+  expect(first.reviewRounds).toBeUndefined()
+  // The rest are new tasks, in order, after it.
+  const rest = ctx.projects.board(project.id).filter(each => ['Part two', 'Part three'].includes(each.name))
+  expect(rest.map(each => each.name)).toEqual(['Part two', 'Part three'])
+  expect(rest[0]!.parents).toEqual([task.id])
+  expect(rest[1]!.parents).toEqual([rest[0]!.id])
+  // What waited for the whole task waits for its last part too.
+  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, rest[1]!.id])
+  // Its builder is told to keep what it did and do only this part.
+  expect(sendBack).toHaveBeenCalledTimes(1)
+  expect(sendBack.mock.calls[0]![1]).toContain('Do only this part now, in the same folder, keeping what you already did for it: First half')
+  expect(sendBack.mock.calls[0]![1]).toContain(`The rest moved to ${rest[0]!.code}, ${rest[1]!.code}.`)
+  expect(ctx.coordinator.messages(project.id).some(message => message.ok === true && message.answer?.includes('it goes on as "Part one" with the work already done'))).toBe(true)
+})
+
+it('never splits a part again, and does not offer it to Sparky', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const split = '{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(split)
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
   expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
-  const parts = ctx.projects.board(project.id).filter(each => each.name.startsWith('Part'))
-  expect(parts.map(each => each.name)).toEqual(['Part one', 'Part two'])
-  expect(parts[1]!.parents).toEqual([parts[0]!.id])
-  expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: expect.stringContaining('Split by Sparky into') })
+  expect(consult.mock.calls[0]![0]).toContain('- "split"')
+  const part = ctx.projects.board(project.id).find(each => each.name === 'Part two')!
+  ctx.projects.record(part.id, { status: 'Review', result: 'Result' })
+  // Sparky may still rewrite it or give it to someone else, but the split is not on the list.
+  expect(await ctx.coordinator.rethink(part.id, 'Still too big.')).toBe(false)
+  expect(consult.mock.calls[1]![0]).not.toContain('"split"')
+  expect(ctx.projects.board(project.id)).toHaveLength(2)
+  // The task that went on as the first part was rethought once already.
+  expect(await ctx.coordinator.rethink(task.id, 'Again.')).toBe(false)
+  expect(consult).toHaveBeenCalledTimes(2)
+})
+
+it('reviews the changed task again when its builder cannot be started', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"rewrite","prompt":"Do the change","acceptance":"Tests pass","note":"No screenshots."}')
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => { throw new Error('Everything is stopped. Press Resume first.') })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: 'Sparky is rethinking this task after two send-backs.' })
+  expect(await ctx.coordinator.rethink(task.id, 'Missing screenshots.')).toBe(true)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBeUndefined()
+  expect(ctx.projects.task(task.id)?.feedback).toContain('Sparky changed the task: No screenshots.')
+})
+
+it('never gives a task to a reviewer agent to build', async () => {
+  const ctx = await machine(); const { task, author } = board(ctx)
+  await ctx.roster.announce()
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"reassign","agent":"Reviewer","computer":"","note":"It knows the code."}')
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
+  // Not handled: the builder gets the note as usual.
+  expect(await ctx.coordinator.rethink(task.id, 'Wrong approach.')).toBe(false)
+  expect(ctx.projects.task(task.id)?.agentId).toBe(author.id)
 })
 
 it('asks Sparky for parts that change code, never for a part that only verifies or gathers proof', async () => {
@@ -107,13 +163,14 @@ it('asks Sparky for parts that change code, never for a part that only verifies 
   expect(prompt).toContain('Do not split or rewrite because the result gives other test numbers than the proof')
 })
 
-it('finishes a split task once its parts are done, so what waited for it starts', async () => {
+it('finishes a task split the older way once its parts are done, so what waited for it starts', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
-  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}')
-  ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
-  expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
-  const parts = ctx.projects.board(project.id).filter(each => each.name.startsWith('Part'))
+  // Before a split kept the work, the original was held and its parts were all new tasks.
+  const one = ctx.projects.createTask({ projectId: project.id, name: 'Part one', prompt: 'First half', ownerNode: ctx.nodes.self().id })
+  const two = ctx.projects.createTask({ projectId: project.id, name: 'Part two', prompt: 'Second half', parents: [one.id], ownerNode: ctx.nodes.self().id })
+  const parts = [one, two]
+  ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', splitInto: parts.map(each => each.id), error: `Split by Sparky into ${one.code}, ${two.code}.` })
   expect(ctx.projects.task(task.id)?.splitInto).toEqual(parts.map(each => each.id))
   const waits = (): string[] => (waitingFor(ctx.projects.board(project.id)).get(later.id) ?? []).map(each => each.name)
 

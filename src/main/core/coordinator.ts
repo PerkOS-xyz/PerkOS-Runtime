@@ -41,7 +41,7 @@ declare module '@deepseek-ai/cordis' {
 
 const LEAD = 'lead'
 const MESSAGE = 'coordination'
-/** Marks a task Sparky already rethought, so it does so once. */
+/** Marks a task Sparky already rethought (`at`), so it does so once, and a part of a split (`part`), which is never split again. */
 const RETHINK = 'rethink'
 /** How long the lead holds the turn after it last planned or decided. */
 export const LEAD_MS = 24 * 60 * 60_000
@@ -315,7 +315,9 @@ export class Coordinator extends Service {
    * The reviewer sent the task back twice: before a third round, Sparky reads
    * the task and both notes and fixes the task, splits it, gives it to another
    * agent or asks the person. Once per task; off with the project's Stuck work
-   * setting.
+   * setting. A split keeps the work: the task goes on as its first part, in its
+   * own folder, and the rest become tasks that wait for it. A part is never
+   * split again.
    * @param taskId - a task in Review this computer owns.
    * @param note - the reviewer's latest note.
    * @returns whether Sparky handled it; otherwise the caller sends it back as usual.
@@ -325,7 +327,10 @@ export class Coordinator extends Service {
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined || !this.ctx.projects.owns(task)) return false
     const scope = projectScope(project.id)
-    if (this.ctx.oplog.get(scope, PROJECT, project.id)?.['selfRepair'] === false || this.ctx.oplog.get(scope, RETHINK, task.id) !== undefined) return false
+    const before = this.ctx.oplog.get(scope, RETHINK, task.id)
+    if (this.ctx.oplog.get(scope, PROJECT, project.id)?.['selfRepair'] === false || before?.['at'] !== undefined) return false
+    // One split per task: what came out of a split is rewritten, reassigned or asked about, never split again.
+    const part = before?.['part'] === true
     this.ctx.oplog.write(scope, RETHINK, task.id, { at: Date.now() })
     const notes = (task.reviews ?? []).filter(review => review.state === 'sent back' && review.note !== '').map(review => review.note).slice(-2)
     if (!notes.includes(note)) notes.push(note)
@@ -341,14 +346,14 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      '- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.',
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
       'Do not split or rewrite because the result gives other test numbers than the proof: the proof is the app\'s own run, so pick "continue".',
       '- "reassign": another agent on an online computer that is not too busy is a better fit.',
       '- "ask": only the person can unblock it (a key, an account, a decision).',
       '- "continue": the notes are clear and the builder can fix it in one more round.',
       'Reply with JSON only, in one of these forms:',
       '{"action":"rewrite","prompt":"full new what to do","acceptance":"full new done when","note":"one sentence for the person: what changed and why"}',
-      '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"..."}],"note":"one sentence for the person"}',
+      ...(part ? [] : ['{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"..."}],"note":"one sentence for the person"}']),
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
@@ -358,33 +363,46 @@ export class Coordinator extends Service {
     const current = this.ctx.projects.task(task.id)
     if (current === undefined || current.status !== 'Review') return true
     const told = (answer: string): void => { this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer }) }
+    // When the builder cannot be started now (everything is stopped), the changed task is reviewed again later instead of waiting forever.
+    const back = (text: string): void => {
+      try { this.ctx.work.sendBack(task.id, text) } catch { this.ctx.projects.record(task.id, { feedback: text.slice(0, 4_000), reviewNotice: null }) }
+    }
     if (decision.action === 'rewrite') {
       this.ctx.projects.updateTask(task.id, { prompt: decision.prompt, acceptance: decision.acceptance })
       told(`Sparky changed ${task.name}: ${decision.note}`)
       this.ctx.get('log')?.write('info', 'repair.rewrote', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
-      this.ctx.work.sendBack(task.id, `${note}\n\nSparky changed the task: ${decision.note} Do it as it reads now.`)
+      back(`${note}\n\nSparky changed the task: ${decision.note} Do it as it reads now.`)
       return true
     }
     if (decision.action === 'split') {
-      let previous: string | undefined
+      // A part is not split again: its builder gets the note as usual.
+      if (part) return false
+      const [first, ...rest] = decision.tasks as [typeof decision.tasks[number], ...typeof decision.tasks]
+      // What waited for the whole task waits for its last part too.
+      const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
+      let previous = task.id
       const codes: string[] = []
-      const parts: string[] = []
-      for (const part of decision.tasks) {
-        const made = this.ctx.projects.createTask({ projectId: project.id, name: part.name, prompt: part.prompt, acceptance: part.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(previous === undefined ? {} : { parents: [previous] }) })
+      for (const each of rest) {
+        const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents: [previous] })
+        this.ctx.oplog.write(scope, RETHINK, made.id, { part: true })
         previous = made.id
-        parts.push(made.id)
         codes.push(made.code ?? made.name)
       }
-      // It waits, stopped, for its parts: done when they are, so what waits for it still starts.
-      this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', splitInto: parts, reviewNotice: null, reviewAttempt: null, error: `Split by Sparky into ${codes.join(', ')}.` })
-      told(`Sparky split ${task.name} into ${codes.join(', ')}: ${decision.note}`)
-      this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes } })
+      for (const waiter of waiters) this.ctx.projects.updateTask(waiter.id, { parents: [...(waiter.parents ?? []), previous] })
+      // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
+      this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
+      // A smaller task is a new start for the reviewer.
+      this.ctx.projects.record(task.id, { reviewRounds: null })
+      told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${decision.note}`)
+      this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes, keeps: first.name } })
+      back(`${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.`)
       return true
     }
     if (decision.action === 'reassign') {
       const computer = roster.find(node => decision.computer !== '' && (same(node.name, decision.computer) || same(short(node.name), decision.computer)))
       const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
-        .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId))
+        // A reviewer agent never builds: with it as the builder, nobody is left to review.
+        .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
       if (found === undefined) return false
       this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), reviewNotice: null, reviewAttempt: null })
       this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name })
@@ -486,7 +504,8 @@ export class Coordinator extends Service {
     if (decision?.action === 'reassign') {
       const computer = roster.find(node => decision.computer !== '' && (same(node.name, decision.computer) || same(short(node.name), decision.computer)))
       const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
-        .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId))
+        // A reviewer agent never builds: with it as the builder, nobody is left to review.
+        .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
       if (found !== undefined) {
         this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name })
         const answer = `Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
