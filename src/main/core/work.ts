@@ -491,6 +491,8 @@ export class Work extends Service {
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId)
     this.start(taskId)
+    // The person started it again: reviewer rounds counted on an earlier attempt do not stop the next review.
+    if ((task.reviewRounds ?? 0) > 0 && this.ctx.projects.owns(task)) this.ctx.projects.record(taskId, { reviewRounds: null })
   }
 
   /**
@@ -905,13 +907,14 @@ export class Work extends Service {
     return result
   }
 
-  sendBack(taskId: string, note: string): void {
+  sendBack(taskId: string, note: string, person = false): void {
     const trimmed = note.trim()
     if (trimmed === '') throw new Error('Say what to change, so the agent knows what to do differently.')
     // Refuse before recording anything: a note saved without the restart leaves the task in Review, half sent back.
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     this.available()
-    this.ctx.projects.record(taskId, { feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    // The person's own send back is a new start: the reviewer gets its three rounds again.
+    this.ctx.projects.record(taskId, { ...(person ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
     this.start(taskId)
