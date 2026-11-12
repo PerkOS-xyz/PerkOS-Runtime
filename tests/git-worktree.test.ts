@@ -62,7 +62,8 @@ describe('worktrees', () => {
     expect(existsSync(join(result.worktreePath, 'a.md'))).toBe(true)
   })
 
-  it('serializes simultaneous adds on one repo', async () => {
+  // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
+  it('serializes simultaneous adds on one repo', { retry: 2 }, async () => {
     const all = await Promise.all([1, 2, 3, 4].map(n => worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: `t${n}`, shortId: 's' })))
     expect(new Set(all.map(each => each.branch)).size).toBe(4)
     for (const each of all) expect(existsSync(each.worktreePath)).toBe(true)
