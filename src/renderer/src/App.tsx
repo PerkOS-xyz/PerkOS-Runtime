@@ -707,7 +707,8 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   }
   const folderName = folder?.split(/[\\/]/).filter(part => part !== '').pop()
   const working = runtime?.tools === true && folder !== undefined
-  // A paired phone or browser sees the folder; it is chosen at a computer.
+  // A paired phone or browser sees the folder and how far the agent reaches; both are set at a computer, and so
+  // are its terminal and the agent itself.
   const onDevice = useOnDevice()
   const pickFolder = (): void => {
     chooseFolder(
@@ -760,20 +761,20 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
           )}
           {working && (
             <div className="access-switch" role="group" aria-label={`How far ${bot.name} may reach`} data-access={access}>
-              <button type="button" aria-pressed={access === 'ask'} onClick={() => void changeAccess('ask')} title={`${bot.name} works freely in ${folderName ?? 'the folder'} and asks you before writing anywhere else`}>
+              <button type="button" aria-pressed={access === 'ask'} disabled={onDevice} onClick={() => void changeAccess('ask')} title={`${bot.name} works freely in ${folderName ?? 'the folder'} and asks you before writing anywhere else`}>
                 <ShieldCheck size={13} aria-hidden="true" /> Ask first
               </button>
-              <button type="button" aria-pressed={access === 'full'} onClick={() => void changeAccess('full')} title={`${bot.name} may run any command on this computer without asking`}>
+              <button type="button" aria-pressed={access === 'full'} disabled={onDevice} onClick={() => void changeAccess('full')} title={`${bot.name} may run any command on this computer without asking`}>
                 <ShieldAlert size={13} aria-hidden="true" /> Full access
               </button>
             </div>
           )}
         </div>
         <div className="head-actions">
-          <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
+          {!onDevice && <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
             <SquareTerminal size={14} aria-hidden="true" /> Terminal
-          </button>
-          <button type="button" className="ghost" onClick={onEdit}>Edit</button>
+          </button>}
+          {!onDevice && <button type="button" className="ghost" onClick={onEdit}>Edit</button>}
           {history.length > 0 && <button type="button" className="ghost" onClick={() => void window.perkos.chats.clear(bot.id).then(onCleared)}>Clear chat</button>}
         </div>
       </header>
@@ -784,7 +785,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
         live={live}
         notice={notice}
         placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
-        {...(working && access === 'ask' ? { onAllowAll: async () => changeAccess('full') } : {})}
+        {...(working && access === 'ask' && !onDevice ? { onAllowAll: async () => changeAccess('full') } : {})}
         dock={terminal ? <TerminalPanel target={{ botId: bot.id }}place={folder ?? 'Home folder'} onClose={() => setTerminal(false)} /> : undefined}
         onSend={text => {
           onSent({ role: 'user', content: text, at: Date.now() })

@@ -64,8 +64,8 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
           {!onDevice && project.folder && <button type="button" className="folder-clear" aria-label="Stop working in this folder" onClick={() => save(() => window.perkos.projects.clearFolder(project.id))}><X size={13} /></button>}
         </div>}
       </Setting>
-      {project.folder !== undefined && <Setting label="Access" hint="Ask first limits commands. Full access allows any command on this computer.">{(save, id) => <select id={id} aria-describedby={`${id}-hint`} value={access} onChange={event => { const value = event.target.value as 'ask' | 'full'; save(() => window.perkos.projects.setAccess(project.id, value)) }}><option value="ask">Ask first</option><option value="full">Full access</option></select>}</Setting>}
-      {project.folder !== undefined && access === 'ask' && <Setting label="Commands agents may run" hint="Each allowed command may run with any arguments on every project computer.">{save => <AllowedCommands project={project} onSave={save} />}</Setting>}
+      {project.folder !== undefined && <Setting label="Access" hint={onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}>{(save, id) => <select id={id} aria-describedby={`${id}-hint`} value={access} disabled={onDevice} onChange={event => { const value = event.target.value as 'ask' | 'full'; save(() => window.perkos.projects.setAccess(project.id, value)) }}><option value="ask">Ask first</option><option value="full">Full access</option></select>}</Setting>}
+      {project.folder !== undefined && access === 'ask' && <Setting label="Commands agents may run" hint="Each allowed command may run with any arguments on every project computer.">{save => <AllowedCommands project={project} onSave={save} readOnly={onDevice} />}</Setting>}
     </section>
     <section className="project-settings-section"><h2>Review and merge</h2>
       <Setting label="Review" hint="Choose who reviews completed tasks.">{(save, id) => <select id={id} aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => { const value = event.target.value as 'person' | 'reviewer'; save(() => window.perkos.projects.setReview(project.id, value)) }}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
@@ -92,7 +92,7 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
  * The commands the person also lets the project's agents run in Ask first,
  * on every computer of the project: each one with any arguments.
  */
-function AllowedCommands({ project, onSave }: { project: Project; onSave: (operation: () => Promise<unknown>) => void }) {
+function AllowedCommands({ project, onSave, readOnly = false }: { project: Project; onSave: (operation: () => Promise<unknown>) => void; /** On a paired phone or browser: the commands show, and are changed at the computer. */ readOnly?: boolean }) {
   const allow = project.allow ?? []
   const [adding, setAdding] = useState<string | undefined>()
   const save = (commands: string[]): void => {
@@ -103,10 +103,10 @@ function AllowedCommands({ project, onSave }: { project: Project; onSave: (opera
       {allow.map(command => (
         <span key={command} className="allowed-chip" title={`Agents may run ${command} with any arguments, without asking`}>
           <code>{command}</code>
-          <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>
+          {!readOnly && <button type="button" aria-label={`Stop allowing ${command}`} onClick={() => save(allow.filter(each => each !== command))}><X size={11} aria-hidden="true" /></button>}
         </span>
       ))}
-      {adding === undefined
+      {readOnly ? (allow.length === 0 ? <span className="source">None</span> : null) : adding === undefined
         ? <button type="button" className="folder-link allowed-add" onClick={() => setAdding('')} title="Let the agents run one more command in Ask first, such as npm run e2e">+ Allow a command</button>
         : (
           <form className="allowed-form" onSubmit={event => { event.preventDefault(); if (adding.trim() !== '') save([...allow, adding]) }}>

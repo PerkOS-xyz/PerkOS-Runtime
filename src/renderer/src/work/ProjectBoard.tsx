@@ -28,6 +28,7 @@ import { checksOf, pullNumber } from '../../../shared/proof'
 import { waitingFor, waitingLabel } from '../../../shared/tasks'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
+import { useOnDevice } from '../remote/device'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
@@ -129,6 +130,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
   const [terminal, setTerminal] = useState(false)
+  // A terminal is the computer's own: a paired phone or browser is not offered one.
+  const onDevice = useOnDevice()
   // Another project's board starts without a terminal.
   useEffect(() => setTerminal(false), [project.id])
   // This computer's checkout branch, shown as context in Project settings.
@@ -190,7 +193,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     window.perkos.tasks.update(taskId, { status }).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
 
-  const layout = projectHeaderLayout({ chat: chat !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun })
+  const layout = projectHeaderLayout({ chat: chat !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun, terminal: !onDevice })
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> · {done} of {visible.length} done{readOnly && ' · Read only'}</span>,

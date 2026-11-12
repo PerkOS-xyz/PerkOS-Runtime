@@ -3,6 +3,7 @@ import { MessageSquare, Plus, Users } from 'lucide-react'
 import type { AgentLoad, Bot, Org, RuntimeStatus, WorkState } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { useOnDevice } from '../remote/device'
 
 const STAGES: Array<{ key: keyof Omit<AgentLoad, 'botId' | 'current'>; label: string }> = [
   { key: 'backlog', label: 'Backlog' },
@@ -28,6 +29,8 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
   onEdit: (bot: Bot) => void
   onNew: () => void
 }) {
+  // Agents are made and changed at a computer: a paired phone or browser sees them and talks to them.
+  const onDevice = useOnDevice()
   return (
     <main className="stage overview">
       <header className="stage-head">
@@ -37,7 +40,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
           <div className="source">{agents.length} {agents.length === 1 ? 'agent' : 'agents'} in {org?.name ?? 'this business'} · Sparky works for every business</div>
         </div>
         <div className="head-actions">
-          <button type="button" className="primary" onClick={onNew}>+ New agent</button>
+          {!onDevice && <button type="button" className="primary" onClick={onNew}>+ New agent</button>}
         </div>
       </header>
       <div className="overview-scroll">
@@ -76,19 +79,19 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
                   </dl>
                   <footer className="agent-card-foot">
                     <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id)}><MessageSquare aria-hidden="true" />Chat</button>
-                    <button type="button" className="ghost" onClick={() => onEdit(agent)}>Edit</button>
+                    {!onDevice && <button type="button" className="ghost" onClick={() => onEdit(agent)}>Edit</button>}
                   </footer>
                 </article>
               </li>
             )
           })}
-          <li style={{ animationDelay: `${agents.length * 45}ms` }}>
+          {!onDevice && <li style={{ animationDelay: `${agents.length * 45}ms` }}>
             <button type="button" className="overview-new" onClick={onNew}>
               <Plus aria-hidden="true" />
               <span>New agent</span>
               <small>Give it a role and a model; it joins {org?.name ?? 'this business'}.</small>
             </button>
-          </li>
+          </li>}
         </ul>
       </div>
     </main>

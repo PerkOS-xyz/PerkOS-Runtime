@@ -27,3 +27,8 @@ it('shows Start ready in row one only when tasks are ready', () => {
   expect(projectHeaderLayout({ ...all, startReady: false }).row1).not.toContain('startReady')
   expect(projectHeaderLayout(all).settings).not.toContain('startReady')
 })
+
+it('leaves the terminal out where the computer refuses one: a paired phone or browser', () => {
+  expect(projectHeaderLayout({ ...all, terminal: false }).row2).toEqual(['description', 'changes', 'knowledge', 'chat', 'settings'])
+  expect(projectHeaderLayout({ ...all, terminal: true }).row2).toContain('terminal')
+})
