@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { WebSocket } from 'ws'
+import { VIEW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { RemoteAccess } from '../src/main/remote'
@@ -31,9 +33,28 @@ describe('what a paired device may do', () => {
     rmSync(dataDir, { recursive: true, force: true })
   })
 
-  const pair = async (body: Record<string, unknown>): Promise<void> => {
+  const pair = async (body: Record<string, unknown>): Promise<string> => {
     const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
     expect(response.status).toBe(200)
+    return (await response.json() as { token: string }).token
+  }
+
+  /** A device's connection, opened the way its page opens it: a ticket first, then the socket. */
+  const connect = async (token: string): Promise<{ socket: WebSocket; ask(method: string, ...args: unknown[]): Promise<{ result?: unknown; error?: string }> }> => {
+    const ticket = await fetch(`${base}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
+    const socket = new WebSocket(`${base.replace('http', 'ws')}/ws?ticket=${(await ticket.json() as { ticket: string }).ticket}`)
+    await new Promise(resolve => socket.once('open', resolve))
+    let last = 0
+    const ask = async (method: string, ...args: unknown[]): Promise<{ result?: unknown; error?: string }> => {
+      const id = ++last
+      const answer = new Promise<{ result?: unknown; error?: string }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: string }
+        if (message.id === id) resolve(message)
+      }))
+      socket.send(JSON.stringify({ id, method, args }))
+      return answer
+    }
+    return { socket, ask }
   }
 
   it('lets a new device act, and keeps the choice made on the computer', async () => {
@@ -47,6 +68,33 @@ describe('what a paired device may do', () => {
     expect(saved[0]?.scope).toBe('view')
     expect(new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: 1 }).status().devices[0]?.scope).toBe('view')
     expect(remote.setScope(phone?.id ?? '', 'act').devices[0]?.scope).toBe('act')
+  })
+
+  it('ends an open connection when its limits change, and holds the new ones when the device comes back', async () => {
+    const token = await pair({ name: 'Phone' })
+    const phone = remote.status().devices[0]?.id ?? ''
+    const first = await connect(token)
+    expect((await first.ask('remote.me')).result).toEqual({ scope: 'act' })
+    expect((await first.ask('orgs.create', 'Two-Table Cafe')).error).toBeUndefined()
+
+    // The connection that could act is ended, not left to answer with what it could do before.
+    const ended = new Promise(resolve => first.socket.once('close', resolve))
+    remote.setScope(phone, 'view')
+    await ended
+
+    const second = await connect(token)
+    expect((await second.ask('remote.me')).result).toEqual({ scope: 'view' })
+    expect(Array.isArray(((await second.ask('orgs.list')).result as { orgs: unknown[] }).orgs)).toBe(true)
+    expect((await second.ask('orgs.create', 'Corner Bakery')).error).toBe(VIEW_ONLY)
+    expect(ctx.orgs.list().map(org => org.name)).not.toContain('Corner Bakery')
+
+    const again = new Promise(resolve => second.socket.once('close', resolve))
+    remote.setScope(phone, 'act')
+    await again
+    const third = await connect(token)
+    expect((await third.ask('orgs.create', 'Corner Bakery')).error).toBeUndefined()
+    expect(ctx.orgs.list().map(org => org.name)).toContain('Corner Bakery')
+    third.socket.close()
   })
 
   it('does not limit a linked computer, and says so when the device is gone', async () => {
