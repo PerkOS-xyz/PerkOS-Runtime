@@ -598,6 +598,8 @@ button { cursor: pointer; }
 .profile-form { max-width: 420px; }
 .profile-actions { display: flex; align-items: center; gap: 12px; }
 .profile-setup { margin-top: 30px; }
+.account-who { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.account-who code { font-family: var(--font-mono); font-size: 13px; color: var(--text); padding: 4px 9px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--bg); }
 
 /* ── the person and the settings menu, at the bottom of the rail ───── */
 

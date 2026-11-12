@@ -3,6 +3,7 @@ import { ComputerUpdateSetting } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { Activity, ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
@@ -114,7 +115,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
     <section className="settings-section" aria-labelledby="profile-title">
       <div className="conn-section-head">
         <h3 id="profile-title">You</h3>
-        <p>There is no account. Your name only shows in this app.</p>
+        <p>Your name only shows in this app.</p>
       </div>
       <form className="profile-form" onSubmit={event => { event.preventDefault(); save() }}>
         <div className="field">
@@ -127,6 +128,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
           {saved && <span className="hint" role="status">Saved.</span>}
         </div>
       </form>
+      <AccountSection />
       <div className="conn-section-head profile-setup">
         <h3>Setup</h3>
         <p>Walk through choosing Sparky&apos;s model again.</p>
