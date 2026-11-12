@@ -22,7 +22,7 @@ import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPri
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { git, hostGithub, gitExclude, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
-import { isSafeCheck, readChecks, runChecks } from './proof'
+import { isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { mergeMainNote } from '../../shared/review-exits'
 import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -66,7 +66,7 @@ const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot
  * @param input - the project, its business's name, the task, and the agent.
  * @returns the prompt.
  */
-export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string }): string {
+export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): string {
   const { project, business, task } = input
   return [
     `You are working on a task in the project "${project.name}" for ${business}.`,
@@ -76,6 +76,7 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     task.feedback === undefined ? '' : `The person sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.knowledge ?? '',
+    input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
       : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. To bring in the latest main, run git merge origin/main; never copy files from main. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
@@ -1023,7 +1024,7 @@ export class Work extends Service {
       const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
       const extraAllow = [...(project.allow ?? []), ...checkCmds]
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
-      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
+      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, shots: folder !== undefined && await hasShotScript(folder), ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
         run.state.text += delta
         this.movement(run, run.state.activity ?? THINKING)
         this.push(false)
@@ -1064,8 +1065,9 @@ export class Work extends Service {
    * A check list that cannot be read is a failed check, not lost work.
    */
   private async check(run: Run, worktree: string, project: Project): Promise<TaskProof[]> {
+    let proof: TaskProof[]
     try {
-      return await runChecks({
+      proof = await runChecks({
         folder: worktree,
         ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
         full: (project.access ?? 'ask') === 'full',
@@ -1077,8 +1079,9 @@ export class Work extends Service {
       })
     } catch (error) {
       if (run.controller.signal.aborted) throw error
-      return [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
+      proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
     }
+    return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal)]
   }
 
   /**
@@ -1220,7 +1223,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const evidence = {
     name: task.name, prompt: task.prompt, acceptance: task.acceptance,
     result: task.result?.slice(0, 12_000),
-    proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(proof => ({ ...proof })),
+    proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image }) => ({ status, label, command, note, at, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
     diff: diff.slice(0, budget),
   }
   const render = (): string => [
