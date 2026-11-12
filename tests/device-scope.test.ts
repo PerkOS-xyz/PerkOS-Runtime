@@ -1,0 +1,60 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Bots } from '../src/main/core/bots'
+import { Orgs } from '../src/main/core/orgs'
+import { RemoteAccess } from '../src/main/remote'
+
+describe('what a paired device may do', () => {
+  let dataDir: string
+  let ctx: Context
+  let remote: RemoteAccess
+  let base = ''
+  let next = 4300 + Math.floor(Math.random() * 400)
+
+  beforeEach(async () => {
+    const port = next++
+    base = `http://127.0.0.1:${port}`
+    dataDir = mkdtempSync(join(tmpdir(), 'perkos-scope-'))
+    ctx = new Context()
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await remote.enable()
+  })
+
+  afterEach(async () => {
+    await remote.stop()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  const pair = async (body: Record<string, unknown>): Promise<void> => {
+    const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
+    expect(response.status).toBe(200)
+  }
+
+  it('lets a new device act, and keeps the choice made on the computer', async () => {
+    await pair({ name: 'Phone' })
+    const phone = remote.status().devices[0]
+    expect(phone).toMatchObject({ name: 'Phone', scope: 'act' })
+
+    expect(remote.setScope(phone?.id ?? '', 'view').devices[0]).toMatchObject({ name: 'Phone', scope: 'view' })
+    // Kept on disk: it holds after the app restarts.
+    const saved = JSON.parse(readFileSync(join(dataDir, 'devices.json'), 'utf8')) as Array<{ scope?: string }>
+    expect(saved[0]?.scope).toBe('view')
+    expect(new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: 1 }).status().devices[0]?.scope).toBe('view')
+    expect(remote.setScope(phone?.id ?? '', 'act').devices[0]?.scope).toBe('act')
+  })
+
+  it('does not limit a linked computer, and says so when the device is gone', async () => {
+    await pair({ name: 'Studio', node: { id: 'node-studio' } })
+    const studio = remote.status().devices[0]
+    expect(studio).toMatchObject({ computer: true })
+    expect(studio?.scope).toBeUndefined()
+    expect(() => remote.setScope(studio?.id ?? '', 'view')).toThrow('A linked computer is not limited this way.')
+    expect(() => remote.setScope('gone', 'view')).toThrow('That device is no longer paired.')
+  })
+})

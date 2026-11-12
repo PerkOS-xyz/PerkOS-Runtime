@@ -26,14 +26,25 @@ export function RemoteGate({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
   const [link, setLink] = useState<LinkState>('open')
+  const [looksOnly, setLooksOnly] = useState(false)
+
+  // What this device may do is set on the computer, and can change while the page is open: the computer then
+  // drops the connection, and the page asks again when it is back.
+  const askScope = (): void => {
+    void window.perkos.remote.me().then(me => setLooksOnly(me?.scope === 'view'), () => undefined)
+  }
 
   const open = async (token: string): Promise<void> => {
     try {
-      const api = await connect(token, setLink, () => {
+      const api = await connect(token, state => {
+        setLink(state)
+        if (state === 'open' && typeof window.perkos === 'object') askScope()
+      }, () => {
         forgetToken()
         location.reload()
       })
       window.perkos = api
+      askScope()
       setPhase('ready')
     } catch (failure) {
       if (failure instanceof ConnectError && failure.reason === 'unpaired') {
@@ -78,6 +89,7 @@ export function RemoteGate({ children }: { children: ReactNode }) {
       <>
         {children}
         {link === 'reconnecting' && <div className="link-banner" role="status"><span className="gate-dot" aria-hidden="true" />Reconnecting to your computer… Your place is kept.</div>}
+        {link === 'open' && looksOnly && <div className="link-banner looks-only" role="status" title="To act from this device, change what it may do on your computer, in Settings, under Devices.">This device can only look</div>}
       </>
     )
   }

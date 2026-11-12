@@ -150,6 +150,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       disable: () => call('remote.disable'),
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
+      setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
+      me: () => call('remote.me'),
     },
     knowledge: {
       folder: () => call('knowledge.folder'),

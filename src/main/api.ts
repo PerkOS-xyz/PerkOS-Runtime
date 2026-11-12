@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { BotDraft, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { BotDraft, DeviceScope, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitWorkDiff } from './core/git'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
@@ -42,6 +42,8 @@ export interface ApiHost {
   openExternal(url: string): Promise<void>
   /** Set when the client is another computer with PerkOS Runtime, linked to this one: its node id. */
   peer?: string
+  /** What a paired phone or browser may do; one paired before there was a choice may act. */
+  scope?: DeviceScope
   /** Show a folder of this computer in the file manager; only the computer's own window can. */
   openFolder?(path: string): Promise<void>
 }
@@ -63,6 +65,28 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set(['terminal.open', 'termi
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
+/**
+ * Every call a device that may only look can make: each one reads, and none starts, changes or removes anything.
+ * A call that is not named here is refused to such a device, so a new one is closed to it until someone decides it
+ * only reads. `nodes.call` is here because it carries the same calls to a linked computer; it checks the call it
+ * carries against this list.
+ */
+export const VIEW_CALLS: ReadonlySet<string> = new Set([
+  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'home.summary', 'usage.report', 'health.report',
+  'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
+  'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'proof.image', 'checks.list',
+  'chats.history', 'chats.live', 'chats.folder', 'chats.access',
+  'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
+  'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
+  // Not reads, and still looking: which business is open is where the person is looking, and asking the models
+  // again whether they are ready changes nothing an agent does.
+  'orgs.setActive', 'runtimes.refresh',
+])
+
+/** What a device that may only look is told when it asks for anything else. */
+export const VIEW_ONLY = 'This device can only look. To act from it, change what it may do in PerkOS Runtime on the computer, in Settings, under Devices.'
 
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} must be text.`)
@@ -135,6 +159,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Runtime on the computer itself.')
   }
+  // A paired phone or browser, as opposed to this computer's window or a linked computer.
+  const device = !host.local && host.peer === undefined
+  const viewOnly = device && host.scope === 'view'
   const linkedOnly = (): void => {
     if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
   }
@@ -478,6 +505,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'nodes.call': (nodeId, method, args) => {
       // A paired device cannot do through another computer what it cannot do on this one.
       if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
+      // Nor can one that may only look do more there. It cannot hop on from that computer either.
+      if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [])
     },
     'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message')),
@@ -487,6 +516,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
+    'remote.setScope': (deviceId, scope) => {
+      if (scope !== 'view' && scope !== 'act') throw new Error('A device can look, or look and act.')
+      return remoteOf(host).setScope(text(deviceId, 'device'), scope)
+    },
+    'remote.me': () => (device ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')
@@ -494,10 +528,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
   }
   // The same rule for every such call, in one place: a new handler only has to be named in the list.
-  const device = !host.local && host.peer === undefined
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
+  // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
+  if (viewOnly) {
+    for (const name of Object.keys(handlers)) {
+      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(VIEW_ONLY) }
+    }
+  }
   return {
     handlers,
     dispose: () => {

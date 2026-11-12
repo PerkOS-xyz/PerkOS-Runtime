@@ -728,10 +728,19 @@ export interface UsageReport {
   cooling: Array<{ label: string; until: number; reason: string }>
 }
 
+/**
+ * What a paired phone or browser may do on this computer. `view`: look at the agents, the boards and the chats.
+ * `act`: also talk to the agents, approve or send back their work, and make tasks. Neither changes who the agents
+ * are, what they can reach, or opens a terminal: that is done on a computer.
+ */
+export type DeviceScope = 'view' | 'act'
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   id: string
   name: string
+  /** What it may do; absent for a linked computer, which is not a device the person holds. */
+  scope?: DeviceScope
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -1094,6 +1103,10 @@ export interface PerkosApi {
     /** Open a one-time pairing code for a new device. */
     pair(): Promise<RemoteStatus>
     revoke(deviceId: string): Promise<RemoteStatus>
+    /** Change what a paired phone or browser may do. Only this computer's own window can. */
+    setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
+    /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
+    me(): Promise<{ scope: DeviceScope } | undefined>
   }
   /** Other computers with PerkOS Runtime, linked from this one to use their agents. Only this computer can link or unlink them. */
   nodes: {
