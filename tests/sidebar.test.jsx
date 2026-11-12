@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { readFileSync } from 'node:fs'
 import { expect, it, vi } from 'vitest'
 import { RailProjects } from '../src/renderer/src/work/RailProjects'
+import { AppShell } from '../src/renderer/src/AppShell'
 import { UserMenu } from '../src/renderer/src/settings/UserMenu'
 
 const css = readFileSync('src/renderer/src/styles.css', 'utf8')
@@ -29,9 +30,10 @@ it('keeps the narrow rail at 60px and expands over the content', () => {
   // The name keeps the whole row; the computer chips stay under it, with their versions.
   expect(declarations('.rail-project-head')['grid-template-columns']).toBe('12px 10px minmax(0, 1fr)')
   expect(declarations('.rail-project-chips')['grid-row']).toBeUndefined()
-  expect(app).toContain('setRailExpanded(value => !value)')
+  const shell = readFileSync('src/renderer/src/AppShell.tsx', 'utf8')
+  expect(shell).toContain('onRailExpanded(!railExpanded)')
   expect(app).toContain("event.key === 'Escape'")
-  expect(app).toContain('title={`${label} (${SHORTCUT}${key})`}')
+  expect(shell).toContain('title={`${label} (${SHORTCUT}${key})`}')
 })
 it('keeps sidebar labels on one line with ellipsis, including empty folder paths', () => {
   for (const selector of ['.rail-tab > span:not(.rail-count)', '.rail-project-body > .rail-tab', '.rail-group-label', '.rail-group-label > span', '.user-name', '.user-meta', '.rail-project-name', '.rail-folder-where', '.rail-folder-path', ".rail-folder-path[data-none='true']", '.rail-thread-title', '.rail-project-empty', '.rail-project-adopt-head', '.rail-adopt-link span', '.rail-thread-more', '.rail-project-error']) {
@@ -55,4 +57,27 @@ it('gives the open project a visible rail icon and every sidebar button a toolti
     expect(container.querySelector('.rail-project-name').title).toBe(project.name)
     expect(container.querySelector('.rail-folder-path').title).toContain('No folder yet')
   } finally { act(() => root.unmount()) }
+})
+
+it('renders the shared shell and delegates sidebar and navigation changes', async () => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  const onRailExpanded = vi.fn()
+  const onNavigate = vi.fn()
+  const props = { onRailExpanded, onNavigate, tab: 'projects', activeOrg: undefined, agentCount: 3, projectCount: 1, nodeCount: 2, onlineNodeCount: 1 }
+  try {
+    await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railExpanded).toBe('false')
+    expect(host.querySelector('.frame > main').textContent).toBe('Board')
+    await act(async () => host.querySelector('.rail-toggle').click())
+    expect(onRailExpanded).toHaveBeenLastCalledWith(true)
+    await act(async () => host.querySelector('.wordmark').click())
+    expect(onNavigate).toHaveBeenLastCalledWith('home')
+    await act(async () => root.render(<AppShell {...props} railExpanded><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railExpanded).toBe('true')
+    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('true')
+    await act(async () => host.querySelector('.rail-backdrop').click())
+    expect(onRailExpanded).toHaveBeenLastCalledWith(false)
+  } finally { await act(async () => root.unmount()) }
 })

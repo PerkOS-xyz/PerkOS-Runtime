@@ -3,7 +3,7 @@ import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { gitBranch, gitCommit, gitDiff, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
 
 import { scratchPush } from './scratch-push'
 
@@ -195,6 +195,35 @@ describe('bringing a task branch up to date with main', () => {
     expect(await gitMergeBase(repo)).toEqual({ kind: 'conflicts', files: ['task.md'] })
     expect(sh(repo, 'rev-parse', 'HEAD').trim()).toBe(before)
     expect(sh(repo, 'status', '--porcelain')).toBe('')
+  })
+
+  it('keeps a merge with conflicts open for the builder, and records it once the files are resolved', async () => {
+    behind('task.md', 'main wrote this\n')
+    const before = sh(repo, 'rev-parse', 'HEAD').trim()
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'none' })
+    expect(await gitMergeBase(repo, true)).toEqual({ kind: 'conflicts', files: ['task.md'], kept: true })
+    expect(readFileSync(join(repo, 'task.md'), 'utf8')).toContain('<<<<<<<')
+    // The builder edits files only: it resolves the conflict and changes one more file.
+    writeFileSync(join(repo, 'task.md'), 'task work\nmain wrote this\n')
+    writeFileSync(join(repo, 'notes.md'), 'adapted to main\n')
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'merged' })
+    expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ')).toHaveLength(3)
+    expect(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD')).toContain(before)
+    expect(sh(repo, 'show', 'HEAD:task.md')).toBe('task work\nmain wrote this\n')
+    // Its other change waits for the task's own commit, and main is in the branch now.
+    expect(sh(repo, 'status', '--porcelain').trim()).toBe('?? notes.md')
+    expect(await gitMergeBase(repo)).toEqual({ kind: 'dirty' })
+    expect(sh(repo, 'merge-base', '--is-ancestor', 'origin/main', 'HEAD')).toBe('')
+  })
+
+  it('undoes a kept merge when a conflict marker is left in a file', async () => {
+    behind('task.md', 'main wrote this\n')
+    const before = sh(repo, 'rev-parse', 'HEAD').trim()
+    expect(await gitMergeBase(repo, true)).toMatchObject({ kind: 'conflicts', kept: true })
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'markers', files: ['task.md'] })
+    expect(sh(repo, 'rev-parse', 'HEAD').trim()).toBe(before)
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(await gitFinishMerge(repo)).toEqual({ kind: 'none' })
   })
 
   it('leaves uncommitted work alone', async () => {

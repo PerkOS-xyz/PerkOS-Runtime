@@ -17,6 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task } from '../../shared/contract'
 import { settledBy } from '../../shared/sparky-notes'
+import { finishedSplits } from '../../shared/tasks'
 import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
@@ -149,6 +150,7 @@ export class Coordinator extends Service {
   private deciding: Promise<void> | undefined
   private again = false
   private settling = false
+  private finishing = false
 
   constructor(ctx: Context) {
     super(ctx, 'coordinator')
@@ -160,6 +162,7 @@ export class Coordinator extends Service {
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
       this.escalate(projectId, tasks)
+      this.finishSplits(projectId)
       this.settle(projectId)
     })
   }
@@ -256,6 +259,29 @@ export class Coordinator extends Service {
     return settled
   }
 
+  /**
+   * Finish the tasks Sparky split whose parts are all done, on the computer
+   * that owns each. One finished may finish the one it was a part of.
+   * @returns how many it finished.
+   */
+  finishSplits(projectId: string): number {
+    // Finishing one changes the board, which asks again: the loop below already looks again.
+    if (this.finishing || this.ctx.get('brakes')?.stopped === true) return 0
+    this.finishing = true
+    let finished = 0
+    try {
+      while (finished < 50) {
+        const next = finishedSplits(this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
+        if (next === undefined) break
+        const parts = next.parts.map(part => part.code ?? part.name).join(', ')
+        this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
+        finished += 1
+        this.ctx.get('log')?.write('info', 'repair.split_done', { projectId, taskId: next.task.id, taskCode: next.task.code, msg: `Done through its parts: ${parts}` })
+      }
+    } finally { this.finishing = false }
+    return finished
+  }
+
   /** Settle a message with the reason it no longer needs anyone. */
   close(projectId: string, messageId: string, answer: string): void {
     this.ctx.oplog.write(projectScope(projectId), MESSAGE, messageId, { ok: true, answer })
@@ -315,7 +341,8 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      '- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order.',
+      '- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.',
+      'Do not split or rewrite because the result gives other test numbers than the proof: the proof is the app\'s own run, so pick "continue".',
       '- "reassign": another agent on an online computer that is not too busy is a better fit.',
       '- "ask": only the person can unblock it (a key, an account, a decision).',
       '- "continue": the notes are clear and the builder can fix it in one more round.',
@@ -341,12 +368,15 @@ export class Coordinator extends Service {
     if (decision.action === 'split') {
       let previous: string | undefined
       const codes: string[] = []
+      const parts: string[] = []
       for (const part of decision.tasks) {
         const made = this.ctx.projects.createTask({ projectId: project.id, name: part.name, prompt: part.prompt, acceptance: part.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(previous === undefined ? {} : { parents: [previous] }) })
         previous = made.id
+        parts.push(made.id)
         codes.push(made.code ?? made.name)
       }
-      this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', reviewNotice: null, reviewAttempt: null, error: `Split by Sparky into ${codes.join(', ')}.` })
+      // It waits, stopped, for its parts: done when they are, so what waits for it still starts.
+      this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', splitInto: parts, reviewNotice: null, reviewAttempt: null, error: `Split by Sparky into ${codes.join(', ')}.` })
       told(`Sparky split ${task.name} into ${codes.join(', ')}: ${decision.note}`)
       this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes } })
       return true

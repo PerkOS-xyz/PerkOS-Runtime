@@ -1,0 +1,51 @@
+import { mkdtemp, mkdir, writeFile, readFile, readdir, symlink, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it } from 'vitest'
+import { hasShotScript, readProofImages, runShots } from '../src/main/core/proof'
+import { validProofImage } from '../src/shared/proof'
+import { workPrompt } from '../src/main/core/work'
+
+const dirs: string[] = []
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), 'proof-shots-')); dirs.push(dir)
+  await mkdir(join(dir, '.perkos/proof'), { recursive: true })
+  return dir
+}
+afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))) })
+const png = Buffer.alloc(24)
+png.write('89504e470d0a1a0a', 'hex'); png.write('IHDR', 12); png.writeUInt32BE(1280, 16); png.writeUInt32BE(800, 20)
+it('builds before capture, retains failures, and stores deduplicated bytes outside proof', async () => {
+  const dir = await fixture(), data = await fixture()
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ scripts: { build: 'node build.cjs', shot: 'node shot.cjs' } }))
+  await writeFile(join(dir, 'build.cjs'), "require('fs').writeFileSync('built', 'yes')")
+  await writeFile(join(dir, 'shot.cjs'), `const fs=require('fs'); if(!fs.existsSync('built')) process.exit(2); const args=process.argv; fs.writeFileSync(args[args.indexOf('--out')+1], Buffer.from('${png.toString('hex')}', 'hex'))`)
+  await writeFile(join(dir, '.perkos/proof/shots.json'), JSON.stringify([{ size: '1280x800', view: 'board' }, { size: 'bad', view: 'board' }, { size: '1280x800', view: 'board', chat: 'open' }]))
+  const proof = await runShots(dir, data)
+  expect(proof.map(p => p.status)).toEqual(['passed', 'failed', 'passed'])
+  expect(validProofImage(proof[0]?.image)).toBe(true)
+  expect(await readdir(join(data, 'proof-images'))).toEqual([proof[0]?.image?.name])
+  expect(await readFile(join(data, 'proof-images', proof[0]!.image!.name))).toEqual(png)
+  expect(JSON.stringify(proof)).not.toContain(png.toString('base64'))
+})
+it('rejects outside paths, malformed PNGs, excess dimensions, count and total bytes', async () => {
+  const dir = await fixture(), outside = await fixture()
+  await writeFile(join(outside, 'x.png'), png)
+  await symlink(join(outside, 'x.png'), join(dir, 'escape.png'))
+  await writeFile(join(dir, 'bad.png'), 'bad')
+  const large = Buffer.from(png); large.writeUInt32BE(8193, 16)
+  await writeFile(join(dir, 'large.png'), large)
+  expect((await readProofImages(dir, ['escape.png', 'bad.png', 'large.png'], outside)).every(p => p.status === 'failed')).toBe(true)
+  await expect(readProofImages(dir, Array(9).fill('bad.png'), outside)).rejects.toThrow('8')
+  await writeFile(join(dir, 'huge.png'), Buffer.concat([png, Buffer.alloc(8 * 1024 * 1024)]))
+  expect((await readProofImages(dir, ['huge.png'], outside))[0]?.note).toContain('8 MiB')
+})
+it('ignores manifests without a shot script and gates agent instructions', async () => {
+  const dir = await fixture()
+  await writeFile(join(dir, '.perkos/proof/shots.json'), 'invalid')
+  expect(await hasShotScript(dir)).toBe(false)
+  expect(await runShots(dir, dir)).toEqual([])
+  const input = { project: { name: 'Test', goal: '' }, business: 'Test', task: { name: 'Test', prompt: '' }, agent: {} } as Parameters<typeof workPrompt>[0]
+  expect(workPrompt(input)).not.toContain('shots.json')
+  expect(workPrompt({ ...input, shots: true })).toContain('shots.json')
+})

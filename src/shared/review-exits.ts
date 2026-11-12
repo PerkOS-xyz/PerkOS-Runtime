@@ -34,6 +34,11 @@ export function mergeMainNote(files: readonly string[] = []): string {
 
 const REBASE = mergeMainNote()
 
+/** What a builder is asked when the app merged the latest main into its folder and left the conflicts there to resolve. */
+export function resolveConflictsNote(files: readonly string[]): string {
+  return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests. Do not run git and do not copy files from main: the app records the merge when you finish.`
+}
+
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.

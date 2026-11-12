@@ -127,7 +127,10 @@ export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 export type TaskPriority = 'High' | 'Medium' | 'Low'
 
 /** A check run on a task's work, or a link that shows it, such as its pull request. */
+export interface ProofImage { id: string; name: string; width: number; height: number }
+
 export interface TaskProof {
+  image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** The command that ran, such as `npm test`. */
@@ -179,6 +182,8 @@ export interface Task {
   ownerName?: string
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
+  /** The smaller tasks Sparky split it into: it is done when they are. */
+  splitInto?: string[]
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
@@ -459,7 +464,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number }>
   /** Tasks its agents work on now or wait to. */
   busy: number
 }
@@ -937,6 +942,7 @@ export interface PerkosApi {
     /** The person pressed the message's action button. */
     act(projectId: string, messageId: string): Promise<void>
   }
+  proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
     create(draft: TaskDraft): Promise<Task>

@@ -8,8 +8,9 @@
  * scripts of its `package.json` run, with the package manager its lockfile names.
  */
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { TaskProof } from '../../shared/contract'
 import { runShell } from './shell'
 
@@ -111,4 +112,90 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
   }
   return proof
+}
+
+/** Only projects that supply capture tooling receive screenshot instructions. */
+export async function hasShotScript(folder: string): Promise<boolean> {
+  try {
+    const pkg = await readJsonFile(join(folder, 'package.json')) as { scripts?: Record<string, unknown> } | undefined
+    return typeof pkg?.scripts?.shot === 'string'
+  } catch { return false }
+}
+
+/** Freeze explicit PNGs locally. Validation is shared with the earlier attachment reader. */
+export async function readProofImages(folder: string, names: string[], dataDir: string): Promise<TaskProof[]> {
+  if (names.length > 8) throw new Error('At most 8 proof images are allowed')
+  const root = await realpath(folder)
+  const proof: TaskProof[] = []
+  let total = 0
+  for (const name of names) {
+    try {
+      if (!name.toLowerCase().endsWith('.png')) throw new Error('Proof attachments must be PNG paths')
+      const path = await realpath(resolve(root, name))
+      const rel = relative(root, path)
+      if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Proof image must be inside the worktree')
+      total += (await stat(path)).size
+      if (total > 8 * 1024 * 1024) throw new Error('Proof PNGs exceed 8 MiB')
+      const png = await readFile(path)
+      if (png.length < 24 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || png.toString('ascii', 12, 16) !== 'IHDR') throw new Error('Invalid proof PNG')
+      const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
+      if (!width || !height || width > 8192 || height > 8192) throw new Error('Invalid proof image dimensions')
+      const id = createHash('sha256').update(png).digest('hex')
+      await mkdir(join(dataDir, 'proof-images'), { recursive: true })
+      try { await writeFile(join(dataDir, 'proof-images', `${id}.png`), png, { flag: 'wx' }) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      proof.push({ status: 'passed', label: name, at: Date.now(), image: { name: `${id}.png`, width, height, id } })
+    } catch (error) {
+      proof.push({ status: 'failed', label: name, note: String(error), at: Date.now() })
+    }
+  }
+  return proof
+}
+
+/** Run captures in the app's desktop session, after ordinary checks. */
+export async function runShots(folder: string, dataDir: string, signal?: AbortSignal): Promise<TaskProof[]> {
+  const proof: TaskProof[] = []
+  try {
+    if (!await hasShotScript(folder)) return proof
+    const manifestPath = join(folder, '.perkos/proof/shots.json')
+    if (!existsSync(manifestPath)) return proof
+    const manifestRel = relative(await realpath(folder), await realpath(manifestPath))
+    if (manifestRel === '..' || manifestRel.startsWith(`..${sep}`) || isAbsolute(manifestRel)) throw new Error('shots.json must be inside the worktree')
+    const manifest = await readJsonFile(manifestPath)
+    if (manifest === undefined) return proof
+    if (!Array.isArray(manifest) || manifest.length > 8) throw new Error('shots.json must list at most 8 shots')
+    const root = await realpath(folder)
+    const outputDir = join(root, '.perkos/proof')
+    const rel = relative(root, await realpath(outputDir))
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new Error('Shot output must be inside the worktree')
+    const run = (command: string) => runShell({ command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+    let buildError = ''
+    if (manifest.length && !existsSync(join(folder, 'out/renderer/index.html'))) {
+      const build = await run('npm run build')
+      if (build.code !== 0 || build.timedOut) buildError = `Build failed${build.timedOut ? ' (timed out)' : ''}: ${noteOf(build.output)}`
+    }
+    const names: string[] = []
+    for (const [index, raw] of manifest.entries()) {
+      const label = `Screenshot ${index + 1}`
+      try {
+        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat))) throw new Error('Invalid shot options')
+        if (buildError) throw new Error(buildError)
+        const name = `.perkos/proof/shot-${randomUUID()}.png`
+        const command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''} --out ${name}`
+        const result = await run(command)
+        if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
+        names.push(name)
+        proof.push({ status: 'passed', label, command, note: noteOf(result.output), at: Date.now() })
+      } catch (error) {
+        if (signal?.aborted) throw error
+        proof.push({ status: 'failed', label, note: String(error), at: Date.now() })
+      }
+    }
+    const images = await readProofImages(folder, names, dataDir)
+    let i = 0
+    return proof.map(line => line.status === 'passed' ? { ...line, ...images[i++], label: line.label } : line)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return [...proof, { status: 'failed', label: 'Screenshots', note: String(error), at: Date.now() }]
+  }
 }

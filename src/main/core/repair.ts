@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { mergeMainNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
+import { mergeMainNote, resolveConflictsNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED } from '../../shared/sparky-notes'
@@ -108,7 +108,8 @@ export class Repair extends Service {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
-      // Questions whose cause ended are settled here too, for the ones no board change announces.
+      // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
+      this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
       if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
@@ -179,20 +180,21 @@ export class Repair extends Service {
 
   /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */
   private async mergeMain(project: Project, task: Task, repair: TaskRepair): Promise<void> {
-    const sendBack = (files: readonly string[]): void => {
+    const sendBack = (files: readonly string[], kept = false): void => {
       const note = `Sparky sent it back: the latest main conflicts with it${files.length === 0 ? '' : ` in ${files.join(', ')}`}.`
       this.ctx.projects.record(task.id, { repair: { ...repair, note } })
-      try { this.ctx.work.sendBack(task.id, mergeMainNote(files)) } catch (error) { this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error }) }
+      // With the merge left open in the folder, the builder only resolves the files: it often cannot run git.
+      try { this.ctx.work.sendBack(task.id, kept ? resolveConflictsNote(files) : mergeMainNote(files)) } catch (error) { this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error }) }
       this.tell(project, task, note)
     }
     try {
-      const result = await this.ctx.work.bringUpToDate(task.id)
+      const result = await this.ctx.work.bringUpToDate(task.id, true)
       if (result.kind === 'merged' || result.kind === 'current') {
         const note = 'Sparky merged the latest main into it, so it is reviewed again.'
         if (this.ctx.work.repairReview(task.id, { ...repair, note })) this.tell(project, task, note)
         return
       }
-      sendBack(result.kind === 'conflicts' ? result.files : [])
+      sendBack(result.kind === 'conflicts' ? result.files : [], result.kind === 'conflicts' && result.kept === true)
     } catch (error) {
       this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
       sendBack([])

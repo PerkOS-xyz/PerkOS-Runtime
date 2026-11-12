@@ -1,3 +1,4 @@
+import { validProofImage } from '../../shared/proof'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -57,7 +58,7 @@ function readProof(value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
-    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -79,6 +80,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const status = fields['status']
   const priority = fields['priority']
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
+  const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
   for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'approvalBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
@@ -105,6 +107,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
     ...optional,
     ...(parents.length === 0 ? {} : { parents }),
+    ...(splitInto.length === 0 ? {} : { splitInto }),
     ...(proof === undefined ? {} : { proof }),
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
     ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
