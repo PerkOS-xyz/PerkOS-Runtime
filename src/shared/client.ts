@@ -93,6 +93,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       done: (projectId, messageId) => call('coordination.done', projectId, messageId),
       act: (projectId, messageId) => call('coordination.act', projectId, messageId),
     },
+    proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       list: projectId => call('tasks.list', projectId),
       create: draft => call('tasks.create', draft),

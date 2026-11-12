@@ -1,6 +1,6 @@
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
@@ -101,8 +101,27 @@ const FIELD_LABELS: Record<string, string> = {
   result: 'The work', feedback: 'Your note', acceptance: 'Done when', deleted: 'Deleted',
 }
 
+/** Fetch only while the task dialog is open; failed loads keep readable metadata. */
+export function ProofThumbnail({ taskId, image }: { taskId: string; image: NonNullable<TaskProof['image']> }) {
+  const [src, setSrc] = useState<string>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    setSrc(undefined)
+    setFailed(false)
+    void window.perkos.proof.image(taskId, image.id).then(data => {
+      if (active) setSrc(`data:image/png;base64,${data}`)
+    }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [taskId, image.id])
+  return <div className="proof-shot">
+    {src && !failed && <a href={src} download={image.name}><img className="proof-thumbnail" src={src} alt={image.name} onError={() => setFailed(true)} />Download PNG</a>}
+    <span>{image.name} · {image.width} × {image.height} px{failed ? ' · Preview unavailable' : ''}</span>
+  </div>
+}
+
 /** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
-function ProofList({ proof }: { proof: TaskProof[] }) {
+function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
   const icon = { passed: CircleCheck, failed: CircleX, skipped: CircleMinus }
   return (
     <ul className="proof-list" aria-label="Checks of the work">
@@ -117,6 +136,7 @@ function ProofList({ proof }: { proof: TaskProof[] }) {
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
+            {line.image && <ProofThumbnail key={line.image.id} taskId={taskId} image={line.image} />}
             {line.note !== undefined && link === undefined && (line.status === 'passed'
               ? <p className="proof-note">{line.note.split('\n').at(-1)}</p>
               : <pre className="proof-output">{line.note}</pre>)}
@@ -372,7 +392,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             {(review.state === 'queued' || review.state === 'reviewing') && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>}
           </div>)}
         </section>}
-        {run === undefined && away === undefined && task?.proof !== undefined && <ProofList proof={task.proof} />}
+        {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
         {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
         {task && <ManualMerge task={task} />}
