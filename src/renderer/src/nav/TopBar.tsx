@@ -3,6 +3,7 @@ import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { EmergencyStopButton, useEmergencyStop } from './EmergencyStop'
 import { Crumb } from './Crumb'
+import { useOnDevice } from '../remote/device'
 
 /** FNV-1a, so a business keeps its colour. */
 function hue(name: string): number {
@@ -57,6 +58,8 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
   /** Sparky, from anywhere: the project chat inside a project, Home elsewhere. */
   onSparky: () => void
 }) {
+  // Agents are made at a computer: a paired phone or browser is not offered it.
+  const onDevice = useOnDevice()
   const waiting = (orgId: string): number => summary?.review.filter(item => item.orgId === orgId).length ?? 0
   const tasksOf = (projectId: string): number | undefined => summary?.projects.find(item => item.projectId === projectId)?.total
 
@@ -123,7 +126,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
               items={agents.map(item => ({ id: item.id, label: item.name, lead: <AgentOrb name={item.name} role={item.role} {...faceOf(item)} size={20} />, ...(item.role === '' ? {} : { meta: item.role }), checked: item.id === agent?.id, onPick: () => onAgent(item.id) }))}
               actions={[
                 { label: 'All agents', Icon: LayoutGrid, onPick: onAgents },
-                { label: 'New agent', Icon: Plus, onPick: onNewAgent },
+                ...(onDevice ? [] : [{ label: 'New agent', Icon: Plus, onPick: onNewAgent }]),
               ]}
             />
           </>
