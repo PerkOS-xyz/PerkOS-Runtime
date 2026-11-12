@@ -738,6 +738,8 @@ button { cursor: pointer; }
 .board-card-conflict svg { width: 11px; height: 11px; flex: none; }
 .board-card-pr { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); font-size: 10.5px; line-height: 1.35; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 8px; color: #9fdcf7; border: 1px solid rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.07); }
 .board-card-pr svg { width: 11px; height: 11px; flex: none; }
+/* The one line of a finished card: merged, its pull request and who merged it. */
+.board-card-done { font-family: var(--font-mono); font-size: 11px; line-height: 1.45; color: var(--ok); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .board-card-checks { font-family: var(--font-mono); font-size: 10.5px; color: var(--ok); }
 .board-card-checks::before { content: '✓ '; }
 .board-card-checks[data-failed='true'] { color: var(--danger); }

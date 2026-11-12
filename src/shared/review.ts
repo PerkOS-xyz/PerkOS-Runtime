@@ -1,4 +1,5 @@
 import { identityLabel } from './model'
+import { noticeLine } from './review-exits'
 import type { Project, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
@@ -17,12 +18,17 @@ export function waitingForReviewer(notice: string | undefined): boolean {
     || notice.startsWith('Available reviewers cannot guarantee a review without commands or writes.'))
 }
 
-/** Shared wording for the review card; person projects retain their original line. */
-export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview): string {
+/**
+ * Shared wording for the review card; person projects retain their original line.
+ * @param sparky - whether Sparky moves stuck work in this project; when it does not, or has used its two tries on
+ *   this task, the line asks the person instead of promising a retry.
+ */
+export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
-  if (task.reviewNotice !== undefined) return task.reviewRetry === undefined ? task.reviewNotice : `Review attempt ${task.reviewRetry.attempts} of 3. ${task.reviewNotice}${task.reviewRetry.attempts >= 3 ? ' The person needs to review this task.' : ''}`
+  // The cause in plain words and what happens next, never the notice as the code wrote it.
+  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky && (task.repair?.count ?? 0) < 2)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
   return task.reviewNotice ?? 'Waiting for you'
@@ -47,3 +53,15 @@ export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'
   const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? line : undefined
 }
+
+/**
+ * The one line a finished card shows: that it was merged, its pull request and who merged it. A task finished
+ * without a pull request (done by hand, or through its parts) shows nothing: the column already says Done.
+ */
+export function doneLine(task: Pick<Task, 'pr' | 'mergeRequest' | 'reviewNotice'>): string | undefined {
+  const number = task.pr === undefined ? undefined : /\/pull\/(\d+)/.exec(task.pr)?.[1]
+  const by = task.mergeRequest?.mergedBy ?? (task.reviewNotice !== undefined && /^Merged by /.test(task.reviewNotice) ? task.reviewNotice : undefined)
+  if (number === undefined && by === undefined) return undefined
+  return ['Merged', number === undefined ? undefined : `PR #${number}`, by === undefined ? undefined : by.replace(/^Merged /, '')].filter(part => part !== undefined).join(' · ')
+}
+
