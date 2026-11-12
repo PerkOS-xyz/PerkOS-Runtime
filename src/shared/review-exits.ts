@@ -87,3 +87,49 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   const note = rule.note === undefined ? undefined : checks !== undefined && rule.reason === 'checks failed' ? `${rule.note} Failed: ${checks}.` : rule.note
   return { kind: rule.kind, reason: rule.reason, ...(note === undefined ? {} : { note }) }
 }
+
+/** What the app does next for each way out, as the card says it. */
+const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
+  retry: 'Sparky tries again by itself.',
+  'another reviewer': 'Sparky asks another reviewer.',
+  'send back': 'Sparky sends it back to its builder.',
+}
+
+/** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
+export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
+  'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
+  'the person stopped it': 'Review it yourself, or start it again.',
+  'it changes a sensitive path': 'Look at that change and merge it yourself.',
+  'it may add a secret': 'Take the secret out, then start it again.',
+  'it is larger than the merge limit': 'Merge it yourself, or raise the limit in Project settings.',
+  'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
+  'the merge needs the person': 'Open the pull request and merge it yourself.',
+  'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
+}
+
+function sentenceCase(text: string): string {
+  const trimmed = text.trim().replace(/[.\s]+$/, '')
+  return trimmed === '' ? '' : trimmed[0]!.toUpperCase() + trimmed.slice(1)
+}
+
+/**
+ * What a card says for a notice: the cause in plain words, then what happens next. When the app moves the task on
+ * its own it says so; when only the person can, it says what to do. The raw notice is never shown as it was written.
+ * @param notice - the task's review notice.
+ * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
+ */
+export function noticeLine(notice: string, sparky = true): string {
+  if (/^No reachable reviewer|^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  const exit = reviewExit(notice)
+  if (exit.kind === 'none') return notice
+  if (exit.kind === 'person') {
+    // An unknown notice keeps its own words, without the app's "Waiting for you" prefix.
+    const cause = exit.reason === 'unknown' ? sentenceCase(notice.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '')) : sentenceCase(exit.reason)
+    return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
+  }
+  const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
+  const cause = checks === undefined ? sentenceCase(exit.reason) : `Checks failed before the merge: ${checks}`
+  return `${cause}. ${sparky ? NEXT[exit.kind] : 'Needs you: review it yourself or send it back.'}`
+}
+
