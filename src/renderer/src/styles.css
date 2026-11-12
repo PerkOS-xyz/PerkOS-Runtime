@@ -766,9 +766,12 @@ button { cursor: pointer; }
 .board-card-waits::before { content: '◷ '; }
 .board-card-repair { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.4; color: var(--ember-soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .board-card-repair::before { content: '↻ '; }
-/* Run on its own: lit like the board's other live states while it is on. */
+/* Runs on its own: lit like the board's other live states while it is on. */
 .auto-run[aria-pressed='true'] { color: var(--ember-soft); border-color: rgba(255, 106, 43, 0.45); background: rgba(255, 106, 43, 0.08); }
 .auto-run[aria-pressed='true'] svg { fill: currentColor; }
+/* The same words on or off; this says which. */
+.auto-run-state { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 5px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text-faint); }
+.auto-run[aria-pressed='true'] .auto-run-state { border-color: rgba(255, 106, 43, 0.45); color: var(--ember-soft); }
 .task-parents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .task-parents select { flex: 1; min-width: 160px; }
 .parent-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); font-size: 12.5px; }
@@ -1954,7 +1957,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-settings { position: fixed; inset: auto; top: anchor(bottom); right: anchor(right); width: min(700px, calc(100vw - 24px)); max-height: calc(100vh - 144px); box-sizing: border-box; margin: 6px 0 0; padding: 16px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-raised); color: var(--text); }
 .project-settings:popover-open { display: block; }
 .project-settings-heading { display: flex; align-items: center; justify-content: space-between; width: 100%; }
-.project-settings .project-control-folderAndPermissions, .project-settings .project-control-checkoutBranch, .project-settings .project-control-lead { flex: 1 0 100%; white-space: normal; }
+.project-settings .project-control-folderAndPermissions, .project-settings .project-control-checkoutBranch, .project-settings .project-control-lead, .project-settings .project-control-edit { flex: 1 0 100%; white-space: normal; }
 .project-settings .project-folder { margin: 0; gap: 12px; }
 .project-settings .folder-chip { max-width: 100%; box-sizing: border-box; }
 .project-settings .folder-chip code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

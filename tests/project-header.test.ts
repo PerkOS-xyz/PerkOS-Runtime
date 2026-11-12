@@ -8,13 +8,13 @@ it('reserves row one for the title, progress and primary actions', () => {
 })
 
 it('keeps the one-line description, chat toggle and settings trigger in row two', () => {
-  expect(projectHeaderLayout(all).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'edit', 'chat', 'settings'])
-  expect(projectHeaderLayout({ ...all, chat: false }).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'edit', 'settings'])
+  expect(projectHeaderLayout(all).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'chat', 'settings'])
+  expect(projectHeaderLayout({ ...all, chat: false }).row2).toEqual(['description', 'changes', 'terminal', 'knowledge', 'settings'])
 })
 
 it('keeps settings context separate from header tools', () => {
-  expect(projectHeaderLayout(all).settings).toEqual(['checkoutBranch', 'lead'])
-  expect(projectHeaderLayout({ chat: false, knowledge: false, repository: false, startReady: false }).settings).toEqual(['lead'])
+  expect(projectHeaderLayout(all).settings).toEqual(['edit', 'checkoutBranch', 'lead'])
+  expect(projectHeaderLayout({ chat: false, knowledge: false, repository: false, startReady: false }).settings).toEqual(['edit', 'lead'])
 })
 
 it('shows Changes only for a repository, alongside the plain checkout branch', () => {
