@@ -4,7 +4,9 @@
  * every computer of a project. The computer that links the others (the
  * person's own) tells about all of them; any other tells about its own.
  */
-import type { CoordinationMessage, Task } from '../shared/contract'
+import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import { noticeLine, reviewExit } from '../shared/review-exits'
+import { taskLabel } from '../shared/tasks'
 
 export interface Notice {
   key: string
@@ -40,18 +42,32 @@ export class Told {
  * @param input.hub - this computer links others: it tells about every computer's work.
  * @param input.told - what was told before.
  * @param input.seeding - the first look after starting: nothing is told, only remembered.
- * @returns the notices to show now.
+ * @param input.review - who reviews in the project; with a reviewer agent, finished work is not the person's yet.
+ * @param input.sparky - false when Sparky does not move stuck work in the project: every stop is then the person's.
+ * @returns the notices to show now. Each names its task by code, and a stop says what to do about it.
  */
-export function reviewNotices(input: { projectId: string; projectName: string; tasks: readonly Task[]; self: string; hub: boolean; told: Told; seeding: boolean }): Notice[] {
-  const { projectId, projectName, tasks, self, hub, told, seeding } = input
+export function reviewNotices(input: { projectId: string; projectName: string; tasks: readonly Task[]; self: string; hub: boolean; told: Told; seeding: boolean; review?: Project['review']; sparky?: boolean }): Notice[] {
+  const { projectId, projectName, tasks, self, hub, told, seeding, review, sparky = true } = input
   const notices: Notice[] = []
   for (const task of tasks) {
-    if (task.reviewNotice?.startsWith('Needs a manual merge on GitHub:') || task.reviewNotice?.startsWith('Waiting for you:') || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) {
-      const notice = task.reviewNotice
-      const automaticKey = `merge:${task.id}:${notice}`
-      if ((hub || task.ownerNode === self) && told.first(automaticKey, seeding)) notices.push({ key: automaticKey, projectId, title: task.name, body: notice })
+    const notice = task.reviewNotice
+    if (notice?.startsWith('Merged by PerkOS Runtime')) {
+      const mergedKey = `merge:${task.id}:${notice}`
+      if ((hub || task.ownerNode === self) && told.first(mergedKey, seeding)) notices.push({ key: mergedKey, projectId, title: taskLabel(task), body: notice })
       continue
     }
+    // A stop is news only when it is the person's to settle: what the app moves by itself is not.
+    const stopped = notice !== undefined && !/^Person decided/.test(notice) && (notice.startsWith('Needs a manual merge on GitHub:') || notice.startsWith('Waiting for you:') || review === 'reviewer')
+    if (stopped) {
+      const exit = reviewExit(notice)
+      const automaticKey = `merge:${task.id}:${notice}`
+      if ((exit.kind === 'person' || (exit.kind !== 'none' && !sparky)) && (hub || task.ownerNode === self) && told.first(automaticKey, seeding)) {
+        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky).slice(0, 240) })
+      }
+      continue
+    }
+    // A reviewer agent reads finished work first: there is nothing for the person to do yet.
+    if (review === 'reviewer') continue
     const key = `review:${task.id}`
     const ready = task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined
     if (!ready) {
@@ -61,19 +77,20 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
     if (!hub && task.ownerNode !== undefined && task.ownerNode !== self) continue
     if (!told.first(key, seeding)) continue
     const where = task.ownerNode !== undefined && task.ownerNode !== self && task.ownerName !== undefined ? ` on ${task.ownerName}` : ''
-    notices.push({ key, projectId, title: `${task.agentName ?? 'An agent'}${where} finished ${task.name}`, body: `${projectName}: ready for your review.` })
+    notices.push({ key, projectId, title: `${task.agentName ?? 'An agent'}${where} finished ${taskLabel(task)}`, body: `${projectName}: ready for your review.` })
   }
   return notices
 }
 
-/** @returns notices for the lead Sparky's questions to the person that were not told yet. */
-export function questionNotices(input: { projectId: string; projectName: string; messages: readonly CoordinationMessage[]; self: string; hub: boolean; told: Told; seeding: boolean }): Notice[] {
-  const { projectId, projectName, messages, self, hub, told, seeding } = input
+/** @returns notices for the lead Sparky's questions to the person that were not told yet; one about a task starts with its code. */
+export function questionNotices(input: { projectId: string; projectName: string; messages: readonly CoordinationMessage[]; self: string; hub: boolean; told: Told; seeding: boolean; tasks?: ReadonlyArray<Pick<Task, 'id' | 'code'>> }): Notice[] {
+  const { projectId, projectName, messages, self, hub, told, seeding, tasks = [] } = input
   return messages.flatMap(message => {
     if (message.to !== 'person' || message.ok === true) return []
     if (!hub && message.from !== self) return []
     const key = `question:${message.id}`
     if (!told.first(key, seeding)) return []
-    return [{ key, projectId, title: `Sparky needs you in ${projectName}`, body: message.text.slice(0, 240) }]
+    const code = message.taskId === undefined ? undefined : tasks.find(task => task.id === message.taskId)?.code
+    return [{ key, projectId, title: `Sparky needs you in ${projectName}`, body: `${code === undefined || message.text.includes(code) ? '' : `${code}: `}${message.text}`.slice(0, 240) }]
   })
 }
