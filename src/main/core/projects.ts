@@ -14,7 +14,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
-import type { Initiator } from '../../shared/initiator'
+import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -85,6 +85,8 @@ export type WorkRecord = Partial<{
   branch: string | null
   worktree: string | null
   approvalBy: string | null
+  /** Who had the task started (see `initiatorText`); null when nobody is known. */
+  startedBy: string | null
   approvedHead: string | null
   mergeCheckOutput: string | null
   pr: string | null
@@ -517,6 +519,8 @@ export class Projects extends Service {
       ...plan(draft),
       ...assignee,
       createdAt: Date.now(),
+      // Kept with the task on every computer that works on the project.
+      ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     })
     this.step(this.task(id)!, 'task.created', by)
     return this.task(id) as Task
@@ -649,7 +653,7 @@ export class Projects extends Service {
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined) fields['status'] = record.status
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'mergeCheckOutput', 'approvalBy'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }

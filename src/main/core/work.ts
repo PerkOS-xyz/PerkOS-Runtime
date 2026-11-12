@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { Initiator } from '../../shared/initiator'
+import { type Initiator, initiatorText } from '../../shared/initiator'
 import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
@@ -414,7 +414,8 @@ export class Work extends Service {
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-    this.ctx.projects.record(taskId, { status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
+    // Who started it stays with the task for every computer; a start with nobody known clears the last one.
+    this.ctx.projects.record(taskId, { startedBy: by === undefined ? null : initiatorText(by), status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
