@@ -5,6 +5,8 @@ import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
 import { type AutoRunProblem, autoRunProblems } from '../../../shared/auto-run-check'
 import { TaskChip } from './TaskChip'
+import { TaskSteps } from './TaskSteps'
+import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
 import { SparkyNotes } from './SparkyNotes'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
@@ -278,6 +280,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const checks = checksOf(task.proof).filter(line => line.status !== 'skipped')
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
+                      const steps = taskSteps(project.review, task, pendingReview)
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
                           <div
@@ -294,6 +297,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           >
                             <span className="board-card-name">{task.code ? `${task.code} ${task.name}` : task.name}</span>
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
+                            {steps !== undefined && <TaskSteps steps={steps} />}
                             {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
                             {task.status !== 'In progress' && away !== undefined && (
                               <span className="board-card-live" role="status">
