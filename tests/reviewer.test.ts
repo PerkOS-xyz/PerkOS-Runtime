@@ -1015,6 +1015,19 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   expect(diffSize('diff --git a/a b/a\n+++ b/a\n--- a/a\n+x\n-y')).toBe('1 file, +1/-1 lines')
 })
 
+it('does not count a merge request as a change to the reviewed work', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  const before = reviewSource(ctx.projects.task(t.id)!)
+  // The computer that merges prepares its request while this one reviews or runs the merge checks.
+  ctx.oplog.write(`project:${t.projectId}`, 'merge-request', t.id, { id: 'request', head: 'abc', pr: 'https://github.com/a/b/pull/1', summary: 'Change', state: 'ready', reason: '' })
+  expect(ctx.projects.task(t.id)?.mergeRequest).toMatchObject({ state: 'ready' })
+  expect(reviewSource(ctx.projects.task(t.id)!)).toBe(before)
+  // The work itself still counts.
+  ctx.projects.record(t.id, { result: 'Another result' })
+  expect(reviewSource(ctx.projects.task(t.id)!)).not.toBe(before)
+})
+
 it('uses singular line for one changed line', () => {
   expect(diffSize('diff --git a/a b/a\n+x')).toBe('1 file, +1/-0 line')
 })

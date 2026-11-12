@@ -1238,9 +1238,13 @@ export function reviewDiffWasCut(prompt: string): boolean {
   return prompt.split('\n\n').includes(DIFF_CUT_NOTICE)
 }
 
-/** Task fields alone, excluding review history and the owner's pending pointer. */
+/**
+ * Task fields alone, excluding review history, the owner's pending pointer and the merge request. The merge
+ * request is written by the computer that merges, while another one may be reviewing or checking the same task:
+ * counted as the work, it cancelled reviews and merges that were under way.
+ */
 export function reviewSource(task: Task): string {
-  const { reviews: _history, reviewAttempt: _pending, ...source } = task
+  const { reviews: _history, reviewAttempt: _pending, mergeRequest: _merge, ...source } = task
   return createHash('sha256').update(JSON.stringify(source)).digest('hex')
 }
 
