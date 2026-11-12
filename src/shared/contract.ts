@@ -688,10 +688,27 @@ export interface HealthProblem {
   projects: string[]
 }
 
-/** Settings, Health: every computer and what kept failing on them lately. */
+/** What happened on this computer in the last day, counted from its event log. */
+export interface HealthDay {
+  /** Tasks its agents finished, tasks approved, and tasks sent back to their builder. */
+  finished: number
+  approved: number
+  sentBack: number
+  /** Reviews that could not finish, and merges that stopped. */
+  reviewsFailed: number
+  mergesStopped: number
+  /** Times Sparky moved stuck work by itself, and times it asked the person. */
+  moved: number
+  asked: number
+  /** Why reviews and merges stopped, the most frequent first, with how many tasks each touched. */
+  causes: Array<{ text: string; count: number; tasks: number }>
+}
+
+/** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  day?: HealthDay
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */

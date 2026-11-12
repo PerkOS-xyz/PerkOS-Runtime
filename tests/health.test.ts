@@ -202,3 +202,24 @@ it('reads the reports of older versions, which did not name their computer by id
   expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
 })
 
+it('counts the last day of this computer from its event log', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start - 30 * 60 * 60_000 })
+  // More than a day ago: not counted.
+  ctx.log.write('info', 'task.finished', { projectId: made.id, taskId: tasks[0]!.id })
+  vi.setSystemTime(start)
+  ctx.log.write('info', 'task.finished', { projectId: made.id, taskId: tasks[0]!.id })
+  ctx.log.write('info', 'task.approved', { projectId: made.id, taskId: tasks[0]!.id })
+  ctx.log.write('info', 'task.sent_back', { projectId: made.id, taskId: tasks[1]!.id })
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[1]!.id, data: { reason: 'Waiting for you: diff too large for grok (31200 characters)' } })
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[2]!.id, data: { reason: 'Waiting for you: diff too large for grok (30010 characters)' } })
+  ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[2]!.id, data: { message: 'default branch changed during checks' } })
+  ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
+  ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
+  expect(ctx.health.report().day).toEqual({
+    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
+    causes: [{ text: 'diff too large for grok (# characters)', count: 2, tasks: 2 }, { text: 'default branch changed during checks', count: 1, tasks: 1 }],
+  })
+})
+

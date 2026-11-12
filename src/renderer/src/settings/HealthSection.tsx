@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { HealthComputer, HealthReport } from '../../../shared/contract'
+import type { HealthComputer, HealthDay, HealthReport } from '../../../shared/contract'
 
 const when = (at: number): string => new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 
@@ -13,6 +13,17 @@ function computerLine(computer: HealthComputer): string {
     computer.reviewers.length === 0 ? 'No reviewer agent' : `Reviews: ${computer.reviewers.join(', ')}`,
   ]
   return parts.filter(part => part !== undefined).join(' · ')
+}
+
+/** The last day of this computer in sentences: what got done, and what stopped and why. */
+export function dayLines(day: HealthDay): string[] {
+  const times = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
+  if (day.finished + day.approved + day.sentBack + day.reviewsFailed + day.mergesStopped + day.moved + day.asked === 0) return ['Nothing ran on this computer in the last day.']
+  return [
+    `Its agents finished ${times(day.finished, 'task', 'tasks')}; ${times(day.approved, 'was', 'were')} approved and ${times(day.sentBack, 'was', 'were')} sent back.`,
+    `${times(day.reviewsFailed, 'review', 'reviews')} could not finish and ${times(day.mergesStopped, 'merge', 'merges')} stopped.`,
+    `Sparky moved stuck work ${times(day.moved, 'time', 'times')} by itself and asked you ${times(day.asked, 'time', 'times')}.`,
+  ]
 }
 
 /**
@@ -47,6 +58,23 @@ export function HealthView({ report }: { report: HealthReport }) {
           })}
         </ul>
       </section>
+
+      {report.day !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-day">
+          <div className="conn-section-head">
+            <h3 id="health-day">The last day on this computer</h3>
+            <p>Counted from its own event log. Each computer keeps its own.</p>
+          </div>
+          <ul className="health-day">{dayLines(report.day).map(line => <li key={line}>{line}</li>)}</ul>
+          {report.day.causes.length > 0 && (
+            <table className="usage-table health-causes">
+              <caption>Why reviews and merges stopped</caption>
+              <thead><tr><th scope="col">Cause</th><th scope="col">Times</th><th scope="col">Tasks</th></tr></thead>
+              <tbody>{report.day.causes.map(cause => <tr key={cause.text}><td>{cause.text}</td><td>{cause.count}</td><td>{cause.tasks}</td></tr>)}</tbody>
+            </table>
+          )}
+        </section>
+      )}
 
       <section className="settings-section health" aria-labelledby="health-problems">
         <div className="conn-section-head">

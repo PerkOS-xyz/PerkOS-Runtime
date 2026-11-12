@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it } from 'vitest'
-import { HealthView } from '../src/renderer/src/settings/HealthSection'
+import { dayLines, HealthView } from '../src/renderer/src/settings/HealthSection'
 
 const laptop = { nodeId: 'laptop', name: 'PerkOS', local: true, online: true, version: 'd73248b', agents: 3, reviewers: ['Reviewer'] }
 const mini = { nodeId: 'mini', name: 'Mac mini', local: false, online: true, version: 'd73248b', updatingTo: '42a595d', agents: 1, reviewers: [] }
@@ -29,3 +29,19 @@ it('shows each computer and what to do about what still fails', () => {
   expect(markup).not.toContain('told in')
   expect(renderToStaticMarkup(<HealthView report={{ computers: [mini], problems: [{ ...problem, times: 3 }] }} />)).toContain('version d73248b · told in 3 versions · PerkOS Runtime')
 })
+
+it('tells the last day of this computer in sentences, with why things stopped', () => {
+  const day = { finished: 12, approved: 9, sentBack: 1, reviewsFailed: 4, mergesStopped: 1, moved: 3, asked: 2, causes: [{ text: 'diff too large for grok (# characters)', count: 3, tasks: 2 }] }
+  expect(dayLines(day)).toEqual([
+    'Its agents finished 12 tasks; 9 were approved and 1 was sent back.',
+    '4 reviews could not finish and 1 merge stopped.',
+    'Sparky moved stuck work 3 times by itself and asked you 2 times.',
+  ])
+  expect(dayLines({ ...day, finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0 })).toEqual(['Nothing ran on this computer in the last day.'])
+  const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [], day }} />)
+  expect(markup).toContain('The last day on this computer')
+  expect(markup).toContain('<td>diff too large for grok (# characters)</td><td>3</td><td>2</td>')
+  // A report from a computer that does not send its day shows no such section.
+  expect(renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [] }} />)).not.toContain('The last day on this computer')
+})
+
