@@ -37,6 +37,7 @@ import { Repair } from './repair'
 import { Health } from './health'
 import { Plans } from './plan'
 import { Roster } from './roster'
+import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
 
@@ -64,6 +65,8 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
+  // The person's PerkOS account, when they sign in. The app works the same without one.
+  await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
   ctx.log.write('info', 'node.online')
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
