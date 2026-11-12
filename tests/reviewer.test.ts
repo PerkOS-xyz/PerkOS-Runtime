@@ -1359,7 +1359,7 @@ it('brings an open pull request up to date with main before reviewing it, and se
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', branch: 'task' })
   // The real send back moves the task out of Review; this stand-in leaves it, so later passes may send again.
   await expect.poll(() => sendBack.mock.calls.length).toBeGreaterThan(0)
-  expect(bring).toHaveBeenCalledWith(t.id)
+  expect(bring).toHaveBeenCalledWith(t.id, true)
   expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
   expect(asked).toHaveLength(0)
 })
@@ -1376,10 +1376,10 @@ it('tells builders where proof goes and how to bring in main, and treats a revie
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = workPrompt({ project, business: 'Cafe', task: t, agent: author, folder: '/work' })
   expect(prompt).toContain('Keep logs, screenshots and other proof in .perkos/proof/')
-  expect(prompt).toContain('run git merge origin/main; never copy files from main')
+  expect(prompt).toContain('Never copy files from main and do not merge it yourself')
   // The builder's own test run is not the proof: the app's run is, and a sandbox fails some tests.
   expect(prompt).toContain('the app runs the project\'s checks itself and attaches their output as the proof')
-  expect(prompt).toContain('If git cannot write in this folder, do not work around it')
+  expect(prompt).toContain('the app merges it into this folder and asks you to resolve the conflict markers in the files')
   const review = reviewPrompt({ ...t, status: 'Review', result: '1,043 passed, 4 failed', proof: [{ status: 'passed', label: 'Tests', at: 1, command: 'npm test', note: '1047 passed' }] }, 'diff')
   expect(review).toContain(PROOF_IS_THE_APPS)
   expect(review).toContain('go by the proof and do not send back for that alone')

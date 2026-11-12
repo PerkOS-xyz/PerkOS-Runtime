@@ -21,10 +21,10 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import type { AccessMode, Bot, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
-import { git, hostGithub, gitExclude, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { mergeMainNote } from '../../shared/review-exits'
+import { mergeMainNote, resolveConflictsNote } from '../../shared/review-exits'
 import { DEFAULT_SENSITIVE_PATHS, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -79,7 +79,7 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
-      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. To bring in the latest main, run git merge origin/main; never copy files from main. If git cannot write in this folder, do not work around it: say in your summary that the task needs the latest main. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
+      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].filter(line => line !== '').join('\n\n')
 }
 
@@ -727,10 +727,10 @@ export class Work extends Service {
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
       if (task.worktree !== undefined && task.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
-        const current = await this.bringUpToDate(task.id).catch(() => ({ kind: 'unavailable' as const }))
+        const current = await this.bringUpToDate(task.id, true).catch(() => ({ kind: 'unavailable' as const }))
         if (current.kind === 'conflicts') {
           this.ctx.get('log')?.write('info', 'review.merge_conflicts', { taskId: task.id, taskCode: task.code, projectId: project.id, data: { files: current.files } })
-          this.sendBack(task.id, mergeMainNote(current.files))
+          this.sendBack(task.id, current.kept === true ? resolveConflictsNote(current.files) : mergeMainNote(current.files))
           return
         }
       }
@@ -909,10 +909,11 @@ export class Work extends Service {
    * the builder. Conflicts are left for the builder, with the files named.
    * @returns what happened, or `unavailable` when the task has no branch here.
    */
-  async bringUpToDate(taskId: string): Promise<MergeBaseResult | { kind: 'unavailable' }> {
+  async bringUpToDate(taskId: string, keepConflicts = false): Promise<MergeBaseResult | { kind: 'unavailable' }> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined || !this.ctx.projects.owns(task) || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined || this.runs.has(taskId)) return { kind: 'unavailable' }
-    const result = await gitMergeBase(task.worktree)
+    // A merge is left open only when the builder can be started on it right away: the folder never waits half merged.
+    const result = await gitMergeBase(task.worktree, keepConflicts && !this.braked() && this.ctx.nodes.updater?.updating !== true)
     if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
     this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, data: result })
     return result
@@ -929,6 +930,26 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId })
     this.start(taskId)
+  }
+
+  /**
+   * Record the merge of the latest main that the app left open in a task's worktree, now that its builder resolved
+   * the conflicts in the files; with a marker still there the merge is undone and the proof says so.
+   * @returns the proof line of the merge, or nothing when no merge was open.
+   */
+  private async finishMerge(taskId: string, worktree: string): Promise<TaskProof[]> {
+    try {
+      const done = await gitFinishMerge(worktree)
+      if (done.kind === 'none') return []
+      const task = this.ctx.projects.task(taskId)
+      this.ctx.get('log')?.write('info', 'task.merge_finished', { taskId, taskCode: task?.code, projectId: task?.projectId, data: done })
+      if (done.kind === 'markers') return [{ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }]
+      // The pull request stops reporting conflicts once the merge is on GitHub.
+      if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(() => undefined)
+      return [{ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() }]
+    } catch (error) {
+      return [{ status: 'failed', label: 'Latest main', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
+    }
   }
 
   /**
@@ -1037,8 +1058,11 @@ export class Work extends Service {
         this.push(true)
       }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }))
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
+      // A merge of the latest main the app left open for this run is recorded now, before the checks and the review.
+      const merge = worktree === undefined ? [] : await this.finishMerge(taskId, worktree)
       // The project's own checks run on the work before the person sees it.
-      const proof = worktree === undefined ? undefined : await this.check(run, worktree, project)
+      const checked = worktree === undefined ? undefined : await this.check(run, worktree, project)
+      const proof = checked === undefined ? undefined : [...merge, ...checked]
       const current = this.ctx.projects.task(taskId)
       if (worktree && current && !current.pr && current.pushRepo && current.branch && this.ctx.projects.owns(current)) {
         const pr = await this.pullRequests.find(worktree, { github: current.pushRepo, branch: current.branch }).catch(() => undefined)
