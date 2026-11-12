@@ -1,0 +1,46 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import { expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
+import { reviewPrompt } from '../src/main/core/work'
+import { threeShotTask } from './fixtures/three-shot-task'
+
+it('validates ids and task membership, fetches from the owner, verifies and caches bytes', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'proof-api-'))
+  const png = Buffer.from('89504e470d0a1a0a0000000049484452', 'hex')
+  const id = createHash('sha256').update(png).digest('hex')
+  const task = { id: 'task', ownerNode: 'owner', proof: [{ image: { id, name: 'shot.png', width: 1280, height: 800 } }] }
+  const call = vi.fn(async () => png.toString('base64'))
+  const ctx = { db: { dataDir }, projects: { task: () => task, owns: () => false }, nodes: { call } } as unknown as Context
+  const host = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+  const image = createApi(ctx, host).handlers['proof.image']!
+  try {
+    for (const bad of ['../secret', 'a'.repeat(63), 'g'.repeat(64)]) await expect(image('task', bad)).rejects.toThrow('64 hex')
+    await expect(image('task', 'b'.repeat(64))).rejects.toThrow('not proof')
+    call.mockResolvedValueOnce(Buffer.from('wrong bytes').toString('base64'))
+    await expect(image('task', id)).rejects.toThrow('Invalid proof image')
+    expect(await image('task', id)).toBe(png.toString('base64'))
+    expect(call).toHaveBeenLastCalledWith('owner', 'proof.image', ['task', id])
+    expect(await readFile(join(dataDir, 'proof-images', `${id}.png`))).toEqual(png)
+    call.mockClear()
+    expect(await image('task', id)).toBe(png.toString('base64'))
+    expect(call).not.toHaveBeenCalled()
+    await rm(join(dataDir, 'proof-images'), { recursive: true })
+    const peer = createApi(ctx, { ...host, peer: 'linked' }).handlers['proof.image']!
+    await expect(peer('task', id)).rejects.toThrow('unavailable')
+    expect(call).not.toHaveBeenCalled()
+  } finally { await rm(dataDir, { recursive: true, force: true }) }
+})
+
+it('lists all three dialog shots with pixel dimensions and no image payloads in review evidence', () => {
+  const prompt = reviewPrompt(threeShotTask, 'diff')
+  for (const { image } of threeShotTask.proof!) {
+    expect(prompt).toContain(JSON.stringify({ name: image!.name, width: image!.width, height: image!.height }))
+    expect(prompt).not.toContain(image!.id)
+  }
+  expect(prompt).not.toContain('SECRET_IMAGE_DATA')
+  expect(prompt).not.toContain('data:image')
+})

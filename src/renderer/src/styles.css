@@ -2086,3 +2086,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 /* The stand-in chat of the screenshot page. */
 .shot-chat { padding: 24px; }
+
+.proof-shot { margin: 8px 0 8px 23px; display: grid; gap: 6px; overflow-wrap: anywhere; font-size: 12px; }
+.proof-shot a { display: grid; gap: 6px; }
+.proof-thumbnail { display: block; max-width: 100%; width: 240px; max-height: 160px; object-fit: contain; border-radius: 6px; }
