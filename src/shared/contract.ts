@@ -686,6 +686,8 @@ export interface QueuedMessage {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  versionCommit?: string
+  versionDate?: string
   version?: string
   updatesSupported?: boolean
   keepLatest?: boolean
