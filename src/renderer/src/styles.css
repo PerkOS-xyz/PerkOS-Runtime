@@ -2141,3 +2141,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .auto-run-problems strong { font-size: 13.5px; line-height: 1.4; }
 .auto-run-problems span { font-size: 13px; line-height: 1.45; color: var(--text-muted); }
 .auto-run-problems small { font-family: var(--font-mono); font-size: 11px; color: var(--ember-soft); overflow-wrap: anywhere; }
+
+/* The steps of a task on its card: one mark per step, the one going on now lit. */
+.board-card-steps { list-style: none; margin: 2px 0 0; padding: 0; display: flex; gap: 4px; }
+.board-card-steps li { flex: 1 1 0; min-width: 0; padding-top: 5px; border-top: 2px solid var(--line-strong); font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-card-steps li[data-state='done'] { border-top-color: var(--ok); color: var(--text-muted); }
+.board-card-steps li[data-state='now'] { border-top-color: var(--ember); color: var(--ember-soft); animation: step-now 2.4s ease-in-out infinite; }
+.board-card-steps li[data-state='stopped'] { border-top-color: var(--warn); color: var(--warn); }
+@keyframes step-now { 0%, 100% { border-top-color: var(--ember); } 50% { border-top-color: rgba(255, 106, 43, 0.35); } }
+@media (prefers-reduced-motion: reduce) { .board-card-steps li[data-state='now'] { animation: none; } }
+
