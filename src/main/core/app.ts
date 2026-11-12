@@ -80,7 +80,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
-  await ctx.plugin(Work, { dataDir: options.dataDir })
+  await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Repair)

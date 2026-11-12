@@ -568,7 +568,7 @@ export class Projects extends Service {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, patch)
     const task = this.task(record.taskId)
-    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId)
+    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : patch.state === 'queued' ? 'review.resumed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId)
   }
 
   /**

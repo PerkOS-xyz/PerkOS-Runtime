@@ -143,7 +143,17 @@ export interface WorkConfig {
   pullRequests?: PullRequests
   /** How often approved work's pull requests are looked at. */
   mergeCheckMs?: number
+  /** How long after the app starts a reviewer's runtime may still be getting ready before a review gives up on it. */
+  runtimeGraceMs?: number
 }
+
+/** What a review cut by a restart says while it waits to run again, so it is resumed only once. */
+export const REVIEW_RESUMED = 'Resumed after a restart.'
+/** A review older than this is not resumed: its owner gives up on it at 30 minutes anyway. */
+const REVIEW_RESUME_MS = 20 * 60_000
+/** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
+export const REVIEWER_WAIT_MS = 15_000
+export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
 
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes']
@@ -160,6 +170,12 @@ export class Work extends Service {
   private mergeLine: Promise<unknown> = Promise.resolve()
   private readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
+  /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
+  private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()
+  private readonly reviewerTimers = new Set<NodeJS.Timeout>()
+  private reviewersSeen = ''
+  private readonly started = Date.now()
+  private readonly runtimeGraceMs: number
   private lastPush = 0
   private checking: Promise<number> | undefined
 
@@ -168,10 +184,22 @@ export class Work extends Service {
     ctx.effect(() => () => this.activity.dispose())
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
-    ctx.on('bots/changed', retryReviews)
-    ctx.on('nodes/changed', retryReviews)
-    ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') retryReviews() })
-    ctx.on('oplog/changed', scope => { if (scope === 'global') retryReviews() })
+    // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
+    // for much else (a version announced, a message queued), which must not end the pause.
+    const reviewersChanged = (): void => {
+      const reviewers = this.reachableReviewers()
+      if (reviewers !== this.reviewersSeen) {
+        this.reviewersSeen = reviewers
+        this.reviewerWait.clear()
+      }
+      retryReviews()
+    }
+    ctx.on('bots/changed', reviewersChanged)
+    ctx.on('nodes/changed', reviewersChanged)
+    ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') reviewersChanged() })
+    ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
+    this.runtimeGraceMs = config.runtimeGraceMs ?? 0
+    ctx.on('oplog/changed', scope => { if (scope === 'global') reviewersChanged() })
     ctx.effect(() => () => { for (const run of this.runs.values()) run.controller.abort() })
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     this.dataDir = config.dataDir
@@ -209,7 +237,12 @@ export class Work extends Service {
     }
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviews(project.id)) {
-        if (record.nodeId === this.ctx.nodes.self().id && record.state === 'reviewing' && !this.runs.has(record.id)) this.ctx.projects.recordReview(record, { state: 'failed', note: 'Review was interrupted. The person needs to review this task.', finishedAt: Date.now() })
+        if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'reviewing' || this.runs.has(record.id)) continue
+        // A restart cut this review: it goes back in this computer's queue and runs again, once. A second cut,
+        // or one past the owner's deadline, is a failure the owner hears about.
+        const fresh = Date.now() - record.createdAt < REVIEW_RESUME_MS
+        if (record.note !== REVIEW_RESUMED && fresh) this.ctx.projects.recordReview(record, { state: 'queued', note: REVIEW_RESUMED })
+        else this.ctx.projects.recordReview(record, { state: 'failed', note: 'Review was interrupted. The person needs to review this task.', finishedAt: Date.now() })
       }
     }
     this.note()
@@ -220,6 +253,35 @@ export class Work extends Service {
 
   computerBusy(): boolean {
     return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+  }
+
+  /** @returns the reviewer agents this computer can reach now, as one string to compare. */
+  private reachableReviewers(): string {
+    try {
+      const self = this.ctx.nodes.self()
+      const reviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
+      const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
+      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}`)
+      const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))
+        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}`))
+      return [...here, ...there].sort().join(',')
+    } catch { return '' }
+  }
+
+  /**
+   * A task found no reviewer: it looks again after a pause that doubles, from 15 seconds to 5 minutes, instead of
+   * at every change of the board. A change in who can review ends the pause at once.
+   */
+  private waitForReviewer(task: Task): void {
+    const pauseMs = Math.min((this.reviewerWait.get(task.id)?.pauseMs ?? REVIEWER_WAIT_MS / 2) * 2, REVIEWER_WAIT_MAX_MS)
+    this.reviewerWait.set(task.id, { until: Date.now() + pauseMs, pauseMs })
+    this.ctx.get('log')?.write('warn', 'reviewer.none_reachable', { taskId: task.id, taskCode: task.code, projectId: task.projectId, msg: `Looks again in ${Math.round(pauseMs / 1000)} s`, data: { pauseMs } })
+    const timer = setTimeout(() => {
+      this.reviewerTimers.delete(timer)
+      void this.reviewTasks().catch(() => undefined)
+    }, pauseMs + 20)
+    timer.unref?.()
+    this.reviewerTimers.add(timer)
   }
 
   /** Run a merge after the ones already under way on this computer. */
@@ -577,7 +639,12 @@ export class Work extends Service {
     if (signal.aborted) { clearTimeout(timer); throw new Error('Review stopped.') }
     let answer = ''
     const collect = async (): Promise<string> => {
-      const picked = await this.ctx.chats.pick(agent)
+      let picked = await this.ctx.chats.pick(agent)
+      // Right after the app starts a runtime may not be ready yet: look again for a while before giving up on it.
+      while ('error' in picked && Date.now() - this.started < this.runtimeGraceMs && !signal.aborted) {
+        await new Promise<void>(resolve => { setTimeout(resolve, Math.min(2_000, this.runtimeGraceMs)).unref?.() })
+        picked = await this.ctx.chats.pick(agent)
+      }
       if ('error' in picked) throw new Error(picked.error)
       const limit = this.ctx.get('usage')?.check(agent)
       if (limit?.stop !== undefined) throw new Error(limit.stop)
@@ -701,6 +768,8 @@ export class Work extends Service {
       for (const snapshot of this.ctx.projects.board(project.id)) {
         const task = this.ctx.projects.task(snapshot.id)
         if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || (task.reviewNotice !== undefined && !waitingForReviewer(task.reviewNotice) && !this.retryableReview(task)) || task.reviewAttempt !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
+        // Still inside its pause since it last found no reviewer.
+        if (waitingForReviewer(task.reviewNotice) && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
         this.reviewing.add(task.id)
         try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
       }
@@ -747,6 +816,8 @@ export class Work extends Service {
       if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large')) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       let chosen = candidates.find(candidate => supportsReview(candidate.agent.runtime ?? ''))
+      if (chosen === undefined) this.waitForReviewer(task)
+      else this.reviewerWait.delete(task.id)
       if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
