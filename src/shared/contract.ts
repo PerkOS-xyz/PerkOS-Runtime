@@ -966,6 +966,8 @@ export interface PerkosApi {
     diff(id: string): Promise<string>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
+    /** Have a task stuck in Review reviewed again, with fresh rounds. */
+    reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }

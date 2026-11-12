@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
+import { canReviewAgain, doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS } from '../src/shared/review-exits'
 import type { Task } from '../src/shared/contract'
 
@@ -63,5 +63,16 @@ it('opens a task in Review or Done on where it stands and how its checks went', 
   // Nothing to report before the work is in.
   expect(taskSummary({ status: 'Backlog' })).toBeUndefined()
   expect(taskSummary({ status: 'In progress' })).toBeUndefined()
+})
+
+it('offers Review again only for a task stuck in Review that nobody is reviewing', () => {
+  expect(canReviewAgain({ status: 'Review', reviewNotice: 'Reviewer timed out.' })).toBe(true)
+  expect(canReviewAgain({ status: 'Review', reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })).toBe(true)
+  // Being reviewed now, not stuck, merged, or a merge only the person can do on GitHub.
+  expect(canReviewAgain({ status: 'Review', reviewNotice: 'Reviewer timed out.', reviewAttempt: 'r1' })).toBe(false)
+  expect(canReviewAgain({ status: 'Review' })).toBe(false)
+  expect(canReviewAgain({ status: 'Review', reviewNotice: "Merged by PerkOS Runtime after Reviewer's review" })).toBe(false)
+  expect(canReviewAgain({ status: 'Review', reviewNotice: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })).toBe(false)
+  expect(canReviewAgain({ status: 'Done', reviewNotice: 'Reviewer timed out.' })).toBe(false)
 })
 

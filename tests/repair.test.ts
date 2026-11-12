@@ -255,6 +255,17 @@ it('sends a task back for a failed merge check with what the check printed', asy
   expect(note).toContain('AssertionError: expected 86 to be 90')
 })
 
+it('reviews a task again when the person asks, with three fresh rounds', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 3, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+  expect(ctx.repair.reviewAgain(ctx.projects.task(task.id)!)).toBe(true)
+  const again = ctx.projects.task(task.id)!
+  // Without the fresh rounds the next review would stop at once, unread.
+  expect(again.reviewRounds).toBeUndefined()
+  expect(again.repair?.note).toBe('The person asked Sparky to review it again.')
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+})
+
 it('does nothing when the person turned it off', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
   ctx.projects.setSelfRepair(project.id, false)

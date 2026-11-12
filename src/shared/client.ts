@@ -106,6 +106,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       approve: id => call('tasks.approve', id),
       diff: id => call('tasks.diff', id),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
+      reviewAgain: id => call('tasks.reviewAgain', id),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },
     checks: {

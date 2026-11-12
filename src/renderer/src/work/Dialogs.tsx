@@ -4,7 +4,7 @@ import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
-import { taskSummary } from '../../../shared/review'
+import { canReviewAgain, taskSummary } from '../../../shared/review'
 import { waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -267,6 +267,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           <p className="task-summary-line" role="status">{summary.line}</p>
           <div className="task-summary-foot">
             {summary.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
+            {canReviewAgain(task) && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>}
             {task.pr !== undefined && <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}><GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}</button>}
           </div>
         </div>

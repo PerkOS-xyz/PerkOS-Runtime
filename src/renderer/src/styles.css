@@ -2130,7 +2130,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .task-summary-foot { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .task-summary-checks { font-family: var(--font-mono); font-size: 11.5px; color: var(--ok); }
 .task-summary[data-failed='true'] .task-summary-checks { color: var(--danger); }
-.task-summary-foot .ghost { margin-left: auto; }
+.task-summary-foot .ghost:first-of-type { margin-left: auto; }
 /* The fields of a finished task, folded under the summary. */
 .task-edit { margin: 0 0 14px; }
 .task-edit > summary { cursor: pointer; font-size: 13px; color: var(--text-muted); padding: 4px 0 10px; }

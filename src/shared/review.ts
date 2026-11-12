@@ -93,3 +93,12 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   }
 }
 
+/**
+ * Whether the person can ask for another review of a task: it sits in Review with a notice, nobody is reviewing
+ * it, and the notice is not news of a merge or a merge only they can do on GitHub.
+ */
+export function canReviewAgain(task: Pick<Task, 'status' | 'reviewNotice' | 'reviewAttempt' | 'mergeRequest'>): boolean {
+  if (task.status !== 'Review' || task.reviewNotice === undefined || task.reviewAttempt !== undefined) return false
+  return !/^(Merged|Already merged)/.test(task.reviewNotice) && manualMergeLine(task) === undefined
+}
+
