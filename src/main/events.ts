@@ -21,6 +21,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
   const disposers = [
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('account/changed', account => send({ type: 'account', ...(account === undefined ? {} : { account }) })),
+    ctx.on('account/waiting', signingIn => send({ type: 'account/waiting', signingIn })),
     ctx.on('runtimes/changed', runtimes => send({ type: 'runtimes', runtimes })),
     ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
     ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),

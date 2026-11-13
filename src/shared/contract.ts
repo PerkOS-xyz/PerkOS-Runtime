@@ -882,6 +882,8 @@ export type CoreEvent =
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
+  // A sign-in to PerkOS started waiting in the browser on this computer, or stopped waiting.
+  | { type: 'account/waiting'; signingIn: boolean }
   | { type: 'runtimes'; runtimes: RuntimeStatus[] }
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }

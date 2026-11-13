@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { AccountStatus, WalletChain } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
 
@@ -18,21 +18,33 @@ export function AccountSection() {
   const [status, setStatus] = useState<AccountStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
   const onDevice = useOnDevice()
+  // True from the moment the person presses Cancel until that sign-in ends: giving up is not a failure to report.
+  const cancelled = useRef(false)
 
   const load = (): void => {
     window.perkos.account.status().then(setStatus, () => undefined)
   }
   useEffect(() => {
     load()
+    // Someone signed in or out, or a sign-in started or stopped waiting. This view may not be the one that
+    // started it (Settings was closed and opened again meanwhile), so it asks instead of assuming.
     return window.perkos.onEvent(event => {
-      if (event.type === 'account') load()
+      if (event.type === 'account' || event.type === 'account/waiting') load()
     })
   }, [])
 
   const signIn = (): void => {
     setError(undefined)
+    cancelled.current = false
     setStatus(current => (current === undefined ? current : { ...current, signingIn: true }))
-    window.perkos.account.signIn().catch((failure: unknown) => setError(reason(failure))).finally(load)
+    window.perkos.account.signIn()
+      .catch((failure: unknown) => { if (!cancelled.current) setError(reason(failure)) })
+      .finally(() => { cancelled.current = false; load() })
+  }
+  const cancel = (): void => {
+    cancelled.current = true
+    // Asked again afterwards, so the view answers even when another view started this sign-in.
+    window.perkos.account.cancelSignIn().then(load, (failure: unknown) => { setError(reason(failure)); load() })
   }
   const signOut = (): void => {
     setError(undefined)
@@ -64,7 +76,7 @@ export function AccountSection() {
                 ? (
                   <>
                     <span className="hint" role="status">Finish signing in in your browser. This waits for you.</span>
-                    <button type="button" className="ghost" onClick={() => void window.perkos.account.cancelSignIn()}>Cancel</button>
+                    <button type="button" className="ghost" onClick={cancel}>Cancel</button>
                   </>
                 )
                 : status.canSignIn
