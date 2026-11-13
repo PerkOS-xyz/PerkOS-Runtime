@@ -569,7 +569,7 @@ export class Chats extends Service {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
     if (own !== undefined && ownStatus !== undefined && usable(ownStatus)) {
-      return { runtime: own, status: ownStatus, model: bot.model !== '' ? bot.model : ownStatus.defaultModel }
+      return { runtime: own, status: ownStatus, model: bot.model !== '' && own.oneModel !== true ? bot.model : ownStatus.defaultModel }
     }
     if (LOCAL_RUNTIMES.includes(bot.runtime)) {
       for (const id of LOCAL_RUNTIMES) {

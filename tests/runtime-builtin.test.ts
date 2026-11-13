@@ -14,7 +14,8 @@ import { downloadVerified } from '../src/main/core/download'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as builtin from '../src/main/plugins/runtime-builtin'
-import { BUILTIN_MODEL, unsupportedReason } from '../src/main/plugins/runtime-builtin/engine'
+import { SMALLEST_MODEL } from '../src/main/plugins/runtime-builtin/catalog'
+import { unsupportedReason } from '../src/main/plugins/runtime-builtin/engine'
 import { sse } from '../src/main/core/sse'
 
 let dir: string
@@ -113,10 +114,10 @@ describe('runtime-builtin', () => {
       mkdirSync(engineDir, { recursive: true })
       writeFileSync(join(engineDir, process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'), '')
       mkdirSync(join(dir, 'local', 'models'), { recursive: true })
-      writeFileSync(join(dir, 'local', 'models', BUILTIN_MODEL.file), '')
+      writeFileSync(join(dir, 'local', 'models', SMALLEST_MODEL.file), '')
       const after = await runtime?.status()
       expect(after?.state).toBe('ready')
-      expect(after?.defaultModel).toBe(BUILTIN_MODEL.id)
+      expect(after?.defaultModel).toBe(SMALLEST_MODEL.id)
       expect(after?.detail).toMatch(/starts when an agent talks/)
     }
     await ctx.fiber.dispose()

@@ -104,9 +104,13 @@ export function fitsMemory(model: LocalModel, memory: number): boolean {
   return model.bytes / GB + reserveGb(model) <= (memory / GIB) * MEMORY_SHARE
 }
 
-/** Whether a model fits on a disk with this many bytes free. Unknown free space is not a reason to refuse. */
-export function fitsDisk(model: LocalModel, freeDisk: number | undefined): boolean {
-  return freeDisk === undefined || model.bytes + DISK_MARGIN <= freeDisk
+/**
+ * Whether a model fits on a disk with this many bytes free. Unknown free space is not a reason to refuse.
+ * @param have - bytes of the model already there: the whole file, or a download that was paused. They need no room again.
+ */
+export function fitsDisk(model: LocalModel, freeDisk: number | undefined, have = 0): boolean {
+  if (freeDisk === undefined || have >= model.bytes) return true
+  return model.bytes - have + DISK_MARGIN <= freeDisk
 }
 
 /** What the rule looks at. */
@@ -117,6 +121,8 @@ export interface Computer {
   memory: number
   /** Free bytes where the models are kept, when it could be read. */
   freeDisk?: number
+  /** Bytes of each model already on that disk, by model id. */
+  have?: Readonly<Record<string, number>>
 }
 
 /** What the app offers a computer. */
@@ -130,6 +136,21 @@ export interface Offer {
 }
 
 /**
+ * The models a computer can run, largest first. Its disk is not looked at:
+ * a model that is already there needs none.
+ * @param computer - its system and memory.
+ * @param models - what to choose from. People are offered the proven ones; a test may pass them all.
+ */
+export function runsOn(computer: Computer, models: readonly LocalModel[] = LOCAL_MODELS.filter(model => model.proven)): LocalModel[] {
+  if (computer.memory < LEAST_MEMORY) return []
+  const appleSilicon = computer.platform === 'darwin' && computer.arch === 'arm64'
+  // Off Apple Silicon the engine runs on the CPU: only the small model is worth offering there.
+  return (appleSilicon ? models : models.filter(model => model.id === SMALLEST_MODEL.id))
+    .filter(model => fitsMemory(model, computer.memory))
+    .sort((one, other) => other.bytes - one.bytes)
+}
+
+/**
  * The model to offer a computer.
  * @param computer - its system, memory and free disk.
  * @param models - what to choose from. People are offered the proven ones; a test may pass them all.
@@ -138,12 +159,8 @@ export function offerFor(computer: Computer, models: readonly LocalModel[] = LOC
   if (computer.memory < LEAST_MEMORY) {
     return { smaller: [], note: `A local model needs at least 8 GB of memory; this computer has ${(computer.memory / GIB).toFixed(1)} GB.` }
   }
-  const appleSilicon = computer.platform === 'darwin' && computer.arch === 'arm64'
-  // Off Apple Silicon the engine runs on the CPU: only the small model is worth offering there.
-  const candidates = (appleSilicon ? models : models.filter(model => model.id === SMALLEST_MODEL.id))
-    .filter(model => fitsMemory(model, computer.memory))
-    .sort((one, other) => other.bytes - one.bytes)
-  const onDisk = candidates.filter(model => fitsDisk(model, computer.freeDisk))
+  const candidates = runsOn(computer, models)
+  const onDisk = candidates.filter(model => fitsDisk(model, computer.freeDisk, computer.have?.[model.id]))
   const best = candidates[0]
   const [model, ...smaller] = onDisk
   if (model === undefined) {

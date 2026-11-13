@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { SMALLEST_MODEL } from '../src/main/plugins/runtime-builtin/catalog'
 import { BuiltinEngine } from '../src/main/plugins/runtime-builtin/engine'
 import { DshKernel, type EngineRoute, type KernelEvent } from '../src/main/engine/dsh'
 
@@ -31,9 +32,9 @@ async function route(): Promise<{ route: EngineRoute; stop?: () => void }> {
     return { route: { id: 'free-kilo', label: 'Kilo Gateway', baseURL: 'https://api.kilo.ai/api/gateway/v1', apiKey: 'anonymous', model: process.env['SPIKE_MODEL'] ?? 'nvidia/nemotron-3.5-lightning:free', contextWindow: 1000000, maxTokens: 16384 } }
   }
   const engine = new BuiltinEngine(join(homedir(), '.dsh-perkos-test', 'perkos', 'local'))
-  if (!engine.installed()) throw new Error('The built-in model is not on this computer.')
-  const server = await engine.start()
-  return { route: { id: 'builtin', label: 'Built-in model', baseURL: server.baseURL, apiKey: server.apiKey, model: 'qwen3.5-4b', contextWindow: server.context, maxTokens: 8192 }, stop: () => engine.stop() }
+  if (!engine.installed(SMALLEST_MODEL)) throw new Error('The built-in model is not on this computer.')
+  const server = await engine.start(SMALLEST_MODEL)
+  return { route: { id: 'builtin', label: 'Built-in model', baseURL: server.baseURL, apiKey: server.apiKey, model: SMALLEST_MODEL.id, contextWindow: server.context, maxTokens: 8192 }, stop: () => engine.stop() }
 }
 
 const log = (label: string) => (event: KernelEvent): void => {
