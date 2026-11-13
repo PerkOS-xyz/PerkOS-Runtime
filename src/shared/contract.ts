@@ -589,6 +589,8 @@ export interface RuntimeAction {
   primary?: boolean
   /** Opens this URL in the browser instead of calling the runtime. */
   href?: string
+  /** For an action that removes something: the button asks once more before it acts, and this is what it says then. */
+  confirm?: string
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */

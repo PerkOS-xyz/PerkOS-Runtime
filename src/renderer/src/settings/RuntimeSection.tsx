@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import { RuntimeActionButton } from './RuntimeActionButton'
 
 const STATE_LABEL: Record<RuntimeStatus['state'], string> = {
   ready: 'Ready',
@@ -79,11 +80,7 @@ export function RuntimeSection({ id, title, lead, runtimes }: { id: string; titl
             )}
             {runtime.actions.length > 0 && (
               <div className="actions">
-                {runtime.actions.map(action => (
-                  <button key={action.id} type="button" className={action.primary === true ? 'primary' : 'ghost'} onClick={() => run(runtime, action)}>
-                    {action.label}
-                  </button>
-                ))}
+                {runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => run(runtime, action)} />)}
               </div>
             )}
           </section>

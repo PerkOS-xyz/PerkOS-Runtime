@@ -205,6 +205,8 @@ describe('the built-in runtime and the model of the computer', () => {
     // The one it left is offered back, and offered for deleting. Never deleted by the switch.
     expect(ids(await first.status())).toEqual([`use:${SMALL.id}`, `install:${LARGE.id}`, `remove:${SMALL.id}`])
     expect(existsSync(modelFile(SMALL))).toBe(true)
+    // Deleting is the one button that asks once more before it acts.
+    expect((await first.status()).actions.filter(action => action.confirm !== undefined)).toEqual([{ id: `remove:${SMALL.id}`, label: 'Delete Qwen3.5 4B (2.7 GB)', confirm: 'Yes, delete Qwen3.5 4B' }])
     await first.ctx.fiber.dispose()
 
     // The app starts again: same model.

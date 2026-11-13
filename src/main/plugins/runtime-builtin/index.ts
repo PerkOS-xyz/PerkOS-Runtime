@@ -112,7 +112,7 @@ class BuiltinRuntime implements BotRuntime {
       // The one this computer is offered, when it is not here yet.
       ...(offer.model !== undefined && offer.model.id !== current.id && !this.engine.has(offer.model) ? [{ id: `install:${offer.model.id}`, label: download(offer.model) }] : []),
       // A model that is not in use only takes room. Deleting it is the person's call.
-      ...idle.map(model => ({ id: `remove:${model.id}`, label: `Delete ${model.label} (${sizeLabel(model)})` })),
+      ...idle.map(model => ({ id: `remove:${model.id}`, label: `Delete ${model.label} (${sizeLabel(model)})`, confirm: `Yes, delete ${model.label}` })),
     ]
     return {
       ...base,
