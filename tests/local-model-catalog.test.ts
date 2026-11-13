@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest'
+import { BUILTIN_MODEL } from '../src/main/plugins/runtime-builtin/engine'
+import { LEAST_MEMORY, LOCAL_MODELS, SMALLEST_MODEL, fitsDisk, fitsMemory, offerFor, sizeLabel, type Computer } from '../src/main/plugins/runtime-builtin/catalog'
+
+const GIB = 1024 ** 3
+const GB = 1e9
+/** An Apple Silicon computer with this much memory and plenty of disk. */
+const mac = (memoryGb: number, over: Partial<Computer> = {}): Computer => ({ platform: 'darwin', arch: 'arm64', memory: memoryGb * GIB, freeDisk: 500 * GB, ...over })
+const offered = (computer: Computer, all = true): string | undefined => offerFor(computer, all ? LOCAL_MODELS : undefined).model?.label
+
+describe('the pinned models', () => {
+  it('are each one file at one commit, with a size and a checksum', () => {
+    for (const model of LOCAL_MODELS) {
+      expect(model.url, model.id).toMatch(/^https:\/\/huggingface\.co\/[\w.-]+\/[\w.-]+\/resolve\/[0-9a-f]{40}\/[\w.-]+\.gguf$/)
+      expect(model.url.endsWith(`/${model.file}`), model.id).toBe(true)
+      expect(model.sha256, model.id).toMatch(/^[0-9a-f]{64}$/)
+      expect(model.bytes, model.id).toBeGreaterThan(1e9)
+    }
+    expect(new Set(LOCAL_MODELS.map(model => model.id)).size).toBe(LOCAL_MODELS.length)
+    expect(new Set(LOCAL_MODELS.map(model => model.file)).size).toBe(LOCAL_MODELS.length)
+    expect(new Set(LOCAL_MODELS.map(model => model.sha256)).size).toBe(LOCAL_MODELS.length)
+    // Smallest first, which is the order the rule and the lists rely on.
+    expect(LOCAL_MODELS.map(model => model.bytes)).toEqual([...LOCAL_MODELS.map(model => model.bytes)].sort((a, b) => a - b))
+  })
+
+  it('start with the model the app already ships, pin for pin', () => {
+    expect(SMALLEST_MODEL).toMatchObject({ id: BUILTIN_MODEL.id, label: BUILTIN_MODEL.label, file: BUILTIN_MODEL.file, url: BUILTIN_MODEL.url, sha256: BUILTIN_MODEL.sha256 })
+    expect(sizeLabel(SMALLEST_MODEL)).toBe(BUILTIN_MODEL.size)
+    expect(SMALLEST_MODEL.proven).toBe(true)
+  })
+
+  it('leave out anything not seen to work: people are only offered proven models', () => {
+    expect(LOCAL_MODELS.filter(model => model.proven).map(model => model.id)).toEqual(['qwen3.5-4b'])
+    // A computer with room for much more is still offered only what was proven.
+    expect(offered(mac(96), false)).toBe('Qwen3.5 4B')
+    expect(offerFor(mac(96)).smaller).toEqual([])
+  })
+})
+
+describe('the model a computer is offered', () => {
+  it.each([
+    [8, 'Qwen3.5 4B'],
+    [16, 'Gemma 4 12B'],
+    [18, 'Gemma 4 12B'],
+    [24, 'GPT-OSS 20B'],
+    [32, 'Mistral Small 3.2 24B'],
+    [36, 'Qwen3-Coder 30B A3B'],
+    [48, 'Qwen3.6 35B A3B'],
+    [64, 'Qwen3.6 35B A3B'],
+    [96, 'Qwen3.6 35B A3B'],
+  ])('with %i GB of memory is %s', (memory, label) => {
+    expect(offered(mac(memory))).toBe(label)
+  })
+
+  it('is the largest that fits, with the smaller ones that fit to choose from', () => {
+    const offer = offerFor(mac(24), LOCAL_MODELS)
+    expect(offer.model?.label).toBe('GPT-OSS 20B')
+    expect(offer.smaller.map(model => model.label)).toEqual(['Gemma 4 12B', 'Qwen3.5 9B', 'Qwen3.5 4B'])
+    expect(offer.note).toBeUndefined()
+    // The three computers this was measured on.
+    expect(offered(mac(24))).toBe('GPT-OSS 20B')
+    expect(offered(mac(36))).toBe('Qwen3-Coder 30B A3B')
+    expect(offered(mac(96))).toBe('Qwen3.6 35B A3B')
+  })
+
+  it('leaves 40% of the memory alone, and room for the context beside the file', () => {
+    const coder = LOCAL_MODELS.find(model => model.id === 'qwen3-coder-30b-a3b')!
+    // 18.6 GB of file and 3 GB of reserve are 21.6 GB: exactly the budget of a 36 GB computer.
+    expect(fitsMemory(coder, 36 * GIB)).toBe(true)
+    expect(fitsMemory(coder, 35 * GIB)).toBe(false)
+    // A file under 16 GB keeps 2 GB aside, a larger one 3 GB.
+    const mistral = LOCAL_MODELS.find(model => model.id === 'mistral-small-3.2-24b')!
+    expect(fitsMemory(mistral, 28 * GIB)).toBe(true) // 14.3 + 2 = 16.3 of 16.8
+    expect(fitsMemory(mistral, 27 * GIB)).toBe(false) // 16.3 of 16.2
+    const qwen27 = LOCAL_MODELS.find(model => model.id === 'qwen3.8-27b')!
+    expect(fitsMemory(qwen27, 32 * GIB)).toBe(false) // 16.6 + 3 = 19.6 of 19.2
+    expect(fitsMemory(qwen27, 33 * GIB)).toBe(true)
+  })
+
+  it('offers nothing under 8 GB, and says why', () => {
+    expect(LEAST_MEMORY).toBe(8 * GIB)
+    expect(offerFor(mac(7.5), LOCAL_MODELS)).toEqual({ smaller: [], note: 'A local model needs at least 8 GB of memory; this computer has 7.5 GB.' })
+    expect(offered(mac(8))).toBe('Qwen3.5 4B')
+  })
+
+  it('offers only the small model off Apple Silicon, whatever the memory', () => {
+    for (const computer of [mac(64, { arch: 'x64' }), mac(64, { platform: 'linux', arch: 'x64' }), mac(64, { platform: 'win32', arch: 'arm64' }), mac(64, { platform: 'linux' })]) {
+      const offer = offerFor(computer, LOCAL_MODELS)
+      expect(offer.model?.label, `${computer.platform} ${computer.arch}`).toBe('Qwen3.5 4B')
+      expect(offer.smaller).toEqual([])
+    }
+  })
+
+  it('offers a smaller one when the disk is short, and says which one the memory allowed', () => {
+    const gemma = LOCAL_MODELS.find(model => model.id === 'gemma-4-12b')!
+    expect(fitsDisk(gemma, gemma.bytes + 2 * GB)).toBe(true)
+    expect(fitsDisk(gemma, gemma.bytes + 2 * GB - 1)).toBe(false)
+    expect(fitsDisk(gemma, undefined)).toBe(true)
+
+    const offer = offerFor(mac(36, { freeDisk: 10 * GB }), LOCAL_MODELS)
+    expect(offer.model?.label).toBe('Gemma 4 12B')
+    expect(offer.smaller.map(model => model.label)).toEqual(['Qwen3.5 9B', 'Qwen3.5 4B'])
+    expect(offer.note).toBe('This computer has the memory for Qwen3-Coder 30B A3B (18.6 GB), but not the free disk. Gemma 4 12B fits.')
+
+    // No room even for the smallest: nothing is offered, and the reason is the disk.
+    expect(offerFor(mac(36, { freeDisk: 3 * GB }), LOCAL_MODELS)).toEqual({ smaller: [], note: 'There is not enough free disk for a local model: Qwen3-Coder 30B A3B needs 18.6 GB plus 2 GB free.' })
+    // Free space that could not be read is not a reason to refuse.
+    const unknown = { platform: 'darwin', arch: 'arm64', memory: 36 * GIB }
+    expect(offerFor(unknown, LOCAL_MODELS).model?.label).toBe('Qwen3-Coder 30B A3B')
+  })
+})

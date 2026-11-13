@@ -1,0 +1,160 @@
+/**
+ * The local models this app can offer, and the rule that picks one for a
+ * computer.
+ *
+ * The built-in runtime started with one small model for every computer with
+ * 8 GB. A computer with more memory can run a far more capable one, so the
+ * app looks at the computer and offers the largest model that fits, straight
+ * from Hugging Face, with no other app installed.
+ *
+ * ## The pins
+ *
+ * Every model is one file at one commit of its repository, with its size and
+ * SHA-256, so what is downloaded is exactly what was checked. The values
+ * were read from the Hugging Face API on 2026-11-13, and each maker's own
+ * repository states Apache 2.0.
+ *
+ * ## Offered only once it was seen to work
+ *
+ * A model is offered to people only when `proven` is true: it was seen to
+ * load and answer on the engine build this app pins. The others are listed
+ * so the rule can be tested against them and so proving one is a one-word
+ * change. A newer model can need a newer engine build than the pinned one.
+ *
+ * ## The rule
+ *
+ * 1. The budget is 60% of the computer's memory. The rest is for the system
+ *    and the person's own apps. On Apple Silicon memory is shared with the
+ *    GPU, so there is no separate video memory to look at.
+ * 2. A model fits when its file plus a reserve is within the budget. The
+ *    reserve covers the context and a few requests at once: 2 GB for a file
+ *    under 16 GB, 3 GB for a larger one.
+ * 3. The largest model that fits is the one offered. Any smaller one that
+ *    fits can be chosen instead.
+ * 4. On disk a model needs its own size plus 2 GB free. When the best one
+ *    for the memory does not fit on disk, the next that does is offered, and
+ *    the app says why.
+ * 5. Nothing is downloaded by itself: the app offers, the person accepts.
+ *
+ * The file counts in GB as it is shown everywhere (1 GB = 1,000,000,000
+ * bytes) and the memory in the 1024-based GB the system reports. That makes
+ * the rule about 7% stricter than counting both the same way, on purpose:
+ * the 60% comes from measurements on three computers with short contexts,
+ * and it is a careful starting point, not a proven number.
+ *
+ * Larger models are offered on Apple Silicon only. Everywhere else the
+ * engine builds this app pins run on the CPU, where only the small model is
+ * worth offering.
+ */
+
+/** One model, pinned to a file at a commit. */
+export interface LocalModel {
+  /** The name the engine serves it under. */
+  readonly id: string
+  /** The name people see. */
+  readonly label: string
+  /** The file's name on disk. */
+  readonly file: string
+  /** Where it is downloaded from: the file at the pinned commit. */
+  readonly url: string
+  readonly sha256: string
+  readonly bytes: number
+  /** True once it was seen to load and answer on the pinned engine. Only those are offered. */
+  readonly proven: boolean
+}
+
+const pinned = (id: string, label: string, repo: string, commit: string, file: string, bytes: number, sha256: string, proven = false): LocalModel => ({
+  id, label, file, bytes, sha256, proven,
+  url: `https://huggingface.co/${repo}/resolve/${commit}/${file}`,
+})
+
+/** Every model this app knows, smallest first. */
+export const LOCAL_MODELS: readonly LocalModel[] = [
+  pinned('qwen3.5-4b', 'Qwen3.5 4B', 'unsloth/Qwen3.5-4B-GGUF', 'e87f176479d0855a907a41277aca2f8ee7a09523', 'Qwen3.5-4B-Q4_K_M.gguf', 2740937888, '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4', true),
+  pinned('qwen3.5-9b', 'Qwen3.5 9B', 'unsloth/Qwen3.5-9B-GGUF', '3885219b6810b007914f3a7950a8d1b469d598a5', 'Qwen3.5-9B-Q4_K_M.gguf', 5680522464, '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'),
+  pinned('gemma-4-12b', 'Gemma 4 12B', 'unsloth/gemma-4-12b-it-GGUF', 'fc034cfff751157913579611efad8462ac1be606', 'gemma-4-12b-it-Q4_K_M.gguf', 7121861440, '0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42'),
+  pinned('gpt-oss-20b', 'GPT-OSS 20B', 'unsloth/gpt-oss-20b-GGUF', 'd449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4', 'gpt-oss-20b-Q4_K_M.gguf', 11624759488, 'c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f'),
+  pinned('mistral-small-3.2-24b', 'Mistral Small 3.2 24B', 'unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF', 'b750ec2299225e492f1bd27cab88a0a595fa848f', 'Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf', 14333922848, 'a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c'),
+  pinned('qwen3.8-27b', 'Qwen3.8 27B', 'unsloth/Qwen3.8-27B-GGUF', '4af51b3542f775b0a8e4b310bfb3f17e01c306c9', 'Qwen3.8-27B-UD-Q4_K_M.gguf', 16564259744, '1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529'),
+  pinned('gemma-4-26b-a4b', 'Gemma 4 26B A4B', 'unsloth/gemma-4-26B-A4B-it-GGUF', 'c099eb48e663fd284577b04978a94ffccb261841', 'gemma-4-26B-A4B-it-UD-Q4_K_M.gguf', 16947541728, 'f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f'),
+  pinned('qwen3-coder-30b-a3b', 'Qwen3-Coder 30B A3B', 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF', 'b17cb02dd882d5b6ab62fc777ad2995f19668350', 'Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf', 18556689568, 'fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad'),
+  pinned('qwen3.6-35b-a3b', 'Qwen3.6 35B A3B', 'unsloth/Qwen3.6-35B-A3B-GGUF', 'a483e9e6cbd595906af30beda3187c2663a1118c', 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf', 22134528992, 'ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61'),
+]
+
+/** The model every supported computer can run, and the only one offered off Apple Silicon. */
+export const SMALLEST_MODEL = LOCAL_MODELS[0] as LocalModel
+
+const GB = 1e9
+const GIB = 1024 ** 3
+/** How much of the computer's memory a local model may take. */
+export const MEMORY_SHARE = 0.6
+/** The least memory a computer needs to be offered any model. */
+export const LEAST_MEMORY = 8 * GIB
+/** Free disk a model needs beyond its own size. */
+const DISK_MARGIN = 2 * GB
+
+/** A model's size the way people read it: `2.7 GB`. */
+export const sizeLabel = (model: LocalModel): string => `${(model.bytes / GB).toFixed(1)} GB`
+
+/** What a model needs beyond its file, in GB: the context and a few requests at once. */
+const reserveGb = (model: LocalModel): number => (model.bytes < 16 * GB ? 2 : 3)
+
+/** Whether a model fits in a computer's memory, by the rule above. */
+export function fitsMemory(model: LocalModel, memory: number): boolean {
+  return model.bytes / GB + reserveGb(model) <= (memory / GIB) * MEMORY_SHARE
+}
+
+/** Whether a model fits on a disk with this many bytes free. Unknown free space is not a reason to refuse. */
+export function fitsDisk(model: LocalModel, freeDisk: number | undefined): boolean {
+  return freeDisk === undefined || model.bytes + DISK_MARGIN <= freeDisk
+}
+
+/** What the rule looks at. */
+export interface Computer {
+  platform: string
+  arch: string
+  /** Total memory, in bytes. */
+  memory: number
+  /** Free bytes where the models are kept, when it could be read. */
+  freeDisk?: number
+}
+
+/** What the app offers a computer. */
+export interface Offer {
+  /** The model to offer first: the largest that fits. Absent when none does. */
+  model?: LocalModel
+  /** The smaller ones that fit too, largest first, for a person who prefers one. */
+  smaller: LocalModel[]
+  /** Why nothing is offered, or why the offer is smaller than the memory allows. For the person to read. */
+  note?: string
+}
+
+/**
+ * The model to offer a computer.
+ * @param computer - its system, memory and free disk.
+ * @param models - what to choose from. People are offered the proven ones; a test may pass them all.
+ */
+export function offerFor(computer: Computer, models: readonly LocalModel[] = LOCAL_MODELS.filter(model => model.proven)): Offer {
+  if (computer.memory < LEAST_MEMORY) {
+    return { smaller: [], note: `A local model needs at least 8 GB of memory; this computer has ${(computer.memory / GIB).toFixed(1)} GB.` }
+  }
+  const appleSilicon = computer.platform === 'darwin' && computer.arch === 'arm64'
+  // Off Apple Silicon the engine runs on the CPU: only the small model is worth offering there.
+  const candidates = (appleSilicon ? models : models.filter(model => model.id === SMALLEST_MODEL.id))
+    .filter(model => fitsMemory(model, computer.memory))
+    .sort((one, other) => other.bytes - one.bytes)
+  const onDisk = candidates.filter(model => fitsDisk(model, computer.freeDisk))
+  const best = candidates[0]
+  const [model, ...smaller] = onDisk
+  if (model === undefined) {
+    return {
+      smaller: [],
+      ...(best === undefined ? {} : { note: `There is not enough free disk for a local model: ${best.label} needs ${sizeLabel(best)} plus 2 GB free.` }),
+    }
+  }
+  return {
+    model,
+    smaller,
+    ...(best !== undefined && best.id !== model.id ? { note: `This computer has the memory for ${best.label} (${sizeLabel(best)}), but not the free disk. ${model.label} fits.` } : {}),
+  }
+}
