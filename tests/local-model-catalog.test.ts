@@ -30,10 +30,19 @@ describe('the pinned models', () => {
   })
 
   it('leave out anything not seen to work: people are only offered proven models', () => {
-    expect(LOCAL_MODELS.filter(model => model.proven).map(model => model.id)).toEqual(['qwen3.5-4b'])
+    expect(LOCAL_MODELS.filter(model => model.proven).map(model => model.id)).toEqual(['qwen3.5-4b', 'gpt-oss-20b', 'qwen3-coder-30b-a3b'])
     // A computer with room for much more is still offered only what was proven.
-    expect(offered(mac(96), false)).toBe('Qwen3.5 4B')
-    expect(offerFor(mac(96)).smaller).toEqual([])
+    expect(offered(mac(96), false)).toBe('Qwen3-Coder 30B A3B')
+    expect(offerFor(mac(96)).smaller.map(model => model.label)).toEqual(['GPT-OSS 20B', 'Qwen3.5 4B'])
+    expect(offered(mac(36), false)).toBe('Qwen3-Coder 30B A3B')
+    expect(offered(mac(24), false)).toBe('GPT-OSS 20B')
+    // 16 GB has room for the 9B and the 12B, which nobody has seen work yet: it gets the small one.
+    expect(offered(mac(16), false)).toBe('Qwen3.5 4B')
+    expect(offered(mac(8), false)).toBe('Qwen3.5 4B')
+  })
+
+  it('say which ones always reason before answering, so the app can say so', () => {
+    expect(LOCAL_MODELS.filter(model => model.thinks).map(model => model.id)).toEqual(['gpt-oss-20b'])
   })
 })
 
