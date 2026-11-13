@@ -23,6 +23,15 @@
  * new token is kept the moment it arrives, before anything else is done with
  * the answer. Signing out tells the service, so the session ends there too
  * and not only on this computer.
+ *
+ * A copied refresh token should be worth nothing on another machine. So this
+ * computer signs every request for tokens with a key of its own, which stays
+ * in the keychain (node-key.ts), and the service ties the session to that
+ * key: renewing then needs the key as well as the token. With the session
+ * the service hands back a signed statement that this computer belongs to
+ * the account. It is not a secret, and is kept in
+ * `<dataDir>/account-device.json` for another computer of the same person to
+ * read later. A computer with no keychain signs in as before, tied to nothing.
  */
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
@@ -33,6 +42,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccountCode, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
 import { computerName } from './computer'
 import { field } from './json'
+import { nodeKey, type NodeKey } from './node-key'
 import type {} from './nodes'
 import type {} from './secrets'
 import { readJson, writeJson } from './store'
@@ -65,6 +75,21 @@ interface Offers {
   code?: string
   /** Where a session is ended. */
   revoke?: string
+}
+
+/** This computer as the account has it: its id there, and the statement the service signed for it. */
+export interface AccountDevice {
+  deviceId: string
+  /** The signed statement that this computer belongs to the account. Absent when the service sent none this app could check. */
+  certificate?: string
+}
+
+/** What a token answer holds for this app. */
+interface Session {
+  idToken: string
+  refreshToken: string
+  deviceId?: string
+  certificate?: string
 }
 
 /** How a renewal went. `ended` means the service no longer has the session, and this computer signed out. */
@@ -117,7 +142,11 @@ function described(body: unknown): string | undefined {
 export class Account extends Service {
   static readonly inject = ['secrets']
   private readonly file: string
+  /** Where this computer's place in the account is kept: its id there and its signed statement. Not a secret. */
+  private readonly deviceFile: string
   private readonly issuer: string
+  /** This computer's key, once it was read from the keychain. */
+  private key: NodeKey | undefined
   /** What the issuer last said it offers, and when. */
   private known: { offers: Offers; at: number } | undefined
   /** The code this computer is showing while it waits to be approved. */
@@ -134,6 +163,7 @@ export class Account extends Service {
   constructor(ctx: Context, private readonly config: AccountConfig) {
     super(ctx, 'account')
     this.file = join(config.dataDir, 'account.json')
+    this.deviceFile = join(config.dataDir, 'account-device.json')
     this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
@@ -158,6 +188,34 @@ export class Account extends Service {
     const signedInAt = field(saved, 'signedInAt')
     if (typeof wallet !== 'string' || wallet === '' || typeof signedInAt !== 'number' || !WALLET_CHAINS.includes(chain as WalletChain)) return undefined
     return { wallet, chain: chain as WalletChain, signedInAt }
+  }
+
+  /**
+   * @returns this computer's place in the account, when its session is tied to its key. Read from this computer,
+   *   so it answers with no connection.
+   */
+  device(): AccountDevice | undefined {
+    if (this.current === undefined) return undefined
+    let saved: unknown
+    try { saved = readJson(this.deviceFile, undefined) } catch { return undefined }
+    const deviceId = field(saved, 'deviceId')
+    const certificate = field(saved, 'certificate')
+    if (typeof deviceId !== 'string' || deviceId === '') return undefined
+    return { deviceId, ...(typeof certificate === 'string' && certificate !== '' ? { certificate } : {}) }
+  }
+
+  /**
+   * This computer's key, for signing a request for tokens.
+   * @param make - make one when there is none. Signing in does; renewing only uses the one a sign-in made.
+   */
+  private async proving(make: boolean): Promise<NodeKey | undefined> {
+    this.key ??= await nodeKey(this.ctx.secrets, make)
+    return this.key
+  }
+
+  /** The headers of a request for tokens: with a fresh proof when this computer has a key. */
+  private asking(key: NodeKey | undefined): Record<string, string> {
+    return { 'content-type': 'application/json', ...(key === undefined ? {} : { dpop: key.proof({ method: 'POST', url: `${this.issuer}/oauth2/token` }) }) }
   }
 
   /** @returns who is signed in here, or undefined. Read from this computer, so it answers with no connection. */
@@ -296,6 +354,8 @@ export class Account extends Service {
   private forget(): void {
     this.ctx.secrets.delete(REFRESH)
     if (existsSync(this.file)) rmSync(this.file)
+    // The key stays: it is the computer's, and the service knows this computer by it at the next sign-in.
+    rmSync(this.deviceFile, { force: true })
     if (this.current === undefined) return
     this.current = undefined
     this.ctx.emit('account/changed', undefined)
@@ -314,11 +374,13 @@ export class Account extends Service {
   private async renewOnce(): Promise<Renewal> {
     const refresh = await this.ctx.secrets.get(REFRESH)
     if (refresh === undefined || this.current === undefined) return 'none'
+    // A session tied to this computer's key renews only with a proof from it. One tied to nothing takes none amiss.
+    const key = await this.proving(false)
     let response: Response
     try {
       response = await fetch(`${this.issuer}/oauth2/token`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: this.asking(key),
         body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refresh, client_id: ACCOUNT_CLIENT }),
         signal: AbortSignal.timeout(20_000),
       })
@@ -331,6 +393,8 @@ export class Account extends Service {
       if (typeof next !== 'string' || next === '') return 'unreachable'
       // Kept before anything else: the one just sent is spent, and losing this one would end the session.
       await this.ctx.secrets.set(REFRESH, next)
+      // A renewal brings a new statement, good for longer. A failure here leaves the one from before.
+      await this.place(body, this.current, key).catch(() => undefined)
       return 'renewed'
     }
     // The service no longer has this session: it was ended, it ran out, or its token was used somewhere else.
@@ -339,7 +403,14 @@ export class Account extends Service {
       this.forget()
       return 'ended'
     }
-    // Anything else is the service having trouble. The session is kept and tried again later.
+    // The session is tied to a key this computer no longer has (a keychain that was reset, a data folder that
+    // was copied): nothing here can ever renew it. Signing in again makes a new key and a new session.
+    if (response.status === 400 && field(body, 'error') === 'invalid_dpop_proof' && key === undefined) {
+      this.ctx.get('log')?.write('warn', 'account.key_lost', { msg: 'This computer\'s session is tied to a key it no longer has, so it signed out here' })
+      this.forget()
+      return 'ended'
+    }
+    // Anything else is the service having trouble, or this computer's clock being off. The session is kept and tried again later.
     return 'unreachable'
   }
 
@@ -358,28 +429,67 @@ export class Account extends Service {
       for (const [name, value] of Object.entries({ response_type: 'code', client_id: ACCOUNT_CLIENT, redirect_uri: back.redirect, code_challenge: challenge, code_challenge_method: 'S256', state, scope: 'openid' })) url.searchParams.set(name, value)
       open(url.toString())
       const code = await back.code
-      return await this.keep(await this.exchange(code, verifier, back.redirect))
+      // The session is tied to this computer's key from the start.
+      const key = await this.proving(true)
+      return await this.keep(await this.exchange(code, verifier, back.redirect, key), key)
     } finally {
       back.close()
     }
   }
 
   /** Check who the session is for, and keep it: the refresh token in the keychain, who signed in beside it. */
-  private async keep(tokens: { idToken: string; refreshToken: string }): Promise<AccountView> {
+  private async keep(tokens: Session, key: NodeKey | undefined): Promise<AccountView> {
     const account = await this.identity(tokens.idToken)
     await this.ctx.secrets.set(REFRESH, tokens.refreshToken)
     writeJson(this.file, account)
+    // The session is kept either way: what the service says about this computer is extra.
+    await this.place({ device_id: tokens.deviceId, device_certificate: tokens.certificate }, account, key).catch(() => undefined)
     this.current = account
     this.ctx.emit('account/changed', { ...account })
     return { ...account }
   }
 
+  /**
+   * Keep this computer's place in the account as a token answer gives it: its id there, and the statement the
+   * service signed for it. The statement is kept only when it checks out: signed by the service, for this app,
+   * about this account and this computer's own key. A session tied to nothing has no place, and none is kept.
+   */
+  private async place(answer: unknown, account: AccountView, key: NodeKey | undefined): Promise<void> {
+    const deviceId = field(answer, 'device_id')
+    if (key === undefined || typeof deviceId !== 'string' || deviceId === '' || deviceId.length > 128) {
+      rmSync(this.deviceFile, { force: true })
+      return
+    }
+    const certificate = field(answer, 'device_certificate')
+    const good = typeof certificate === 'string' && certificate.length <= 4096 && await this.certified(certificate, account, key, deviceId)
+    writeJson(this.deviceFile, { deviceId, ...(good ? { certificate } : {}) })
+  }
+
+  /** Whether a statement is the service's own, for this app, and says this computer, with its key, is in this account. */
+  private async certified(token: string, account: AccountView, key: NodeKey, deviceId: string): Promise<boolean> {
+    let header: unknown
+    let claims: unknown
+    try { ({ header, claims } = await this.signed(token)) } catch { return false }
+    const audience = field(claims, 'aud')
+    const expires = field(claims, 'exp')
+    return field(header, 'typ') === 'device+jwt'
+      && field(claims, 'typ') === 'device'
+      && field(claims, 'iss') === this.issuer
+      && (audience === ACCOUNT_CLIENT || (Array.isArray(audience) && audience.includes(ACCOUNT_CLIENT)))
+      && field(claims, 'sub') === account.wallet
+      && field(claims, 'device_id') === deviceId
+      && field(field(claims, 'cnf'), 'jkt') === key.thumbprint
+      && typeof expires === 'number' && expires * 1000 > Date.now()
+  }
+
   /** The session in a token answer, or an error when it holds none. */
-  private session(body: unknown): { idToken: string; refreshToken: string } {
+  private session(body: unknown): Session {
     const idToken = field(body, 'id_token')
     const refreshToken = field(body, 'refresh_token')
     if (typeof idToken !== 'string' || typeof refreshToken !== 'string' || refreshToken === '') throw new Error('PerkOS answered the sign-in without a session. Try again.')
-    return { idToken, refreshToken }
+    const deviceId = field(body, 'device_id')
+    const certificate = field(body, 'device_certificate')
+    return { idToken, refreshToken, ...(typeof deviceId === 'string' ? { deviceId } : {}), ...(typeof certificate === 'string' ? { certificate } : {}) }
   }
 
   /** Wait, unless the person gives up or the app closes first. */
@@ -436,6 +546,8 @@ export class Account extends Service {
     this.ctx.emit('account/waiting', true)
     show({ ...code })
 
+    // The session is tied to this computer's key from the start: every ask carries a new proof from it.
+    const key = await this.proving(true)
     let gap = this.config.codePollMs ?? Math.max(1, typeof interval === 'number' ? interval : 5) * 1000
     while (Date.now() < code.expiresAt) {
       await this.pause(gap, signal)
@@ -443,7 +555,7 @@ export class Account extends Service {
       try {
         answer = await fetch(`${this.issuer}/oauth2/token`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: this.asking(key),
           body: JSON.stringify({ grant_type: CODE_GRANT, device_code: deviceCode, client_id: ACCOUNT_CLIENT }),
           signal: AbortSignal.timeout(20_000),
         })
@@ -452,7 +564,7 @@ export class Account extends Service {
         continue
       }
       const said: unknown = await answer.json().catch(() => undefined)
-      if (answer.ok) return this.keep(this.session(said))
+      if (answer.ok) return this.keep(this.session(said), key)
       const error = field(said, 'error')
       if (error === 'authorization_pending') continue
       if (error === 'slow_down') { gap += this.config.codePollMs === undefined ? SLOWER_MS : this.config.codePollMs; continue }
@@ -521,14 +633,22 @@ export class Account extends Service {
     }
   }
 
-  /** Exchange the one-use code, with the answer to the challenge, for the session. */
-  private async exchange(code: string, verifier: string, redirect: string): Promise<{ idToken: string; refreshToken: string }> {
+  /**
+   * Exchange the one-use code, with the answer to the challenge, for the session. The request is signed with
+   * this computer's key and says which computer this is, so the session is tied to it.
+   */
+  private async exchange(code: string, verifier: string, redirect: string, key: NodeKey | undefined): Promise<Session> {
+    const node = this.ctx.get('nodes')?.self()
     let response: Response
     try {
       response = await fetch(`${this.issuer}/oauth2/token`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: ACCOUNT_CLIENT, redirect_uri: redirect }),
+        headers: this.asking(key),
+        body: JSON.stringify({
+          grant_type: 'authorization_code', code, code_verifier: verifier, client_id: ACCOUNT_CLIENT, redirect_uri: redirect,
+          // What the account will call this computer in its list.
+          ...(key === undefined ? {} : { node_name: (node?.name ?? computerName()).slice(0, 64), ...(node === undefined ? {} : { node_id: node.id }) }),
+        }),
         signal: AbortSignal.timeout(20_000),
       })
     } catch {
@@ -544,6 +664,26 @@ export class Account extends Service {
    * @param token - the `id_token` of the exchange.
    */
   private async identity(token: string): Promise<AccountView> {
+    const refused = new Error('PerkOS answered with an identity this app cannot verify. Nobody was signed in.')
+    const { claims } = await this.signed(token)
+    const audience = field(claims, 'aud')
+    const expires = field(claims, 'exp')
+    const wallet = field(claims, 'sub')
+    if (field(claims, 'iss') !== this.issuer || !(audience === ACCOUNT_CLIENT || (Array.isArray(audience) && audience.includes(ACCOUNT_CLIENT)))) throw refused
+    if (typeof expires !== 'number' || expires * 1000 <= Date.now() || typeof wallet !== 'string' || wallet === '' || wallet.length > 128) throw refused
+    const family = field(claims, 'wallet_chain')
+    // A token from before families were named is an EVM wallet's. The address is kept as written: only EVM ignores case.
+    const chain = family === undefined ? 'evm' : family
+    if (!WALLET_CHAINS.includes(chain as WalletChain)) throw refused
+    return { wallet, chain: chain as WalletChain, signedInAt: Date.now() }
+  }
+
+  /**
+   * What a token of the sign-in service says, after checking the service signed it with one of its published keys.
+   * @param token - a compact JWT.
+   * @throws when it is not signed by the service, or the service's keys cannot be fetched.
+   */
+  private async signed(token: string): Promise<{ header: unknown; claims: unknown }> {
     const refused = new Error('PerkOS answered with an identity this app cannot verify. Nobody was signed in.')
     const [head, body, signature] = token.split('.')
     if (head === undefined || body === undefined || signature === undefined) throw refused
@@ -567,15 +707,7 @@ export class Account extends Service {
     try {
       signed = verify('sha256', Buffer.from(`${head}.${body}`), { key: createPublicKey({ key: jwk, format: 'jwk' } as Parameters<typeof createPublicKey>[0]), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))
     } catch { throw refused }
-    const audience = field(claims, 'aud')
-    const expires = field(claims, 'exp')
-    const wallet = field(claims, 'sub')
-    if (!signed || field(claims, 'iss') !== this.issuer || !(audience === ACCOUNT_CLIENT || (Array.isArray(audience) && audience.includes(ACCOUNT_CLIENT)))) throw refused
-    if (typeof expires !== 'number' || expires * 1000 <= Date.now() || typeof wallet !== 'string' || wallet === '' || wallet.length > 128) throw refused
-    const family = field(claims, 'wallet_chain')
-    // A token from before families were named is an EVM wallet's. The address is kept as written: only EVM ignores case.
-    const chain = family === undefined ? 'evm' : family
-    if (!WALLET_CHAINS.includes(chain as WalletChain)) throw refused
-    return { wallet, chain: chain as WalletChain, signedInAt: Date.now() }
+    if (!signed) throw refused
+    return { header, claims }
   }
 }
