@@ -123,6 +123,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       status: () => call('account.status'),
       signIn: () => call('account.signIn'),
       cancelSignIn: () => call('account.cancelSignIn'),
+      computers: () => call('account.computers'),
       signOut: () => call('account.signOut'),
     },
     connections: {

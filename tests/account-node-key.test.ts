@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Account, ACCOUNT_CLIENT } from '../src/main/core/account'
 import { fileBox } from '../src/main/core/file-box'
 import { NodeKey, nodeKey } from '../src/main/core/node-key'
@@ -45,6 +45,16 @@ let refuseProofs = false
 let tiesNothing = false
 /** How many times the service answers "not yet" before it hands a code's session over. */
 let pendingAsks = 0
+/** The access tokens the service handed out: whose session each is, and until when it is good. */
+const accessTokens = new Map<string, { jkt?: string; deviceId?: string; expiresAt: number }>()
+/** Each time a computer asked for the list: how it presented its token. */
+const listAsks: Array<{ scheme: string; token: string; proved: boolean }> = []
+/** Whether the service says where the list is asked, and where. */
+let listAt: string | undefined
+/** A test makes the service stop taking tokens for the list. */
+let refuseList = false
+/** What the service lists; a test replaces it to try entries the app cannot read. */
+let listing: ((current: string | undefined) => unknown[]) | undefined
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 const jwt = (header: Record<string, unknown>, claims: Record<string, unknown>, key: KeyObject): string => {
@@ -57,7 +67,7 @@ const parts = (token: string): { header: Record<string, any>; claims: Record<str
 }
 
 /** Check a proof as the real service does. @returns the thumbprint of the key that signed it, or why it is refused. */
-function readProof(header: string | undefined): { jkt: string; jti: string } | string {
+function readProof(header: string | undefined, expect: { method: string; path: string; accessToken?: string } = { method: 'POST', path: '/oauth2/token' }): { jkt: string; jti: string } | string {
   if (header === undefined) return 'missing'
   const [head = '', body = '', signature = ''] = header.split('.')
   let proof: ReturnType<typeof parts>
@@ -66,7 +76,8 @@ function readProof(header: string | undefined): { jkt: string; jti: string } | s
   if (proof.header['typ'] !== 'dpop+jwt' || proof.header['alg'] !== 'ES256' || jwk?.kty !== 'EC' || jwk?.crv !== 'P-256' || 'd' in jwk) return 'not a proof with a public P-256 key'
   if (Object.keys(jwk).sort().join() !== 'crv,kty,x,y') return 'the key carries more than it is made of'
   if (!verify('sha256', Buffer.from(`${head}.${body}`), { key: createPublicKey({ key: jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))) return 'not signed by the key it carries'
-  if (proof.claims['htm'] !== 'POST' || proof.claims['htu'] !== `${issuer}/oauth2/token`) return 'for another request'
+  if (proof.claims['htm'] !== expect.method || proof.claims['htu'] !== `${issuer}${expect.path}`) return 'for another request'
+  if (expect.accessToken !== undefined && proof.claims['ath'] !== createHash('sha256').update(expect.accessToken).digest('base64url')) return 'for another access token'
   if (Math.abs(Date.now() / 1000 - proof.claims['iat']) > 60) return 'not fresh'
   if (typeof proof.claims['jti'] !== 'string' || proofs.some(each => each.jti === proof.claims['jti'])) return 'used before'
   return { jti: proof.claims['jti'], jkt: createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`).digest('base64url') }
@@ -76,18 +87,21 @@ function readProof(header: string | undefined): { jkt: string; jti: string } | s
 function tokens(jkt: string | undefined, said: Record<string, string>): Record<string, unknown> {
   minted += 1
   const refresh = `refresh-${minted}`
+  const access = `access-${minted}`
   const now = Math.floor(Date.now() / 1000)
   const idToken = jwt({ alg: 'ES256', kid: 'service-key', typ: 'JWT' }, { iss: issuer, aud: ACCOUNT_CLIENT, sub: WALLET, wallet_chain: 'solana', exp: now + 600 }, serviceKey)
   if (jkt === undefined || tiesNothing) {
     sessions.set(refresh, {})
-    return { id_token: idToken, access_token: 'access', token_type: 'Bearer', refresh_token: refresh, expires_in: 900 }
+    accessTokens.set(access, { expiresAt: Date.now() + 900_000 })
+    return { id_token: idToken, access_token: access, token_type: 'Bearer', refresh_token: refresh, expires_in: 900 }
   }
   const deviceId = devices.get(jkt) ?? `device-${devices.size + 1}`
   devices.set(jkt, deviceId)
   sessions.set(refresh, { jkt, deviceId })
+  accessTokens.set(access, { jkt, deviceId, expiresAt: Date.now() + 900_000 })
   const made = statement({ iss: issuer, aud: ACCOUNT_CLIENT, sub: WALLET, wallet_chain: 'solana', typ: 'device', device_id: deviceId, node_id: said['node_id'], node_name: said['node_name'], cnf: { jkt }, iat: now, exp: now + 7 * 24 * 3600, n: minted })
   return {
-    id_token: idToken, access_token: 'access', token_type: 'DPoP', refresh_token: refresh, expires_in: 900, device_id: deviceId,
+    id_token: idToken, access_token: access, token_type: 'DPoP', refresh_token: refresh, expires_in: 900, device_id: deviceId,
     device_certificate: jwt({ alg: 'ES256', kid: 'service-key', typ: made.typ ?? 'device+jwt' }, made.claims, made.signer ?? serviceKey),
   }
 }
@@ -101,6 +115,11 @@ beforeEach(async () => {
   refuseProofs = false
   tiesNothing = false
   pendingAsks = 0
+  accessTokens.clear()
+  listAsks.length = 0
+  listAt = '/oauth2/devices'
+  refuseList = false
+  listing = undefined
   statement = claims => ({ claims })
   const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   serviceKey = pair.privateKey
@@ -109,7 +128,10 @@ beforeEach(async () => {
     const send = (status: number, body: unknown): void => { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(body)) }
     if (request.url === '/jwks.json') return send(200, jwks)
     if (request.url === '/.well-known/oauth-authorization-server') {
-      return send(200, { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code', CODE_GRANT], device_authorization_endpoint: `${issuer}/oauth2/device_authorization`, revocation_endpoint: `${issuer}/oauth2/revoke` })
+      return send(200, {
+        issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code', CODE_GRANT], device_authorization_endpoint: `${issuer}/oauth2/device_authorization`, revocation_endpoint: `${issuer}/oauth2/revoke`,
+        ...(listAt === undefined ? {} : { devices_endpoint: listAt.startsWith('http') ? listAt : `${issuer}${listAt}` }),
+      })
     }
     let raw = ''
     request.on('data', chunk => { raw += String(chunk) })
@@ -117,6 +139,22 @@ beforeEach(async () => {
       const body = JSON.parse(raw === '' ? '{}' : raw) as Record<string, string>
       if (request.url === '/oauth2/device_authorization') return send(200, { device_code: 'the-long-code', user_code: 'KDWP-RTXN', verification_uri: `${issuer}/device`, expires_in: 600, interval: 5 })
       if (request.url === '/oauth2/revoke') { sessions.delete(body['token'] ?? ''); return send(200, {}) }
+      if (request.url === '/oauth2/devices') {
+        // The list, as the real service gives it: for the access token of a live session, with a proof when it is tied.
+        const [scheme = '', token = ''] = String(request.headers['authorization'] ?? '').split(' ')
+        const access = accessTokens.get(token)
+        const proof = request.headers['dpop']
+        const proved = access?.jkt === undefined ? undefined : readProof(Array.isArray(proof) ? proof.join(',') : proof, { method: 'GET', path: '/oauth2/devices', accessToken: token })
+        listAsks.push({ scheme, token, proved: typeof proved === 'object' })
+        if (request.method !== 'GET' || refuseList || access === undefined || access.expiresAt <= Date.now()) return send(401, { error: 'invalid_token' })
+        if (access.jkt === undefined ? scheme !== 'Bearer' : scheme !== 'DPoP' || typeof proved !== 'object' || proved.jkt !== access.jkt) {
+          refusals.push(typeof proved === 'string' ? `the list: ${proved}` : 'the list: the wrong way to present the token')
+          return send(401, { error: 'invalid_dpop_proof' })
+        }
+        if (typeof proved === 'object') proofs.push({ ...proved, grant: 'list', body: {} })
+        const all = listing?.(access.deviceId) ?? [...devices.values()].map((id, at) => ({ device_id: id, node_id: `node-${at + 1}`, name: `Computer ${at + 1}`, first_seen_at: '2026-11-13T15:30:50.000Z', last_seen_at: '2026-11-13T15:33:13.000Z', current: id === access.deviceId }))
+        return send(200, { account: WALLET, wallet_chain: 'solana', devices: all })
+      }
       if (request.url !== '/oauth2/token') return send(404, { error: 'not_found' })
 
       const header = request.headers['dpop']
@@ -154,6 +192,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
   service.closeAllConnections()
   await new Promise(resolve => service.close(resolve))
@@ -363,3 +402,117 @@ it('signs a proof for one request: which one, when, once, and for which access t
   // A request with no token names none.
   expect(parts(key.proof({ method: 'POST', url: 'https://oauth.perkos.xyz/oauth2/token' })).claims).not.toHaveProperty('ath')
 })
+
+it('reads the computers of its account with its own session, and is told which one it is', async () => {
+  const laptop = await computer()
+  const mini = await computer()
+  await laptop.account.signIn()
+  await mini.account.signIn()
+
+  const seen = await laptop.account.computers()
+  expect(refusals).toEqual([])
+  expect(seen).toEqual([
+    { id: 'device-1', name: 'Computer 1', firstSeenAt: Date.parse('2026-11-13T15:30:50.000Z'), lastSeenAt: Date.parse('2026-11-13T15:33:13.000Z'), current: true },
+    { id: 'device-2', name: 'Computer 2', firstSeenAt: Date.parse('2026-11-13T15:30:50.000Z'), lastSeenAt: Date.parse('2026-11-13T15:33:13.000Z'), current: false },
+  ])
+  // It presented the access token of its sign-in, as a tied one, with a proof for that request and that token.
+  expect(listAsks).toEqual([{ scheme: 'DPoP', token: 'access-1', proved: true }])
+  expect(proofs.at(-1)).toMatchObject({ grant: 'list', jkt: proofs[0]!.jkt })
+  // The other computer is told that it is the other one.
+  expect((await mini.account.computers()).map(each => each.current)).toEqual([false, true])
+})
+
+it('renews first when its access token ran out, and after the app restarts', async () => {
+  const first = await computer()
+  await first.account.signIn()
+  await first.account.computers()
+  expect(proofs.map(each => each.grant)).toEqual(['authorization_code', 'list'])
+
+  // Sixteen minutes later the token it holds is no longer good: it gets a new one by renewing, then asks.
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 16 * 60_000 })
+  expect(await first.account.computers()).toHaveLength(1)
+  expect(proofs.map(each => each.grant)).toEqual(['authorization_code', 'list', 'refresh_token', 'list'])
+  expect(listAsks.at(-1)).toEqual({ scheme: 'DPoP', token: 'access-2', proved: true })
+  await first.ctx.fiber.dispose()
+
+  // The access token is never written down: after a restart there is none, so it renews before asking.
+  const again = await computer(first.dataDir)
+  for (const file of readdirSync(first.dataDir)) expect(readFileSync(join(first.dataDir, file), 'utf8'), file).not.toContain('access-')
+  expect(await again.account.computers()).toHaveLength(1)
+  expect(proofs.map(each => each.grant).slice(-2)).toEqual(['refresh_token', 'list'])
+  expect(listAsks.at(-1)?.token).toBe('access-3')
+})
+
+it('reads the list as a plain bearer when its session is tied to nothing, and is none of the computers', async () => {
+  tiesNothing = true
+  listing = () => [{ device_id: 'device-7', node_id: 'node-7', name: 'A computer that signed in later', first_seen_at: '2026-11-13T15:30:50.000Z', last_seen_at: null, current: false }]
+  const { account } = await computer()
+  await account.signIn()
+  expect(await account.computers()).toEqual([{ id: 'device-7', name: 'A computer that signed in later', firstSeenAt: Date.parse('2026-11-13T15:30:50.000Z'), current: false }])
+  expect(listAsks).toEqual([{ scheme: 'Bearer', token: 'access-1', proved: false }])
+})
+
+it('asks nobody when the service names no place for the list, or names another site', async () => {
+  listAt = undefined
+  const none = await computer()
+  await none.account.signIn()
+  await expect(none.account.computers()).rejects.toThrow('The list of computers is not available right now. Try again later.')
+
+  // A document that sends the session's token to another site is not followed.
+  let hits = 0
+  const elsewhere = createServer((_request, response) => { hits += 1; response.end('{}') })
+  await new Promise<void>(resolve => elsewhere.listen(0, '127.0.0.1', () => resolve()))
+  listAt = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}/oauth2/devices`
+  try {
+    const other = await computer()
+    await other.account.signIn()
+    await expect(other.account.computers()).rejects.toThrow('The list of computers is not available right now. Try again later.')
+    expect(hits).toBe(0)
+  } finally {
+    await new Promise(resolve => elsewhere.close(resolve))
+  }
+  expect(listAsks).toEqual([])
+})
+
+it('drops a token the service no longer takes, and renews before asking again', async () => {
+  const { account } = await computer()
+  await account.signIn()
+  refuseList = true
+  await expect(account.computers()).rejects.toThrow('PerkOS did not take this computer\'s session for the list. Try again in a moment.')
+  expect(account.get()).toMatchObject({ wallet: WALLET })
+
+  refuseList = false
+  expect(await account.computers()).toHaveLength(1)
+  // Not the token that was refused: a renewal brought a new one first.
+  expect(listAsks.map(each => each.token)).toEqual(['access-1', 'access-2'])
+})
+
+it('says so when nobody is signed in, and when the session has ended at the service', async () => {
+  const { account } = await computer()
+  await expect(account.computers()).rejects.toThrow('Nobody is signed in to PerkOS on this computer.')
+  await account.signIn()
+  // The session ends at the service (the computer was taken out, or signed out somewhere else) and its token runs out.
+  sessions.clear()
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 16 * 60_000 })
+  await expect(account.computers()).rejects.toThrow('This computer is no longer signed in to PerkOS.')
+  expect(account.get()).toBeUndefined()
+})
+
+it('leaves out entries it cannot read, and takes names as text of a sensible length', async () => {
+  listing = current => [
+    { device_id: 'device-1', node_id: 'n', name: 'x'.repeat(500), first_seen_at: '2026-11-13T15:30:50.000Z', last_seen_at: 'not a date', current: current === 'device-1' },
+    { device_id: '', name: 'No id', first_seen_at: '2026-11-13T15:30:50.000Z' },
+    { device_id: 'device-3', name: 42, first_seen_at: '2026-11-13T15:30:50.000Z' },
+    { device_id: 'device-4', name: 'No day', first_seen_at: 'whenever' },
+    'not an entry',
+    null,
+    { device_id: 'device-5', name: 'Said to be this one too', first_seen_at: '2026-11-01T00:00:00.000Z', current: 'yes' },
+  ]
+  const { account } = await computer()
+  await account.signIn()
+  expect(await account.computers()).toEqual([
+    { id: 'device-1', name: 'x'.repeat(64), firstSeenAt: Date.parse('2026-11-13T15:30:50.000Z'), current: true },
+    { id: 'device-5', name: 'Said to be this one too', firstSeenAt: Date.parse('2026-11-01T00:00:00.000Z'), current: false },
+  ])
+})
+

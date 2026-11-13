@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AccountSection } from '../src/renderer/src/settings/AccountSection'
 
 let root, container, account, listeners
+/** What the sign-in service lists as the computers of the account; a test changes it, or makes it fail. */
+let computers
 /** What the computer says when asked; a test changes it as the sign-in moves on. */
 let status
 
@@ -14,7 +16,9 @@ beforeEach(() => {
   root = createRoot(container)
   listeners = []
   status = { canSignIn: true, signingIn: false }
+  computers = []
   account = {
+    computers: vi.fn(() => (computers instanceof Error ? Promise.reject(computers) : Promise.resolve(computers))),
     status: vi.fn(() => Promise.resolve({ ...status })),
     signIn: vi.fn(),
     cancelSignIn: vi.fn(() => { status = { ...status, signingIn: false }; return Promise.resolve() }),
@@ -87,3 +91,60 @@ it('shows who signed in when the computer says someone did', async () => {
   expect(container.textContent).toContain('0x5290…9ee7')
   expect(button('Sign out')).toBeDefined()
 })
+
+const SIGNED_IN = { wallet: '0x52908400098527886e0f7030069857d2e4169ee7', chain: 'evm', signedInAt: Date.UTC(2026, 10, 13) }
+const rows = () => [...container.querySelectorAll('.account-computers li')]
+
+it('lists the computers of the account and says which one is this', async () => {
+  const now = Date.now()
+  status = { canSignIn: true, signingIn: false, account: SIGNED_IN }
+  computers = [
+    { id: 'device-2', name: 'PerkOS', firstSeenAt: Date.UTC(2026, 10, 13, 15), lastSeenAt: now - 30_000, current: true },
+    { id: 'device-1', name: 'Mac mini in the studio', firstSeenAt: Date.UTC(2026, 10, 2, 15), lastSeenAt: now - 3 * 3_600_000, current: false },
+    { id: 'device-3', name: 'Old laptop', firstSeenAt: Date.UTC(2026, 9, 1, 15), current: false },
+  ]
+  await render()
+  expect(container.textContent).toContain('Computers in this account')
+  expect(rows().map(row => row.querySelector('strong').textContent)).toEqual(['PerkOS', 'Mac mini in the studio', 'Old laptop'])
+  // This computer is told apart in words, not only by its border.
+  expect(rows().map(row => row.querySelector('.option-tag')?.textContent)).toEqual(['This computer', undefined, undefined])
+  expect(rows()[0].dataset.current).toBe('true')
+  expect(rows()[0].querySelector('.option-where').textContent).toMatch(/^First signed in .*2026 · seen just now$/)
+  expect(rows()[1].querySelector('.option-where').textContent).toMatch(/· seen 3 hours ago$/)
+  // One that was never seen again says only when it came.
+  expect(rows()[2].querySelector('.option-where').textContent).toMatch(/^First signed in .*2026$/)
+  // This computer is in the list: nothing to add.
+  expect(container.textContent).not.toContain('Sign out and sign in again')
+})
+
+it('says how to add this computer when its session came before computers were listed', async () => {
+  status = { canSignIn: true, signingIn: false, account: SIGNED_IN }
+  await render()
+  expect(rows()).toHaveLength(0)
+  expect(container.textContent).toContain('No computer is listed yet. Sign out and sign in again here to add it')
+
+  computers = [{ id: 'device-1', name: 'Mac mini', firstSeenAt: Date.UTC(2026, 10, 2), current: false }]
+  // A new sign-in reads the list again.
+  status = { ...status, account: { ...SIGNED_IN, signedInAt: SIGNED_IN.signedInAt + 1000 } }
+  await tell({ type: 'account', account: status.account })
+  expect(account.computers).toHaveBeenCalledTimes(2)
+  expect(rows()).toHaveLength(1)
+  expect(container.textContent).toContain('This computer is not in the list. Sign out and sign in again here to add it')
+})
+
+it('says why when the list cannot be read, and leaves the account as it is', async () => {
+  status = { canSignIn: true, signingIn: false, account: SIGNED_IN }
+  computers = new Error('Cannot reach PerkOS to read the computers of this account. Check the connection and try again.')
+  await render()
+  expect(container.querySelector('.account-computers').textContent).toContain('Cannot reach PerkOS to read the computers of this account.')
+  expect(rows()).toHaveLength(0)
+  expect(container.textContent).toContain('0x5290…9ee7')
+  expect(button('Sign out')).toBeDefined()
+})
+
+it('asks for no list while nobody is signed in', async () => {
+  await render()
+  expect(account.computers).not.toHaveBeenCalled()
+  expect(container.querySelector('.account-computers')).toBeNull()
+})
+

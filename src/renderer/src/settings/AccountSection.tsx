@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AccountStatus, WalletChain } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
+import { AccountComputers } from './AccountComputers'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -64,6 +65,8 @@ export function AccountSection() {
           <span className="hint">{FAMILY[account.chain]} · signed in {new Date(account.signedInAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</span>
         </div>
       )}
+      {/* Read with this computer's own session, so it is shown at the computer itself. */}
+      {account !== undefined && !onDevice && <AccountComputers signedInAt={account.signedInAt} />}
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       <div className="profile-actions">
         {status === undefined

@@ -941,6 +941,20 @@ export interface AccountCode {
   expiresAt: number
 }
 
+/** A computer of the person's account, as the sign-in service lists it. */
+export interface AccountComputer {
+  /** Its id in the account. */
+  id: string
+  /** What the computer called itself when it signed in. Text to show, never to trust. */
+  name: string
+  /** When it first signed in to the account, in milliseconds since 1970. */
+  firstSeenAt: number
+  /** When it last signed in or renewed its session. */
+  lastSeenAt?: number
+  /** True for the computer that asked. */
+  current: boolean
+}
+
 export interface AccountStatus {
   /** Who is signed in; absent when nobody is. */
   account?: AccountView
@@ -1170,6 +1184,8 @@ export interface PerkosApi {
     signIn(): Promise<AccountView>
     /** Give up a sign-in that is still waiting in the browser. */
     cancelSignIn(): Promise<void>
+    /** The computers of the account this computer is signed in to, the one seen last first. */
+    computers(): Promise<AccountComputer[]>
     /** Forget the session on this computer. Nothing else the app keeps is removed. */
     signOut(): Promise<void>
   }

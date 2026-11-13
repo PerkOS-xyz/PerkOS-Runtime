@@ -637,6 +637,11 @@ button { cursor: pointer; }
 .profile-setup { margin-top: 30px; }
 .account-who { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .account-who code { font-family: var(--font-mono); font-size: 13px; color: var(--text); padding: 4px 9px; border-radius: 8px; border: 1px solid var(--line-strong); background: var(--bg); }
+.account-computers { margin: 4px 0 14px; max-width: 560px; }
+.account-computers ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.account-computers li { padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: rgba(13, 10, 9, 0.6); }
+.account-computers li[data-current='true'] { border-color: rgba(127, 214, 163, 0.55); background: rgba(127, 214, 163, 0.05); }
+.account-computers .hint { margin: 8px 0 0; }
 
 /* ── the person and the settings menu, at the bottom of the rail ───── */
 
