@@ -1,20 +1,26 @@
 /**
- * The built-in local model: a pinned llama.cpp server build and one small
- * GGUF model, downloaded into `<dataDir>/local/` and run on 127.0.0.1 with a
- * key that changes on every start. No account, no provider key, no Ollama.
+ * The built-in local model: a pinned llama.cpp server build and a GGUF model
+ * from the catalog, downloaded into `<dataDir>/local/` and run on 127.0.0.1
+ * with a key that changes on every start. No account, no provider key, no
+ * Ollama.
  *
  * Engine pins match the official llama.cpp release assets (build b11671);
- * the model is pinned to a Hugging Face commit and its SHA-256. The same pins
- * ship in PerkOS Harness's launcher.
+ * every model is pinned to a Hugging Face commit and its SHA-256
+ * (catalog.ts).
+ *
+ * The engine runs the model it is told to and knows nothing about which one
+ * a computer should run (choice.ts) or who is asking. One model is loaded at
+ * a time: asking for another stops the one that runs first.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { downloadVerified, type DownloadProgress } from '../../core/download'
+import { LOCAL_MODELS, type LocalModel } from './catalog'
 
 const ENGINE_BUILD = 'b11671'
 const ENGINE_RELEASE = `https://github.com/ggml-org/llama.cpp/releases/download/${ENGINE_BUILD}`
@@ -29,15 +35,13 @@ const ENGINE_PINS: Readonly<Record<string, { readonly asset: string; readonly sh
   'win32-x64': { asset: `llama-${ENGINE_BUILD}-bin-win-cpu-x64.zip`, sha256: 'a9a407979a351add66016ffb558a53de8b6655fed1eec362591d66ea671fec81' },
 }
 
-/** The built-in model. */
-export const BUILTIN_MODEL = {
-  id: 'qwen3.5-4b',
-  label: 'Qwen3.5 4B',
-  file: 'Qwen3.5-4B-Q4_K_M.gguf',
-  url: 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf',
-  sha256: '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4',
-  size: '2.7 GB',
-} as const
+/** A model server that is up: where it listens, its key for this run, and what it loaded. */
+export interface LocalServer {
+  baseURL: string
+  apiKey: string
+  context: number
+  model: LocalModel
+}
 
 const GIB = 1024 ** 3
 
@@ -50,11 +54,11 @@ export function unsupportedReason(platform: string = process.platform, arch: str
   return undefined
 }
 
-/** Paths of one installation under the app's data folder. */
+/** One installation under the app's data folder: the engine, the models and the server. */
 export class BuiltinEngine {
   private child: ChildProcess | undefined
-  private server: { baseURL: string; apiKey: string; context: number } | undefined
-  private starting: Promise<{ baseURL: string; apiKey: string; context: number }> | undefined
+  private server: LocalServer | undefined
+  private starting: { model: LocalModel; done: Promise<LocalServer> } | undefined
 
   constructor(private readonly root: string) {}
 
@@ -62,8 +66,8 @@ export class BuiltinEngine {
     return join(this.root, 'engine', ENGINE_BUILD)
   }
 
-  private get modelPath(): string {
-    return join(this.root, 'models', BUILTIN_MODEL.file)
+  private modelPath(model: LocalModel): string {
+    return join(this.root, 'models', model.file)
   }
 
   private binary(): string | undefined {
@@ -75,22 +79,42 @@ export class BuiltinEngine {
     return undefined
   }
 
+  /** @returns true when the model's verified file is on disk. A download in progress does not count. */
+  has(model: LocalModel): boolean {
+    return existsSync(this.modelPath(model))
+  }
+
+  /** @returns the models whose verified file is on disk. */
+  onDisk(models: readonly LocalModel[] = LOCAL_MODELS): LocalModel[] {
+    return models.filter(model => this.has(model))
+  }
+
+  /** @returns the bytes of a model on disk: its whole file, or what a paused download left. */
+  bytesOf(model: LocalModel): number {
+    const path = this.modelPath(model)
+    for (const candidate of [path, `${path}.part`]) {
+      if (existsSync(candidate)) return statSync(candidate).size
+    }
+    return 0
+  }
+
   /** @returns true when the engine and the model are both on disk and verified. */
-  installed(): boolean {
-    return this.binary() !== undefined && existsSync(this.modelPath)
+  installed(model: LocalModel): boolean {
+    return this.binary() !== undefined && this.has(model)
   }
 
   /** @returns the running server, or undefined. */
-  running(): { baseURL: string; apiKey: string; context: number } | undefined {
+  running(): LocalServer | undefined {
     return this.server
   }
 
   /**
    * Download and unpack the engine, then download the model.
+   * @param model - the model to get.
    * @param onProgress - stage label and percent.
    * @param signal - cancels; partial files are kept for a resume.
    */
-  async install(onProgress: (label: string, percent: number | undefined) => void, signal: AbortSignal): Promise<void> {
+  async install(model: LocalModel, onProgress: (label: string, percent: number | undefined) => void, signal: AbortSignal): Promise<void> {
     const pin = ENGINE_PINS[`${process.platform}-${process.arch}`]
     if (pin === undefined) throw new Error('No engine for this platform.')
     const percentOf = (label: string): DownloadProgress => (done, total) => onProgress(label, total === undefined ? undefined : Math.floor((done / total) * 100))
@@ -105,21 +129,39 @@ export class BuiltinEngine {
       if (this.binary() === undefined) throw new Error('The engine archive has no llama-server.')
       rmSync(archive, { force: true })
     }
-    await downloadVerified({ url: BUILTIN_MODEL.url, sha256: BUILTIN_MODEL.sha256 }, this.modelPath, percentOf(`Downloading ${BUILTIN_MODEL.label}`), signal)
+    await downloadVerified({ url: model.url, sha256: model.sha256 }, this.modelPath(model), percentOf(`Downloading ${model.label}`), signal)
   }
 
-  /** Start the server once, or return the one already running. */
-  async start(): Promise<{ baseURL: string; apiKey: string; context: number }> {
-    if (this.server !== undefined) return this.server
-    this.starting ??= this.launch().finally(() => {
-      this.starting = undefined
-    })
-    return this.starting
+  /**
+   * Start the server with a model, or return the one already running it.
+   * One model is loaded at a time: when another runs or is starting, it is
+   * let finish starting and stopped first. An answer it was giving is cut.
+   * @param model - the model to run.
+   */
+  async start(model: LocalModel): Promise<LocalServer> {
+    if (this.starting !== undefined) {
+      if (this.starting.model.id === model.id) return this.starting.done
+    } else if (this.server?.model.id === model.id) {
+      return this.server
+    }
+    const before = this.starting?.done.catch(() => undefined)
+    const done = (async () => {
+      await before
+      this.stop()
+      return this.launch(model)
+    })()
+    const entry = { model, done }
+    this.starting = entry
+    const settled = (): void => {
+      if (this.starting === entry) this.starting = undefined
+    }
+    done.then(settled, settled)
+    return done
   }
 
-  private async launch(): Promise<{ baseURL: string; apiKey: string; context: number }> {
+  private async launch(model: LocalModel): Promise<LocalServer> {
     const binary = this.binary()
-    if (binary === undefined || !existsSync(this.modelPath)) throw new Error('The built-in model is not downloaded yet.')
+    if (binary === undefined || !this.has(model)) throw new Error(`${model.label} is not downloaded yet.`)
     const port = await freePort()
     const apiKey = `local-${randomBytes(24).toString('hex')}`
     const context = totalmem() >= 16 * GIB ? 65536 : 32768
@@ -127,8 +169,8 @@ export class BuiltinEngine {
     mkdirSync(dirname(logFile), { recursive: true })
     const log = openSync(logFile, 'w')
     const child = spawn(binary, [
-      '-m', this.modelPath,
-      '--alias', BUILTIN_MODEL.id,
+      '-m', this.modelPath(model),
+      '--alias', model.id,
       '--host', '127.0.0.1',
       '--port', String(port),
       '--api-key', apiKey,
@@ -148,21 +190,38 @@ export class BuiltinEngine {
 
     const deadline = Date.now() + 180_000
     while (Date.now() < deadline) {
-      if (child.exitCode !== null) {
+      // Stopped by a signal it has no exit code, so both are looked at: a start that was stopped ends here, not at the deadline.
+      if (child.exitCode !== null || child.signalCode !== null) {
         const tail = readFileSync(logFile, 'utf8').split('\n').slice(-6).join('\n')
         const hint = process.platform === 'linux' ? ' On Linux the engine needs libgomp1 (for example: sudo apt install libgomp1).' : ''
-        throw new Error(`The built-in model stopped while starting.${hint}\n${tail}`)
+        throw new Error(`${model.label} stopped while starting.${hint}\n${tail}`)
       }
       // A refused connection means the server is still loading the model.
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
       if (health?.ok === true) {
-        this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context }
+        this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, model }
         return this.server
       }
       await sleep(400)
     }
     child.kill()
-    throw new Error('The built-in model did not start within 3 minutes.')
+    throw new Error(`${model.label} did not start within 3 minutes.`)
+  }
+
+  /**
+   * Delete a model's file, and what a paused download of it left.
+   * @returns true when there was something to delete.
+   * @throws when the model is running or starting: it is stopped first, by whoever asks.
+   */
+  remove(model: LocalModel): boolean {
+    if (this.server?.model.id === model.id || this.starting?.model.id === model.id) {
+      throw new Error(`${model.label} is running. Stop it before deleting it.`)
+    }
+    const path = this.modelPath(model)
+    const had = existsSync(path) || existsSync(`${path}.part`)
+    rmSync(path, { force: true })
+    rmSync(`${path}.part`, { force: true })
+    return had
   }
 
   /** Stop the server if it runs. */

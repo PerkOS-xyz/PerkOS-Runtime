@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { BUILTIN_MODEL } from '../src/main/plugins/runtime-builtin/engine'
 import { LEAST_MEMORY, LOCAL_MODELS, SMALLEST_MODEL, fitsDisk, fitsMemory, offerFor, sizeLabel, type Computer } from '../src/main/plugins/runtime-builtin/catalog'
 
 const GIB = 1024 ** 3
@@ -23,9 +22,10 @@ describe('the pinned models', () => {
     expect(LOCAL_MODELS.map(model => model.bytes)).toEqual([...LOCAL_MODELS.map(model => model.bytes)].sort((a, b) => a - b))
   })
 
-  it('start with the model the app already ships, pin for pin', () => {
-    expect(SMALLEST_MODEL).toMatchObject({ id: BUILTIN_MODEL.id, label: BUILTIN_MODEL.label, file: BUILTIN_MODEL.file, url: BUILTIN_MODEL.url, sha256: BUILTIN_MODEL.sha256 })
-    expect(sizeLabel(SMALLEST_MODEL)).toBe(BUILTIN_MODEL.size)
+  it('start with the model every installation already has, under the same id and file name', () => {
+    // An installation finds its model by this file name, and its agents by this id: neither may change.
+    expect(SMALLEST_MODEL).toMatchObject({ id: 'qwen3.5-4b', label: 'Qwen3.5 4B', file: 'Qwen3.5-4B-Q4_K_M.gguf', sha256: '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4' })
+    expect(sizeLabel(SMALLEST_MODEL)).toBe('2.7 GB')
     expect(SMALLEST_MODEL.proven).toBe(true)
   })
 

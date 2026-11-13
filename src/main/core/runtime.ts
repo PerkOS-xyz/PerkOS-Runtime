@@ -78,6 +78,8 @@ export interface BotRuntime {
   readonly worksInFolders?: boolean
   /** Use native chat even when route metadata is available. */
   readonly chatOnly?: boolean
+  /** True when one model answers for the whole computer, whatever model an agent has written on it. */
+  readonly oneModel?: boolean
   /**
    * Model route and context metadata. The agent engine can use this endpoint
    * with tools unless chatOnly is true. Runtimes without it answer through chat.
