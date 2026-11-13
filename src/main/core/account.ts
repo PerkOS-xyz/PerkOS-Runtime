@@ -39,7 +39,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccountCode, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
+import type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
 import { computerName } from './computer'
 import { field } from './json'
 import { nodeKey, type NodeKey } from './node-key'
@@ -63,7 +63,7 @@ const RENEW_EVERY_MS = 12 * 3_600_000
 
 /** The wallet families a person signs in with. Only an EVM address ignores case; the others are kept as written. */
 export const WALLET_CHAINS: readonly WalletChain[] = ['evm', 'solana', 'stellar']
-export type { AccountCode, AccountStatus, AccountView, WalletChain }
+export type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletChain }
 /** How long what the service says about its sign-in page is believed before it is asked again. */
 const PAGE_KNOWN_MS = 5 * 60_000
 
@@ -75,6 +75,8 @@ interface Offers {
   code?: string
   /** Where a session is ended. */
   revoke?: string
+  /** Where a computer asks which computers its account has. */
+  devices?: string
 }
 
 /** This computer as the account has it: its id there, and the statement the service signed for it. */
@@ -90,7 +92,19 @@ interface Session {
   refreshToken: string
   deviceId?: string
   certificate?: string
+  access?: Access
 }
+
+/** The session's access token. It lives a few minutes, in memory only: a renewal brings the next one. */
+interface Access {
+  token: string
+  /** True when it is tied to this computer's key, so it goes with a proof. */
+  tied: boolean
+  expiresAt: number
+}
+
+/** The most computers of an account this app will list. */
+const MOST_COMPUTERS = 100
 
 /** How a renewal went. `ended` means the service no longer has the session, and this computer signed out. */
 export type Renewal = 'renewed' | 'ended' | 'unreachable' | 'none'
@@ -147,6 +161,8 @@ export class Account extends Service {
   private readonly issuer: string
   /** This computer's key, once it was read from the keychain. */
   private key: NodeKey | undefined
+  /** The access token of the last sign-in or renewal, while it is good. Never written down. */
+  private access: Access | undefined
   /** What the issuer last said it offers, and when. */
   private known: { offers: Offers; at: number } | undefined
   /** The code this computer is showing while it waits to be approved. */
@@ -271,6 +287,9 @@ export class Account extends Service {
       if (has(CODE_GRANT) && this.own(code)) offers.code = code
       const revoke = field(metadata, 'revocation_endpoint')
       if (this.own(revoke)) offers.revoke = revoke
+      // The session's access token is sent there: the issuer's own address or nowhere.
+      const devices = field(metadata, 'devices_endpoint')
+      if (this.own(devices)) offers.devices = devices
     } catch { /* Not reachable, or not a sign-in service: there is nothing to offer. */ }
     // A page set by hand is for a trial: it stands in for whatever the service names.
     if (this.config.authorizeUrl !== undefined) offers.page = this.config.authorizeUrl
@@ -356,6 +375,7 @@ export class Account extends Service {
     if (existsSync(this.file)) rmSync(this.file)
     // The key stays: it is the computer's, and the service knows this computer by it at the next sign-in.
     rmSync(this.deviceFile, { force: true })
+    this.access = undefined
     if (this.current === undefined) return
     this.current = undefined
     this.ctx.emit('account/changed', undefined)
@@ -393,6 +413,7 @@ export class Account extends Service {
       if (typeof next !== 'string' || next === '') return 'unreachable'
       // Kept before anything else: the one just sent is spent, and losing this one would end the session.
       await this.ctx.secrets.set(REFRESH, next)
+      this.hold(body)
       // A renewal brings a new statement, good for longer. A failure here leaves the one from before.
       await this.place(body, this.current, key).catch(() => undefined)
       return 'renewed'
@@ -442,6 +463,7 @@ export class Account extends Service {
     const account = await this.identity(tokens.idToken)
     await this.ctx.secrets.set(REFRESH, tokens.refreshToken)
     writeJson(this.file, account)
+    this.access = tokens.access
     // The session is kept either way: what the service says about this computer is extra.
     await this.place({ device_id: tokens.deviceId, device_certificate: tokens.certificate }, account, key).catch(() => undefined)
     this.current = account
@@ -489,7 +511,76 @@ export class Account extends Service {
     if (typeof idToken !== 'string' || typeof refreshToken !== 'string' || refreshToken === '') throw new Error('PerkOS answered the sign-in without a session. Try again.')
     const deviceId = field(body, 'device_id')
     const certificate = field(body, 'device_certificate')
-    return { idToken, refreshToken, ...(typeof deviceId === 'string' ? { deviceId } : {}), ...(typeof certificate === 'string' ? { certificate } : {}) }
+    const access = this.accessIn(body)
+    return { idToken, refreshToken, ...(typeof deviceId === 'string' ? { deviceId } : {}), ...(typeof certificate === 'string' ? { certificate } : {}), ...(access === undefined ? {} : { access }) }
+  }
+
+  /** The access token in a token answer, with how long it is good and whether it is tied to this computer's key. */
+  private accessIn(body: unknown): Access | undefined {
+    const token = field(body, 'access_token')
+    const expiresIn = field(body, 'expires_in')
+    if (typeof token !== 'string' || token === '' || typeof expiresIn !== 'number' || !(expiresIn > 0)) return undefined
+    return { token, tied: field(body, 'token_type') === 'DPoP', expiresAt: Date.now() + expiresIn * 1000 }
+  }
+
+  /** Keep the access token a renewal brought, in memory. */
+  private hold(body: unknown): void {
+    this.access = this.accessIn(body)
+  }
+
+  /**
+   * The computers of the account this computer is signed in to, as the sign-in service lists them: the one seen
+   * last first, and which one is this. Read only: taking a computer out is done by the person, on the account page.
+   * @throws with a sentence the person can act on when nobody is signed in or the service cannot be asked.
+   */
+  async computers(): Promise<AccountComputer[]> {
+    if (this.current === undefined) throw new Error('Nobody is signed in to PerkOS on this computer.')
+    const { devices } = await this.offers()
+    if (devices === undefined) throw new Error('The list of computers is not available right now. Try again later.')
+    const unreachable = new Error('Cannot reach PerkOS to read the computers of this account. Check the connection and try again.')
+    // The access token is good for a few minutes. One that ran out is replaced by renewing, as the app does anyway.
+    if (this.access === undefined || this.access.expiresAt - Date.now() < 30_000) {
+      if (await this.renew() === 'ended') throw new Error('This computer is no longer signed in to PerkOS.')
+    }
+    const access = this.access
+    if (access === undefined || access.expiresAt <= Date.now()) throw unreachable
+    // A session tied to this computer's key shows the key with the token, for this request and this token.
+    const key = access.tied ? await this.proving(false) : undefined
+    if (access.tied && key === undefined) throw unreachable
+    let response: Response
+    try {
+      response = await fetch(devices, {
+        headers: key === undefined
+          ? { authorization: `Bearer ${access.token}` }
+          : { authorization: `DPoP ${access.token}`, dpop: key.proof({ method: 'GET', url: devices, accessToken: access.token }) },
+        signal: AbortSignal.timeout(20_000),
+      })
+    } catch {
+      throw unreachable
+    }
+    if (response.status === 401) {
+      // The token is no longer taken (the session ended, or this computer was taken out): the next ask starts by renewing.
+      this.access = undefined
+      throw new Error('PerkOS did not take this computer\'s session for the list. Try again in a moment.')
+    }
+    const body: unknown = await response.json().catch(() => undefined)
+    const listed = field(body, 'devices')
+    if (!response.ok || !Array.isArray(listed)) throw unreachable
+    const when = (value: unknown): number | undefined => {
+      const at = typeof value === 'string' ? Date.parse(value) : Number.NaN
+      return Number.isFinite(at) ? at : undefined
+    }
+    const computers: AccountComputer[] = []
+    for (const each of listed.slice(0, MOST_COMPUTERS)) {
+      const id = field(each, 'device_id')
+      const name = field(each, 'name')
+      const firstSeenAt = when(field(each, 'first_seen_at'))
+      // An entry this app cannot read is left out, not guessed at.
+      if (typeof id !== 'string' || id === '' || typeof name !== 'string' || name === '' || firstSeenAt === undefined) continue
+      const lastSeenAt = when(field(each, 'last_seen_at'))
+      computers.push({ id: id.slice(0, 128), name: name.slice(0, 64), firstSeenAt, ...(lastSeenAt === undefined ? {} : { lastSeenAt }), current: field(each, 'current') === true })
+    }
+    return computers
   }
 
   /** Wait, unless the person gives up or the app closes first. */

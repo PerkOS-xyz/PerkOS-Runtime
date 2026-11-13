@@ -403,6 +403,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'account.status': () => ctx.account.status(),
     'account.signIn': () => { accountHere(); return ctx.account.signIn() },
     'account.cancelSignIn': () => { accountHere(); ctx.account.cancelSignIn() },
+    // Reading the list asks the sign-in service with this computer's session, and may renew it on the way: not
+    // for a device that may only look.
+    'account.computers': () => ctx.account.computers(),
     // Signed out here at once; the answer waits for the service to be told, which the caller does not need.
     'account.signOut': async () => { accountHere(); await ctx.account.signOut() },
     'profile.get': () => ctx.profile.get(),
