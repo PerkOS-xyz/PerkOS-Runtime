@@ -10,13 +10,13 @@
  * that is not in use. Nothing is downloaded, switched or deleted by itself.
  */
 import { statfsSync } from 'node:fs'
-import { totalmem } from 'node:os'
+import { cpus, totalmem } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import type { BuiltinModelView, BuiltinView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { field, usageOf } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
-import { LOCAL_MODELS, offerFor, runsOn, sizeLabel, type Computer, type LocalModel, type Offer } from './catalog'
+import { LOCAL_MODELS, MEMORY_SHARE, SMALLEST_MODEL, diskNeededGb, fitsDisk, neededGb, offerFor, runsOn, sizeLabel, type Computer, type LocalModel, type Offer } from './catalog'
 import { ModelChoice, currentModel } from './choice'
 import { BuiltinEngine, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
@@ -43,7 +43,13 @@ interface Look {
   onDisk: LocalModel[]
   /** The offered models this computer has the memory for, whether or not they are here. */
   runnable: LocalModel[]
+  /** The computer as it was read for this look, with what is on its disk of each model. */
+  computer: Computer
 }
+
+const GB = 1e9
+const GIB = 1024 ** 3
+const SYSTEMS: Readonly<Record<string, string>> = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }
 
 const download = (model: LocalModel): string => `Download ${model.label} (${sizeLabel(model)})`
 
@@ -52,7 +58,8 @@ class BuiltinRuntime implements BotRuntime {
   /** One model answers for the whole computer, whatever model an agent has written on it. */
   readonly oneModel = true
   private install: { controller: AbortController; model: LocalModel; label: string; percent?: number } | undefined
-  private lastError: string | undefined
+  /** The last download that did not finish: which model, what to say, and whether the person stopped it. */
+  private failure: { model: LocalModel; text: string; paused: boolean } | undefined
   private shown = 0
 
   constructor(
@@ -65,19 +72,81 @@ class BuiltinRuntime implements BotRuntime {
 
   private look(): Look {
     const offered = this.known.filter(model => model.proven)
-    const have = Object.fromEntries(this.known.map(model => [model.id, this.engine.bytesOf(model)]))
+    // A file that is here whole counts whole; otherwise what a download that stopped left.
+    const have = Object.fromEntries(this.known.map(model => [model.id, this.engine.has(model) ? model.bytes : this.engine.bytesOf(model)]))
     const computer = { ...this.computer(), have }
     const offer = offerFor(computer, offered)
     const onDisk = this.engine.onDisk(this.known)
-    return { offer, onDisk, runnable: runsOn(computer, offered), current: currentModel(this.choice.read(), this.known, onDisk, offer) }
+    return { offer, onDisk, computer, runnable: runsOn(computer, offered), current: currentModel(this.choice.read(), this.known, onDisk, offer) }
+  }
+
+  /**
+   * This computer and the models offered on it, for the screen that lists them.
+   * @param look - what was just read.
+   * @param blocked - why no local model can run here, when none can.
+   */
+  private view({ offer, current, runnable, computer }: Look, blocked?: string): BuiltinView {
+    const appleSilicon = computer.platform === 'darwin' && computer.arch === 'arm64'
+    const memoryGb = computer.memory / GIB
+    const running = this.engine.running()
+    const inUse = current !== undefined && this.engine.installed(current) ? current.id : undefined
+    const models = this.known.filter(model => model.proven).sort((one, other) => other.bytes - one.bytes).map((model): BuiltinModelView => {
+      const have = computer.have?.[model.id] ?? 0
+      const here = this.engine.has(model)
+      const fits = runnable.some(each => each.id === model.id)
+      const percent = Math.floor((have / model.bytes) * 100)
+      const stopped = this.failure?.model.id === model.id ? this.failure : undefined
+      const download: BuiltinModelView['download'] =
+        this.install?.model.id === model.id ? { state: 'running', ...(this.install.percent === undefined ? {} : { percent: this.install.percent }) }
+        : here ? undefined
+        : stopped !== undefined && !stopped.paused ? { state: 'failed', percent, failure: stopped.text }
+        // What a download that was stopped left, in this run of the app or an earlier one.
+        : stopped !== undefined || have > 0 ? { state: 'paused', percent }
+        : undefined
+      return {
+        id: model.id,
+        label: model.label,
+        sizeGb: model.bytes / GB,
+        thinks: model.thinks,
+        // Measured with the context a computer with 16 GB or more gets. A smaller one gets half: not measured, not said.
+        ...(model.usesGb !== undefined && computer.memory >= 16 * GIB ? { usesGb: model.usesGb } : {}),
+        needMemoryGb: neededGb(model),
+        needDiskGb: diskNeededGb(model, have),
+        haveGb: have / GB,
+        onDisk: here,
+        inUse: model.id === inUse,
+        recommended: offer.model?.id === model.id,
+        fitsMemory: fits,
+        fitsDisk: fitsDisk(model, computer.freeDisk, have),
+        ...(running?.model.id === model.id ? { loaded: { context: running.context } } : {}),
+        ...(download === undefined ? {} : { download }),
+        ...(fits || here ? {} : { unavailable: !appleSilicon && model.id !== SMALLEST_MODEL.id ? 'system' as const : 'memory' as const }),
+      }
+    })
+    return {
+      computer: {
+        ...(computer.chip === undefined ? {} : { chip: computer.chip }),
+        system: SYSTEMS[computer.platform] ?? computer.platform,
+        arch: computer.arch,
+        appleSilicon,
+        memoryGb,
+        budgetGb: memoryGb * MEMORY_SHARE,
+        ...(computer.freeDisk === undefined ? {} : { freeDiskGb: computer.freeDisk / GB }),
+        ...(blocked === undefined ? {} : { blocked }),
+      },
+      busy: this.install !== undefined,
+      models: blocked === undefined ? models : [],
+    }
   }
 
   async status(): Promise<RuntimeStatus> {
     const base = { id: this.id, label: 'Built-in model', where: 'On this computer', local: true, models: [] as string[], defaultModel: '' }
     const { platform, arch, memory } = this.computer()
     const reason = unsupportedReason(platform, arch, memory)
-    if (reason !== undefined) return { ...base, state: 'unavailable', detail: reason, actions: [] }
-    const { offer, current, onDisk, runnable } = this.look()
+    const seen = this.look()
+    if (reason !== undefined) return { ...base, state: 'unavailable', detail: reason, actions: [], builtin: this.view(seen, reason) }
+    const { offer, current, onDisk, runnable } = seen
+    const builtin = this.view(seen)
     // While another model downloads, the one that is here keeps answering.
     const here = current !== undefined && this.engine.installed(current) ? { models: [current.id], defaultModel: current.id } : {}
     if (this.install !== undefined) {
@@ -88,25 +157,27 @@ class BuiltinRuntime implements BotRuntime {
         detail: `Getting ${this.install.model.label} ready on this computer…`,
         actions: [{ id: 'cancel', label: 'Cancel' }],
         progress: { label: this.install.label, ...(this.install.percent === undefined ? {} : { percent: this.install.percent }) },
+        builtin,
       }
     }
     if (current === undefined) {
-      return { ...base, state: 'needs-setup', detail: offer.note ?? 'No local model fits this computer yet.', actions: [] }
+      return { ...base, state: 'needs-setup', detail: offer.note ?? 'No local model fits this computer yet.', actions: [], builtin }
     }
     if (!this.engine.installed(current)) {
       const others = [offer.model, ...offer.smaller].filter((model): model is LocalModel => model !== undefined && model.id !== current.id)
       return {
         ...base,
         state: 'needs-setup',
-        detail: this.lastError ?? [`Run ${current.label} on this computer with no Ollama, no account and no key. Sparky uses it to help you set up.`, ...(offer.note === undefined ? [] : [offer.note])].join(' '),
+        detail: this.failure?.text ?? [`Run ${current.label} on this computer with no Ollama, no account and no key. Sparky uses it to help you set up.`, ...(offer.note === undefined ? [] : [offer.note])].join(' '),
         actions: [{ id: 'install', label: download(current), primary: true }, ...others.map(model => ({ id: `install:${model.id}`, label: download(model) }))],
+        builtin,
       }
     }
     const running = this.engine.running()
     // Largest first, like the offer.
     const idle = onDisk.filter(model => model.id !== current.id).sort((one, other) => other.bytes - one.bytes)
     const actions: RuntimeAction[] = [
-      ...(running === undefined ? [] : [{ id: 'stop', label: 'Stop' }]),
+      ...(running === undefined ? [] : [{ id: 'stop', label: 'Free memory' }]),
       // Another model that is already here is one click away.
       ...idle.filter(model => runnable.some(other => other.id === model.id)).map(model => ({ id: `use:${model.id}`, label: `Use ${model.label}` })),
       // The one this computer is offered, when it is not here yet.
@@ -118,8 +189,9 @@ class BuiltinRuntime implements BotRuntime {
       ...base,
       ...here,
       state: 'ready',
-      detail: this.lastError ?? (running?.model.id === current.id ? `${current.label} is running with a ${running.context.toLocaleString('en-US')}-token context.` : `${current.label} is ready. It starts when an agent talks.`),
+      detail: this.failure?.text ?? (running?.model.id === current.id ? `${current.label} is running with a ${running.context.toLocaleString('en-US')}-token context.` : `${current.label} is ready. It starts when an agent talks.`),
       actions,
+      builtin,
     }
   }
 
@@ -146,7 +218,6 @@ class BuiltinRuntime implements BotRuntime {
       const model = onDisk.find(each => each.id === id && runnable.some(other => other.id === id))
       if (model === undefined) throw new Error('That model is not on this computer.')
       this.choice.write(model.id)
-      this.lastError = undefined
       // The one that was running makes room now; the new one starts when an agent talks.
       if (this.engine.running()?.model.id !== model.id) this.engine.stop()
       this.onChange()
@@ -164,10 +235,15 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   private async download(model: LocalModel): Promise<void> {
-    if (this.install !== undefined) return
+    if (this.install !== undefined) {
+      if (this.install.model.id === model.id) return
+      throw new Error(`${this.install.model.label} is downloading. One download runs at a time: wait for it or cancel it first.`)
+    }
     const controller = new AbortController()
     this.install = { controller, model, label: 'Starting download' }
-    this.lastError = undefined
+    this.failure = undefined
+    // What the person had picked when they asked for this one.
+    const picked = this.choice.read()
     this.onChange()
     try {
       await this.engine.install(model, (label, percent) => {
@@ -178,10 +254,12 @@ class BuiltinRuntime implements BotRuntime {
           this.onChange()
         }
       }, controller.signal)
-      // The pick counts once the model is here whole. Until then the computer keeps what it had.
-      this.choice.write(model.id)
+      // The pick counts once the model is here whole. Until then the computer keeps what it had. A person
+      // who picked another model while this one came down keeps that pick: this one is then just here to use.
+      if (this.choice.read() === picked) this.choice.write(model.id)
     } catch (error) {
-      this.lastError = controller.signal.aborted ? 'Download paused. Download again to resume where it stopped.' : (error instanceof Error ? error.message : String(error))
+      const paused = controller.signal.aborted
+      this.failure = { model, paused, text: paused ? 'Download paused. Download again to resume where it stopped.' : (error instanceof Error ? error.message : String(error)) }
     } finally {
       this.install = undefined
       this.onChange()
@@ -250,7 +328,8 @@ export function apply(ctx: Context, config: Config): void {
   const engine = new BuiltinEngine(root)
   const computer = config.computer ?? ((): Computer => {
     const free = freeDisk(config.dataDir)
-    return { platform: process.platform, arch: process.arch, memory: totalmem(), ...(free === undefined ? {} : { freeDisk: free }) }
+    const chip = cpus()[0]?.model.trim()
+    return { platform: process.platform, arch: process.arch, memory: totalmem(), ...(free === undefined ? {} : { freeDisk: free }), ...(chip === undefined || chip === '' ? {} : { chip }) }
   })
   const runtime = new BuiltinRuntime(engine, new ModelChoice(join(root, 'choice.json')), config.models ?? LOCAL_MODELS, computer, () => {
     void ctx.runtimes.refresh()

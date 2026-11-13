@@ -332,6 +332,161 @@ describe('the built-in runtime and the model of the computer', () => {
   })
 })
 
+describe('what the screen is told about this computer and its models', () => {
+  const model = (status: RuntimeStatus, id: string) => {
+    const found = status.builtin?.models.find(each => each.id === id)
+    if (found === undefined) throw new Error(`no ${id} in the view`)
+    return found
+  }
+
+  it('says what the computer has, and lists the models it is offered, largest first', async () => {
+    const { ctx, status } = await runtimeOn(mac(96, { chip: 'Apple M2 Max' }))
+    const seen = await status()
+    expect(seen.builtin?.computer).toEqual({ chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 96, budgetGb: 96 * 0.6, freeDiskGb: 500 })
+    expect(seen.builtin?.busy).toBe(false)
+    // Only what was seen to work is listed.
+    expect(seen.builtin?.models.map(each => each.id)).toEqual([LARGE.id, MIDDLE.id, SMALL.id])
+    expect(model(seen, LARGE.id)).toEqual({
+      id: LARGE.id, label: 'Qwen3-Coder 30B A3B', sizeGb: LARGE.bytes / GB, thinks: false, usesGb: 20.9,
+      // The rule's own numbers: the file plus 3 GB of memory, and the file plus 2 GB of disk.
+      needMemoryGb: LARGE.bytes / GB + 3, needDiskGb: LARGE.bytes / GB + 2, haveGb: 0,
+      onDisk: false, inUse: false, recommended: true, fitsMemory: true, fitsDisk: true,
+    })
+    expect(model(seen, MIDDLE.id)).toMatchObject({ thinks: true, usesGb: 12.4, recommended: false, needMemoryGb: MIDDLE.bytes / GB + 2 })
+    await ctx.fiber.dispose()
+  })
+
+  it('says which models this computer cannot run, and why', async () => {
+    const small = await runtimeOn(mac(24))
+    const onSmall = await small.status()
+    expect(model(onSmall, LARGE.id)).toMatchObject({ fitsMemory: false, unavailable: 'memory', recommended: false })
+    expect(model(onSmall, MIDDLE.id)).toMatchObject({ fitsMemory: true, recommended: true })
+    expect(model(onSmall, MIDDLE.id)).not.toHaveProperty('unavailable')
+    await small.ctx.fiber.dispose()
+
+    // Off Apple Silicon the reason is the system, whatever the memory.
+    const other = await runtimeOn({ platform: 'linux', arch: 'x64', memory: 96 * GIB, freeDisk: 500 * GB })
+    const onOther = await other.status()
+    expect(onOther.builtin?.computer).toMatchObject({ system: 'Linux', arch: 'x64', appleSilicon: false })
+    expect(onOther.builtin?.computer).not.toHaveProperty('chip')
+    expect(model(onOther, LARGE.id).unavailable).toBe('system')
+    expect(model(onOther, SMALL.id)).toMatchObject({ recommended: true, fitsMemory: true })
+    await other.ctx.fiber.dispose()
+  })
+
+  it('does not say how much memory a model takes on a computer it was not measured for', async () => {
+    // The figures were taken with the context a computer with 16 GB or more gets. One with 8 GB gets half.
+    const eight = await runtimeOn(mac(8))
+    expect(model(await eight.status(), SMALL.id)).not.toHaveProperty('usesGb')
+    await eight.ctx.fiber.dispose()
+    const sixteen = await runtimeOn(mac(16))
+    expect(model(await sixteen.status(), SMALL.id).usesGb).toBe(5.3)
+    await sixteen.ctx.fiber.dispose()
+  })
+
+  it('says why no model runs on a computer with too little memory, and still says what it has', async () => {
+    const { ctx, status } = await runtimeOn(mac(4, { chip: 'Apple M1' }))
+    const seen = await status()
+    expect(seen.state).toBe('unavailable')
+    expect(seen.builtin).toMatchObject({ models: [], computer: { chip: 'Apple M1', memoryGb: 4, blocked: 'A local model needs at least 8 GB of memory. This computer has 4 GB.' } })
+    await ctx.fiber.dispose()
+  })
+
+  it('says where each model stands: in use, on this computer, or left half-way', async () => {
+    putEngine()
+    put(SMALL, MIDDLE)
+    // Half of the large one, as a download that was stopped leaves it. A sparse file: the test writes nothing.
+    writeFileSync(`${modelFile(LARGE)}.part`, '')
+    truncateSync(`${modelFile(LARGE)}.part`, LARGE.bytes / 2)
+    const { ctx, status } = await runtimeOn(mac(96, { freeDisk: 12 * GB }))
+    const seen = await status()
+    expect(model(seen, SMALL.id)).toMatchObject({ onDisk: true, inUse: true, haveGb: SMALL.bytes / GB, needDiskGb: 0 })
+    expect(model(seen, SMALL.id)).not.toHaveProperty('download')
+    expect(model(seen, MIDDLE.id)).toMatchObject({ onDisk: true, inUse: false, fitsMemory: true })
+    // The half that is here needs no room again: 12 GB free is enough for the other half and the margin.
+    expect(model(seen, LARGE.id)).toMatchObject({ onDisk: false, download: { state: 'paused', percent: 50 }, haveGb: LARGE.bytes / 2 / GB, needDiskGb: LARGE.bytes / 2 / GB + 2, fitsDisk: true, recommended: true })
+    await ctx.fiber.dispose()
+
+    const tight = await runtimeOn(mac(96, { freeDisk: 5 * GB }))
+    expect(model(await tight.status(), LARGE.id)).toMatchObject({ fitsDisk: false, recommended: false })
+    await tight.ctx.fiber.dispose()
+  })
+
+  it('runs one download at a time, says so, and keeps a pick the person made meanwhile', async () => {
+    const payload = Buffer.from('a small file standing in for a model, served from this test')
+    let release: () => void = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    server = createServer((_request, response) => {
+      void held.then(() => {
+        response.writeHead(200, { 'content-length': payload.length })
+        response.end(payload)
+      })
+    })
+    await new Promise<void>(resolve => server?.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server?.address() as AddressInfo).port}/next.gguf`
+    const next: LocalModel = { ...LARGE, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: createHash('sha256').update(payload).digest('hex') }
+    putEngine()
+    put(SMALL, MIDDLE)
+    const { ctx, status, act } = await runtimeOn(mac(96), [SMALL, MIDDLE, next])
+
+    const downloading = act(`install:${next.id}`)
+    const during = await status()
+    expect(during.builtin?.busy).toBe(true)
+    expect(model(during, next.id).download).toEqual({ state: 'running' })
+    // A second download is refused in words, not ignored. Asking again for the same one is not an error.
+    put()
+    rmSync(modelFile(MIDDLE))
+    await expect(act(`install:${MIDDLE.id}`)).rejects.toThrow('Next is downloading. One download runs at a time: wait for it or cancel it first.')
+    await expect(act(`install:${next.id}`)).resolves.toBeUndefined()
+    put(MIDDLE)
+
+    // While it comes down the person picks another model that is already here.
+    await act(`use:${MIDDLE.id}`)
+    release()
+    await downloading
+    const after = await status()
+    // The download ends up on this computer, ready to use. It does not take the pick back.
+    expect(after).toMatchObject({ state: 'ready', defaultModel: MIDDLE.id })
+    expect(model(after, next.id)).toMatchObject({ onDisk: true, inUse: false })
+    expect(model(after, MIDDLE.id).inUse).toBe(true)
+    expect(new ModelChoice(choiceFile()).read()).toBe(MIDDLE.id)
+    await ctx.fiber.dispose()
+  })
+
+  it('says when a download was stopped by the person and when it failed', async () => {
+    let release: () => void = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    server = createServer((_request, response) => {
+      void held.then(() => {
+        response.writeHead(200, { 'content-length': 3 })
+        response.end('abc')
+      })
+    })
+    await new Promise<void>(resolve => server?.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server?.address() as AddressInfo).port}/next.gguf`
+    const next: LocalModel = { ...LARGE, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: '0'.repeat(64) }
+    putEngine()
+    put(SMALL)
+    const { ctx, status, act } = await runtimeOn(mac(96), [SMALL, next])
+
+    // Stopped by the person: paused, with nothing to resume from yet.
+    const first = act(`install:${next.id}`)
+    await act('cancel')
+    await first
+    expect(model(await status(), next.id).download).toEqual({ state: 'paused', percent: 0 })
+    expect((await status()).builtin?.busy).toBe(false)
+
+    // Asked again, it arrives and does not match its checksum: failed, and the sentence says why.
+    const second = act(`install:${next.id}`)
+    release()
+    await second
+    expect(model(await status(), next.id).download).toEqual({ state: 'failed', percent: 0, failure: 'The downloaded file did not match its checksum and was deleted. Try again.' })
+    // The model in use was never touched.
+    expect(await status()).toMatchObject({ state: 'ready', defaultModel: SMALL.id })
+    await ctx.fiber.dispose()
+  })
+})
+
 /**
  * Stands in for the engine's server: listens where it is told and says which
  * model it was started with. A model whose file name has `never` in it never

@@ -593,6 +593,64 @@ export interface RuntimeAction {
   confirm?: string
 }
 
+/**
+ * What the built-in runtime reports for the screen where a person chooses a local model: what this computer has,
+ * and where each model the app offers stands on it. Sizes are in GB, ready to show: a file in the GB it is sold
+ * in, memory in the GB the system reports. The screen formats them and decides nothing.
+ */
+export interface BuiltinView {
+  computer: {
+    /** The chip's name as the system gives it, such as "Apple M2 Max". */
+    chip?: string
+    /** "macOS", "Windows", "Linux", or what the system calls itself. */
+    system: string
+    arch: string
+    /** True on Apple Silicon, where the larger models are offered. */
+    appleSilicon: boolean
+    memoryGb: number
+    /** How much of the memory a local model may use. */
+    budgetGb: number
+    /** Free disk where the models are kept; absent when it could not be read. */
+    freeDiskGb?: number
+    /** Why no local model can run on it, when none can. */
+    blocked?: string
+  }
+  /** A download is running. One runs at a time. */
+  busy: boolean
+  /** The models offered, largest first, and any other model whose file is on this computer. */
+  models: BuiltinModelView[]
+}
+
+/** One local model as the screen lists it. */
+export interface BuiltinModelView {
+  id: string
+  label: string
+  sizeGb: number
+  /** It always reasons before it answers, so its answers start a moment later. */
+  thinks: boolean
+  /** The memory it was seen to take while running, on a computer that gives it the context it was measured with. */
+  usesGb?: number
+  /** What the rule counts for it: its file plus the reserve. */
+  needMemoryGb: number
+  /** The free disk it still needs: what is left to download, plus the margin. */
+  needDiskGb: number
+  /** What is on disk of it: the whole file, or what a download that stopped left. */
+  haveGb: number
+  /** The whole file is here and verified. */
+  onDisk: boolean
+  /** It answers for this computer. */
+  inUse: boolean
+  /** The one the app picks for this computer: the largest that fits. */
+  recommended: boolean
+  fitsMemory: boolean
+  fitsDisk: boolean
+  /** Set while it is loaded in memory. */
+  loaded?: { context: number }
+  download?: { state: 'running' | 'paused' | 'failed'; percent?: number; failure?: string }
+  /** Why this computer cannot run it at all: too little memory, or a system the larger models are not offered on. */
+  unavailable?: 'memory' | 'system'
+}
+
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
   /** Agents on this runtime can work in a folder with tools. */
@@ -617,6 +675,8 @@ export interface RuntimeStatus {
   defaultModel: string
   actions: RuntimeAction[]
   progress?: { label: string; percent?: number }
+  /** For the built-in model: this computer and its local models, for the screen that lists them. */
+  builtin?: BuiltinView
   /** For a subscription: its CLI's state, the vendor's login command, and the last connection test. */
   cli?: { installed: boolean; signedIn: boolean; connected: boolean; login: string; tested?: { ok: boolean; text: string } }
 }

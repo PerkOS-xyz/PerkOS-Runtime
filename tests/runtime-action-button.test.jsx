@@ -61,3 +61,29 @@ it('asks once more before deleting a model, and forgets the question when the pe
   // And the button asks again next time.
   expect(button('Delete GPT-OSS 20B (11.6 GB)').className).toBe('ghost')
 })
+
+it('stops asking by itself after a few seconds, and on Escape, even when the press came without focus', async () => {
+  vi.useFakeTimers()
+  try {
+    await render()
+    // A press that arrives with no focus on the button, as an assistive tool sends it.
+    expect(document.activeElement).not.toBe(button('Delete GPT-OSS 20B (11.6 GB)'))
+    await click('Delete GPT-OSS 20B (11.6 GB)')
+    // While it asks, it holds the focus: moving on is what puts it back.
+    expect(document.activeElement).toBe(button('Yes, delete GPT-OSS 20B'))
+
+    await act(async () => { vi.advanceTimersByTime(5900) })
+    expect(button('Yes, delete GPT-OSS 20B')).toBeDefined()
+    await act(async () => { vi.advanceTimersByTime(200) })
+    expect(button('Yes, delete GPT-OSS 20B')).toBeUndefined()
+    // A press now is a first press again: nothing is deleted.
+    await click('Delete GPT-OSS 20B (11.6 GB)')
+    expect(runtimes.act).not.toHaveBeenCalled()
+
+    await act(async () => button('Yes, delete GPT-OSS 20B').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(button('Yes, delete GPT-OSS 20B')).toBeUndefined()
+    expect(runtimes.act).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
+})

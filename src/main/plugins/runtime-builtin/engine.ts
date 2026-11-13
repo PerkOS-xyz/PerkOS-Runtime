@@ -50,7 +50,7 @@ const GIB = 1024 ** 3
  */
 export function unsupportedReason(platform: string = process.platform, arch: string = process.arch, memory: number = totalmem()): string | undefined {
   if (ENGINE_PINS[`${platform}-${arch}`] === undefined) return `The built-in model has no engine for ${platform} ${arch} yet.`
-  if (memory < 8 * GIB) return `The built-in model needs at least 8 GB of memory; this computer has ${(memory / GIB).toFixed(1)} GB.`
+  if (memory < 8 * GIB) return `A local model needs at least 8 GB of memory. This computer has ${Math.floor(memory / GIB)} GB.`
   return undefined
 }
 
