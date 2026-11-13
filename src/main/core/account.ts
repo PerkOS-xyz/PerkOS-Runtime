@@ -56,6 +56,11 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** Someone signed in or out on this computer. */
     'account/changed'(account: AccountView | undefined): void
+    /**
+     * A sign-in started waiting for the person in the browser, or stopped: it finished, failed, was cancelled or
+     * ran out of time. Every open view hears it, so one that did not start the sign-in still stops showing it.
+     */
+    'account/waiting'(waiting: boolean): void
   }
 }
 
@@ -151,7 +156,10 @@ export class Account extends Service {
       this.waiting = this.browserSignIn(signal === undefined ? giveUp.signal : AbortSignal.any([signal, giveUp.signal])).finally(() => {
         this.waiting = undefined
         if (this.giveUp === giveUp) this.giveUp = undefined
+        // Nobody is left to tell when the app itself is closing.
+        if (!this.closing.signal.aborted) this.ctx.emit('account/waiting', false)
       })
+      this.ctx.emit('account/waiting', true)
     }
     return this.waiting
   }

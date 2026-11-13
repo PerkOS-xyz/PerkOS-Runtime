@@ -272,11 +272,38 @@ it('never takes a sign-in page over an unencrypted address from a service on the
 
 it('gives up a waiting sign-in when the person cancels it, and says it is waiting meanwhile', async () => {
   const service = await account(() => undefined)
+  const said: boolean[] = []
+  ctx.on('account/waiting', waiting => said.push(waiting))
   const waiting = service.signIn()
   expect((await service.status()).signingIn).toBe(true)
+  expect(said).toEqual([true])
+  // A second view asking joins the same sign-in: nothing new started waiting.
+  void service.signIn().catch(() => undefined)
+  expect(said).toEqual([true])
   service.cancelSignIn()
   await expect(waiting).rejects.toThrow('The sign-in was cancelled.')
   expect((await service.status()).signingIn).toBe(false)
+  expect(said).toEqual([true, false])
   // Cancelling with nothing waiting does nothing.
   service.cancelSignIn()
+  expect(said).toEqual([true, false])
+})
+
+it('says when a sign-in starts and stops waiting, however it ends', async () => {
+  const said: boolean[] = []
+  ctx.on('account/waiting', waiting => said.push(waiting))
+  // It finishes.
+  const service = await account(signsIn)
+  await service.signIn()
+  expect(said).toEqual([true, false])
+  // Nobody comes back in time.
+  service.signOut()
+  await ctx.fiber.dispose()
+  ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  ctx.on('account/waiting', waiting => said.push(waiting))
+  const impatient = await account(() => undefined, 30)
+  await expect(impatient.signIn()).rejects.toThrow('in time')
+  expect(said).toEqual([true, false, true, false])
+  expect((await impatient.status()).signingIn).toBe(false)
 })
