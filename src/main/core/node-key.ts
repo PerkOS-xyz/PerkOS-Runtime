@@ -17,7 +17,7 @@
  * A computer with no keychain has no key and signs in as before, tied to
  * nothing.
  */
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import type { Secrets } from './secrets'
 
 /** Where the private half is kept in the keychain. */
@@ -26,7 +26,42 @@ const KEY = 'account/node-key'
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 
 /** The public half as a proof carries it: what the key is made of and nothing else. */
-interface PublicJwk { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+export interface PublicJwk { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+
+/** A public key someone sent, when it is a P-256 key and nothing more. Anything else, a private half included, is not one. */
+export function publicJwk(value: unknown): PublicJwk | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { kty, crv, x, y, d } = value as Record<string, unknown>
+  if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || typeof y !== 'string' || d !== undefined) return undefined
+  if (!/^[A-Za-z0-9_-]{43}$/.test(x) || !/^[A-Za-z0-9_-]{43}$/.test(y)) return undefined
+  return { kty, crv, x, y }
+}
+
+/** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
+export const thumbprintOf = (jwk: PublicJwk): string => createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${jwk.x}","y":"${jwk.y}"}`).digest('base64url')
+
+/**
+ * Read something a computer signed with its key.
+ * @param token - a compact JWT.
+ * @param jwk - the public key it must be signed with.
+ * @param typ - the kind of statement it must say it is.
+ * @returns what it says, or undefined when it is not that kind, or not signed by that key.
+ */
+export function signedBy(token: unknown, jwk: PublicJwk, typ: string): Record<string, unknown> | undefined {
+  if (typeof token !== 'string' || token.length > 4096) return undefined
+  const [head, body, signature] = token.split('.')
+  if (head === undefined || body === undefined || signature === undefined) return undefined
+  try {
+    const header = JSON.parse(Buffer.from(head, 'base64url').toString('utf8')) as Record<string, unknown>
+    if (header['alg'] !== 'ES256' || header['typ'] !== typ) return undefined
+    const good = verify('sha256', Buffer.from(`${head}.${body}`), { key: createPublicKey({ key: jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))
+    if (!good) return undefined
+    const claims: unknown = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
+    return typeof claims === 'object' && claims !== null && !Array.isArray(claims) ? claims as Record<string, unknown> : undefined
+  } catch {
+    return undefined
+  }
+}
 
 /** The request a proof is for. */
 export interface ProofFor {
@@ -39,7 +74,8 @@ export interface ProofFor {
 
 /** This computer's key: what proves a request came from it. */
 export class NodeKey {
-  private readonly jwk: PublicJwk
+  /** The public half: what another computer checks this one's signatures with. */
+  readonly jwk: PublicJwk
   /** The key's name (RFC 7638): what the service ties a session to. */
   readonly thumbprint: string
 
@@ -47,8 +83,18 @@ export class NodeKey {
     const { x, y } = createPublicKey(privateKey).export({ format: 'jwk' })
     if (typeof x !== 'string' || typeof y !== 'string') throw new Error('This is not a P-256 key.')
     this.jwk = { kty: 'EC', crv: 'P-256', x, y }
-    // The members in alphabetical order with no spaces, as the thumbprint is defined.
-    this.thumbprint = createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`).digest('base64url')
+    this.thumbprint = thumbprintOf(this.jwk)
+  }
+
+  /**
+   * Sign a statement with this computer's key.
+   * @param typ - the kind of statement, so it cannot be taken for another kind.
+   * @param claims - what it says.
+   * @returns a compact JWT. It does not carry the key: whoever reads it must already know which key to check it with.
+   */
+  sign(typ: string, claims: Record<string, unknown>): string {
+    const body = `${b64({ alg: 'ES256', typ })}.${b64(claims)}`
+    return `${body}.${sign('sha256', Buffer.from(body), { key: this.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
   }
 
   /**
