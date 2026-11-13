@@ -8,6 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
+import { freePort } from './free-port'
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -48,10 +49,9 @@ describe('remote access', () => {
   let remote: RemoteAccess
   let port = 0
   let base = ''
-  let next = 3190 + Math.floor(Math.random() * 400)
 
   beforeEach(async () => {
-    port = next++
+    port = await freePort()
     base = `http://127.0.0.1:${port}`
     dataDir = mkdtempSync(join(tmpdir(), 'perkos-remote-'))
     const web = join(dataDir, 'web')

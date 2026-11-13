@@ -15,6 +15,7 @@ import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
+import { freePort } from './free-port'
 
 const entry = (id: string, hash: string, path = `${id}.md`, deleted = false): SyncEntry => ({ id, path, hash, ...(deleted ? { deleted } : {}) })
 const map = (...entries: SyncEntry[]): Map<string, SyncEntry> => new Map(entries.map(item => [item.id, item]))
@@ -47,7 +48,6 @@ describe('deciding each note', () => {
 })
 
 interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
-let nextPort = 3950 + Math.floor(Math.random() * 300)
 const machines: Machine[] = []
 
 async function machine(serve: boolean): Promise<Machine> {
@@ -61,7 +61,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
-  const made: Machine = { ctx, dataDir, port: nextPort++ }
+  const made: Machine = { ctx, dataDir, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
