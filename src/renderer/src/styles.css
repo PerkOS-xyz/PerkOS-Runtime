@@ -259,6 +259,43 @@ button { cursor: pointer; }
 
 .models li { font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line); color: var(--text-muted); }
 
+/* ── built-in model: this computer and its models ─────────────────── */
+
+.local-grid .card.builtin { grid-column: 1 / -1; width: 100%; max-width: 860px; }
+
+.bm-machine { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; margin-top: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raised); }
+.bm-facts { display: flex; flex-wrap: wrap; gap: 8px 28px; flex: 1 1 320px; min-width: 0; margin: 0; }
+.bm-facts > div { min-width: 0; }
+.bm-facts dt { font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
+.bm-facts dd { margin: 2px 0 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 650; }
+.bm-check { display: inline-flex; align-items: center; gap: 6px; }
+.bm-check svg { width: 14px; height: 14px; color: var(--ember-soft); }
+.card .bm-checked { flex: 1 1 100%; margin: 0; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); animation: rise 420ms ease both; }
+.card .bm-checked.error-line { color: var(--danger); }
+
+.card .bm-why { margin: 10px 0 0; }
+.bm-title { margin-top: 14px; }
+.bm-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.bm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: rgba(13, 10, 9, 0.6); }
+.bm-row[data-recommended='true'] { border-color: rgba(255, 178, 122, 0.4); }
+.bm-row[data-in-use='true'] { border-color: rgba(127, 214, 163, 0.55); background: rgba(127, 214, 163, 0.05); }
+.bm-main { flex: 1 1 300px; min-width: 0; }
+.bm-main .option-where { margin-top: 2px; }
+.card .bm-status { margin: 6px 0 0; font-size: 13px; }
+.card .bm-note { margin: 4px 0 0; font-size: 12px; font-style: italic; color: var(--text-faint); }
+.bm-main .error-line { margin: 6px 0 0; }
+.bm-acts { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
+.bm-row .progress { flex: 1 1 100%; margin-top: 0; }
+.bm-row .progress-label { flex: 1 1 100%; margin-top: -6px; }
+.bm-row[data-paused='true'] .progress i { background: var(--off); }
+
+.bm-more { margin-top: 12px; }
+.bm-more summary { cursor: pointer; font-size: 13px; color: var(--text-muted); }
+.bm-more ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.bm-more li { padding: 8px 12px; border: 1px dashed var(--line-strong); border-radius: 10px; font-size: 13px; color: var(--text-muted); }
+
+.bm-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
 /* ── dialog ───────────────────────────────────────────────────────── */
 
 .scrim { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: rgba(6, 4, 3, 0.66); backdrop-filter: blur(6px); animation: rise 200ms ease both; }

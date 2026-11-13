@@ -1,0 +1,235 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { CircleAlert, RefreshCw } from 'lucide-react'
+import type { BuiltinModelView, BuiltinView } from '../../../shared/contract'
+import { RuntimeActionButton } from './RuntimeActionButton'
+
+/** A size as people read it: `18.6 GB`. */
+const gb = (value: number): string => `${value.toFixed(1)} GB`
+/** A computer's memory the way its owner knows it: `96 GB`. */
+const whole = (value: number): string => `${Math.round(value)} GB`
+const clock = (at: number): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/** What the strip shows about the computer, as text, so two readings can be compared. */
+function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
+  const chip = computer.chip ?? (computer.appleSilicon ? 'Apple Silicon' : computer.system === 'macOS' ? 'Intel Mac' : `${computer.system}, ${computer.arch}`)
+  return { chip, memory: whole(computer.memoryGb), disk: computer.freeDiskGb === undefined ? undefined : gb(computer.freeDiskGb) }
+}
+
+/** The sentence under a model's name: where it stands and what pressing its button does. */
+function statusOf(model: BuiltinModelView, view: BuiltinView, current: BuiltinModelView | undefined): string {
+  const { download } = model
+  if (download?.state === 'running') return current === undefined ? 'Downloading. You can use it as soon as it is ready.' : `Downloading. ${current.label} stays in use until this one is ready.`
+  if (download?.state === 'paused') return `Paused at ${gb(model.haveGb)} of ${gb(model.sizeGb)}. Resume to continue where it stopped.`
+  if (download?.state === 'failed') return model.haveGb > 0 ? `Trying again continues from ${gb(model.haveGb)}.` : ''
+  if (model.inUse) return model.loaded === undefined ? 'In use. It loads when an agent talks.' : `In use. Loaded now, ${model.loaded.context.toLocaleString('en-US')} tokens of context.`
+  if (model.onDisk) return model.fitsMemory ? 'On this computer. Ready to use.' : 'On this computer but too big for its memory. You can delete it.'
+  if (!model.fitsDisk) return `Not enough free disk. Needs ${gb(model.needDiskGb)} free, you have ${view.computer.freeDiskGb === undefined ? 'less' : gb(view.computer.freeDiskGb)}.`
+  if (view.busy) return 'Waiting. Only one download runs at a time.'
+  if (model.recommended) return `Recommended: the biggest this computer has room for.${current === undefined ? '' : ' Your current model keeps working while it downloads.'}`
+  const recommended = view.models.find(each => each.recommended)
+  return recommended !== undefined && model.sizeGb < recommended.sizeGb ? 'A smaller choice that uses less memory and disk.' : 'Not downloaded.'
+}
+
+/**
+ * Settings, Models: the built-in model's card. What this computer has, why
+ * these models, and one row per model with where it stands and what can be
+ * done with it. Nothing here downloads, switches or deletes by itself.
+ *
+ * @param view - what the runtime read: the computer and its models.
+ * @param onAct - run one of the runtime's actions; resolves to whether it worked.
+ * @param onCheck - read the computer again.
+ */
+export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onAct: (actionId: string) => Promise<boolean>; onCheck: () => Promise<unknown> }) {
+  const title = useId()
+  const [checking, setChecking] = useState(false)
+  const [checked, setChecked] = useState<{ text: string; failed?: boolean } | undefined>()
+  const [said, setSaid] = useState('')
+  const rows = useRef(new Map<string, HTMLLIElement>())
+  const latest = useRef(view)
+  latest.current = view
+
+  // A download that ended is said once, for people who cannot see the row change.
+  const before = useRef(view.models)
+  useEffect(() => {
+    for (const model of view.models) {
+      const was = before.current.find(each => each.id === model.id)
+      if (was?.download?.state !== 'running' || model.download?.state === 'running') continue
+      if (model.onDisk) setSaid(`${model.label} is ready${model.inUse ? ' and in use' : ''}.`)
+      else setSaid(model.download?.state === 'failed' ? `Download of ${model.label} stopped.` : `Download of ${model.label} paused.`)
+    }
+    before.current = view.models
+  }, [view.models])
+
+  const now = facts(view.computer)
+  const current = view.models.find(model => model.inUse)
+  const listed = view.models.filter(model => model.unavailable === undefined)
+  const cannot = view.models.filter(model => model.unavailable !== undefined)
+  const smallest = listed.at(-1)
+  // Nothing here to use and no room to get anything: say how much room the smallest needs.
+  const noRoom = listed.length > 0 && listed.every(model => !model.onDisk && !model.fitsDisk) && view.computer.freeDiskGb !== undefined && smallest !== undefined
+  const share = Math.round((view.computer.budgetGb / view.computer.memoryGb) * 100)
+
+  const check = async (): Promise<void> => {
+    const was = facts(latest.current.computer)
+    setChecking(true)
+    try {
+      // Long enough to see that something happened.
+      await Promise.all([onCheck(), wait(600)])
+      const is = facts(latest.current.computer)
+      const changes = [
+        ...(is.disk !== was.disk && is.disk !== undefined ? [`Free disk is now ${is.disk}${was.disk === undefined ? '' : ` (was ${was.disk})`}.`] : []),
+        ...(is.memory !== was.memory ? [`Memory is now ${is.memory} (was ${was.memory}).`] : []),
+      ]
+      const text = `Checked at ${clock(Date.now())}. ${changes.length === 0 ? 'Nothing changed.' : changes.join(' ')}`
+      setChecked({ text })
+      setSaid(text)
+    } catch (reason) {
+      setChecked({ text: `Could not check this computer. ${reason instanceof Error ? reason.message : String(reason)}`, failed: true })
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  /** Run an action of a row, say what happened, and keep the keyboard on that row. */
+  const run = async (model: BuiltinModelView, actionId: string, done: string, focusRow = false): Promise<void> => {
+    if (!(await onAct(actionId))) return
+    setSaid(done)
+    if (focusRow) rows.current.get(model.id)?.focus()
+  }
+
+  const actionsOf = (model: BuiltinModelView): ReactNode => {
+    const { download } = model
+    if (download?.state === 'running') {
+      return <button key="main" type="button" className="ghost" aria-label={`Cancel download of ${model.label}`} onClick={() => void run(model, 'cancel', `Download of ${model.label} paused.`)}>Cancel</button>
+    }
+    if (model.inUse) {
+      if (model.loaded === undefined) return null
+      return <button key="main" type="button" className="ghost" aria-label={`Free memory used by ${model.label}. It starts again when an agent talks.`} onClick={() => void run(model, 'stop', `${model.label} left memory. It starts again when an agent talks.`, true)}>Free memory</button>
+    }
+    if (model.onDisk) {
+      return (
+        <>
+          {model.fitsMemory && <button type="button" className="ghost" aria-label={`Use ${model.label}`} onClick={() => void run(model, `use:${model.id}`, `${model.label} is now in use. It loads when an agent talks.`, true)}>Use</button>}
+          <RuntimeActionButton
+            action={{ id: `remove:${model.id}`, label: 'Delete', confirm: `Yes, delete ${model.label}` }}
+            name={`Delete ${model.label}, frees ${gb(model.sizeGb)}`}
+            onRun={() => void run(model, `remove:${model.id}`, `${model.label} deleted. ${gb(model.sizeGb)} freed.`, true)}
+          />
+        </>
+      )
+    }
+    // One download at a time, and none without room for it: the sentence in the row says which.
+    if (!model.fitsDisk || view.busy) return null
+    const again = download !== undefined
+    const label = !again ? 'Download' : model.haveGb > 0 ? 'Resume' : 'Try again'
+    const name = !again ? `Download ${model.label}, ${gb(model.sizeGb)}` : model.haveGb > 0 ? `Resume download of ${model.label}` : `Try downloading ${model.label} again`
+    // The app offers; it only points at one button, and only while nothing is in use.
+    const primary = current === undefined && (again || model.recommended)
+    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
+  }
+
+  return (
+    <>
+      <p>Runs on this computer with no other app, no account and no key. Nothing downloads, switches or deletes until you say so.</p>
+
+      <div className="bm-machine" role="group" aria-label={`This computer: ${now.chip}, ${now.memory} of memory, ${now.disk === undefined ? 'free disk unknown' : `${now.disk} free disk`}`}>
+        <dl className="bm-facts">
+          <div><dt>Chip</dt><dd title={now.chip}>{now.chip}</dd></div>
+          <div><dt>Memory</dt><dd>{now.memory}</dd></div>
+          <div><dt>Free disk</dt><dd>{now.disk ?? 'Unknown'}</dd></div>
+        </dl>
+        <button type="button" className="ghost bm-check" disabled={checking} onClick={() => void check()}>
+          <RefreshCw aria-hidden="true" />{checking ? 'Checking…' : 'Check this computer'}
+        </button>
+        {checked !== undefined && (checked.failed === true ? <p className="error-line bm-checked" role="alert">{checked.text}</p> : <p className="bm-checked">{checked.text}</p>)}
+      </div>
+      {now.disk === undefined && <p className="hint bm-why">Free disk could not be read. Downloads are still allowed.</p>}
+
+      {view.computer.blocked !== undefined
+        ? <p>{view.computer.blocked} The free online models and your subscriptions below still work.</p>
+        : (
+          <>
+            <p className="hint bm-why">
+              {view.computer.appleSilicon
+                ? `We list only models we have tested here. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
+                : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
+            </p>
+            {noRoom && (
+              <p className="conn-detail">
+                <CircleAlert aria-hidden="true" />
+                <span>Not enough free disk. Free up at least {gb(smallest.needDiskGb - (view.computer.freeDiskGb ?? 0))} to download {smallest.label}. Then press Check this computer.</span>
+              </p>
+            )}
+            <div className="conn-eyebrow bm-title" id={title}>Models for this computer</div>
+            <ul className="bm-list" aria-labelledby={title}>
+              {listed.map(model => {
+                const status = statusOf(model, view, current)
+                const percent = model.download?.percent
+                const progress = model.download === undefined || model.download.state === 'failed' ? undefined
+                  : percent === undefined ? 'Starting download'
+                  : `${percent}% · ${gb(model.haveGb)} of ${gb(model.sizeGb)}${model.download.state === 'paused' ? ' · paused' : ''}`
+                return (
+                  <li
+                    key={model.id}
+                    className="bm-row"
+                    tabIndex={-1}
+                    aria-labelledby={`${title}-${model.id}`}
+                    data-in-use={model.inUse}
+                    data-recommended={model.recommended && !model.inUse}
+                    data-paused={model.download?.state === 'paused'}
+                    ref={node => { if (node === null) rows.current.delete(model.id); else rows.current.set(model.id, node) }}
+                  >
+                    <div className="bm-main">
+                      <div className="option-head">
+                        <strong id={`${title}-${model.id}`}>{model.label}</strong>
+                        {model.inUse ? <span className="option-tag ok">In use</span> : model.recommended ? <span className="option-tag">Recommended</span> : null}
+                      </div>
+                      <div className="option-where">
+                        {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
+                      </div>
+                      {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
+                      {status !== '' && <p className="bm-status">{status}</p>}
+                      {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
+                    </div>
+                    <div className="bm-acts">{actionsOf(model)}</div>
+                    {progress !== undefined && (
+                      <>
+                        <div
+                          className="progress"
+                          role="progressbar"
+                          aria-label={`Downloading ${model.label}`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={percent ?? 0}
+                          aria-valuetext={percent === undefined ? 'Starting' : `${percent} percent, ${gb(model.haveGb)} of ${gb(model.sizeGb)}`}
+                        >
+                          <i style={{ width: `${percent ?? 4}%` }} />
+                        </div>
+                        <div className="progress-label">{progress}</div>
+                      </>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+            {current !== undefined && listed.some(model => model.onDisk && !model.inUse) && <p className="hint bm-why">The model in use cannot be deleted. Use another one first.</p>}
+            {cannot.length > 0 && (
+              <details className="bm-more">
+                <summary>Models this computer cannot run ({cannot.length})</summary>
+                <ul>
+                  {cannot.map(model => (
+                    <li key={model.id}>
+                      <div>{model.label} · {gb(model.sizeGb)}</div>
+                      <div>{model.unavailable === 'system' ? 'Needs an Apple Silicon Mac.' : `Needs about ${gb(model.needMemoryGb)} of memory. This computer can use about ${gb(view.computer.budgetGb)}.`}</div>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </>
+        )}
+      <p className="bm-sr" role="status">{said}</p>
+    </>
+  )
+}

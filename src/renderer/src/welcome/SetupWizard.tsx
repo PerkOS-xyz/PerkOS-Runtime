@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Bot, ConnectionView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { hasModel, runtimeForSparky } from '../../../shared/setup'
+import { RuntimeActionButton } from '../settings/RuntimeActionButton'
 import sparkyHead from '../avatars/sparky-head.webp'
 
 /** The free provider the wizard connects in one click: it needs no account and no key. */
@@ -79,9 +80,7 @@ export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConne
                 )}
                 <div className="option-actions">
                   {runtime.state === 'ready' && !inUse && sparky !== undefined && <button type="button" className="ghost" onClick={() => use(runtime.id)}>Use for Sparky</button>}
-                  {runtime.state !== 'ready' && !free && runtime.actions.map(action => (
-                    <button key={action.id} type="button" className={action.primary === true ? 'primary' : 'ghost'} onClick={() => act(runtime, action)}>{action.label}</button>
-                  ))}
+                  {runtime.state !== 'ready' && !free && runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => act(runtime, action)} />)}
                   {free && runtime.state !== 'ready' && keyless !== undefined && (
                     <button type="button" className="primary" disabled={connecting} onClick={connectKeyless}>{connecting ? 'Connecting…' : `Connect ${keyless.label}`}</button>
                   )}

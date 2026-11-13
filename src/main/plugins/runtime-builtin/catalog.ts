@@ -80,23 +80,29 @@ export interface LocalModel {
    * the answer starts a moment later: worth saying where the model is offered.
    */
   readonly thinks: boolean
+  /**
+   * The memory it was seen to take while running, in the GB a system reports, with the 65,536-token context
+   * the app gives it on a computer with 16 GB or more. Absent until it is measured.
+   */
+  readonly usesGb?: number
 }
 
-const pinned = (id: string, label: string, repo: string, commit: string, file: string, bytes: number, sha256: string, seen: { proven?: boolean; thinks?: boolean } = {}): LocalModel => ({
+const pinned = (id: string, label: string, repo: string, commit: string, file: string, bytes: number, sha256: string, seen: { proven?: boolean; thinks?: boolean; usesGb?: number } = {}): LocalModel => ({
   id, label, file, bytes, sha256, proven: seen.proven ?? false, thinks: seen.thinks ?? false,
+  ...(seen.usesGb === undefined ? {} : { usesGb: seen.usesGb }),
   url: `https://huggingface.co/${repo}/resolve/${commit}/${file}`,
 })
 
 /** Every model this app knows, smallest first. */
 export const LOCAL_MODELS: readonly LocalModel[] = [
-  pinned('qwen3.5-4b', 'Qwen3.5 4B', 'unsloth/Qwen3.5-4B-GGUF', 'e87f176479d0855a907a41277aca2f8ee7a09523', 'Qwen3.5-4B-Q4_K_M.gguf', 2740937888, '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4', { proven: true }),
+  pinned('qwen3.5-4b', 'Qwen3.5 4B', 'unsloth/Qwen3.5-4B-GGUF', 'e87f176479d0855a907a41277aca2f8ee7a09523', 'Qwen3.5-4B-Q4_K_M.gguf', 2740937888, '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4', { proven: true, usesGb: 5.3 }),
   pinned('qwen3.5-9b', 'Qwen3.5 9B', 'unsloth/Qwen3.5-9B-GGUF', '3885219b6810b007914f3a7950a8d1b469d598a5', 'Qwen3.5-9B-Q4_K_M.gguf', 5680522464, '03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8'),
   pinned('gemma-4-12b', 'Gemma 4 12B', 'unsloth/gemma-4-12b-it-GGUF', 'fc034cfff751157913579611efad8462ac1be606', 'gemma-4-12b-it-Q4_K_M.gguf', 7121861440, '0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42'),
-  pinned('gpt-oss-20b', 'GPT-OSS 20B', 'unsloth/gpt-oss-20b-GGUF', 'd449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4', 'gpt-oss-20b-Q4_K_M.gguf', 11624759488, 'c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f', { proven: true, thinks: true }),
+  pinned('gpt-oss-20b', 'GPT-OSS 20B', 'unsloth/gpt-oss-20b-GGUF', 'd449b42d93e1c2c7bda5312f5c25c8fb91dfa9b4', 'gpt-oss-20b-Q4_K_M.gguf', 11624759488, 'c27536640e410032865dc68781d80a08b98f8db5e93575919af8ccc0568aeb4f', { proven: true, thinks: true, usesGb: 12.4 }),
   pinned('mistral-small-3.2-24b', 'Mistral Small 3.2 24B', 'unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF', 'b750ec2299225e492f1bd27cab88a0a595fa848f', 'Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf', 14333922848, 'a3cc56310807ed0d145eaf9f018ccda9ae7ad8edb41ec870aa2454b0d4700b3c'),
   pinned('qwen3.8-27b', 'Qwen3.8 27B', 'unsloth/Qwen3.8-27B-GGUF', '4af51b3542f775b0a8e4b310bfb3f17e01c306c9', 'Qwen3.8-27B-UD-Q4_K_M.gguf', 16564259744, '1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529'),
   pinned('gemma-4-26b-a4b', 'Gemma 4 26B A4B', 'unsloth/gemma-4-26B-A4B-it-GGUF', 'c099eb48e663fd284577b04978a94ffccb261841', 'gemma-4-26B-A4B-it-UD-Q4_K_M.gguf', 16947541728, 'f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f'),
-  pinned('qwen3-coder-30b-a3b', 'Qwen3-Coder 30B A3B', 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF', 'b17cb02dd882d5b6ab62fc777ad2995f19668350', 'Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf', 18556689568, 'fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad', { proven: true }),
+  pinned('qwen3-coder-30b-a3b', 'Qwen3-Coder 30B A3B', 'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF', 'b17cb02dd882d5b6ab62fc777ad2995f19668350', 'Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf', 18556689568, 'fadc3e5f8d42bf7e894a785b05082e47daee4df26680389817e2093056f088ad', { proven: true, usesGb: 20.9 }),
   pinned('qwen3.6-35b-a3b', 'Qwen3.6 35B A3B', 'unsloth/Qwen3.6-35B-A3B-GGUF', 'a483e9e6cbd595906af30beda3187c2663a1118c', 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf', 22134528992, 'ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61'),
 ]
 
@@ -123,6 +129,12 @@ export function fitsMemory(model: LocalModel, memory: number): boolean {
   return model.bytes / GB + reserveGb(model) <= (memory / GIB) * MEMORY_SHARE
 }
 
+/** What the rule counts for a model, in GB: its file plus the reserve. For telling a person why one fits or not. */
+export const neededGb = (model: LocalModel): number => model.bytes / GB + reserveGb(model)
+
+/** The free disk a model still needs, in GB, when this many of its bytes are already there. */
+export const diskNeededGb = (model: LocalModel, have = 0): number => (have >= model.bytes ? 0 : (model.bytes - have + DISK_MARGIN) / GB)
+
 /**
  * Whether a model fits on a disk with this many bytes free. Unknown free space is not a reason to refuse.
  * @param have - bytes of the model already there: the whole file, or a download that was paused. They need no room again.
@@ -140,6 +152,8 @@ export interface Computer {
   memory: number
   /** Free bytes where the models are kept, when it could be read. */
   freeDisk?: number
+  /** The chip's name as the system gives it, such as "Apple M2 Max". For showing, never for the rule. */
+  chip?: string
   /** Bytes of each model already on that disk, by model id. */
   have?: Readonly<Record<string, number>>
 }
