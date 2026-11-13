@@ -1,0 +1,474 @@
+/**
+ * Two computers signed in to the same PerkOS account link with no code: each
+ * shows the sign-in service's statement that it belongs to the account and
+ * signs a number the other just made up.
+ */
+import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { Account } from '../src/main/core/account'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { fileBox } from '../src/main/core/file-box'
+import { NodeKey } from '../src/main/core/node-key'
+import { Nodes } from '../src/main/core/nodes'
+import { Orgs } from '../src/main/core/orgs'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Secrets } from '../src/main/core/secrets'
+import { LINK_PROOF, RemoteAccess } from '../src/main/remote'
+
+const JULIA = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
+const OTHER = 'EsXvSdkQ9mTn3pRw7uYb2cHj5LfA8Zg4VxKq1oN6SLA1'
+
+interface Computer { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number; address: string }
+const running: Computer[] = []
+
+// The sign-in service, as much of it as two computers need to know each other.
+let service: Server
+let issuer = ''
+let serviceKey: KeyObject
+let jwks: Record<string, unknown>
+let up = true
+let minted = 0
+/** Whether the service says which computer a session is, as it does today. */
+let certifies = true
+/** How many times the service was asked for its public keys. */
+let keysAsked = 0
+/** Computers the service knows, by the key each signed in with. */
+const devices = new Map<string, { id: string; wallet: string; name: string; nodeId: string }>()
+/** Sessions by refresh token, and whose computer each access token is. */
+const sessions = new Map<string, { jkt: string; wallet: string; said: Record<string, string> }>()
+const accessTokens = new Map<string, string>()
+/** Computers the person took out of the account. */
+const takenOut = new Set<string>()
+
+const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
+const jwt = (header: Record<string, unknown>, claims: Record<string, unknown>, key: KeyObject): string => {
+  const body = `${b64(header)}.${b64(claims)}`
+  return `${body}.${sign('sha256', Buffer.from(body), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
+}
+/** A statement as the service signs one, or one a test bends. */
+function statement(over: Record<string, unknown>, options: { typ?: string; signer?: KeyObject; kid?: string } = {}): string {
+  const now = Math.floor(Date.now() / 1000)
+  return jwt({ alg: 'ES256', kid: options.kid ?? 'service-key', typ: options.typ ?? 'device+jwt' }, { iss: issuer, aud: 'perkos-runtime', typ: 'device', wallet_chain: 'solana', iat: now, exp: now + 7 * 24 * 3600, ...over }, options.signer ?? serviceKey)
+}
+
+function tokens(jkt: string, wallet: string, said: Record<string, string>): Record<string, unknown> {
+  minted += 1
+  const known = devices.get(jkt) ?? { id: `device-${devices.size + 1}`, wallet, name: said['node_name'] ?? 'A computer', nodeId: said['node_id'] ?? '' }
+  devices.set(jkt, known)
+  sessions.set(`refresh-${minted}`, { jkt, wallet, said })
+  accessTokens.set(`access-${minted}`, known.id)
+  const now = Math.floor(Date.now() / 1000)
+  return {
+    id_token: jwt({ alg: 'ES256', kid: 'service-key', typ: 'JWT' }, { iss: issuer, aud: 'perkos-runtime', sub: wallet, wallet_chain: 'solana', exp: now + 600 }, serviceKey),
+    access_token: `access-${minted}`, token_type: 'DPoP', refresh_token: `refresh-${minted}`, expires_in: 900, device_id: known.id,
+    ...(certifies ? { device_certificate: statement({ sub: wallet, device_id: known.id, node_id: known.nodeId, node_name: known.name, cnf: { jkt } }) } : {}),
+  }
+}
+
+beforeEach(async () => {
+  up = true
+  minted = 0
+  certifies = true
+  keysAsked = 0
+  devices.clear()
+  sessions.clear()
+  accessTokens.clear()
+  takenOut.clear()
+  const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  serviceKey = pair.privateKey
+  jwks = { keys: [{ ...pair.publicKey.export({ format: 'jwk' }), kid: 'service-key', alg: 'ES256', use: 'sig' }] }
+  service = createServer((request, response) => {
+    const send = (status: number, body: unknown): void => { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(body)) }
+    // With no connection nothing answers.
+    if (!up) return request.socket.destroy()
+    if (request.url === '/jwks.json') { keysAsked += 1; return send(200, jwks) }
+    if (request.url === '/.well-known/oauth-authorization-server') return send(200, { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code'], devices_endpoint: `${issuer}/oauth2/devices` })
+    let raw = ''
+    request.on('data', chunk => { raw += String(chunk) })
+    request.on('end', () => {
+      if (request.url === '/oauth2/devices') {
+        const mine = accessTokens.get(String(request.headers['authorization'] ?? '').split(' ')[1] ?? '')
+        const wallet = [...devices.values()].find(each => each.id === mine)?.wallet
+        if (wallet === undefined) return send(401, { error: 'invalid_token' })
+        return send(200, { devices: [...devices.values()].filter(each => each.wallet === wallet && !takenOut.has(each.id)).map(each => ({ device_id: each.id, node_id: each.nodeId, name: each.name, first_seen_at: '2026-11-13T15:00:00.000Z', last_seen_at: '2026-11-13T15:00:00.000Z', current: each.id === mine })) })
+      }
+      if (request.url !== '/oauth2/token') return send(404, { error: 'not_found' })
+      const body = JSON.parse(raw) as Record<string, string>
+      const proof = String(request.headers['dpop'] ?? '').split('.')[0] ?? ''
+      const { x, y } = (JSON.parse(Buffer.from(proof, 'base64url').toString() || '{}') as { jwk?: { x: string; y: string } }).jwk ?? { x: '', y: '' }
+      const jkt = createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`).digest('base64url')
+      if (body['grant_type'] === 'refresh_token') {
+        const session = sessions.get(body['refresh_token'] ?? '')
+        if (session === undefined || session.jkt !== jkt || takenOut.has(devices.get(jkt)?.id ?? '')) return send(400, { error: 'invalid_grant' })
+        sessions.delete(body['refresh_token'] ?? '')
+        return send(200, tokens(jkt, session.wallet, session.said))
+      }
+      // The page hands the browser a code; here the code is simply the wallet that signed in.
+      send(200, tokens(jkt, body['code'] ?? '', body))
+    })
+  })
+  await new Promise<void>(resolve => service.listen(0, '127.0.0.1', () => resolve()))
+  issuer = `http://127.0.0.1:${(service.address() as AddressInfo).port}`
+})
+
+afterEach(async () => {
+  vi.useRealTimers()
+  for (const machine of running.splice(0)) {
+    await machine.remote?.dispose()
+    await machine.ctx.fiber.dispose()
+    rmSync(machine.dataDir, { recursive: true, force: true })
+  }
+  service.closeAllConnections()
+  await new Promise(resolve => service.close(resolve))
+})
+
+/** A port nothing listens on, asked from the system: suites run side by side, and a made-up number may be someone's. */
+async function freePort(): Promise<number> {
+  const probe = createServer()
+  await new Promise<void>(resolve => probe.listen(0, () => resolve()))
+  const { port } = probe.address() as AddressInfo
+  await new Promise(resolve => probe.close(resolve))
+  return port
+}
+
+/**
+ * A computer with PerkOS Runtime's core and the account service.
+ * @param wallet - the wallet it signs in with; none leaves it signed out.
+ * @param serve - whether Devices is turned on there, so another computer can reach it.
+ */
+async function computer(options: { wallet?: string; serve?: boolean; dataDir?: string } = {}): Promise<Computer> {
+  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'perkos-link-account-'))
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  const wallet = options.wallet
+  const browser = (url: string): void => {
+    const asked = new URL(url)
+    void fetch(`${asked.searchParams.get('redirect_uri')}?code=${wallet}&state=${asked.searchParams.get('state')}`).catch(() => undefined)
+  }
+  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0 })
+  if (wallet !== undefined && ctx.account.get() === undefined) await ctx.account.signIn()
+  const port = await freePort()
+  const machine: Computer = { ctx, dataDir, port, address: `127.0.0.1:${port}` }
+  if (options.serve === true) {
+    machine.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await machine.remote.enable()
+  }
+  running.push(machine)
+  return machine
+}
+
+async function until(check: () => boolean, ms = 4000): Promise<void> {
+  const end = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+/** The devices a computer has let in, as it wrote them down. */
+const letIn = (machine: Computer): Array<{ name: string; nodeId?: string }> => {
+  const file = join(machine.dataDir, 'devices.json')
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Array<{ name: string; nodeId?: string }> : []
+}
+const post = async (machine: Computer, path: string, body: unknown): Promise<{ status: number; body: Record<string, any> }> => {
+  const answer = await fetch(`http://${machine.address}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  return { status: answer.status, body: await answer.json().catch(() => ({})) as Record<string, any> }
+}
+
+it('links two computers of the same account with no code, and they connect', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+
+  const node = await laptop.ctx.nodes.link(home.address, '')
+  expect(node.id).toBe(home.ctx.nodes.self().id)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  // The other computer let this one in as the computer its account knows, with no code ever opened there.
+  expect(letIn(home)).toMatchObject([{ nodeId: laptop.ctx.nodes.self().id }])
+  expect(home.remote?.status().pairing).toBeUndefined()
+  // The link's token is in the keychain like any other link's.
+  expect(await laptop.ctx.secrets.get(`node/${node.id}`)).toMatch(/^[\w-]{43}$/)
+})
+
+it('links with nothing but what the two computers already hold, when neither can reach PerkOS', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  // Both apps close, and open again with no connection: nothing is in memory, only what was written down.
+  await home.remote?.dispose()
+  await home.ctx.fiber.dispose()
+  await laptop.ctx.fiber.dispose()
+  running.length = 0
+  up = false
+  const homeAgain = await computer({ dataDir: home.dataDir, serve: true })
+  const laptopAgain = await computer({ dataDir: laptop.dataDir })
+  expect(laptopAgain.ctx.account.get()).toMatchObject({ wallet: JULIA })
+
+  await laptopAgain.ctx.nodes.link(homeAgain.address, '')
+  await until(() => laptopAgain.ctx.nodes.list()[0]?.state === 'online')
+  expect(letIn(homeAgain)).toHaveLength(1)
+})
+
+it('refuses a computer of another account, and one that was taken out of this one', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const stranger = await computer({ wallet: OTHER })
+  await expect(stranger.ctx.nodes.link(home.address, '')).rejects.toThrow('That computer is signed in to another PerkOS account. Link it with a code.')
+
+  const laptop = await computer({ wallet: JULIA })
+  takenOut.add(laptop.ctx.account.device()!.deviceId)
+  // Its statement is still good for days; the account's list is what says it is out.
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer was taken out of the PerkOS account. Sign in again here, or link it with a code.')
+  expect(letIn(home)).toEqual([])
+  expect(laptop.ctx.nodes.list()).toEqual([])
+  expect(stranger.ctx.nodes.list()).toEqual([])
+})
+
+it('refuses to be linked by the account when the other computer was taken out of it', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  takenOut.add(home.ctx.account.device()!.deviceId)
+  // Its statement is the service's own and still good, so it is this computer that asks the account and stops.
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('That computer was taken out of your PerkOS account. Sign in on it again, or link it with a code.')
+  expect(letIn(home)).toEqual([])
+  expect(laptop.ctx.nodes.list()).toEqual([])
+})
+
+it('says what to do when one of the two is not signed in, or does not know this way of linking', async () => {
+  const signedOut = await computer({ serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await expect(laptop.ctx.nodes.link(signedOut.address, '')).rejects.toThrow('That computer is not signed in to PerkOS with a key of its own. Sign in there, or link it with a code.')
+
+  const home = await computer({ wallet: JULIA, serve: true })
+  const nobody = await computer()
+  await expect(nobody.ctx.nodes.link(home.address, '')).rejects.toThrow('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
+  // A computer in no account vouches for nobody, whatever it is shown.
+  const shown = (await laptop.ctx.account.linking())!
+  expect(await nobody.ctx.account.peer(shown.certificate, shown.key.jwk)).toEqual({ refused: 'signed-out' })
+  expect(await home.ctx.account.peer(shown.certificate, shown.key.jwk)).toMatchObject({ deviceId: shown.deviceId, nodeId: laptop.ctx.nodes.self().id })
+
+  // A computer that has not been updated answers this address as any unknown one.
+  const old = createServer((_request, response) => { response.writeHead(404).end() })
+  await new Promise<void>(resolve => old.listen(0, '127.0.0.1', () => resolve()))
+  try {
+    await expect(laptop.ctx.nodes.link(`127.0.0.1:${(old.address() as AddressInfo).port}`, '')).rejects.toThrow('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
+  } finally {
+    await new Promise(resolve => old.close(resolve))
+  }
+  // And a code still links two computers, whatever their accounts.
+  const code = home.remote?.pair().pairing?.code ?? ''
+  expect((await nobody.ctx.nodes.link(home.address, code)).id).toBe(home.ctx.nodes.self().id)
+})
+
+it('lets nobody in with a statement alone: the key it names has to sign', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const own = (await laptop.ctx.account.linking())!
+  const thief = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const nonce = randomBytes(32).toString('base64url')
+
+  // The laptop's statement with someone else's key: it does not name that key.
+  expect(await post(home, '/pair/account', { certificate: own.certificate, jwk: thief.jwk, nonce })).toMatchObject({ status: 403 })
+  // With the laptop's own public key, which anyone may have seen, the first step goes through. It lets nobody in.
+  const started = await post(home, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+  expect(started.status).toBe(200)
+  expect(letIn(home)).toEqual([])
+  const homeId = home.ctx.account.device()!.deviceId
+  const claims = { use: 'perkos-link', nonce: started.body['nonce'], from: own.deviceId, to: homeId }
+
+  // Signed with another key: refused, and the try is spent.
+  expect(await post(home, '/pair/account/finish', { challenge: started.body['challenge'], proof: thief.sign(LINK_PROOF, claims) })).toMatchObject({ status: 401, body: { error: 'This computer could not prove it holds its key. Nothing was linked.' } })
+  expect(await post(home, '/pair/account/finish', { challenge: started.body['challenge'], proof: own.key.sign(LINK_PROOF, claims) })).toMatchObject({ status: 410 })
+
+  // The right key, signing the wrong thing: another number, another computer, another kind of statement.
+  for (const [what, proof] of [
+    ['another number', (n: string) => own.key.sign(LINK_PROOF, { ...claims, nonce: `${n}x` })],
+    ['for another computer', (n: string) => own.key.sign(LINK_PROOF, { ...claims, nonce: n, to: 'device-99' })],
+    ['as another computer', (n: string) => own.key.sign(LINK_PROOF, { ...claims, nonce: n, from: 'device-99' })],
+    ['a proof for the token endpoint', (n: string) => own.key.sign('dpop+jwt', { ...claims, nonce: n })],
+    ['not about linking', (n: string) => own.key.sign(LINK_PROOF, { ...claims, nonce: n, use: 'something-else' })],
+  ] as const) {
+    const again = await post(home, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+    expect((await post(home, '/pair/account/finish', { challenge: again.body['challenge'], proof: proof(again.body['nonce']) })).status, what).toBe(401)
+  }
+  expect(letIn(home)).toEqual([])
+
+  // A link that was started has a minute to finish.
+  const slow = await post(home, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 })
+  expect(await post(home, '/pair/account/finish', { challenge: slow.body['challenge'], proof: own.key.sign(LINK_PROOF, { ...claims, nonce: slow.body['nonce'] }) })).toMatchObject({ status: 410, body: { error: 'That link ran out. Start it again.' } })
+  expect(letIn(home)).toEqual([])
+})
+
+it('takes no statement that is not the service\'s own, still good, and about this account', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const good = { sub: JULIA, device_id: 'device-7', node_id: 'node-7', node_name: 'Made up', cnf: { jkt: key.thumbprint } }
+  const nonce = randomBytes(32).toString('base64url')
+  const other = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+  const bad: Array<[string, string]> = [
+    ['signed by someone else', statement(good, { signer: other })],
+    ['already run out', statement({ ...good, exp: Math.floor(Date.now() / 1000) - 5 })],
+    ['for another app', statement({ ...good, aud: 'another-app' })],
+    ['from another issuer', statement({ ...good, iss: 'https://elsewhere.example' })],
+    ['a session token passed off as one', statement(good, { typ: 'JWT' })],
+    ['not about a computer', statement({ ...good, typ: 'account' })],
+    ['about no computer', statement({ ...good, device_id: '' })],
+    ['not a token', 'not.a.token'],
+  ]
+  const unreadable = { status: 403, body: { error: 'That computer could not check this one\'s PerkOS account. Sign in again here, or link it with a code.' } }
+  for (const [what, certificate] of bad) {
+    expect(await post(home, '/pair/account', { certificate, jwk: key.jwk, nonce }), what).toMatchObject(unreadable)
+  }
+  // The same wallet written for another kind of chain is another account.
+  const elsewhere = { status: 403, body: { error: 'That computer is signed in to another PerkOS account. Link it with a code.' } }
+  expect(await post(home, '/pair/account', { certificate: statement({ ...good, wallet_chain: 'evm' }), jwk: key.jwk, nonce })).toMatchObject(elsewhere)
+  expect(await post(home, '/pair/account', { certificate: statement({ ...good, sub: OTHER }), jwk: key.jwk, nonce })).toMatchObject(elsewhere)
+  // The service's own statement about a computer the account does not list: refused once the list is asked.
+  expect(await post(home, '/pair/account', { certificate: statement(good), jwk: key.jwk, nonce })).toMatchObject({ status: 403, body: { error: 'This computer was taken out of the PerkOS account. Sign in again here, or link it with a code.' } })
+  // A private key sent where the public one goes is not a key to check with, though the statement names it.
+  const whole = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+  expect(await post(home, '/pair/account', { certificate: statement({ ...good, cnf: { jkt: new NodeKey(whole).thumbprint } }), jwk: whole.export({ format: 'jwk' }), nonce })).toMatchObject(unreadable)
+  expect((await post(home, '/pair/account', { certificate: statement(good), jwk: key.jwk, nonce: 'short' })).status).toBe(400)
+  expect(letIn(home)).toEqual([])
+})
+
+it('does not link to a computer that cannot show it is one of the account and holds its key', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const real = (await home.ctx.account.linking())!
+  const me = laptop.ctx.account.device()!.deviceId
+  /** Something at an address that answers the first step as it likes, and notes what it is asked. */
+  const tryWith = async (answer: (nonce: string) => Record<string, unknown>): Promise<{ asked: string[]; error: string }> => {
+    const asked: string[] = []
+    const fake = createServer((request, response) => {
+      asked.push(request.url ?? '')
+      let raw = ''
+      request.on('data', chunk => { raw += String(chunk) })
+      request.on('end', () => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(request.url === '/pair/account' ? { challenge: 'c', nonce: 'n'.repeat(43), ...answer((JSON.parse(raw) as { nonce: string }).nonce) } : {}))
+      })
+    })
+    await new Promise<void>(resolve => fake.listen(0, '127.0.0.1', () => resolve()))
+    try {
+      const error = await laptop.ctx.nodes.link(`127.0.0.1:${(fake.address() as AddressInfo).port}`, '').then(() => '', (failed: Error) => failed.message)
+      return { asked, error }
+    } finally {
+      await new Promise(resolve => fake.close(resolve))
+    }
+  }
+  const unproven = { asked: ['/pair/account'], error: 'That computer could not prove it holds its key. Nothing was linked.' }
+
+  // It copied the home computer's statement and public key, and signs with a key of its own.
+  const impostor = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  expect(await tryWith(nonce => ({ certificate: real.certificate, jwk: real.key.jwk, proof: impostor.sign(LINK_PROOF, { use: 'perkos-link', nonce, from: real.deviceId, to: me }) }))).toEqual(unproven)
+
+  // A computer of the account with its own key, signing the wrong thing.
+  const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  devices.set(key.thumbprint, { id: 'device-60', wallet: JULIA, name: 'Sixty', nodeId: 'node-60' })
+  const certificate = statement({ sub: JULIA, device_id: 'device-60', node_id: 'node-60', node_name: 'Sixty', cnf: { jkt: key.thumbprint } })
+  const shows = { certificate, jwk: key.jwk }
+  const right = (nonce: string): Record<string, unknown> => ({ use: 'perkos-link', nonce, from: 'device-60', to: me })
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, { ...right(nonce), nonce: 'an-older-number-it-signed-before' }) })), 'another number').toEqual(unproven)
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, { ...right(nonce), to: 'device-99' }) })), 'meant for another computer').toEqual(unproven)
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, { ...right(nonce), from: 'device-99' }) })), 'as another computer').toEqual(unproven)
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, { ...right(nonce), use: 'something-else' }) })), 'not about linking').toEqual(unproven)
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign('dpop+jwt', right(nonce)) })), 'another kind of statement').toEqual(unproven)
+  expect(await tryWith(() => shows), 'no signature').toEqual(unproven)
+
+  // Its own key and the service's statement, for another account: it never gets this computer's signature.
+  expect(await tryWith(nonce => ({ certificate: statement({ sub: OTHER, device_id: 'device-60', cnf: { jkt: key.thumbprint } }), jwk: key.jwk, proof: key.sign(LINK_PROOF, right(nonce)) })))
+    .toEqual({ asked: ['/pair/account'], error: 'That computer is signed in to another PerkOS account. Link it with a code.' })
+  expect(await tryWith(nonce => ({ certificate: 'not.a.token', jwk: key.jwk, proof: key.sign(LINK_PROOF, right(nonce)) })))
+    .toEqual({ asked: ['/pair/account'], error: 'That computer did not show a PerkOS account this one can check. Link it with a code.' })
+
+  // Only one that shows the account and signs this computer's number is asked to finish.
+  expect(await tryWith(nonce => ({ ...shows, proof: key.sign(LINK_PROOF, right(nonce)) }))).toEqual({ asked: ['/pair/account', '/pair/account/finish'], error: 'That computer did not finish the link. Try again.' })
+  expect(laptop.ctx.nodes.list()).toEqual([])
+})
+
+it('renews a statement that ran out before showing it, and says so when it cannot', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const first = (await laptop.ctx.account.linking())!.certificate
+  // Eight days with the apps closed: both statements ran out.
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 8 * 24 * 3600_000 })
+  up = false
+  await expect(laptop.ctx.nodes.link(home.address, '')).rejects.toThrow('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
+  expect(letIn(home)).toEqual([])
+
+  up = true
+  await laptop.ctx.nodes.link(home.address, '')
+  expect((await laptop.ctx.account.linking())!.certificate).not.toBe(first)
+  expect(letIn(home)).toHaveLength(1)
+})
+
+it('answers a few links at a time, and only so many asks a minute', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const own = (await laptop.ctx.account.linking())!
+  const nonce = randomBytes(32).toString('base64url')
+  const start = { certificate: own.certificate, jwk: own.key.jwk, nonce }
+
+  // Its own statement shown back to it is no other computer.
+  const mine = (await home.ctx.account.linking())!
+  expect(await post(home, '/pair/account', { certificate: mine.certificate, jwk: mine.key.jwk, nonce })).toMatchObject({ status: 400, body: { error: 'That is this computer.' } })
+
+  // Sixteen links may wait to be finished; the next one is told to wait.
+  const waiting: string[] = []
+  for (let n = 0; n < 16; n += 1) waiting.push((await post(home, '/pair/account', start)).body['challenge'])
+  expect(new Set(waiting).size).toBe(16)
+  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer has too many links waiting. Try again in a minute.' } })
+
+  // Anyone on the network can ask, so the asks themselves are counted, whatever they carry.
+  for (let n = 0; n < 60 - 18; n += 1) await post(home, '/pair/account', { nonsense: true })
+  expect(await post(home, '/pair/account', start)).toMatchObject({ status: 429, body: { error: 'That computer was asked to link too many times. Try again in a minute, or type the code it shows.' } })
+  expect(await post(home, '/pair/account/finish', { challenge: waiting[0] })).toMatchObject({ status: 429 })
+
+  // A minute later it answers again, and the links that waited are gone.
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 })
+  const again = await post(home, '/pair/account', start)
+  expect(again.status).toBe(200)
+  expect(await post(home, '/pair/account/finish', { challenge: waiting[0], proof: 'x' })).toMatchObject({ status: 410 })
+  expect(letIn(home)).toEqual([])
+})
+
+it('does not spend its session or ask the service each time a stranger knocks', async () => {
+  // A session from before the service said which computer it is: there is no statement to show yet.
+  certifies = false
+  const home = await computer({ wallet: JULIA, serve: true })
+  const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const nonce = randomBytes(32).toString('base64url')
+  const knock = { certificate: 'a.b.c', jwk: key.jwk, nonce }
+  const before = minted
+
+  // It renews once to get a statement, not once per knock.
+  for (let n = 0; n < 4; n += 1) expect((await post(home, '/pair/account', knock)).status).toBe(409)
+  expect(minted).toBe(before + 1)
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 })
+  for (let n = 0; n < 4; n += 1) expect((await post(home, '/pair/account', knock)).status).toBe(409)
+  expect(minted).toBe(before + 2)
+  // The person at that computer is not held back by it: linking from there asks again.
+  certifies = true
+  expect(await home.ctx.account.linking()).toMatchObject({ certificate: expect.any(String) })
+
+  // A statement that names a key this computer does not know may be signed with a new one of the service:
+  // it asks the service once. Keys asked a moment ago are the newest there are, so the next knocks ask nothing.
+  const asked = keysAsked
+  const good = { sub: JULIA, device_id: 'device-7', cnf: { jkt: key.thumbprint } }
+  const unknown = (): Promise<{ status: number }> => post(home, '/pair/account', { certificate: statement(good, { kid: 'never-seen' }), jwk: key.jwk, nonce })
+  for (let n = 0; n < 4; n += 1) expect((await unknown()).status).toBe(403)
+  expect(keysAsked).toBe(asked + 1)
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 })
+  for (let n = 0; n < 4; n += 1) expect((await unknown()).status).toBe(403)
+  expect(keysAsked).toBe(asked + 2)
+})

@@ -152,6 +152,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
           <li>Choose <b>Turn on</b>, then <b>Pair a device</b>.</li>
           <li>Type the address and the code it shows here.</li>
         </ol>
+        <p className="computer-link-account"><b>Same PerkOS account on both?</b> Turn Devices on there, type its address here and leave the code empty. The two computers know each other by the account.</p>
       </div>
       <form className="computer-link-form" onSubmit={event => { event.preventDefault(); submit() }}>
         <div className="field">
@@ -160,10 +161,11 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
         </div>
         <div className="field">
           <label htmlFor="link-code">Code</label>
-          <input id="link-code" value={code} placeholder="123 456" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
+          <input id="link-code" value={code} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
         </div>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        <button type="submit" className="primary" disabled={busy || address.trim() === '' || code.replace(/\D/g, '').length !== 6}>{busy ? 'Linking…' : 'Link'}</button>
+        {/* Six digits, or none at all: with no code the two computers link by the account they share. */}
+        <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
       </form>
     </section>
   )

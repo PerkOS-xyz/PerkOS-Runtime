@@ -13,12 +13,14 @@
  * agents and chats still show while it is unreachable.
  */
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
+import type { NotPeer } from './account'
 import { computerName } from './computer'
+import { signedBy } from './node-key'
 import { NodeLink, type LinkOptions } from './node-link'
 import { readJson, writeJson } from './store'
 
@@ -91,6 +93,17 @@ export function nodeAddress(address: string): string {
 
 /** Words for an error from a call. */
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+/** What a computer answers when it lets this one in. */
+interface Admitted { token?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
+
+/** Why the other computer's account statement was not taken, said to the person at this one. */
+const NOT_LINKED: Record<NotPeer, string> = {
+  'signed-out': 'This computer is no longer signed in to PerkOS. Sign in again, or link with a code.',
+  'not-a-statement': 'That computer did not show a PerkOS account this one can check. Link it with a code.',
+  'another-account': 'That computer is signed in to another PerkOS account. Link it with a code.',
+  'taken-out': 'That computer was taken out of your PerkOS account. Sign in on it again, or link it with a code.',
+}
 
 export class Nodes extends Service {
   static readonly inject = ['secrets']
@@ -234,26 +247,70 @@ export class Nodes extends Service {
   }
 
   /**
-   * Link another computer with the one-time code it shows in Settings, under Devices.
+   * Link another computer: with the one-time code it shows in Settings, under Devices, or with no code when both
+   * computers are signed in to the same PerkOS account.
    * @param address - its address or name.
-   * @param code - the six digits it shows.
+   * @param code - the six digits it shows. Empty to link by the account.
    * @returns the linked computer.
    */
   async link(address: string, code: string): Promise<NodeView> {
     const url = nodeAddress(address)
-    let response: Response
+    if (code.trim() === '') return this.adopt(url, await this.byAccount(url))
+    const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id } })
+    const body = await response.json().catch(() => ({})) as Admitted
+    if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
+    return this.adopt(url, body)
+  }
+
+  /** Ask the other computer one thing while linking. */
+  private async ask(url: string, path: string, body: unknown): Promise<Response> {
     try {
-      response = await fetch(`${url}/pair`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: code.trim(), name: this.identity.name, node: { id: this.identity.id } }),
-        signal: AbortSignal.timeout(15_000),
-      })
+      return await fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000) })
     } catch {
       throw new Error(`Could not reach ${url}. Check that PerkOS Runtime is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
     }
-    const body = await response.json().catch(() => ({})) as { token?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
-    if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
+  }
+
+  /**
+   * Get let in by a computer of the same PerkOS account, with no code. Each computer shows the sign-in service's
+   * statement that it belongs to the account and signs a number the other just made up, so each knows the other
+   * holds the key its statement names (see `linkByAccount` in remote.ts for the other side).
+   * @param url - the other computer.
+   * @returns what a code would have brought: this computer's token there, and which node that is.
+   */
+  private async byAccount(url: string): Promise<Admitted> {
+    const account = this.ctx.get('account')
+    if (account === undefined || account.get() === undefined) throw new Error('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
+    const own = await account.linking()
+    // Signed in, with nothing to show for it: no key of its own, or a statement that ran out and no connection to renew it.
+    if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
+    const nonce = randomBytes(32).toString('base64url')
+    const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+    const shown = await first.json().catch(() => ({})) as { challenge?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
+    if (!first.ok) {
+      // A computer that does not know this way of linking answers as for any unknown page.
+      if (first.status === 404 || first.status === 405) throw new Error('That computer runs an older PerkOS Runtime. Update it, or type the code it shows.')
+      throw new Error(typeof shown.error === 'string' ? shown.error : 'That computer could not link without a code. Type the code it shows.')
+    }
+    const peer = await account.peer(shown.certificate, shown.jwk)
+    if ('refused' in peer) throw new Error(NOT_LINKED[peer.refused])
+    // Its signature over this computer's number: it holds the key its statement names, and it meant this computer.
+    const said = signedBy(shown.proof, peer.jwk, 'link+jwt')
+    if (typeof shown.challenge !== 'string' || typeof shown.nonce !== 'string' || said === undefined || said['use'] !== 'perkos-link' || said['nonce'] !== nonce || said['from'] !== peer.deviceId || said['to'] !== own.deviceId) {
+      throw new Error('That computer could not prove it holds its key. Nothing was linked.')
+    }
+    const second = await this.ask(url, '/pair/account/finish', {
+      challenge: shown.challenge,
+      proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000) }),
+    })
+    const admitted = await second.json().catch(() => ({})) as Admitted
+    if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
+    return admitted
+  }
+
+  /** Keep the link the other computer granted: its token in the keychain, the computer in the list, and connect. */
+  private async adopt(url: string, body: Admitted): Promise<NodeView> {
+    if (typeof body.token !== 'string') throw new Error('That computer did not finish the link. Try again.')
     const id = body.node?.id
     if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
     if (id === this.identity.id) throw new Error('That is this computer.')
