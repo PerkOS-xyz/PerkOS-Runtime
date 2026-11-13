@@ -403,7 +403,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'account.status': () => ctx.account.status(),
     'account.signIn': () => { accountHere(); return ctx.account.signIn() },
     'account.cancelSignIn': () => { accountHere(); ctx.account.cancelSignIn() },
-    'account.signOut': () => { accountHere(); ctx.account.signOut() },
+    // Signed out here at once; the answer waits for the service to be told, which the caller does not need.
+    'account.signOut': async () => { accountHere(); await ctx.account.signOut() },
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
     'connections.list': () => ctx.connections.views(),
