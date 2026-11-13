@@ -869,13 +869,27 @@ export interface AccountView {
   signedInAt: number
 }
 
+/** The code a computer with no window shows, so the person can sign it in from a phone or another computer. */
+export interface AccountCode {
+  /** What the person types, such as `KDWP-RTXN`. */
+  userCode: string
+  /** The page they type it on. */
+  page: string
+  /** When the code stops working, in milliseconds since 1970. */
+  expiresAt: number
+}
+
 export interface AccountStatus {
   /** Who is signed in; absent when nobody is. */
   account?: AccountView
   /** True when this computer can sign in now: it can open a browser, and PerkOS offers its sign-in page. */
   canSignIn: boolean
-  /** True while a sign-in waits for the person in the browser. */
+  /** True when PerkOS offers signing in with a code, for a computer with no window. */
+  canSignInWithCode: boolean
+  /** True while a sign-in waits for the person, in the browser or with a code. */
   signingIn: boolean
+  /** The code this computer is showing while it waits to be approved. */
+  code?: AccountCode
 }
 
 export type CoreEvent =

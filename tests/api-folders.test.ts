@@ -236,7 +236,7 @@ it('lets anyone who can look see who is signed in, and signs in or out only from
   const here = 'Sign in to PerkOS, or out of it, in PerkOS Runtime on the computer itself.'
   for (const host of [device, linkedComputer, { ...device, scope: 'view' as const }]) {
     const { handlers } = createApi(ctx, host)
-    expect(await call(handlers, 'account.status')).toEqual({ canSignIn: false, signingIn: false })
+    expect(await call(handlers, 'account.status')).toEqual({ canSignIn: false, canSignInWithCode: false, signingIn: false })
     await expect(call(handlers, 'account.signIn')).rejects.toThrow()
     await expect(call(handlers, 'account.signOut')).rejects.toThrow()
     await expect(call(handlers, 'account.cancelSignIn')).rejects.toThrow()

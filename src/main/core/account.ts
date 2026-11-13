@@ -8,10 +8,21 @@
  * with a one-use code. The app exchanges the code, with the answer to the
  * challenge, for its session.
  *
+ * A computer with no window cannot open a browser. It asks the service for a
+ * code and shows it; the person opens the sign-in page on any phone or
+ * computer, signs in there, types the code and approves; this computer,
+ * which has been asking every few seconds, is then given the same session.
+ *
  * The session's refresh token is kept in the system keychain (the `secrets`
  * service). `<dataDir>/account.json` holds only who signed in, so the app
  * opens and shows the account with no connection. The app never sees the
  * wallet's key or the sign-in page's own session.
+ *
+ * A refresh token is good once: renewing exchanges it for the next one, and
+ * the service ends the whole session if a spent one ever comes back. So the
+ * new token is kept the moment it arrives, before anything else is done with
+ * the answer. Signing out tells the service, so the session ends there too
+ * and not only on this computer.
  */
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
@@ -19,8 +30,10 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccountStatus, AccountView, WalletChain } from '../../shared/contract'
+import type { AccountCode, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
+import { computerName } from './computer'
 import { field } from './json'
+import type {} from './nodes'
 import type {} from './secrets'
 import { readJson, writeJson } from './store'
 
@@ -30,12 +43,32 @@ export const ACCOUNT_CLIENT = 'perkos-runtime'
 export const SIGN_IN_WAIT_MS = 5 * 60_000
 /** Where the refresh token is kept in the keychain. */
 const REFRESH = 'account/refresh'
+/** The grant a computer with no window collects its session with (RFC 8628). */
+const CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
+/** How much longer to wait between asks each time the service says this computer asks too fast. */
+const SLOWER_MS = 5_000
+/** How long after starting the session is first renewed, and how often after that. */
+const RENEW_FIRST_MS = 60_000
+const RENEW_EVERY_MS = 12 * 3_600_000
 
 /** The wallet families a person signs in with. Only an EVM address ignores case; the others are kept as written. */
 export const WALLET_CHAINS: readonly WalletChain[] = ['evm', 'solana', 'stellar']
-export type { AccountStatus, AccountView, WalletChain }
+export type { AccountCode, AccountStatus, AccountView, WalletChain }
 /** How long what the service says about its sign-in page is believed before it is asked again. */
 const PAGE_KNOWN_MS = 5 * 60_000
+
+/** What the sign-in service offers this computer, as its own metadata says. */
+interface Offers {
+  /** The page a person signs in on, opened in this computer's browser. */
+  page?: string
+  /** Where a computer with no window asks for a code. */
+  code?: string
+  /** Where a session is ended. */
+  revoke?: string
+}
+
+/** How a renewal went. `ended` means the service no longer has the session, and this computer signed out. */
+export type Renewal = 'renewed' | 'ended' | 'unreachable' | 'none'
 
 export interface AccountConfig {
   dataDir: string
@@ -47,6 +80,10 @@ export interface AccountConfig {
   openUrl?: (url: string) => void
   /** How long to wait for the browser, for tests. */
   waitMs?: number
+  /** How long to wait between asks while a code waits to be approved, for tests. When absent the service says. */
+  codePollMs?: number
+  /** How often the session is renewed while the app runs. 0 never renews by itself, for tests. */
+  renewEveryMs?: number
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -81,8 +118,12 @@ export class Account extends Service {
   static readonly inject = ['secrets']
   private readonly file: string
   private readonly issuer: string
-  /** What the issuer last said about its sign-in page, and when. */
-  private page: { url: string | undefined; at: number } | undefined
+  /** What the issuer last said it offers, and when. */
+  private known: { offers: Offers; at: number } | undefined
+  /** The code this computer is showing while it waits to be approved. */
+  private showing: AccountCode | undefined
+  /** A renewal that is under way: a second ask joins it, since a refresh token is good once. */
+  private renewing: Promise<Renewal> | undefined
   /** Gives up the sign-in that is waiting, when the person cancels it. */
   private giveUp: AbortController | undefined
   private current: AccountView | undefined
@@ -96,6 +137,17 @@ export class Account extends Service {
     this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
+    const every = config.renewEveryMs ?? RENEW_EVERY_MS
+    if (every > 0) {
+      ctx.effect(() => {
+        // Soon after starting, so a session that was ended elsewhere shows as signed out here; then twice a day.
+        const first = setTimeout(() => void this.renew(), Math.min(RENEW_FIRST_MS, every))
+        const again = setInterval(() => void this.renew(), every)
+        first.unref()
+        again.unref()
+        return () => { clearTimeout(first); clearInterval(again) }
+      })
+    }
   }
 
   private read(): AccountView | undefined {
@@ -119,29 +171,53 @@ export class Account extends Service {
    */
   async status(): Promise<AccountStatus> {
     const account = this.get()
-    const canSignIn = this.config.openUrl !== undefined && (await this.signInPage()) !== undefined
-    return { ...(account === undefined ? {} : { account }), canSignIn, signingIn: this.waiting !== undefined }
+    const offers = await this.offers()
+    return {
+      ...(account === undefined ? {} : { account }),
+      canSignIn: this.config.openUrl !== undefined && offers.page !== undefined,
+      canSignInWithCode: offers.code !== undefined,
+      signingIn: this.waiting !== undefined,
+      ...(this.showing === undefined ? {} : { code: { ...this.showing } }),
+    }
+  }
+
+  /** A page reached without encryption could be anyone's. Only a service on this computer is taken that way. */
+  private safe(url: unknown): url is string {
+    try {
+      return typeof url === 'string' && (new URL(url).protocol === 'https:' || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(this.issuer))
+    } catch { return false }
+  }
+
+  /** An address this computer sends a code or a token to must be the issuer's own, whatever a document says. */
+  private own(url: unknown): url is string {
+    try {
+      return typeof url === 'string' && new URL(url).origin === new URL(this.issuer).origin
+    } catch { return false }
   }
 
   /**
-   * The page a person signs in on, as the issuer's own metadata names it. The service lists it only where the
-   * page really answers, so the app offers to sign in only when it can be done.
-   * @returns the page's address, or undefined while there is none or the service cannot be reached.
+   * What the sign-in service offers, as its own metadata says. The service lists a way in only where it really
+   * answers, so the app offers to sign in only when it can be done.
+   * @returns nothing offered while the service cannot be reached.
    */
-  private async signInPage(): Promise<string | undefined> {
-    if (this.config.authorizeUrl !== undefined) return this.config.authorizeUrl
-    if (this.page !== undefined && Date.now() - this.page.at < PAGE_KNOWN_MS) return this.page.url
-    let url: string | undefined
+  private async offers(): Promise<Offers> {
+    if (this.known !== undefined && Date.now() - this.known.at < PAGE_KNOWN_MS) return this.known.offers
+    const offers: Offers = {}
     try {
       const metadata: unknown = await (await fetch(`${this.issuer}/.well-known/oauth-authorization-server`, { signal: AbortSignal.timeout(8_000) })).json()
-      const endpoint = field(metadata, 'authorization_endpoint')
       const grants = field(metadata, 'grant_types_supported')
-      // A page reached without encryption could be anyone's. Only a service on this computer is taken that way.
-      const safe = typeof endpoint === 'string' && (new URL(endpoint).protocol === 'https:' || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(this.issuer))
-      if (safe && Array.isArray(grants) && grants.includes('authorization_code')) url = endpoint
-    } catch { /* Not reachable, or not a sign-in service: there is no page to offer. */ }
-    this.page = { url, at: Date.now() }
-    return url
+      const has = (grant: string): boolean => Array.isArray(grants) && grants.includes(grant)
+      const page = field(metadata, 'authorization_endpoint')
+      if (has('authorization_code') && this.safe(page)) offers.page = page
+      const code = field(metadata, 'device_authorization_endpoint')
+      if (has(CODE_GRANT) && this.own(code)) offers.code = code
+      const revoke = field(metadata, 'revocation_endpoint')
+      if (this.own(revoke)) offers.revoke = revoke
+    } catch { /* Not reachable, or not a sign-in service: there is nothing to offer. */ }
+    // A page set by hand is for a trial: it stands in for whatever the service names.
+    if (this.config.authorizeUrl !== undefined) offers.page = this.config.authorizeUrl
+    this.known = { offers, at: Date.now() }
+    return offers
   }
 
   /**
@@ -150,11 +226,31 @@ export class Account extends Service {
    * @returns who signed in.
    */
   signIn(signal?: AbortSignal): Promise<AccountView> {
+    // A code that waits to be approved is another sign-in: its answer would not come through the browser.
+    if (this.showing !== undefined) return Promise.reject(new Error('This computer is already signing in with a code. Cancel that first.'))
+    return this.wait(stop => this.browserSignIn(stop), signal)
+  }
+
+  /**
+   * Sign in a computer that has no window: ask for a code, show it, and wait for the person to approve it on
+   * the sign-in page from another device. One sign-in waits at a time.
+   * @param show - shows the code and the page to type it on. Called once, as soon as the service gives them.
+   * @param signal - gives up, such as when the app closes.
+   * @returns who signed in.
+   */
+  signInWithCode(show: (code: AccountCode) => void, signal?: AbortSignal): Promise<AccountView> {
+    if (this.waiting !== undefined) return Promise.reject(new Error(this.showing === undefined ? 'This computer is already signing in through the browser. Cancel that first.' : 'This computer is already signing in with a code.'))
+    return this.wait(stop => this.codeSignIn(show, stop), signal)
+  }
+
+  /** Run one sign-in, and say when it starts and stops waiting. Asking again while one waits joins it. */
+  private wait(run: (stop: AbortSignal) => Promise<AccountView>, signal?: AbortSignal): Promise<AccountView> {
     if (this.waiting === undefined) {
       const giveUp = new AbortController()
       this.giveUp = giveUp
-      this.waiting = this.browserSignIn(signal === undefined ? giveUp.signal : AbortSignal.any([signal, giveUp.signal])).finally(() => {
+      this.waiting = run(signal === undefined ? giveUp.signal : AbortSignal.any([signal, giveUp.signal])).finally(() => {
         this.waiting = undefined
+        this.showing = undefined
         if (this.giveUp === giveUp) this.giveUp = undefined
         // Nobody is left to tell when the app itself is closing.
         if (!this.closing.signal.aborted) this.ctx.emit('account/waiting', false)
@@ -164,13 +260,40 @@ export class Account extends Service {
     return this.waiting
   }
 
-  /** Give up the sign-in that is waiting in the browser, if one is. */
+  /** Give up the sign-in that is waiting, in the browser or with a code, if one is. */
   cancelSignIn(): void {
     this.giveUp?.abort()
   }
 
-  /** Forget the session on this computer. Nothing else the app keeps is removed. */
-  signOut(): void {
+  /**
+   * Sign out: forget the session on this computer, and tell the service so it ends there too. This computer
+   * is signed out at once, whatever the service answers; nothing else the app keeps is removed.
+   * @returns true when the service confirmed the session ended, false when it could not be told. Then the
+   *   session is left to lapse: its token is gone from this computer, so nothing can use it.
+   */
+  async signOut(): Promise<boolean> {
+    // Read before it is forgotten, and forgotten before anything is awaited: this computer signs out at once.
+    const reading = this.ctx.secrets.get(REFRESH)
+    this.forget()
+    const refresh = await reading
+    if (refresh === undefined) return true
+    const { revoke } = await this.offers()
+    if (revoke === undefined) return false
+    try {
+      const response = await fetch(revoke, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ token: refresh }),
+        signal: AbortSignal.timeout(8_000),
+      })
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
+  /** Forget the session here. Nothing else the app keeps is removed. */
+  private forget(): void {
     this.ctx.secrets.delete(REFRESH)
     if (existsSync(this.file)) rmSync(this.file)
     if (this.current === undefined) return
@@ -178,10 +301,52 @@ export class Account extends Service {
     this.ctx.emit('account/changed', undefined)
   }
 
+  /**
+   * Renew the session: exchange its refresh token for the next one. Asking while a renewal is under way joins
+   * it, because a refresh token is good once and sending it twice would look like a copy.
+   */
+  renew(): Promise<Renewal> {
+    // A keychain that refuses the new token leaves nothing to do now: it is tried again, and never thrown at a timer.
+    this.renewing ??= this.renewOnce().catch((): Renewal => 'unreachable').finally(() => { this.renewing = undefined })
+    return this.renewing
+  }
+
+  private async renewOnce(): Promise<Renewal> {
+    const refresh = await this.ctx.secrets.get(REFRESH)
+    if (refresh === undefined || this.current === undefined) return 'none'
+    let response: Response
+    try {
+      response = await fetch(`${this.issuer}/oauth2/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refresh, client_id: ACCOUNT_CLIENT }),
+        signal: AbortSignal.timeout(20_000),
+      })
+    } catch {
+      return 'unreachable'
+    }
+    const body: unknown = await response.json().catch(() => undefined)
+    if (response.ok) {
+      const next = field(body, 'refresh_token')
+      if (typeof next !== 'string' || next === '') return 'unreachable'
+      // Kept before anything else: the one just sent is spent, and losing this one would end the session.
+      await this.ctx.secrets.set(REFRESH, next)
+      return 'renewed'
+    }
+    // The service no longer has this session: it was ended, it ran out, or its token was used somewhere else.
+    if (response.status === 400 && field(body, 'error') === 'invalid_grant') {
+      this.ctx.get('log')?.write('warn', 'account.session_ended', { msg: 'PerkOS no longer has this computer\'s session, so it signed out here' })
+      this.forget()
+      return 'ended'
+    }
+    // Anything else is the service having trouble. The session is kept and tried again later.
+    return 'unreachable'
+  }
+
   private async browserSignIn(signal?: AbortSignal): Promise<AccountView> {
     const open = this.config.openUrl
     if (open === undefined) throw new Error('This computer cannot open a browser to sign in.')
-    const page = await this.signInPage()
+    const { page } = await this.offers()
     if (page === undefined) throw new Error('Signing in to PerkOS is not available right now. Try again later.')
     // The challenge: the page only ever sees the digest, and the code it hands back is useless without the verifier.
     const verifier = base64url(randomBytes(32))
@@ -193,16 +358,111 @@ export class Account extends Service {
       for (const [name, value] of Object.entries({ response_type: 'code', client_id: ACCOUNT_CLIENT, redirect_uri: back.redirect, code_challenge: challenge, code_challenge_method: 'S256', state, scope: 'openid' })) url.searchParams.set(name, value)
       open(url.toString())
       const code = await back.code
-      const tokens = await this.exchange(code, verifier, back.redirect)
-      const account = await this.identity(tokens.idToken)
-      await this.ctx.secrets.set(REFRESH, tokens.refreshToken)
-      writeJson(this.file, account)
-      this.current = account
-      this.ctx.emit('account/changed', { ...account })
-      return { ...account }
+      return await this.keep(await this.exchange(code, verifier, back.redirect))
     } finally {
       back.close()
     }
+  }
+
+  /** Check who the session is for, and keep it: the refresh token in the keychain, who signed in beside it. */
+  private async keep(tokens: { idToken: string; refreshToken: string }): Promise<AccountView> {
+    const account = await this.identity(tokens.idToken)
+    await this.ctx.secrets.set(REFRESH, tokens.refreshToken)
+    writeJson(this.file, account)
+    this.current = account
+    this.ctx.emit('account/changed', { ...account })
+    return { ...account }
+  }
+
+  /** The session in a token answer, or an error when it holds none. */
+  private session(body: unknown): { idToken: string; refreshToken: string } {
+    const idToken = field(body, 'id_token')
+    const refreshToken = field(body, 'refresh_token')
+    if (typeof idToken !== 'string' || typeof refreshToken !== 'string' || refreshToken === '') throw new Error('PerkOS answered the sign-in without a session. Try again.')
+    return { idToken, refreshToken }
+  }
+
+  /** Wait, unless the person gives up or the app closes first. */
+  private pause(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', stopped)
+        this.closing.signal.removeEventListener('abort', stopped)
+      }
+      const stopped = (): void => { done(); reject(new Error('The sign-in was cancelled.')) }
+      const timer = setTimeout(() => { done(); resolve() }, ms)
+      signal.addEventListener('abort', stopped, { once: true })
+      this.closing.signal.addEventListener('abort', stopped, { once: true })
+      if (signal.aborted || this.closing.signal.aborted) stopped()
+    })
+  }
+
+  /** Ask for a code, show it, and ask for the session until the person approves, refuses or runs out of time. */
+  private async codeSignIn(show: (code: AccountCode) => void, signal: AbortSignal): Promise<AccountView> {
+    const offers = await this.offers()
+    if (offers.code === undefined) throw new Error('Signing in with a code is not available right now. Try again later.')
+    // The name the person is shown before they approve, so they can tell this computer from another.
+    const node = this.ctx.get('nodes')?.self()
+    let response: Response
+    try {
+      response = await fetch(offers.code, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_id: ACCOUNT_CLIENT, scope: 'openid', node_name: (node?.name ?? computerName()).slice(0, 64), ...(node === undefined ? {} : { node_id: node.id }) }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      })
+    } catch {
+      if (signal.aborted) throw new Error('The sign-in was cancelled.')
+      throw new Error('Cannot reach PerkOS to start signing in. Check the connection and try again.')
+    }
+    const asked: unknown = await response.json().catch(() => undefined)
+    if (!response.ok) throw new Error(described(asked) ?? 'PerkOS could not start the sign-in. Try again.')
+    const deviceCode = field(asked, 'device_code')
+    const userCode = field(asked, 'user_code')
+    const page = field(asked, 'verification_uri')
+    const expiresIn = field(asked, 'expires_in')
+    const interval = field(asked, 'interval')
+    if (typeof deviceCode !== 'string' || deviceCode === '' || typeof userCode !== 'string' || userCode === '' || userCode.length > 32 || typeof expiresIn !== 'number' || !(expiresIn > 0)) {
+      throw new Error('PerkOS answered without a code to show. Try again.')
+    }
+    // The person is sent to this address with a code that signs this computer in: it must be the sign-in page's
+    // own site, reached with encryption.
+    if (!this.safe(page) || (offers.page !== undefined && new URL(page).origin !== new URL(offers.page).origin)) {
+      throw new Error('PerkOS answered with a page this app does not trust. Nobody was signed in.')
+    }
+    const code: AccountCode = { userCode, page, expiresAt: Date.now() + expiresIn * 1000 }
+    this.showing = code
+    this.ctx.emit('account/waiting', true)
+    show({ ...code })
+
+    let gap = this.config.codePollMs ?? Math.max(1, typeof interval === 'number' ? interval : 5) * 1000
+    while (Date.now() < code.expiresAt) {
+      await this.pause(gap, signal)
+      let answer: Response
+      try {
+        answer = await fetch(`${this.issuer}/oauth2/token`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ grant_type: CODE_GRANT, device_code: deviceCode, client_id: ACCOUNT_CLIENT }),
+          signal: AbortSignal.timeout(20_000),
+        })
+      } catch {
+        // A connection that drops for a moment does not lose the code: it is asked again until the code runs out.
+        continue
+      }
+      const said: unknown = await answer.json().catch(() => undefined)
+      if (answer.ok) return this.keep(this.session(said))
+      const error = field(said, 'error')
+      if (error === 'authorization_pending') continue
+      if (error === 'slow_down') { gap += this.config.codePollMs === undefined ? SLOWER_MS : this.config.codePollMs; continue }
+      if (error === 'access_denied') throw new Error('The sign-in was refused on the page. Nothing changed on this computer.')
+      if (error === 'expired_token') break
+      // The service having trouble leaves an approved code approved: it is asked again.
+      if (answer.status >= 500) continue
+      throw new Error(described(said) ?? 'PerkOS could not finish the sign-in. Try again.')
+    }
+    throw new Error('Nobody approved the code in time. Start again to get a new one.')
   }
 
   /**
@@ -276,10 +536,7 @@ export class Account extends Service {
     }
     const body: unknown = await response.json().catch(() => undefined)
     if (!response.ok) throw new Error(described(body) ?? 'PerkOS could not finish the sign-in. Try again.')
-    const idToken = field(body, 'id_token')
-    const refreshToken = field(body, 'refresh_token')
-    if (typeof idToken !== 'string' || typeof refreshToken !== 'string' || refreshToken === '') throw new Error('PerkOS answered the sign-in without a session. Try again.')
-    return { idToken, refreshToken }
+    return this.session(body)
   }
 
   /**
