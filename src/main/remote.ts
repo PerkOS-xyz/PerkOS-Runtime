@@ -16,6 +16,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared/contract'
 import { type ApiHost, createApi } from './api'
+import type { NotPeer, Peer } from './core/account'
+import { signedBy } from './core/node-key'
 import type {} from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { forwardEvents } from './events'
@@ -30,6 +32,21 @@ declare module '@deepseek-ai/cordis' {
 export const REMOTE_PORT = 3170
 const PAIR_TTL_MS = 10 * 60_000
 const PAIR_TRIES = 5
+/** How long a computer of the same account has to finish a link it started without a code. */
+const LINK_TTL_MS = 60_000
+/** How many such links may wait at once. */
+const LINKS_WAITING = 16
+/** How many times a minute this computer answers a link asked without a code. Linking takes two. */
+const LINK_ASKS_PER_MINUTE = 60
+/** The kind of statement the two computers sign for each other while they link. */
+export const LINK_PROOF = 'link+jwt'
+/** What a link started without a code is told when this computer does not take the other one's account statement. Read on the other computer's screen. */
+const NOT_LINKED: Record<NotPeer, string> = {
+  'signed-out': 'That computer is not signed in to PerkOS with a key of its own. Sign in there, or link it with a code.',
+  'not-a-statement': 'That computer could not check this one\'s PerkOS account. Sign in again here, or link it with a code.',
+  'another-account': 'That computer is signed in to another PerkOS account. Link it with a code.',
+  'taken-out': 'This computer was taken out of the PerkOS account. Sign in again here, or link it with a code.',
+}
 /** How long a ticket for one connection is good for: long enough to open a socket, too short to be worth stealing. */
 export const TICKET_TTL_MS = 30_000
 /** Tickets waiting to be used, at most: a device asks for one per connection. */
@@ -132,6 +149,10 @@ export class RemoteAccess {
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
   private pairing: { code: string; expiresAt: number; tries: number } | undefined
+  /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
+  private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number }>()
+  /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
+  private linkAsks: number[] = []
   /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
   private readonly tickets = new Map<string, { deviceId: string; expiresAt: number }>()
   private problem: string | undefined
@@ -556,6 +577,10 @@ export class RemoteAccess {
       await this.pairDevice(request, response)
       return
     }
+    if (request.method === 'POST' && (url.pathname === '/pair/account' || url.pathname === '/pair/account/finish')) {
+      await this.linkByAccount(request, response, url.pathname === '/pair/account/finish')
+      return
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       response.writeHead(405).end()
       return
@@ -602,6 +627,16 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
+    json(200, this.letIn(node, name))
+  }
+
+  /**
+   * Let a device in: give it its own token and write it down.
+   * @param node - the computer it is, when it is another PerkOS Runtime.
+   * @param name - what it called itself.
+   * @returns what it is answered: its token, and which node this is.
+   */
+  private letIn(node: { id: string; name: string } | undefined, name: string): Record<string, unknown> {
     const token = randomBytes(32).toString('base64url')
     const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }) }
     // A computer that links again replaces its old link.
@@ -614,7 +649,110 @@ export class RemoteAccess {
     }
     this.changed()
     // A computer that links learns which node this is.
-    json(200, { token, deviceId: device.id, ...(this.ctx.get('nodes') === undefined ? {} : { node: this.ctx.nodes.self() }) })
+    return { token, deviceId: device.id, ...(this.ctx.get('nodes') === undefined ? {} : { node: this.ctx.nodes.self() }) }
+  }
+
+  /**
+   * Link another computer of the same PerkOS account, with no code.
+   *
+   * A code proves a person stood at both computers. Two computers signed in to the same account can prove the
+   * same thing to each other: each shows the sign-in service's statement that it belongs to the account, and
+   * signs a number the other just made up with the key that statement names. A copied statement is of no use
+   * without the key, and a signature cannot be used again, because the number is new each time.
+   *
+   * It takes two requests. The first shows the other computer's statement and its number; this computer
+   * answers with its own statement, its signature over that number, and a number of its own. The second brings
+   * the other computer's signature over that; only then is it let in, with the same token a code gives.
+   *
+   * @param finish - true for the second request.
+   */
+  private async linkByAccount(request: IncomingMessage, response: ServerResponse, finish: boolean): Promise<void> {
+    const json = (status: number, body: unknown): void => {
+      response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
+    }
+    const asked = Date.now()
+    this.linkAsks = this.linkAsks.filter(at => asked - at < 60_000)
+    if (this.linkAsks.length >= LINK_ASKS_PER_MINUTE) {
+      request.resume()
+      json(429, { error: 'That computer was asked to link too many times. Try again in a minute, or type the code it shows.' })
+      return
+    }
+    this.linkAsks.push(asked)
+    let raw = ''
+    for await (const chunk of request) {
+      raw += String(chunk)
+      // A statement and a key are longer than a code.
+      if (raw.length > MAX_BODY * 2) {
+        json(413, { error: 'Too long.' })
+        return
+      }
+    }
+    let sent: Record<string, unknown>
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object')
+      sent = parsed as Record<string, unknown>
+    } catch {
+      json(400, { error: 'Send the link as JSON.' })
+      return
+    }
+    const account = this.ctx.get('account')
+    const own = account === undefined ? undefined : await account.linking(true)
+    if (account === undefined || own === undefined) {
+      json(409, { error: NOT_LINKED['signed-out'] })
+      return
+    }
+    const now = Date.now()
+    for (const [id, waiting] of this.linking) if (waiting.expiresAt <= now) this.linking.delete(id)
+
+    if (finish) {
+      const id = typeof sent['challenge'] === 'string' ? sent['challenge'] : ''
+      const waiting = this.linking.get(id)
+      // One try: whoever answers wrong starts over.
+      this.linking.delete(id)
+      if (waiting === undefined) {
+        json(410, { error: 'That link ran out. Start it again.' })
+        return
+      }
+      const said = signedBy(sent['proof'], waiting.peer.jwk, LINK_PROOF)
+      if (said === undefined || said['use'] !== 'perkos-link' || said['nonce'] !== waiting.nonce || said['from'] !== waiting.peer.deviceId || said['to'] !== own.deviceId) {
+        json(401, { error: 'This computer could not prove it holds its key. Nothing was linked.' })
+        return
+      }
+      // The computer the account knows it as: its name and node id are the ones it signed in with.
+      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name))
+      return
+    }
+
+    const nonce = sent['nonce']
+    if (typeof nonce !== 'string' || nonce.length < 16 || nonce.length > 128) {
+      json(400, { error: 'Send a number to sign.' })
+      return
+    }
+    const peer = await account.peer(sent['certificate'], sent['jwk'])
+    if ('refused' in peer) {
+      json(403, { error: NOT_LINKED[peer.refused] })
+      return
+    }
+    if (peer.deviceId === own.deviceId) {
+      json(400, { error: 'That is this computer.' })
+      return
+    }
+    if (this.linking.size >= LINKS_WAITING) {
+      json(429, { error: 'That computer has too many links waiting. Try again in a minute.' })
+      return
+    }
+    const challenge = randomBytes(16).toString('base64url')
+    const mine = randomBytes(32).toString('base64url')
+    this.linking.set(challenge, { peer, nonce: mine, expiresAt: now + LINK_TTL_MS })
+    json(200, {
+      challenge,
+      certificate: own.certificate,
+      jwk: own.key.jwk,
+      nonce: mine,
+      // This computer's signature over the other one's number: it holds the key its statement names.
+      proof: own.key.sign(LINK_PROOF, { use: 'perkos-link', nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(now / 1000) }),
+    })
   }
 
   private serveFile(pathname: string, response: ServerResponse): void {

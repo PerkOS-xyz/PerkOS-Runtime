@@ -42,7 +42,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
 import { computerName } from './computer'
 import { field } from './json'
-import { nodeKey, type NodeKey } from './node-key'
+import { nodeKey, publicJwk, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import type {} from './nodes'
 import type {} from './secrets'
 import { readJson, writeJson } from './store'
@@ -105,6 +105,34 @@ interface Access {
 
 /** The most computers of an account this app will list. */
 const MOST_COMPUTERS = 100
+/** How long the service's public keys are used before they are asked for again. */
+const KEYS_FRESH_MS = 10 * 60_000
+/** How often the service is asked again on behalf of whoever reaches this computer over the network. */
+const ASK_AGAIN_MS = 60_000
+
+/** What this computer shows another one of the same account, to link without a code. */
+export interface Linking {
+  /** This computer's id in the account. */
+  deviceId: string
+  /** The service's signed statement that this computer belongs to the account. */
+  certificate: string
+  /** The key the statement names. */
+  key: NodeKey
+}
+
+/** Another computer, once its statement checked out as one of this same account. */
+export interface Peer {
+  deviceId: string
+  /** What it called itself when it signed in. Text to show. */
+  name: string
+  /** The node id it signed in with, when it gave one. */
+  nodeId?: string
+  /** The key its statement names: what its signatures are checked with. */
+  jwk: PublicJwk
+}
+
+/** Why another computer's statement was not taken. The two sides say it in their own words. */
+export type NotPeer = 'signed-out' | 'not-a-statement' | 'another-account' | 'taken-out'
 
 /** How a renewal went. `ended` means the service no longer has the session, and this computer signed out. */
 export type Renewal = 'renewed' | 'ended' | 'unreachable' | 'none'
@@ -163,6 +191,12 @@ export class Account extends Service {
   private key: NodeKey | undefined
   /** The access token of the last sign-in or renewal, while it is good. Never written down. */
   private access: Access | undefined
+  /** Where the service's public keys are kept, so a statement can be checked with no connection. */
+  private readonly keysFile: string
+  /** The service's public keys as last asked, and when. */
+  private serviceKeys: { keys: unknown[]; at: number } | undefined
+  /** When this computer last renewed because another computer asked to link. */
+  private renewedToLink = 0
   /** What the issuer last said it offers, and when. */
   private known: { offers: Offers; at: number } | undefined
   /** The code this computer is showing while it waits to be approved. */
@@ -180,6 +214,7 @@ export class Account extends Service {
     super(ctx, 'account')
     this.file = join(config.dataDir, 'account.json')
     this.deviceFile = join(config.dataDir, 'account-device.json')
+    this.keysFile = join(config.dataDir, 'account-keys.json')
     this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
@@ -218,6 +253,88 @@ export class Account extends Service {
     const certificate = field(saved, 'certificate')
     if (typeof deviceId !== 'string' || deviceId === '') return undefined
     return { deviceId, ...(typeof certificate === 'string' && certificate !== '' ? { certificate } : {}) }
+  }
+
+  /**
+   * What this computer shows another computer of the same account so the two can link without a code: its
+   * statement from the service and the key that statement names. A statement that ran out is replaced by
+   * renewing, which needs a connection.
+   * @param spare - true when another computer asks, not the person here: the session is then renewed for it at most once a minute.
+   * @returns undefined when this computer is not signed in with a key of its own, or holds no statement that is still good.
+   */
+  async linking(spare = false): Promise<Linking | undefined> {
+    if (this.current === undefined) return undefined
+    const key = await this.proving(false)
+    if (key === undefined) return undefined
+    const good = (place: AccountDevice | undefined): place is AccountDevice & { certificate: string } =>
+      place?.certificate !== undefined && this.expiry(place.certificate) > Date.now() + 60_000
+    let place = this.device()
+    if (!good(place)) {
+      // Anyone who reaches this computer can ask. They do not get to spend its session over and over.
+      if (spare && Date.now() - this.renewedToLink < ASK_AGAIN_MS) return undefined
+      this.renewedToLink = Date.now()
+      await this.renew()
+      place = this.device()
+    }
+    return good(place) ? { deviceId: place.deviceId, certificate: place.certificate, key } : undefined
+  }
+
+  /** When a statement this computer already checked runs out, in milliseconds since 1970. 0 when it does not say. */
+  private expiry(token: string): number {
+    try {
+      const expires = field(JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')), 'exp')
+      return typeof expires === 'number' ? expires * 1000 : 0
+    } catch { return 0 }
+  }
+
+  /**
+   * Check the statement another computer showed: is it a computer of this same account, with the key it shows?
+   *
+   * The statement must be the sign-in service's own, for this app, still good, about this computer's account,
+   * and name the key that came with it. With a connection the account's list is asked too, so a computer that
+   * was taken out is refused at once; with none, the statement stands until it runs out.
+   *
+   * It says who the other computer is, not that it holds the key: the caller has it sign something fresh.
+   * @param certificate - the statement it showed.
+   * @param key - the public key it showed with it.
+   */
+  async peer(certificate: unknown, key: unknown): Promise<Peer | { refused: NotPeer }> {
+    const mine = this.current
+    if (mine === undefined) return { refused: 'signed-out' }
+    const jwk = publicJwk(key)
+    if (typeof certificate !== 'string' || certificate.length > 4096 || jwk === undefined) return { refused: 'not-a-statement' }
+    let header: unknown
+    let claims: unknown
+    try { ({ header, claims } = await this.signed(certificate, true)) } catch { return { refused: 'not-a-statement' } }
+    const audience = field(claims, 'aud')
+    const expires = field(claims, 'exp')
+    const deviceId = field(claims, 'device_id')
+    const statement = field(header, 'typ') === 'device+jwt'
+      && field(claims, 'typ') === 'device'
+      && field(claims, 'iss') === this.issuer
+      && (audience === ACCOUNT_CLIENT || (Array.isArray(audience) && audience.includes(ACCOUNT_CLIENT)))
+      && typeof expires === 'number' && expires * 1000 > Date.now()
+      && typeof deviceId === 'string' && deviceId !== '' && deviceId.length <= 128
+      && field(field(claims, 'cnf'), 'jkt') === thumbprintOf(jwk)
+    if (!statement) return { refused: 'not-a-statement' }
+    // The same wallet, written the same way: only an EVM address ignores case, and the service already wrote it one way.
+    if (field(claims, 'sub') !== mine.wallet || (field(claims, 'wallet_chain') ?? 'evm') !== mine.chain) return { refused: 'another-account' }
+    try {
+      const listed = await this.computers()
+      if (!listed.some(each => each.id === deviceId)) return { refused: 'taken-out' }
+    } catch {
+      // Asking ended this computer's own session: it is in no account now.
+      if (this.current === undefined) return { refused: 'signed-out' }
+      // The list cannot be asked right now: the statement stands until it runs out.
+    }
+    const name = field(claims, 'node_name')
+    const nodeId = field(claims, 'node_id')
+    return {
+      deviceId: deviceId as string,
+      name: typeof name === 'string' && name.trim() !== '' ? name.trim().slice(0, 60) : 'A computer',
+      ...(typeof nodeId === 'string' && /^[\w-]{1,64}$/.test(nodeId) ? { nodeId } : {}),
+      jwk,
+    }
   }
 
   /**
@@ -772,9 +889,10 @@ export class Account extends Service {
   /**
    * What a token of the sign-in service says, after checking the service signed it with one of its published keys.
    * @param token - a compact JWT.
-   * @throws when it is not signed by the service, or the service's keys cannot be fetched.
+   * @param offline - when the service cannot be reached, check with the keys it gave before.
+   * @throws when it is not signed by the service, or the service's keys cannot be had.
    */
-  private async signed(token: string): Promise<{ header: unknown; claims: unknown }> {
+  private async signed(token: string, offline = false): Promise<{ header: unknown; claims: unknown }> {
     const refused = new Error('PerkOS answered with an identity this app cannot verify. Nobody was signed in.')
     const [head, body, signature] = token.split('.')
     if (head === undefined || body === undefined || signature === undefined) throw refused
@@ -785,14 +903,11 @@ export class Account extends Service {
       claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
     } catch { throw refused }
     if (field(header, 'alg') !== 'ES256') throw refused
-    let keys: unknown
-    try {
-      keys = field(await (await fetch(`${this.issuer}/jwks.json`, { signal: AbortSignal.timeout(20_000) })).json(), 'keys')
-    } catch {
-      throw new Error('Cannot reach PerkOS to check who signed in. Check the connection and try again.')
-    }
     const kid = field(header, 'kid')
-    const jwk = (Array.isArray(keys) ? keys : []).find(key => field(key, 'kid') === kid && field(key, 'kty') === 'EC' && field(key, 'crv') === 'P-256')
+    const named = (keys: unknown[]): unknown => keys.find(key => field(key, 'kid') === kid && field(key, 'kty') === 'EC' && field(key, 'crv') === 'P-256')
+    let jwk = named(await this.publicKeys(offline, false))
+    // A key this computer has not seen may be a new one of the service: ask once more before refusing.
+    if (jwk === undefined) jwk = named(await this.publicKeys(offline, true))
     if (jwk === undefined) throw refused
     let signed = false
     try {
@@ -800,5 +915,30 @@ export class Account extends Service {
     } catch { throw refused }
     if (!signed) throw refused
     return { header, claims }
+  }
+
+  /**
+   * The sign-in service's public keys. They are asked from the service, used for a few minutes, and written
+   * down, so two computers with no connection can still check each other's statements with the last ones known.
+   * @param offline - use the ones written down when the service cannot be reached.
+   * @param again - ask the service even when the ones in hand are recent.
+   */
+  private async publicKeys(offline: boolean, again: boolean): Promise<unknown[]> {
+    // Keys asked a moment ago are the newest there are: a statement that names an unknown one does not get the service asked each time.
+    if (this.serviceKeys !== undefined && Date.now() - this.serviceKeys.at < (again ? ASK_AGAIN_MS : KEYS_FRESH_MS)) return this.serviceKeys.keys
+    try {
+      const keys = field(await (await fetch(`${this.issuer}/jwks.json`, { signal: AbortSignal.timeout(offline ? 6_000 : 20_000) })).json(), 'keys')
+      if (!Array.isArray(keys)) throw new Error('The service sent no keys.')
+      this.serviceKeys = { keys, at: Date.now() }
+      try { writeJson(this.keysFile, { keys }) } catch { /* They are still in hand for this run. */ }
+      return keys
+    } catch {
+      if (offline) {
+        let kept: unknown
+        try { kept = field(readJson(this.keysFile, undefined), 'keys') } catch { kept = undefined }
+        if (Array.isArray(kept)) return kept
+      }
+      throw new Error('Cannot reach PerkOS to check who signed in. Check the connection and try again.')
+    }
   }
 }
