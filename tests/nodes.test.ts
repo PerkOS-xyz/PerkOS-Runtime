@@ -13,6 +13,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
+import { freePort } from './free-port'
 
 interface Computer {
   ctx: Context
@@ -21,7 +22,6 @@ interface Computer {
   port: number
 }
 
-let nextPort = 3620 + Math.floor(Math.random() * 300)
 const running: Computer[] = []
 
 function echoRuntime(delayMs: number): BotRuntime {
@@ -50,7 +50,7 @@ async function computer(options: { delayMs?: number; serve?: boolean; dataDir?: 
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
   ctx.effect(() => ctx.runtimes.add(echoRuntime(options.delayMs ?? 5)))
-  const port = nextPort++
+  const port = await freePort()
   const machine: Computer = { ctx, dataDir, port }
   if (options.serve === true) {
     machine.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })

@@ -13,6 +13,7 @@ import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
+import { freePort } from './free-port'
 
 const folders: string[] = []
 const tempDir = (): string => {
@@ -22,7 +23,6 @@ const tempDir = (): string => {
 }
 
 interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
-let nextPort = 4350 + Math.floor(Math.random() * 300)
 const machines: Machine[] = []
 
 async function machine(serve: boolean): Promise<Machine> {
@@ -35,7 +35,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(OplogSync)
-  const made: Machine = { ctx, dataDir, port: nextPort++ }
+  const made: Machine = { ctx, dataDir, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()

@@ -27,6 +27,7 @@ import { sharedData } from './shared-data'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
+import { freePort } from './free-port'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
@@ -165,7 +166,7 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
-    const remote = new RemoteAccess(ctx, { dataDir: dir, webRoot: join(dir, 'web'), port: 15000 + Math.floor(Math.random() * 30000) })
+    const remote = new RemoteAccess(ctx, { dataDir: dir, webRoot: join(dir, 'web'), port: await freePort() })
     await remote.enable()
     ctx.effect(() => () => remote.dispose())
     return remote

@@ -14,6 +14,7 @@ import { sharedData } from './shared-data'
 import { ActivityStore } from '../src/renderer/src/work/activity-store'
 import { ActivityThrottle, cardActivity } from '../src/shared/activity'
 import type { CoreEvent } from '../src/shared/contract'
+import { freePort } from './free-port'
 
 const machines: Array<{ ctx: Context; dir: string; remote?: RemoteAccess }> = []
 afterEach(async () => {
@@ -30,7 +31,7 @@ async function machine() {
 const until = async (check: () => boolean) => expect.poll(check, { timeout: 8000, interval: 20 }).toBe(true)
 for (const reverse of [false, true]) it(`runs a real task across the real link ${reverse ? 'linking → serving' : 'serving → linking'}`, async () => {
   const home = await machine(); const laptop = await machine()
-  home.remote = new RemoteAccess(home.ctx, { dataDir: home.dir, webRoot: join(home.dir, 'web'), port: 41000 + Math.floor(Math.random() * 10000) })
+  home.remote = new RemoteAccess(home.ctx, { dataDir: home.dir, webRoot: join(home.dir, 'web'), port: await freePort() })
   await home.remote.enable()
   const source = reverse ? laptop : home; const target = reverse ? home : laptop
   let resume!: () => void; let prose!: () => void; let finish!: () => void

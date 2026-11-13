@@ -21,6 +21,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { sharedData } from './shared-data'
+import { freePort } from './free-port'
 
 const folders: string[] = []
 const machines: Array<{ ctx: Context; remote?: RemoteAccess }> = []
@@ -48,7 +49,6 @@ const fake: BotRuntime = {
   },
 }
 
-let nextPort = 4950 + Math.floor(Math.random() * 300)
 
 async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lead-'))
@@ -71,7 +71,7 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
   ctx.effect(() => ctx.runtimes.add(fake))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
   if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
-  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: nextPort++ }
+  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()

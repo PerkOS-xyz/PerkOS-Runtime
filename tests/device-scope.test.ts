@@ -8,16 +8,16 @@ import { VIEW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { RemoteAccess } from '../src/main/remote'
+import { freePort } from './free-port'
 
 describe('what a paired device may do', () => {
   let dataDir: string
   let ctx: Context
   let remote: RemoteAccess
   let base = ''
-  let next = 4300 + Math.floor(Math.random() * 400)
 
   beforeEach(async () => {
-    const port = next++
+    const port = await freePort()
     base = `http://127.0.0.1:${port}`
     dataDir = mkdtempSync(join(tmpdir(), 'perkos-scope-'))
     ctx = new Context()

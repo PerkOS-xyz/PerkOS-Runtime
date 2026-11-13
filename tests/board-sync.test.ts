@@ -17,10 +17,10 @@ import { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { sharedData } from './shared-data'
+import { freePort } from './free-port'
 
 const folders: string[] = []
 interface Machine { ctx: Context; remote?: RemoteAccess; port: number }
-let nextPort = 4650 + Math.floor(Math.random() * 300)
 const machines: Machine[] = []
 
 /** An agent runtime that answers at once. */
@@ -47,7 +47,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
   await ctx.plugin(OplogSync)
   ctx.effect(() => ctx.runtimes.add(fake))
-  const made: Machine = { ctx, port: nextPort++ }
+  const made: Machine = { ctx, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()

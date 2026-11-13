@@ -17,6 +17,7 @@ import { Work } from '../src/main/core/work'
 import { initiatorText } from '../src/shared/initiator'
 import type { Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
+import { freePort } from './free-port'
 
 let dataDir: string
 let ctx: Context
@@ -170,7 +171,7 @@ it('keeps who set each step of a merge and of a review going', async () => {
 
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
-  const port = 4800 + Math.floor(Math.random() * 400)
+  const port = await freePort()
   const base = `http://127.0.0.1:${port}`
   const access = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
   await access.enable()
