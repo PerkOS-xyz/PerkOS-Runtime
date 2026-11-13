@@ -4,7 +4,8 @@
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
  * press Enter for a new code. Typed commands (`help`, `status`, `connect`,
- * `disconnect`, `test`) manage the subscriptions, see `console.ts`.
+ * `disconnect`, `test`) manage the subscriptions, and `account`, `sign-in`,
+ * `cancel` and `sign-out` the person's PerkOS account, see `console.ts`.
  *
  *   npm run build && npm run serve
  *
@@ -19,7 +20,7 @@ import { join, resolve } from 'node:path'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
-import { parseCommand, runCommand } from './console'
+import { accountLine, parseCommand, runCommand } from './console'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
 const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
@@ -58,14 +59,23 @@ const showCode = (): void => {
   console.log('Type help to manage subscriptions (Claude Code, Codex, Grok) from here.')
 }
 showCode()
+// Who is signed in to PerkOS here, once, so the person knows without asking. The account is optional.
+void ctx.account.status().then(status => console.log(accountLine(status)), () => undefined)
+// A session that ends by itself (ended from somewhere else, or run out) is said when it happens. Signing out
+// from this console says so itself.
+let signingOut = false
+ctx.on('account/changed', account => {
+  if (account === undefined && !signingOut) console.log('This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.')
+})
 
-// An empty line prints a new code; anything else is a subscription command, run by the person at this computer.
+// An empty line prints a new code; anything else is a command, run by the person at this computer.
 createInterface({ input: process.stdin }).on('line', line => {
   const command = parseCommand(line)
   if (command.name === 'code') return showCode()
-  runCommand(command, ctx.runtimes, text => console.log(text)).catch((error: unknown) => {
+  signingOut = command.name === 'sign-out'
+  runCommand(command, ctx.runtimes, text => console.log(text), ctx.account).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error))
-  })
+  }).finally(() => { if (command.name === 'sign-out') signingOut = false })
 })
 
 const stop = async (): Promise<void> => {

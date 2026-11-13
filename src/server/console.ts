@@ -4,8 +4,14 @@
  * the commands manage the subscriptions, which only the person at the
  * computer may connect. Signing in stays the vendor's own login command,
  * printed for the person to run and never run here.
+ *
+ * The person's PerkOS account is signed in from here too, with a code: a
+ * computer with no window has no browser to open, so it shows a short code
+ * and the person approves it on the sign-in page from their phone or another
+ * computer. The account is optional, so it is never asked for: the person
+ * types `sign-in`.
  */
-import type { RuntimeStatus } from '../shared/contract'
+import type { AccountCode, AccountStatus, AccountView, RuntimeStatus, WalletChain } from '../shared/contract'
 
 /** One line the person typed, read. */
 export type Command =
@@ -13,12 +19,21 @@ export type Command =
   | { name: 'help' }
   | { name: 'status' }
   | { name: 'connect' | 'disconnect' | 'test'; id: string }
+  | { name: 'account' | 'sign-in' | 'sign-out' | 'cancel' }
   | { name: 'error'; text: string }
 
 /** The runtimes, as much of them as the console uses. */
 export interface ConsoleRuntimes {
   statuses(): Promise<RuntimeStatus[]>
   act(runtimeId: string, actionId: string): Promise<void>
+}
+
+/** The person's PerkOS account, as much of it as the console uses. */
+export interface ConsoleAccount {
+  status(): Promise<AccountStatus>
+  signInWithCode(show: (code: AccountCode) => void): Promise<AccountView>
+  cancelSignIn(): void
+  signOut(): Promise<boolean>
 }
 
 /** What `help` prints. */
@@ -29,6 +44,10 @@ export const HELP: readonly string[] = [
   '  connect <id>       connect a subscription so agents on this computer can use it',
   '  disconnect <id>    stop using a subscription on this computer',
   '  test <id>          ask a subscription for a one-word answer',
+  '  account            who is signed in to PerkOS on this computer',
+  '  sign-in            sign this computer in to PerkOS with a code you approve on your phone (optional)',
+  '  cancel             stop waiting for a sign-in',
+  '  sign-out           sign this computer out of PerkOS',
   '  help               this list',
 ]
 
@@ -42,6 +61,10 @@ export function parseCommand(line: string): Command {
   const name = word.toLowerCase()
   if (name === '') return { name: 'code' }
   if ((name === 'help' || name === 'status') && id === undefined) return { name }
+  const about = name === 'signin' ? 'sign-in' : name === 'signout' ? 'sign-out' : name
+  if (about === 'account' || about === 'sign-in' || about === 'sign-out' || about === 'cancel') {
+    return id === undefined ? { name: about } : { name: 'error', text: `Type ${about} by itself.` }
+  }
   if (name === 'connect' || name === 'disconnect' || name === 'test') {
     if (id === undefined || rest.length > 0) return { name: 'error', text: `Type ${name} <id>, with an id from status.` }
     return { name, id }
@@ -78,6 +101,83 @@ export function testLine(status: RuntimeStatus): string {
   return tested.ok ? `${status.label}: test passed. ${tested.text}` : `${status.label}: test failed. ${tested.text}`
 }
 
+/** The wallet's family in words people use. */
+const FAMILY: Record<WalletChain, string> = { evm: 'Ethereum wallet', solana: 'Solana wallet', stellar: 'Stellar wallet' }
+
+/** A wallet short enough to read: enough of it to tell one's own from another. */
+const short = (wallet: string): string => (wallet.length > 14 ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}` : wallet)
+
+/** Who an account is, in a few words. */
+const who = (account: AccountView): string => `${short(account.wallet)} (${FAMILY[account.chain]})`
+
+/** How long a code still works, in whole minutes, never less than one while it works. */
+const minutesLeft = (code: AccountCode, now: number): number => Math.max(1, Math.ceil((code.expiresAt - now) / 60_000))
+
+/**
+ * How to approve a code, for the person to read off this screen.
+ * @param code - the code and the page to type it on.
+ * @param now - the time, to say how long the code still works.
+ * @returns the lines.
+ */
+export function codeLines(code: AccountCode, now: number = Date.now()): string[] {
+  const minutes = minutesLeft(code, now)
+  return [
+    'To sign this computer in to PerkOS:',
+    `  1. On your phone or another computer, open  ${code.page}`,
+    `  2. Sign in there with your wallet and type this code:  ${code.userCode}`,
+    `The code works for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. The page shows this computer's name before you approve.`,
+    'Type cancel to stop waiting.',
+  ]
+}
+
+/**
+ * Who is signed in to PerkOS on this computer, in one line.
+ * @param status - the account's status.
+ * @param now - the time, to say how long a waiting code still works.
+ * @returns the line.
+ */
+export function accountLine(status: AccountStatus, now: number = Date.now()): string {
+  if (status.account !== undefined) return `Signed in to PerkOS as ${who(status.account)}. Type sign-out to sign this computer out.`
+  if (status.code !== undefined) {
+    const minutes = minutesLeft(status.code, now)
+    return `Waiting for you to approve the code ${status.code.userCode} at ${status.code.page} (${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left). Type cancel to stop.`
+  }
+  if (status.signingIn) return 'A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'
+  return status.canSignInWithCode
+    ? 'Not signed in to PerkOS. It is optional: type sign-in to sign this computer in with a code.'
+    : 'Not signed in to PerkOS. Signing in with a code is not available right now.'
+}
+
+/**
+ * Run one account command, printing as it goes. `sign-in` returns once the code is on the screen, or once it
+ * is known there will be none; what happens after is printed when it happens.
+ */
+async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel', account: ConsoleAccount, say: (line: string) => void): Promise<void> {
+  const status = await account.status()
+  if (name === 'account') return say(accountLine(status))
+  if (name === 'cancel') {
+    if (!status.signingIn) return say('No sign-in is waiting.')
+    // The sign-in that was waiting says it stopped: one line, from one place.
+    return account.cancelSignIn()
+  }
+  if (name === 'sign-out') {
+    if (status.account === undefined) return say('Nobody is signed in to PerkOS on this computer.')
+    const told = await account.signOut()
+    return say(told
+      ? 'Signed out of PerkOS on this computer, and the session is ended at PerkOS.'
+      : 'Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+  }
+  if (status.account !== undefined) return say(`Already signed in to PerkOS as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
+  if (status.code !== undefined) return codeLines(status.code).forEach(line => say(line))
+  if (status.signingIn) return say('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
+  if (!status.canSignInWithCode) return say('PerkOS does not offer signing in with a code right now. Try again later.')
+  await new Promise<void>(shown => {
+    account.signInWithCode(code => { codeLines(code).forEach(line => say(line)); shown() })
+      .then(signedIn => say(`Signed in to PerkOS as ${who(signedIn)}.`), (problem: unknown) => say(problem instanceof Error ? problem.message : String(problem)))
+      .finally(shown)
+  })
+}
+
 /** The subscriptions among the runtimes. */
 async function subscriptions(runtimes: ConsoleRuntimes): Promise<RuntimeStatus[]> {
   return (await runtimes.statuses()).filter(status => status.cli !== undefined)
@@ -99,12 +199,13 @@ function notReady(status: RuntimeStatus, id: string): string | undefined {
 }
 
 /**
- * Run one subscription command, printing as it goes.
+ * Run one command, printing as it goes.
  * @param command - what the person typed, read.
  * @param runtimes - the core's runtimes.
  * @param say - prints one line.
+ * @param account - the person's PerkOS account on this computer; without it the account commands say so.
  */
-export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void): Promise<void> {
+export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void, account?: ConsoleAccount): Promise<void> {
   if (command.name === 'code') return
   if (command.name === 'error') return say(command.text)
   if (command.name === 'help') return HELP.forEach(line => say(line))
@@ -112,6 +213,10 @@ export async function runCommand(command: Command, runtimes: ConsoleRuntimes, sa
     const all = await subscriptions(runtimes)
     if (all.length === 0) return say('No subscriptions on this computer.')
     return all.forEach(status => say(statusLine(status)))
+  }
+  // What is left with no id is about the person's PerkOS account.
+  if (!('id' in command)) {
+    return account === undefined ? say('The PerkOS account is not available on this computer.') : runAccount(command.name, account, say)
   }
   const found = await find(runtimes, command.id)
   if (typeof found === 'string') return say(found)
