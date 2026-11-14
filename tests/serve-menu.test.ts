@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { emitKeypressEvents } from 'node:readline'
+import { PassThrough } from 'node:stream'
 import { board, rowsTaken } from '../src/server/board'
 import { type Key, type Menu, type Row, folded, frame, keyOf, menuOf, step, unmarked, withRows } from '../src/server/menu'
 import type { Screen } from '../src/server/qr'
@@ -31,6 +33,27 @@ describe('keyOf', () => {
 
   it('reads Ctrl+C as stop: where keys are read one by one it is a key and no signal', () => {
     expect(keyOf('\x03', { name: 'c', ctrl: true })).toEqual({ kind: 'stop' })
+  })
+
+  it('reads Esc and the key pressed right after it as Esc alone, as Node\'s own reader reports the two: Esc then Enter never runs what Esc gave up', async () => {
+    expect(keyOf('\r', { name: 'return', meta: true, sequence: '\x1b\r' })).toEqual({ kind: 'escape' })
+    expect(keyOf('y', { name: 'y', meta: true, sequence: '\x1by' })).toEqual({ kind: 'escape' })
+    // The same through Node's reader, given the bytes a terminal sends: y, e, s, Esc, Enter.
+    const stream = new PassThrough()
+    const keys: Key[] = []
+    emitKeypressEvents(stream)
+    stream.on('keypress', (letters: string | undefined, key: Parameters<typeof keyOf>[1]) => keys.push(keyOf(letters, key)))
+    stream.write('yes\x1b\r')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(keys).toEqual([{ kind: 'text', text: 'y' }, { kind: 'text', text: 'e' }, { kind: 'text', text: 's' }, { kind: 'escape' }])
+    // And so the typed answer is given up, not sent.
+    const asked = unmarked(menuOf('answer', 'Yours?', [{ word: 'no', does: 'not mine', line: 'no' }, { word: 'yes', does: 'mine', line: 'yes' }]))
+    const ended = keys.reduce<{ menu: Menu; ran: string[] }>((now, key) => {
+      const stepped = step(now.menu, key)
+      return { menu: stepped.menu, ran: stepped.run === undefined ? now.ran : [...now.ran, stepped.run] }
+    }, { menu: asked, ran: [] })
+    expect(ended.ran).toEqual([])
+    expect(ended.menu.typed).toBe('')
   })
 
   it('takes every letter, digit and space as typing, never as a shortcut', () => {
@@ -87,6 +110,12 @@ describe('step', () => {
     expect(ran.menu.marked).toBe('code')
   })
 
+  it('runs nothing for a line of spaces, and empties it', () => {
+    const spaced = step(after(MAIN, DOWN, text('  ')), ENTER)
+    expect(spaced.run).toBeUndefined()
+    expect(spaced.menu.typed).toBe('')
+  })
+
   it('does not move a mark nobody sees while letters are typed, and has it on the first row when the line is empty again', () => {
     const typing = after(MAIN, DOWN, DOWN, text('x'), DOWN)
     expect(typing.marked).toBe('code')
@@ -112,12 +141,13 @@ describe('step', () => {
     expect(step(after(waiting, text('cancel')), ENTER).run).toBe('cancel')
   })
 
-  it('with no row marked, runs nothing on Enter, marks the first on Down and the last on Up, and stays unmarked after typing', () => {
+  it('with no row marked, runs nothing on Enter, marks the first row on either arrow, and stays unmarked after typing', () => {
     const asked = unmarked(menuOf('answer', 'Yours?', [{ word: 'no', does: 'not mine', line: 'no' }, { word: 'yes', does: 'mine', line: 'yes' }]))
     expect(step(asked, ENTER)).toEqual({ menu: asked })
     expect(after(asked, DOWN).marked).toBe('no')
-    expect(after(asked, UP).marked).toBe('yes')
-    expect(step(after(asked, UP), ENTER).run).toBe('yes')
+    expect(after(asked, UP).marked).toBe('no')
+    expect(step(after(asked, UP), ENTER).run).toBe('no')
+    expect(step(after(asked, DOWN, DOWN), ENTER).run).toBe('yes')
     expect(after(asked, text('y'), { kind: 'erase' }).marked).toBe('')
     expect(step(after(asked, text('y'), { kind: 'erase' }), ENTER).run).toBeUndefined()
   })

@@ -54,6 +54,10 @@ const typable = (text: string): string => [...text].filter(each => each === ' ' 
 export function keyOf(text: string | undefined, key: { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean; sequence?: string } | undefined): Key {
   const name = key?.name
   if (name === 'c' && key?.ctrl === true) return { kind: 'stop' }
+  // Esc and the key pressed within half a second after it come as one key, marked `meta`: Node waits that long
+  // to tell Esc from the start of an arrow. The Esc counts and the key after it is dropped, so that Esc then
+  // Enter never runs what Esc was pressed to give up.
+  if (key?.meta === true && key.sequence?.startsWith('\x1b') === true) return { kind: 'escape' }
   if (name === 'up') return { kind: 'up' }
   if (name === 'down') return { kind: 'down' }
   if (name === 'return' || name === 'enter') return { kind: 'enter' }
@@ -157,14 +161,16 @@ export function step(menu: Menu, key: Key): Stepped {
     const count = menu.rows.length
     const at = menu.rows.findIndex(row => row.word === menu.marked)
     // Round at both ends: down from the last row is the first, up from the first is the last. With no row
-    // marked, down marks the first and up the last.
-    const to = menu.rows[at === -1 ? (key.kind === 'down' ? 0 : count - 1) : (at + (key.kind === 'down' ? 1 : count - 1)) % count]
+    // marked, either arrow marks the first: where the rows are answers, the first is the one that does nothing
+    // that cannot be undone.
+    const to = menu.rows[at === -1 ? 0 : (at + (key.kind === 'down' ? 1 : count - 1)) % count]
     return to === undefined ? { menu } : { menu: { ...menu, marked: to.word } }
   }
   if (key.kind === 'enter') {
     const rested: Menu = { ...menu, typed: '', marked: menu.marked === '' ? '' : first(menu.rows) }
     // Letters typed: they are the command, as a typed line is, and the marked row is not run.
-    if (menu.typed !== '') return { menu: rested, run: menu.typed }
+    // Spaces alone are no command: the line is emptied and nothing runs.
+    if (menu.typed !== '') return menu.typed.trim() === '' ? { menu: rested } : { menu: rested, run: menu.typed }
     // Folded, the rows are not on screen: Enter by itself runs nothing, so it never answers for the person.
     if (menu.folded !== undefined) return { menu }
     const row = menu.rows.find(each => each.word === menu.marked)

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus } from '../src/shared/contract'
 import { board } from '../src/server/board'
-import { type Command, type ConsoleAccount, type ConsoleRuntimes, HELP, answerRows, cloudLine, connectRows, menuRows, parseCommand, runCommand, signOutRows } from '../src/server/console'
+import { type Command, type ConsoleAccount, type ConsoleRuntimes, HELP, answerRows, cloudLine, connectRows, menuRows, parseCommand, runCommand, signOutRows, statusLine, testLine } from '../src/server/console'
 import { type Keyboard, keyboard } from '../src/server/keyboard'
 import type { Key } from '../src/server/menu'
 import { fakeTerminal } from './helpers/fake-terminal'
@@ -64,7 +64,13 @@ function fakeAccount(start?: AccountView) {
       else finish()
       return true
     },
-    cancelSignIn: () => { calls.push('cancel'); settle?.reject(new Error('The sign-in was cancelled.')) },
+    cancelSignIn: () => {
+      calls.push('cancel')
+      const held = settle
+      const finish = (): void => held?.reject(new Error('The sign-in was cancelled.'))
+      // As the real account at the wallet's question: it is given up at once, and its session takes a moment to end.
+      if (slow && asked !== undefined) { asked = undefined; later = finish } else finish()
+    },
     settled: async () => undefined,
     signOut: async () => { calls.push('signOut'); current = undefined; changed?.(); return true },
   }
@@ -81,13 +87,14 @@ function fakeAccount(start?: AccountView) {
 }
 
 /** A console with the arrow keys on, on a terminal of the test's own. */
-function start(options: { account?: AccountView; columns?: number; rows?: number; colors?: 0 | 256; statuses?: RuntimeStatus[] } = {}) {
+function start(options: { account?: AccountView; columns?: number; rows?: number; colors?: 0 | 256; statuses?: RuntimeStatus[]; reading?: Promise<void> } = {}) {
   const terminal = fakeTerminal(options.columns ?? 80, options.rows ?? 24, options.colors ?? 0)
   const fake = fakeAccount(options.account)
   const statuses = options.statuses ?? [sub('claude-code', 'Claude Code'), sub('codex', 'Codex', { installed: false, signedIn: false })]
   const acted: string[] = []
   const runtimes: ConsoleRuntimes = {
-    statuses: async () => statuses,
+    // Reading the subscriptions runs the vendors' own programs: it can take a moment, as long as the test says.
+    statuses: async () => { await options.reading; return statuses },
     act: async (id, action) => {
       acted.push(`${id} ${action}`)
       const cli = statuses.find(status => status.id === id)?.cli
@@ -330,7 +337,7 @@ describe('the console where the arrow keys choose', () => {
     await settle()
     fake.approve()
     await settle()
-    press(UP, ENTER)
+    press(DOWN, DOWN, ENTER)
     await settle()
     expect(fake.calls).toContain('answer yes')
     expect(fake.account.get()).toBeUndefined()
@@ -354,6 +361,67 @@ describe('the console where the arrow keys choose', () => {
     await short.settle()
     expect(short.terminal.all().some(line => /[█▀▄]/.test(line))).toBe(false)
     expect(short.terminal.all()).toContain('     KDWP-RTXN')
+  })
+
+  it('marks no on the first arrow, whichever it is', async () => {
+    for (const arrow of [UP, DOWN]) {
+      const { terminal, press, settle, fake } = start()
+      press(DOWN, ENTER)
+      await settle()
+      fake.approve()
+      await settle()
+      press(arrow)
+      expect(terminal.visible().slice(-2)).toEqual(['> no   it is not my wallet: do not sign this computer in', '  yes  it is my wallet: sign this computer in'])
+    }
+  })
+
+  it('takes the two answers down as soon as cancel is typed at the question, while its session is still being ended', async () => {
+    const { terminal, type, press, settle, fake } = start()
+    fake.slowly()
+    press(DOWN, ENTER)
+    await settle()
+    fake.approve()
+    await settle()
+    type('cancel')
+    await settle()
+    expect(fake.calls).toContain('cancel')
+    expect(terminal.visible().slice(-6)).toEqual(BLOCK.slice(1))
+  })
+
+  it('makes keys wait while the subscriptions are read for connect: the next Enter runs no other row, and Ctrl+C still stops', async () => {
+    let read = (): void => undefined
+    const reading = new Promise<void>(resolve => { read = resolve })
+    const { terminal, press, settle, stopped } = start({ reading })
+    press(DOWN, DOWN, DOWN, ENTER)
+    await settle()
+    press(ENTER, DOWN, ENTER)
+    await settle()
+    // No command ran: none was left on the screen as typed, and the pairing code is the first one.
+    expect(terminal.all()).not.toContain('> code')
+    expect(terminal.all().filter(line => line.startsWith('Pairing code'))).toEqual(['Pairing code: 042918  (works once, for 10 minutes)'])
+    read()
+    await settle()
+    expect(terminal.visible().slice(-4, -3)).toEqual(['Connect which subscription?'])
+    expect(terminal.visible().filter(line => line.startsWith('>'))).toEqual(['> back         the list of commands'])
+    const waiting = start({ reading: new Promise<void>(() => undefined) })
+    waiting.press(DOWN, DOWN, DOWN, ENTER)
+    await waiting.settle()
+    waiting.press(STOP)
+    expect(waiting.stopped()).toBe(1)
+    expect(stopped()).toBe(0)
+  })
+
+  it('does not open the connect list over a sign-in that began to wait while the subscriptions were read', async () => {
+    let read = (): void => undefined
+    const reading = new Promise<void>(resolve => { read = resolve })
+    const { terminal, menu, press, settle } = start({ reading })
+    press(DOWN, DOWN, DOWN, ENTER)
+    await settle()
+    // A code began to wait meanwhile, as the console hears it from its own sign-in.
+    menu.stage('code')
+    read()
+    await settle()
+    expect(terminal.visible().at(-1)).toBe('Waiting for your phone. Type cancel to stop.')
   })
 
   it('does not sign in when no is chosen, which the first arrow marks, or when no is typed', async () => {
@@ -410,8 +478,9 @@ describe('the console where the arrow keys choose', () => {
     for (const line of terminal.visible().slice(-6)) expect(line.length).toBeLessThan(40)
     menu.close()
     expect(terminal.visible().at(-1)).toBe('Data: /Users/sam/.perkos-agent/data')
-    menu.say(['after'])
-    expect(terminal.visible().at(-1)).toBe('Data: /Users/sam/.perkos-agent/data')
+    // What is said after the menu is gone is printed as it is: the program says that it stops.
+    menu.say(['Stopping PerkOS Runtime...'])
+    expect(terminal.visible().slice(-2)).toEqual(['Data: /Users/sam/.perkos-agent/data', 'Stopping PerkOS Runtime...'])
   })
 
   it('tells the entry file when a command began and ended, for its sign-out flag', async () => {
@@ -455,6 +524,13 @@ describe('the rows and what they run', () => {
   it('cleans a subscription\'s id and label before they are a row', () => {
     const [, row] = connectRows([sub(`co${String.fromCharCode(27)}dex`, `Co${String.fromCharCode(7)}dex`)])
     expect(row).toMatchObject({ word: 'co dex', does: 'Co dex: installed, signed in, not connected' })
+  })
+
+  it('cleans what a vendor\'s own program said before it is printed: a status and a test result move no cursor', () => {
+    const bad = `Co${String.fromCharCode(27)}[2Jdex`
+    const status = sub('codex', bad, { installed: true, signedIn: false, login: `codex${String.fromCharCode(7)} login`, tested: { ok: false, text: `spawn failed ${String.fromCharCode(27)}[H boo` } })
+    for (const line of [statusLine(status), testLine(status)]) expect(line).not.toMatch(/[\u0000-\u001f]/)
+    expect(testLine(status)).toBe('Co [2Jdex: test failed. spawn failed [H boo')
   })
 
   it('says in one line whether this computer is signed in to PerkOS Cloud, and status says it first', async () => {

@@ -968,7 +968,7 @@ describe('what the console prints when it starts', () => {
     for (const line of said) if (line !== '' && !line.startsWith('  http')) expect(pieces.some(piece => line.includes(piece)), line).toBe(true)
   })
 
-  it('the entry file calls the console seven times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
+  it('the entry file calls the console eight times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
     // The file's code: its text without the comments, which speak of the console too.
     const code = entry().replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     // Each call that prints, in the file's order: where it prints and what. A print added anywhere in the file is one more.
@@ -981,11 +981,14 @@ describe('what the console prints when it starts', () => {
       'log: ENDED',
       'log: text',
       'error: error instanceof Error ? error.message : String(error)',
+      "log: 'Stopping PerkOS Runtime...'",
     ])
-    // Besides those seven and the import of console.ts, the code names the console only to send what anything
-    // else in the process prints through the menu's writer.
-    expect(code.match(/^\s*console\.(log|info|warn|error) = routed$/gm)).toHaveLength(4)
-    expect(code.match(/\bconsole\b/g)).toHaveLength(prints.length + 1 + 4)
+    // Besides those and the import of console.ts, the code names the console only to send what anything else in
+    // the process prints through the menu's writer, and to put its five ways of printing back when the menu goes.
+    expect(code.match(/^\s*console\.(log|info|warn|error|debug) = routed$/gm)).toHaveLength(5)
+    expect(code.match(/\bconsole\.(log|info|warn|error|debug)\b(?! = routed)(?!\()/g)).toHaveLength(5)
+    expect(code.match(/Object\.assign\(console, printing\)/g)).toHaveLength(1)
+    expect(code.match(/\bconsole\b/g)).toHaveLength(prints.length + 1 + 5 + 5 + 1)
     // It writes to the output in one place, the board's writer, and to the error output in one, a crash.
     expect(code.match(/process\.stdout\.write\(/g)).toHaveLength(1)
     expect(code.match(/process\.stderr\.write\(/g)).toHaveLength(1)
@@ -997,10 +1000,17 @@ describe('what the console prints when it starts', () => {
     // Everything about keys is under that one condition; the rest of the file reads lines as before.
     expect(entry().match(/\bif \(keys\) \{/g)).toHaveLength(1)
     expect(entry().match(/setRawMode\(/g)).toHaveLength(1)
-    const restore = lines.indexOf('  const restore = (): void => {')
-    expect(lines.slice(restore + 1, restore + 4)).toEqual(['    menu.close()', '    rawMode(false)', '  }'])
-    // On the way out by itself, and when the process dies of an error nobody caught.
-    expect(lines).toContain("  process.once('exit', restore)")
+    const restore = lines.indexOf('  restore = (): void => {')
+    expect(lines.slice(restore + 1, restore + 5)).toEqual(['    menu.close()', '    rawMode(false)', '    Object.assign(console, printing)', '  }'])
+    // On the way out by itself, when the program is told to stop, and when it dies of an error nobody caught.
+    expect(lines).toContain("  process.once('exit', () => restore())")
+    const stop = lines.indexOf('const stop = async (): Promise<void> => {')
+    expect(lines.slice(stop + 1, stop + 5)).toEqual([
+      '  if (stopping) process.exit(1)',
+      '  stopping = true',
+      '  restore()',
+      "  if (keys) console.log('Stopping PerkOS Runtime...')",
+    ])
     const crashed = lines.indexOf('  const crashed = (error: unknown): void => {')
     expect(lines[crashed + 1]).toBe('    restore()')
     expect(lines).toContain("  process.on('uncaughtException', crashed)")

@@ -61,7 +61,7 @@ export interface ConsoleAccount {
 /** What `help` prints. */
 export const HELP: readonly string[] = [
   'Commands:',
-  '  code               print a new pairing code (an empty line does too)',
+  '  code               print a new pairing code',
   '  status             PerkOS Cloud and every subscription: signed in, connected',
   '  connect <id>       let agents on this computer use a subscription',
   '  disconnect <id>    stop using a subscription on this computer',
@@ -106,8 +106,8 @@ export function statusLine(status: RuntimeStatus): string {
   const cli = status.cli
   if (cli === undefined) return `${status.id} (${status.label}): not a subscription`
   const busy = status.state === 'busy' ? ' (busy)' : ''
-  const signIn = cli.installed && !cli.signedIn ? `. To sign in, run in a terminal: ${cli.login}` : ''
-  return `${status.id} (${status.label}): ${stateOf(cli)}${busy}${signIn}`
+  const signIn = cli.installed && !cli.signedIn ? `. To sign in, run in a terminal: ${printable(cli.login)}` : ''
+  return `${printable(status.id)} (${printable(status.label)}): ${stateOf(cli)}${busy}${signIn}`
 }
 
 /**
@@ -137,7 +137,8 @@ function stateOf(cli: NonNullable<RuntimeStatus['cli']>): string {
 export function testLine(status: RuntimeStatus): string {
   const tested = status.cli?.tested
   if (tested === undefined) return `${status.label}: no test result.`
-  return tested.ok ? `${status.label}: test passed. ${tested.text}` : `${status.label}: test failed. ${tested.text}`
+  // The text is the vendor's own program's: made printable, so nothing in it moves the cursor.
+  return tested.ok ? `${printable(status.label)}: test passed. ${printable(tested.text)}` : `${printable(status.label)}: test failed. ${printable(tested.text)}`
 }
 
 /** The wallet's family in words people use. */
