@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -35,8 +35,11 @@ const codes = new Map<string, string>()
 const CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 /** What a computer sent when it asked for a code. */
 const asked: Array<Record<string, unknown>> = []
-/** What the service answers each time the computer asks for its session; when it runs out, "not yet". */
-let decisions: Array<'pending' | 'slow_down' | 'denied' | 'expired' | 'approved' | 'trouble'> = []
+/**
+ * What the service answers each time the computer asks for its session; when it runs out, "not yet". A
+ * "nameless" answer is an approved one with its session and no identity token in it.
+ */
+let decisions: Array<'pending' | 'slow_down' | 'denied' | 'expired' | 'approved' | 'nameless' | 'trouble'> = []
 /** How many times the computer asked for its session. */
 let asks = 0
 /** What the service says when a code is asked for; a test changes it. */
@@ -50,6 +53,8 @@ let renewals: 'ok' | 'trouble' | 'no-token' = 'ok'
 const ended: string[] = []
 /** How the service answers being told to end a session. */
 let ending: 'ok' | 'trouble' = 'ok'
+/** How long the service takes to answer being told to end a session. */
+let endingTakesMs = 0
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 
@@ -84,16 +89,18 @@ beforeEach(async () => {
       if (request.url === '/oauth2/revoke') {
         ended.push(body['token'] ?? '')
         if (ending === 'trouble') return send(503, { error: 'temporarily_unavailable' })
-        live.delete(body['token'] ?? '')
-        return send(200, {})
+        const end = (): void => { live.delete(body['token'] ?? ''); send(200, {}) }
+        if (endingTakesMs > 0) setTimeout(end, endingTakesMs)
+        else end()
+        return
       }
       if (body['grant_type'] === CODE_GRANT) {
         asks += 1
         if (body['device_code'] !== 'the-long-code-only-this-computer-has' || body['client_id'] !== ACCOUNT_CLIENT) return send(400, { error: 'invalid_grant', error_description: 'The device code is not valid for this app, or was already used.' })
         const decision = decisions.shift() ?? 'pending'
-        if (decision === 'approved') {
+        if (decision === 'approved' || decision === 'nameless') {
           live.add('refresh-from-a-code')
-          return send(200, { id_token: idToken(identity), access_token: 'access', refresh_token: 'refresh-from-a-code', expires_in: 900 })
+          return send(200, { ...(decision === 'approved' ? { id_token: idToken(identity) } : {}), access_token: 'access', refresh_token: 'refresh-from-a-code', expires_in: 900 })
         }
         if (decision === 'trouble') return send(503, { error: 'temporarily_unavailable', error_description: 'The sign-in service cannot reach its store right now. Try again in a moment.' })
         const errors = { pending: 'authorization_pending', slow_down: 'slow_down', denied: 'access_denied', expired: 'expired_token' } as const
@@ -131,6 +138,7 @@ beforeEach(async () => {
   minted = 0
   renewals = 'ok'
   ending = 'ok'
+  endingTakesMs = 0
   codeAnswer = { device_code: 'the-long-code-only-this-computer-has', user_code: 'KDWP-RTXN', verification_uri: `${issuer}/device`, expires_in: 600, interval: 5 }
   ctx = new Context()
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
@@ -679,6 +687,96 @@ it('ends the session when the question cannot be shown, and leaves nothing behin
   expect(ended).toEqual([])
 })
 
+it('ends a session that came with a refresh token and no identity token', async () => {
+  offersCodes()
+  decisions = ['nameless']
+  const service = await account(() => undefined)
+  const wallets: AccountView[] = []
+  await expect(service.signInWithCode(() => undefined, wallet => wallets.push(wallet))).rejects.toThrow('PerkOS answered the sign-in without a session. Try again.')
+  expect(wallets).toEqual([])
+  // A refresh token is a session at the service, whoever it is for: it is not left there for nobody.
+  expect(ended).toEqual(['refresh-from-a-code'])
+  expect(live.has('refresh-from-a-code')).toBe(false)
+  await nothingKept(service)
+})
+
+it('says the sign-in is finishing, with no code and nothing to cancel, while it ends a session it did not take', async () => {
+  offersCodes()
+  // The service takes half a second to end a session.
+  endingTakesMs = 500
+  const service = await account(() => undefined)
+  const said: boolean[] = []
+  ctx.on('account/waiting', waiting => said.push(waiting))
+  /** The status once the service has been told to end the session, before it has answered. */
+  const whileEnding = async (): Promise<Awaited<ReturnType<Account['status']>>> => {
+    await expect.poll(() => ended.length).toBe(1)
+    const status = await service.status()
+    expect(live.has('refresh-from-a-code')).toBe(true)
+    return status
+  }
+
+  // An identity that does not verify: the code was still showing when it arrived.
+  signer = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+  decisions = ['approved']
+  const unverified = service.signInWithCode(() => undefined, mine)
+  unverified.catch(() => undefined)
+  const first = await whileEnding()
+  expect(first).toMatchObject({ signingIn: true, finishing: true })
+  expect(first.code).toBeUndefined()
+  expect(first.asked).toBeUndefined()
+  await expect(unverified).rejects.toThrow('an identity this app cannot verify')
+  expect(live.has('refresh-from-a-code')).toBe(false)
+  // Said when it started, when the code was shown, when it began to end the session, and when it stopped.
+  expect(said).toEqual([true, true, true, false])
+  expect((await service.status()).finishing).toBeUndefined()
+
+  // A question that cannot be shown.
+  signer = key
+  ended.length = 0
+  said.length = 0
+  decisions = ['approved']
+  const unasked = service.signInWithCode(() => undefined, () => { throw new Error('the screen is gone') })
+  unasked.catch(() => undefined)
+  const second = await whileEnding()
+  expect(second).toMatchObject({ signingIn: true, finishing: true })
+  expect(second.code).toBeUndefined()
+  expect(second.asked).toBeUndefined()
+  await expect(unasked).rejects.toThrow('the screen is gone')
+  // As before, with the question it tried to show in between.
+  expect(said).toEqual([true, true, true, true, false])
+})
+
+it('takes back what it kept when the file beside the keychain cannot be written, and ends the session', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  const { waiting } = await untilAsked(service)
+  // A folder stands where the file that says who signed in is written: the keychain takes the token first, then the file fails.
+  mkdirSync(join(dataDir, 'account.json.tmp'))
+  expect(service.answerSignIn(true)).toBe(true)
+  await expect(waiting).rejects.toThrow()
+  expect(ended).toEqual(['refresh-from-a-code'])
+  expect(live.has('refresh-from-a-code')).toBe(false)
+  // Ended there and not kept here: the token is out of the keychain again.
+  await nothingKept(service)
+  expect((await service.status()).signingIn).toBe(false)
+})
+
+it('takes back a sign-in that failed after it was kept, before the service is told, and ends the session whatever a listener does', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  // A listener that fails on every change, and notes whether the service had been told by then.
+  const heard: Array<{ wallet: string | undefined; told: number }> = []
+  ctx.on('account/changed', next => { heard.push({ wallet: next?.wallet, told: ended.length }); throw new Error('a listener broke') })
+  const { waiting } = await untilAsked(service)
+  expect(service.answerSignIn(true)).toBe(true)
+  await expect(waiting).rejects.toThrow('a listener broke')
+  // Signed in for a moment, then forgotten, and only then was the service told.
+  expect(heard).toEqual([{ wallet: EVM, told: 0 }, { wallet: undefined, told: 0 }])
+  expect(ended).toEqual(['refresh-from-a-code'])
+  expect(live.has('refresh-from-a-code')).toBe(false)
+  await nothingKept(service)
+})
+
 it('checks who the session is for once: a yes given late in the wait still signs in as the wallet that was shown', async () => {
   offersCodes()
   // The identity is good for two seconds: long enough to be checked when it arrives, not when the person answers.
@@ -854,6 +952,19 @@ it('cleans this computer\'s name the way the service will, so the name printed i
   // 64 characters at most, which is what the service takes, and never ending on a space.
   expect(shownName(`${'x'.repeat(63)} ${'y'.repeat(20)}`)).toBe('x'.repeat(63))
   expect(shownName('\u001b\u0007')).toBe('')
+  // The cut falls between characters: one written as a pair (an emoji) is whole or left out, never halved.
+  const emoji = String.fromCodePoint(0x1f600)
+  expect(emoji).toHaveLength(2)
+  expect(shownName(`${'x'.repeat(63)}${emoji}`)).toBe('x'.repeat(63))
+  expect(shownName(`${'x'.repeat(62)}${emoji}y`)).toBe(`${'x'.repeat(62)}${emoji}`)
+  expect(shownName(emoji.repeat(40))).toBe(emoji.repeat(32))
+  expect(shownName(`x${emoji.repeat(40)}`)).toBe(`x${emoji.repeat(31)}`)
+  for (const name of [`${'x'.repeat(63)}${emoji}`, `${'x'.repeat(62)}${emoji}y`, emoji.repeat(40), `x${emoji.repeat(40)}`]) {
+    const cut = shownName(name)
+    // What the service takes: 64 at most, as a text's length is counted. And no half of a pair in it.
+    expect(cut.length, name).toBeLessThanOrEqual(64)
+    expect([...cut].every(character => character.length === 2 || character.charCodeAt(0) < 0xd800 || character.charCodeAt(0) > 0xdfff), name).toBe(true)
+  }
   // What the app sends is what it shows, for a computer whose name the service would change.
   offersCodes()
   decisions = ['approved']

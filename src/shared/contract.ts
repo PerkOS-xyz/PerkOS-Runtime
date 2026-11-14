@@ -980,7 +980,10 @@ export interface AccountStatus {
   asked?: AccountView
   /** Until when their answer is waited for, in milliseconds since 1970. With `asked`. */
   answerBy?: number
-  /** True from their answer until the session is kept here or ended at the service: nothing is left to cancel. */
+  /**
+   * True from their answer, or from a failure that leaves a session to end, until the session is kept here or
+   * ended at the service: nothing is left to cancel.
+   */
   finishing?: true
 }
 

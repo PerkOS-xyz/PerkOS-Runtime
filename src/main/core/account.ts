@@ -242,13 +242,22 @@ export function readCodeAnswer(answer: unknown): CodeAnswer | 'no-code' | 'no-pa
 }
 
 /**
- * A computer's name as the sign-in service keeps and shows it: one line, with no control characters and none of
- * the invisible ones that hide text or change the direction it reads in, 64 characters at most. Cleaned here the
- * same way, so that what this computer prints as its name is what the page shows before the person approves.
+ * A computer's name as the sign-in service keeps and shows it: one line, with no control characters and without
+ * the invisible characters listed here, which hide text or change the direction it reads in. The list is the
+ * service's own, not every such character there is. 64 at most, as the service counts them, and never half of
+ * a character. Cleaned here the same way, so that what this computer prints as its name is what the page shows
+ * before the person approves.
  */
 export function shownName(name: string): string {
   // eslint-disable-next-line no-control-regex
-  return name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 64).trim()
+  const clean = name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+  // Cut between characters: one that is written as a pair (an emoji) is whole or not there.
+  let cut = ''
+  for (const character of clean) {
+    if (cut.length + character.length > 64) break
+    cut += character
+  }
+  return cut.trim()
 }
 
 /** A sentence from the service's error, when it sent a short one. */
@@ -283,7 +292,10 @@ export class Account extends Service {
   private decide: ((mine: boolean) => void) | undefined
   /** Until when their answer is waited for. */
   private answerBy: number | undefined
-  /** True from the answer until the session is kept here or ended at the service: nothing is left to cancel. */
+  /**
+   * True from the answer, or from a failure that leaves a session to end, until the session is kept here or
+   * ended at the service: nothing is left to cancel.
+   */
   private finishing = false
   /** Which way the sign-in that waits is going. */
   private how: 'browser' | 'code' | undefined
@@ -940,10 +952,14 @@ export class Account extends Service {
       }
       const said: unknown = await answer.json().catch(() => undefined)
       if (answer.ok) {
-        const tokens = this.session(said)
-        // From here there is a session at the service. Whatever happens next, it is kept here or ended there.
-        let open = true
+        // Read before anything can fail: an answer with a refresh token and no identity is a session all the same.
+        const refresh = field(said, 'refresh_token')
+        const held = typeof refresh === 'string' && refresh !== '' ? refresh : undefined
+        // With one, there is a session at the service from here. Whatever happens next, it is kept here or ended there.
+        let open = held !== undefined
+        let keeping = false
         try {
+          const tokens = this.session(said)
           // Someone approved. Whether it was the person at this computer is theirs to say, with the whole address
           // in front of them: nothing is kept before that.
           const account = await this.identity(tokens.idToken)
@@ -951,6 +967,7 @@ export class Account extends Service {
           this.finishing = true
           this.ctx.emit('account/waiting', true)
           if (answered === 'yes') {
+            keeping = true
             const signedIn = await this.keep(tokens, key, account)
             open = false
             return signedIn
@@ -965,8 +982,24 @@ export class Account extends Service {
             : answered === 'silent' ? 'Nobody answered in time, so this computer was not signed in.' : 'The sign-in was cancelled.'
           throw new Error(`${head} ${tail}`)
         } catch (problem) {
-          // An identity that does not check out, a keychain that refuses, a question that could not be shown.
-          if (open) await this.end(tokens.refreshToken)
+          // An answer with no identity in it, an identity that does not check out, a question that could not be
+          // shown, a keychain or a file that refuses.
+          if (open && held !== undefined) {
+            try {
+              // What keeping had put away before it failed is taken back: a session ended there is not kept here.
+              if (keeping) this.forget()
+              // Said before the service is asked, which can take it a while: no code and no question waits any
+              // more, and nothing is left to cancel.
+              if (!this.finishing) {
+                this.showing = undefined
+                this.finishing = true
+                this.ctx.emit('account/waiting', true)
+              }
+            } finally {
+              // Whatever a listener makes of that, the session is ended.
+              await this.end(held)
+            }
+          }
           throw problem
         }
       }
