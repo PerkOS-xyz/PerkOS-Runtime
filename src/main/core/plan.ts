@@ -1,4 +1,5 @@
 import { cycleTasks, pastCycleLine } from '../../shared/cycles'
+import { type Asking, BY_ITSELF } from '../../shared/initiator'
 /**
  * The `plans` service: a project's plan as shared data. Sparky drafts it from
  * the project's goal, its board and the agents every computer announces (see
@@ -223,14 +224,15 @@ export class Plans extends Service {
    * Have this computer's Sparky draft a plan, replacing the one waiting.
    * @param projectId - the project.
    * @param signal - aborts the request.
+   * @param asking - who asked for the plan, said to the lead when the request goes to it.
    * @returns the plan.
    */
-  async draft(projectId: string, options: { signal?: AbortSignal; forwarded?: boolean; brief?: string } = {}): Promise<ProjectPlan> {
+  async draft(projectId: string, options: { signal?: AbortSignal; forwarded?: boolean; brief?: string; asking?: Asking } = {}): Promise<ProjectPlan> {
     const brief = (options.brief ?? '').trim().slice(0, 4000)
     const project = this.project(projectId)
     // The lead plans: asked here, the request goes to it when this computer can reach it.
     const lead = this.ctx.coordinator.route(projectId, options.forwarded === true)
-    if (lead !== undefined) return await this.ctx.nodes.call(lead, 'plans.draft', [projectId, brief]) as ProjectPlan
+    if (lead !== undefined) return await this.ctx.nodes.call(lead, 'plans.draft', [projectId, brief], options.asking ?? BY_ITSELF) as ProjectPlan
     this.ctx.coordinator.take(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self()

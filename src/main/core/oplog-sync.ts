@@ -11,6 +11,7 @@
  * here or on the other node. What arrives from
  * one node is sent on to the others in the next sync.
  */
+import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
@@ -130,7 +131,7 @@ export class OplogSync extends Service {
   }
 
   private async syncNode(nodeId: string, only?: string[]): Promise<OplogSyncReport[]> {
-    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', []) as Project[]
+    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
     const reports: OplogSyncReport[] = []
@@ -142,7 +143,7 @@ export class OplogSync extends Service {
   }
 
   private async syncScope(nodeId: string, scope: string): Promise<OplogSyncReport> {
-    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args)
+    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     const report: OplogSyncReport = { scope, pulled: none(), pushed: none() }
     // Take first: what arrives here and the other node lacks goes back in the same sync.
     for (let round = 0; round < MAX_ROUNDS; round++) {

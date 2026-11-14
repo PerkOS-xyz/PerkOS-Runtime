@@ -1,4 +1,5 @@
 import type { AgentAvatar } from './avatars'
+import type { Asking } from './initiator'
 
 /**
  * The contract between the core (Electron main) and every client (the window
@@ -827,6 +828,8 @@ export interface QueuedMessage {
   /** `waiting`: it goes once the computer is reachable and the agent is free. `failed`: the computer refused it, and `error` says why. */
   state: 'waiting' | 'failed'
   error?: string
+  /** Who wrote it, said to the other computer when it goes. A message that waited since before this was kept has none. */
+  asking?: Asking
 }
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */

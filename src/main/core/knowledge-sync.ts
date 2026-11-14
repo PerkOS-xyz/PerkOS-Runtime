@@ -10,6 +10,7 @@
  * for how each note is decided. When two nodes link each other, only the one
  * with the smaller id syncs, so a conflict is never copied twice.
  */
+import { BY_ITSELF } from '../../shared/initiator'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -115,11 +116,11 @@ export class KnowledgeSync extends Service {
 
   private async syncNode(nodeId: string): Promise<SyncReport[]> {
     const self = this.ctx.nodes.self()
-    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', []) as { id?: unknown; links?: unknown }
+    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', [], BY_ITSELF) as { id?: unknown; links?: unknown }
     const links = Array.isArray(hello.links) ? hello.links : []
     // Both link each other: the smaller id syncs, so a conflict is never copied twice.
     if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
-    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', []) as Project[]
+    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const scopes = [GLOBAL_SCOPE, ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
     const reports: SyncReport[] = []
@@ -160,7 +161,7 @@ export class KnowledgeSync extends Service {
 
   /** Sync one scope with one node, and keep the new base once both sides hold it. */
   private async syncScope(nodeId: string, scopeId: string): Promise<SyncReport> {
-    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args)
+    const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
     const local = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
     const remoteList = await call('knowledge.sync.entries', [scopeId])

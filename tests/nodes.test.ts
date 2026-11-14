@@ -2,8 +2,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, CoreEvent } from '../src/shared/contract'
+import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
+import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
+import { NodeLink } from '../src/main/core/node-link'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
@@ -76,6 +79,7 @@ async function linkTo(laptop: Computer, home: Computer): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   for (const machine of running.splice(0)) {
     await machine.remote?.dispose()
     await machine.ctx.fiber.dispose()
@@ -123,16 +127,16 @@ describe('linked computers', () => {
     const [linked] = laptop.ctx.nodes.list()
     expect(linked?.id).toBe(home.ctx.nodes.self().id)
     expect(home.remote?.status().devices[0]).toMatchObject({ name: laptop.ctx.nodes.self().name, computer: true })
-    const bots = await laptop.ctx.nodes.call(nodeId, 'bots.list', []) as Array<{ name: string }>
+    const bots = await laptop.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW) as Array<{ name: string }>
     expect(bots.map(bot => bot.name)).toContain('Builder')
     // Managing the other computer's own links stays there.
-    await expect(laptop.ctx.nodes.call(nodeId, 'remote.pair', [])).rejects.toThrow(/cannot be done through another computer/)
+    await expect(laptop.ctx.nodes.call(nodeId, 'remote.pair', [], AT_THE_WINDOW)).rejects.toThrow(/cannot be done through another computer/)
 
     const events: CoreEvent[] = []
     laptop.ctx.on('nodes/event', (_id, event) => {
       events.push(event)
     })
-    laptop.ctx.nodes.send(nodeId, builder.id, 'hello there')
+    laptop.ctx.nodes.send(nodeId, builder.id, 'hello there', AT_THE_WINDOW)
     await until(() => events.some(event => event.type === 'turn/done'))
     await until(() => laptop.ctx.nodes.list()[0]?.queued.length === 0)
     const history = home.ctx.chats.history(builder.id)
@@ -146,18 +150,18 @@ describe('linked computers', () => {
     const laptop = await computer()
     const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
     const nodeId = await linkTo(laptop, home)
-    await laptop.ctx.nodes.call(nodeId, 'chats.history', [builder.id])
+    await laptop.ctx.nodes.call(nodeId, 'chats.history', [builder.id], AT_THE_WINDOW)
 
     // The trip starts: the other computer drops off.
     await home.remote?.stop()
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
     // What was read before still shows.
-    const bots = await laptop.ctx.nodes.call(nodeId, 'bots.list', []) as Array<{ name: string }>
+    const bots = await laptop.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW) as Array<{ name: string }>
     expect(bots.map(bot => bot.name)).toContain('Builder')
-    expect(await laptop.ctx.nodes.call(nodeId, 'chats.history', [builder.id])).toEqual([])
-    await expect(laptop.ctx.nodes.call(nodeId, 'chats.send', [builder.id, 'direct'])).rejects.toThrow(/not reachable/)
+    expect(await laptop.ctx.nodes.call(nodeId, 'chats.history', [builder.id], AT_THE_WINDOW)).toEqual([])
+    await expect(laptop.ctx.nodes.call(nodeId, 'chats.send', [builder.id, 'direct'], AT_THE_WINDOW)).rejects.toThrow(/not reachable/)
 
-    const queued = laptop.ctx.nodes.send(nodeId, builder.id, 'written on the plane')
+    const queued = laptop.ctx.nodes.send(nodeId, builder.id, 'written on the plane', AT_THE_WINDOW)
     expect(laptop.ctx.nodes.list()[0]?.queued).toEqual([queued])
 
     // Back on the network.
@@ -187,8 +191,8 @@ describe('linked computers', () => {
     const laptop = await computer()
     const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
     const nodeId = await linkTo(laptop, home)
-    laptop.ctx.nodes.send(nodeId, builder.id, 'first')
-    laptop.ctx.nodes.send(nodeId, builder.id, 'second')
+    laptop.ctx.nodes.send(nodeId, builder.id, 'first', AT_THE_WINDOW)
+    laptop.ctx.nodes.send(nodeId, builder.id, 'second', AT_THE_WINDOW)
     await until(() => home.ctx.chats.history(builder.id).length === 4, 8000)
     const history = home.ctx.chats.history(builder.id)
     expect(history.map(message => `${message.role}:${message.content.trim()}`)).toEqual(['user:first', 'assistant:you said first', 'user:second', 'assistant:you said second'])
@@ -204,7 +208,7 @@ describe('linked computers', () => {
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
     await until(() => laptop.ctx.nodes.list()[0]?.problem !== undefined)
     expect(laptop.ctx.nodes.list()[0]?.problem).toMatch(/no longer knows this computer/)
-    laptop.ctx.nodes.send(nodeId, 'some-agent', 'waits for the new link')
+    laptop.ctx.nodes.send(nodeId, 'some-agent', 'waits for the new link', AT_THE_WINDOW)
     laptop.ctx.nodes.unlink(nodeId)
     expect(laptop.ctx.nodes.list()).toEqual([])
   })
@@ -222,5 +226,89 @@ describe('linked computers', () => {
     expect(history[1]?.content).toMatch(/Stopped before the answer finished/)
     // Only once.
     expect(restarted.ctx.chats.recover()).toBe(0)
+  })
+})
+
+describe('who asks, said with each call to a linked computer', () => {
+  const PHONE: Asking = { for: { kind: 'person', device: 'Phone' }, scope: 'act' }
+  const LOOKING: Asking = { for: { kind: 'person', device: 'Tablet' }, scope: 'view' }
+  const draft = { name: 'Cook', role: '', runtime: 'echo', model: '', instructions: 'Cook well.' }
+  /** A phone or browser paired to the laptop, as `remote.ts` builds it. */
+  const paired = (name: string, scope: 'view' | 'act'): ApiHost => ({
+    local: false,
+    scope,
+    device: name,
+    pickFolder: async () => {
+      throw new Error('Choose a folder on the computer itself.')
+    },
+    openExternal: async () => undefined,
+  })
+  const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+  /** What went over the link: each call with what was said of who asks. */
+  const sent = (): Array<{ method: string; asking: unknown }> => {
+    const calls: Array<{ method: string; asking: unknown }> = []
+    const real = NodeLink.prototype.call
+    vi.spyOn(NodeLink.prototype, 'call').mockImplementation(async function (this: NodeLink, method: string, args?: unknown[], asking?: Asking) {
+      calls.push({ method, asking })
+      return real.call(this, method, args, asking)
+    })
+    return calls
+  }
+
+  it('is held by the other computer to who is behind the call, even when this one did not hold it', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    const nodeId = await linkTo(laptop, home)
+
+    // Straight to the link, past this computer's own API: the other computer refuses by itself.
+    await expect(laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], PHONE)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(laptop.ctx.nodes.call(nodeId, 'chats.send', [builder.id, 'Delete the menu'], LOOKING)).rejects.toThrow(VIEW_ONLY)
+    await expect(laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], LOOKING)).rejects.toThrow(VIEW_ONLY)
+    expect(home.ctx.bots.list().map(bot => bot.name)).not.toContain('Cook')
+    expect(home.ctx.chats.history(builder.id)).toEqual([])
+    // Reading is for all of them, and the person at the window does what a computer does.
+    expect(await laptop.ctx.nodes.call(nodeId, 'bots.list', [], LOOKING)).toHaveLength(home.ctx.bots.list().length)
+    await laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], AT_THE_WINDOW)
+    expect(home.ctx.bots.list().map(bot => bot.name)).toContain('Cook')
+  })
+
+  it('says the window, the paired device with what it may do, or the app itself, as each one asks', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    const calls = sent()
+    const nodeId = await linkTo(laptop, home)
+    // What the laptop reads by itself when the link opens.
+    await until(() => calls.some(each => each.method === 'runtimes.list'))
+    expect(calls.filter(each => ['nodes.self', 'bots.list', 'runtimes.list'].includes(each.method)).every(each => each.asking === BY_ITSELF)).toBe(true)
+    calls.length = 0
+
+    const ask = async (host: ApiHost, method: string, ...args: unknown[]): Promise<unknown> => createApi(laptop.ctx, host).handlers['nodes.call']?.(nodeId, method, args)
+    await ask(windowHost, 'bots.list')
+    await ask(paired('Phone', 'act'), 'bots.list')
+    await ask(paired('Tablet', 'view'), 'bots.list')
+    // A name longer than a statement carries is cut, so the other computer still reads it.
+    await ask(paired('P'.repeat(200), 'act'), 'bots.list')
+    expect(calls.map(each => each.asking)).toEqual([AT_THE_WINDOW, PHONE, LOOKING, { for: { kind: 'person', device: 'P'.repeat(80) }, scope: 'act' }])
+
+    // A message written from a phone waits with who wrote it, and goes with it.
+    calls.length = 0
+    createApi(laptop.ctx, paired('Phone', 'act')).handlers['nodes.send']?.(nodeId, builder.id, 'hello from the phone')
+    await until(() => home.ctx.chats.history(builder.id).some(message => message.role === 'assistant'))
+    expect(calls.find(each => each.method === 'chats.send')?.asking).toEqual(PHONE)
+  })
+
+  it('keeps who wrote a message that waits for a computer that is away', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const builder = home.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    const nodeId = await linkTo(laptop, home)
+    await home.remote?.dispose()
+    await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
+    const queued = laptop.ctx.nodes.send(nodeId, builder.id, 'written on the plane', PHONE)
+    expect(queued.asking).toEqual(PHONE)
+    // Kept where the messages wait, so it holds after the app restarts.
+    expect(laptop.ctx.nodes.list()[0]?.queued[0]?.asking).toEqual(PHONE)
   })
 })
