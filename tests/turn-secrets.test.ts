@@ -8,7 +8,6 @@ import { delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { Bot } from '../src/shared/contract'
-import { redact } from '../src/main/core/log'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { CLAUDE_CODE, CODEX, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
@@ -72,8 +71,29 @@ it('gives each vendor\'s program its own sign-in from the app\'s environment and
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the names it writes in the journal, and no value', () => {
-  // What `startCore` writes once at start: names only, which the journal's own cleaning leaves readable.
-  const written = redact({ names: ['NPM_TOKEN', 'STRIPE_SECRET_KEY', 'DATABASE_URL'] })
-  expect(written).toEqual({ names: ['NPM_TOKEN', 'STRIPE_SECRET_KEY', 'DATABASE_URL'] })
+it('gives a turn the cloud account\'s keys only with the program\'s switch on, and no key of the app\'s when the agents have a sign-in of their own', async () => {
+  standIn('seen-claude', `echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+  vi.stubEnv('ANTHROPIC_API_KEY', 'anthropic-value')
+  vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'aws-value')
+  const vendors: Vendor[] = [{ ...CLAUDE_CODE, binary: 'seen-claude' }]
+  writeFileSync(join(dir, 'subscriptions.json'), JSON.stringify({ connected: ['claude-code'] }))
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(subscriptions, { dataDir: dir, vendors })
+  const seen = (): string => readFileSync(join(dir, 'seen-claude.seen'), 'utf8').trim().split('\n').at(-1) ?? ''
+  try {
+    await turn(ctx, 'claude-code')
+    expect(seen()).toBe('npm= anthropic=given openai= aws=')
+    // The switch is read from the app's environment when the turn starts.
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1')
+    await turn(ctx, 'claude-code')
+    expect(seen()).toBe('npm= anthropic=given openai= aws=given')
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0')
+    await turn(ctx, 'claude-code')
+    expect(seen()).toBe('npm= anthropic=given openai= aws=')
+    // With a sign-in of their own for the agents, the key the app was started with stays with the person.
+    await ctx.runtimes.get('claude-code')?.act?.('own-home')
+    await turn(ctx, 'claude-code')
+    expect(seen()).toBe('npm= anthropic= openai= aws=')
+  } finally { await ctx.fiber.dispose() }
 })

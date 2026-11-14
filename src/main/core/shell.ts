@@ -22,7 +22,8 @@ const KEEP_LINES = 50
 /**
  * @param options.command - the command line, run by the shell.
  * @param options.cwd - the folder it runs in.
- * @param options.env - variables added to this process's environment.
+ * @param options.env - variables the caller gives the command. They are added to the app's environment, which
+ * goes without the variables that hold a secret (see `agentEnvironment`).
  * @param options.signal - stops the command; the promise rejects with its reason.
  * @param options.timeoutMs - stops the command after this long; it resolves with `timedOut`.
  * @returns how it ended and what it printed last.
