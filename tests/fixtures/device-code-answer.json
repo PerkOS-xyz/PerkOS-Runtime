@@ -1,0 +1,8 @@
+{
+  "device_code": "pdc_the-long-code-only-the-computer-has",
+  "user_code": "KDWP-RTXN",
+  "verification_uri": "https://auth.perkos.xyz/device",
+  "verification_uri_complete": "https://auth.perkos.xyz/device#KDWP-RTXN",
+  "expires_in": 600,
+  "interval": 5
+}

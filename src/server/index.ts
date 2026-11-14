@@ -21,8 +21,8 @@ import { join, resolve } from 'node:path'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
-import { accountLines, parseCommand, runCommand } from './console'
-import type { Screen } from './qr'
+import { accountLines, endSignIn, parseCommand, runCommand } from './console'
+import { type Screen, screenOf } from './qr'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
 const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
@@ -74,11 +74,7 @@ ctx.on('account/changed', account => {
  * What the terminal can show right now. Asked each time a QR code is about to be drawn: a window can be
  * resized, and output sent to a file or a service's log is no terminal at all.
  */
-const screen = (): Screen => {
-  const out = process.stdout
-  if (!out.isTTY) return { columns: 0, colors: 0 }
-  return { columns: out.columns, colors: out.hasColors(256) ? 256 : out.hasColors() ? 16 : 0 }
-}
+const screen = (): Screen => screenOf(process.stdout)
 
 // An empty line prints a new code; anything else is a command, run by the person at this computer.
 createInterface({ input: process.stdin }).on('line', line => {
@@ -91,6 +87,8 @@ createInterface({ input: process.stdin }).on('line', line => {
 })
 
 const stop = async (): Promise<void> => {
+  // A sign-in that waits is given up first, and given a moment to end at the service what it held.
+  await endSignIn(ctx.account)
   await remote.dispose()
   await ctx.fiber.dispose()
   process.exit(0)

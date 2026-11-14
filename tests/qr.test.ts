@@ -6,7 +6,7 @@
  */
 import QRCode from 'qrcode'
 import { describe, expect, it } from 'vitest'
-import { type Screen, canDraw, qrLines, qrSquares, qrWidth } from '../src/server/qr'
+import { type Screen, cannotDraw, qrHeight, qrLines, qrSquares, qrWidth, screenOf } from '../src/server/qr'
 
 const LINK = 'https://auth.perkos.xyz/device#KDWP-RTXN'
 const BLACK_ON_WHITE = { 256: '\u001b[38;5;16m\u001b[48;5;231m', 16: '\u001b[30m\u001b[47m' } as const
@@ -65,28 +65,64 @@ describe('the QR code in a terminal', () => {
     }
   })
 
-  it('says how wide it is, and is drawn only where a terminal has colours and room for every line', () => {
+  it('says how wide and how tall it is, and is drawn only where a terminal has colours and room for all of it', () => {
     const squares = qrSquares(LINK)
     expect(qrWidth(squares)).toBe(35)
+    expect(qrHeight(squares)).toBe(qrLines(squares, 256).length)
+    expect(qrHeight(squares)).toBe(17)
     // The widest line printed is as wide as it says.
     const widest = Math.max(...qrLines(squares, 256).map(line => [...line.replace(/\u001b\[[0-9;]*m/g, '')].length))
     expect(widest).toBe(35)
-    const can = (screen: Screen | undefined): boolean => canDraw(screen, squares)
-    expect(can({ columns: 80, colors: 256 })).toBe(true)
-    expect(can({ columns: 80, colors: 16 })).toBe(true)
+    const why = (screen: Screen | undefined, under = 2): string | undefined => cannotDraw(screen, squares, under)
+    expect(why({ columns: 80, rows: 24, colors: 256 })).toBeUndefined()
+    expect(why({ columns: 80, rows: 24, colors: 16 })).toBeUndefined()
     // Two columns to spare, so a terminal that wraps at its last column does not break a line.
-    expect(can({ columns: 37, colors: 256 })).toBe(true)
-    expect(can({ columns: 36, colors: 256 })).toBe(false)
+    expect(why({ columns: 37, rows: 24, colors: 256 })).toBeUndefined()
+    expect(why({ columns: 36, rows: 24, colors: 256 })).toBe('narrow')
+    // The picture, what is printed under it, and the line the cursor then stands on: 17 + 2 + 1.
+    expect(why({ columns: 80, rows: 20, colors: 256 })).toBeUndefined()
+    expect(why({ columns: 80, rows: 19, colors: 256 })).toBe('short')
+    expect(why({ columns: 80, rows: 18, colors: 256 }, 0)).toBeUndefined()
+    expect(why({ columns: 80, rows: 17, colors: 256 }, 0)).toBe('short')
     // Not a terminal, or one with no colours: black on white cannot be set, so nothing is drawn.
-    expect(can({ columns: 200, colors: 0 })).toBe(false)
-    expect(can({ columns: 0, colors: 0 })).toBe(false)
-    expect(can(undefined)).toBe(false)
+    expect(why({ columns: 200, rows: 50, colors: 0 })).toBe('no-colours')
+    expect(why(undefined)).toBe('no-colours')
+    // A terminal that does not say its size: nothing is drawn, and it is not called narrow or short.
+    expect(why({ columns: 0, rows: 24, colors: 256 })).toBe('unknown-size')
+    expect(why({ columns: 80, rows: 0, colors: 256 })).toBe('unknown-size')
+    expect(why({ columns: Number.NaN, rows: 24, colors: 256 })).toBe('unknown-size')
   })
 
-  it('needs more room for a longer text, and says so by its width', () => {
+  it('needs more room for a longer text, and says so by its size', () => {
     const longer = qrSquares(`https://auth.perkos.xyz/device#${'KDWP-RTXN'.repeat(8)}`)
     expect(longer.length).toBeGreaterThan(29)
     expect(qrWidth(longer)).toBe(longer.length + 6)
-    expect(canDraw({ columns: 37, colors: 256 }, longer)).toBe(false)
+    expect(qrHeight(longer)).toBe(Math.ceil((longer.length + 4) / 2))
+    expect(cannotDraw({ columns: 37, rows: 50, colors: 256 }, longer, 2)).toBe('narrow')
+    // And a text too long for any QR code is said by a throw, for the caller to fall back on words.
+    expect(() => qrSquares('x'.repeat(3000))).toThrow()
+  })
+})
+
+describe('what a stream can show', () => {
+  const stream = (over: Partial<{ isTTY: boolean; columns: number; rows: number; colors: number }>) => ({
+    ...(over.isTTY === undefined ? {} : { isTTY: over.isTTY }),
+    ...(over.columns === undefined ? {} : { columns: over.columns }),
+    ...(over.rows === undefined ? {} : { rows: over.rows }),
+    hasColors: (count = 16): boolean => (over.colors ?? 0) >= count,
+  })
+
+  it('is its size and its colours when it is a terminal', () => {
+    expect(screenOf(stream({ isTTY: true, columns: 120, rows: 40, colors: 256 }))).toEqual({ columns: 120, rows: 40, colors: 256 })
+    expect(screenOf(stream({ isTTY: true, columns: 80, rows: 24, colors: 16 }))).toEqual({ columns: 80, rows: 24, colors: 16 })
+    expect(screenOf(stream({ isTTY: true, columns: 80, rows: 24, colors: 0 }))).toEqual({ columns: 80, rows: 24, colors: 0 })
+    // A terminal that does not say its size is one of size unknown, not of size nothing-known-so-fine.
+    expect(screenOf(stream({ isTTY: true, colors: 256 }))).toEqual({ columns: 0, rows: 0, colors: 256 })
+  })
+
+  it('is nothing at all when it is a file, a pipe or a log', () => {
+    expect(screenOf(stream({ isTTY: false, columns: 80, rows: 24, colors: 256 }))).toEqual({ columns: 0, rows: 0, colors: 0 })
+    expect(screenOf(stream({ columns: 80, rows: 24, colors: 256 }))).toEqual({ columns: 0, rows: 0, colors: 0 })
+    expect(screenOf({ isTTY: true, columns: 80, rows: 24 })).toEqual({ columns: 0, rows: 0, colors: 0 })
   })
 })

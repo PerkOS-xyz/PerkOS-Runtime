@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus } from '../src/shared/contract'
-import { type ConsoleAccount, type ConsoleRuntimes, HELP, WIDEST_LINE, accountLines, codeLines, parseCommand, runCommand, statusLine, testLine, walletLines } from '../src/server/console'
-import { type Screen, qrSquares } from '../src/server/qr'
+import { type ConsoleAccount, type ConsoleRuntimes, HELP, WIDEST_LINE, accountLines, codeLines, endSignIn, parseCommand, printable, runCommand, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
+import { readFileSync } from 'node:fs'
+import { readCodeAnswer } from '../src/main/core/account'
+import { type Screen, qrLines, qrSquares } from '../src/server/qr'
 
 /** A subscription's status, signed in and connected unless told otherwise. */
 function sub(id: string, cli: Partial<NonNullable<RuntimeStatus['cli']>> = {}, state: RuntimeStatus['state'] = 'ready'): RuntimeStatus {
@@ -138,22 +140,36 @@ describe('runCommand', () => {
 
 const SOLANA: AccountView = { wallet: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU', chain: 'solana', signedInAt: Date.UTC(2026, 10, 12) }
 const STELLAR: AccountView = { wallet: 'GAS45G7SQ6ZBPL3YFQ2M5HPCXQ4T6V5XKQ2JZB7XWNDVPUYAEXAMPLE56', chain: 'stellar', signedInAt: Date.UTC(2026, 10, 12) }
+const EVM: AccountView = { wallet: '0x52908400098527886e0f7030069857d2e4169ee7', chain: 'evm', signedInAt: Date.UTC(2026, 10, 12) }
 const CODE: AccountCode = { userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device', expiresAt: 0 }
 const LINK = 'https://auth.perkos.xyz/device#KDWP-RTXN'
-/** A terminal wide enough for the picture, with colours; one that is not a terminal; one too narrow. */
-const WIDE: Screen = { columns: 80, colors: 256 }
-const PIPED: Screen = { columns: 0, colors: 0 }
+/** A terminal with room for the picture and colours; output that goes to a file. */
+const WIDE: Screen = { columns: 80, rows: 24, colors: 256 }
+const PIPED: Screen = { columns: 0, rows: 0, colors: 0 }
 /** The lines that are part of a picture: they set black on white. */
 const drawn = (lines: string[]): string[] => lines.filter(line => line.includes('\u001b['))
 /** A line as it is counted on screen: without what sets its colours. */
 const seen = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
+const NO_PICTURE = [
+  'To sign this computer in to PerkOS:',
+  '  1. On your phone or another computer, open this page:',
+  '     https://auth.perkos.xyz/device',
+  '  2. Sign in there with your wallet, then type this code:',
+  '     KDWP-RTXN',
+  "The page shows this computer's name before you approve.",
+  'The code works for 10 minutes. Type cancel to stop waiting.',
+]
 
 /** An account the test drives: it approves, refuses or leaves a code waiting, and records what was asked. */
 function fakeAccount(start: Partial<AccountStatus> = {}, code: AccountCode = CODE) {
   let status: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false, ...start }
   let settle: { resolve(account: AccountView): void; reject(problem: Error): void } | undefined
-  let asking: ((wallet: AccountView) => void) | undefined
+  let asking: ((wallet: AccountView, answerBy: number) => void) | undefined
+  let waiting: Promise<AccountView> | undefined
   let told = true
+  /** How the sign-in ends once the person answered: at once, or when the test says, as when the service is slow. */
+  let later: (() => void) | undefined
+  let slow = false
   const calls: string[] = []
   const account: ConsoleAccount = {
     status: async () => ({ ...status }),
@@ -162,38 +178,52 @@ function fakeAccount(start: Partial<AccountStatus> = {}, code: AccountCode = COD
       const showing = { ...code, expiresAt: Date.now() + 600_000 }
       status = { ...status, signingIn: true, code: showing }
       asking = ask
-      const waiting = new Promise<AccountView>((resolve, reject) => { settle = { resolve, reject } })
-      const ended = (): void => { const { code: _gone, asked: _answered, ...rest } = status; status = { ...rest, signingIn: false } }
+      const ended = (): void => { const { code: _gone, asked: _answered, answerBy: _by, finishing: _done, ...rest } = status; status = { ...rest, signingIn: false }; waiting = undefined }
       queueMicrotask(() => show(showing))
-      return waiting.then(signedIn => { ended(); status = { ...status, account: signedIn }; return signedIn }, problem => { ended(); throw problem })
+      waiting = new Promise<AccountView>((resolve, reject) => { settle = { resolve, reject } })
+        .then(signedIn => { ended(); status = { ...status, account: signedIn }; return signedIn }, problem => { ended(); throw problem })
+      return waiting
     },
     answerSignIn: mine => {
       calls.push(`answerSignIn ${mine}`)
       const asked = status.asked
+      // As the real account: the question is taken down at once, so a second answer answers nothing.
       if (asked === undefined) return false
-      if (mine) settle?.resolve(asked)
-      else settle?.reject(new Error('This computer was not signed in. That sign-in was ended at PerkOS.'))
+      const { asked: _answered, answerBy: _by, ...rest } = status
+      status = { ...rest, finishing: true }
+      const finish = (): void => (mine ? settle?.resolve(asked) : settle?.reject(new Error('This computer was not signed in. Its session was ended at PerkOS.')))
+      if (slow) later = finish
+      else finish()
       return true
     },
-    cancelSignIn: () => { calls.push('cancelSignIn'); settle?.reject(new Error('The sign-in was cancelled.')) },
+    cancelSignIn: () => {
+      calls.push('cancelSignIn')
+      // As the real account: nothing is left to cancel once the person answered.
+      if (status.finishing === true) return
+      settle?.reject(new Error(status.asked === undefined ? 'The sign-in was cancelled.' : 'The sign-in was cancelled. Its session was ended at PerkOS.'))
+    },
+    settled: () => (waiting === undefined ? Promise.resolve() : waiting.then(() => undefined, () => undefined)),
     signOut: async () => { calls.push('signOut'); const { account: _gone, ...rest } = status; status = rest; return told },
   }
   return {
     account, calls,
     /** Someone approves the code on the page with this wallet: the computer now asks whether it is the person's. */
-    approve: (who: AccountView = SOLANA): void => {
+    approve: (who: AccountView = SOLANA, answerBy = Date.now() + 120_000): void => {
       const { code: _used, ...rest } = status
-      status = { ...rest, asked: who }
-      asking?.(who)
+      status = { ...rest, asked: who, answerBy }
+      asking?.(who, answerBy)
     },
     refuse: (text: string): void => settle?.reject(new Error(text)),
     unreachable: (): void => { told = false },
+    /** The service is slow: what follows the person's answer waits for the test. */
+    slowly: (): void => { slow = true },
+    finish: (): void => later?.(),
   }
 }
 
 /** Every line an account command prints, up to the moment the command returns. */
-async function type(line: string, account: ConsoleAccount | undefined, lines: string[] = [], screen?: Screen): Promise<string[]> {
-  await runCommand(parseCommand(line), fakeRuntimes([]), text => lines.push(text), account, screen === undefined ? undefined : () => screen)
+async function type(line: string, account: ConsoleAccount | undefined, lines: string[] = [], screen?: Screen | (() => Screen)): Promise<string[]> {
+  await runCommand(parseCommand(line), fakeRuntimes([]), text => lines.push(text), account, screen === undefined ? undefined : typeof screen === 'function' ? screen : () => screen)
   return lines
 }
 
@@ -226,121 +256,153 @@ describe('the account commands', () => {
     const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
     expect(accountLines(none)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
     expect(accountLines({ ...none, canSignInWithCode: false })).toEqual(['Not signed in to PerkOS. Signing in with a code is not available right now.'])
-    expect(accountLines({ ...none, account: SOLANA })).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet). Type sign-out to sign this computer out.'])
+    expect(accountLines({ ...none, account: SOLANA })).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
     expect(accountLines({ ...none, signingIn: true, code: { ...CODE, expiresAt: 1_000_000 + 9 * 60_000 + 1 } }, 1_000_000)).toEqual([
-      'Waiting for you to approve the code KDWP-RTXN at https://auth.perkos.xyz/device',
-      '(10 minutes left). Type sign-in to see it again, or cancel to stop.',
+      'A code waits to be approved:  KDWP-RTXN',
+      '  https://auth.perkos.xyz/device',
+      '10 minutes left. Type sign-in to see it again, or cancel to stop.',
     ])
-    expect(accountLines({ ...none, signingIn: true, code: { ...CODE, expiresAt: 1_000_000 + 20_000 } }, 1_000_000)[1]).toContain('(1 minute left)')
+    expect(accountLines({ ...none, signingIn: true, code: { ...CODE, expiresAt: 1_000_000 + 20_000 } }, 1_000_000)[2]).toContain('1 minute left.')
     expect(accountLines({ ...none, signingIn: true })).toEqual(['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'])
     // A wallet that approved and waits for the person's answer is written whole.
-    expect(accountLines({ ...none, signingIn: true, asked: SOLANA })).toEqual([
+    expect(accountLines({ ...none, signingIn: true, asked: SOLANA, answerBy: 5 })).toEqual([
       'A wallet approved the code and waits for your answer:',
       '  7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU  (Solana wallet)',
       'Type yes if it is your wallet, or no if it is not.',
     ])
+    // Between the answer and its end nothing is waited for and nothing can be cancelled, and it is said so.
+    expect(accountLines({ ...none, signingIn: true, finishing: true })).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
   })
 
   it('tells the person where to go and what to type, in the order they do it, where there is no picture', () => {
-    const lines = [
-      'To sign this computer in to PerkOS:',
-      '  1. On your phone or another computer, open  https://auth.perkos.xyz/device',
-      '  2. Sign in there with your wallet and type this code:  KDWP-RTXN',
-      "The page shows this computer's name before you approve.",
-      'The code works for 10 minutes. Type cancel to stop waiting.',
-    ]
     // No terminal known, output that goes to a file or a log, a terminal with no colours: words only.
-    for (const screen of [undefined, PIPED, { columns: 200, colors: 0 } as Screen]) {
-      expect(codeLines({ ...CODE, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen), JSON.stringify(screen)).toEqual(lines)
+    for (const screen of [undefined, PIPED, { columns: 200, rows: 60, colors: 0 } as Screen]) {
+      expect(codeLines({ ...CODE, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen), JSON.stringify(screen)).toEqual(NO_PICTURE)
       // A link the service gave changes nothing where it cannot be drawn: the person types the code.
-      expect(codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen), JSON.stringify(screen)).toEqual(lines)
+      expect(codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen), JSON.stringify(screen)).toEqual(NO_PICTURE)
     }
     // With the name this computer gave, on a line of its own.
-    expect(codeLines({ ...CODE, computer: 'Mac mini in the studio', expiresAt: 1_000_000 + 600_000 }, 1_000_000).slice(3, 5)).toEqual([
+    expect(codeLines({ ...CODE, computer: 'Mac mini in the studio', expiresAt: 1_000_000 + 600_000 }, 1_000_000).slice(5, 7)).toEqual([
       'Before you approve, the page shows this computer as:',
       '  Mac mini in the studio',
     ])
     expect(codeLines({ ...CODE, expiresAt: 1_000_000 + 50_000 }, 1_000_000).at(-1)).toBe('The code works for 1 minute. Type cancel to stop waiting.')
   })
 
-  it('draws a QR code of the link where the terminal can, and still gives the page and the code as text', () => {
+  it('draws a QR code of the link the service gave, last, with the code under it', () => {
     const lines = codeLines({ ...CODE, link: LINK, computer: 'Mac mini in the studio', expiresAt: 1_000_000 + 600_000 }, 1_000_000, WIDE)
-    const picture = drawn(lines)
-    // The picture is of the link, not of the page: 29 squares and two of margin each side, two rows to a line.
-    expect(qrSquares(LINK)).toHaveLength(29)
-    expect(picture).toHaveLength(17)
+    // The picture is of the link, square for square: not of the page, and not of a link put together here.
+    expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
+    expect(drawn(lines)).not.toEqual(qrLines(qrSquares(CODE.page), 256))
     expect(lines.filter(line => !line.includes('\u001b['))).toEqual([
-      "To sign this computer in to PerkOS, scan this with your phone's camera:",
-      '',
-      '',
-      'The page that opens already has this code:  KDWP-RTXN',
-      'Sign in there with your wallet. Approve only if the page shows that code.',
+      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+      'Sign in on the page that opens, with your wallet.',
       'Before you approve, the page shows this computer as:',
       '  Mac mini in the studio',
-      'No camera? Open  https://auth.perkos.xyz/device  and type the code there.',
+      'No camera? Open this page and type the code there:',
+      '  https://auth.perkos.xyz/device',
       'The code works for 10 minutes. Type cancel to stop waiting.',
+      '',
+      '',
+      'Approve only if the page shows this code:  KDWP-RTXN',
     ])
-    // The picture stands between two empty lines, after the first line.
-    expect(lines[1]).toBe('')
-    expect(lines.slice(2, 19)).toEqual(picture)
-    expect(lines[19]).toBe('')
+    // The picture stands between two empty lines, and only the code comes after it: in a window of 24 rows the
+    // whole picture and the code are on screen together, with the line the cursor stands on.
+    const first = lines.findIndex(line => line.includes('\u001b['))
+    expect(lines[first - 1]).toBe('')
+    expect(lines.slice(first, first + 17)).toEqual(drawn(lines))
+    expect(lines.slice(first + 17)).toEqual(['', 'Approve only if the page shows this code:  KDWP-RTXN'])
+    expect(lines.length - first + 1).toBeLessThanOrEqual(24)
   })
 
   it('draws a QR code of the page alone when the service gave no link, and then asks for the code to be typed', () => {
     const lines = codeLines({ ...CODE, expiresAt: 1_000_000 + 600_000 }, 1_000_000, WIDE)
-    expect(drawn(lines).length).toBeGreaterThan(10)
-    expect(drawn(lines)).not.toEqual(drawn(codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, WIDE)))
+    expect(drawn(lines)).toEqual(qrLines(qrSquares(CODE.page), 256))
     expect(lines.filter(line => !line.includes('\u001b[') && line !== '')).toEqual([
-      "To sign this computer in to PerkOS, scan this with your phone's camera:",
-      'Sign in there with your wallet and type this code:  KDWP-RTXN',
+      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+      'Sign in on the page that opens, with your wallet.',
       "The page shows this computer's name before you approve.",
-      'No camera? Open  https://auth.perkos.xyz/device  on any device.',
+      'No camera? Open this page on any device:',
+      '  https://auth.perkos.xyz/device',
       'The code works for 10 minutes. Type cancel to stop waiting.',
+      'Then type this code on the page:  KDWP-RTXN',
     ])
+    // With 16 colours it is the same picture, written with the terminal's own black and white.
+    expect(drawn(codeLines({ ...CODE, link: LINK }, 0, { ...WIDE, colors: 16 }))).toEqual(qrLines(qrSquares(LINK), 16))
   })
 
-  it('draws no picture in a window too narrow for it, and says a wider one would', () => {
-    // 29 squares, 4 of margin, 2 of indent and 2 to spare: 37 columns.
-    expect(drawn(codeLines({ ...CODE, link: LINK }, 0, { columns: 37, colors: 256 }))).toHaveLength(17)
-    const narrow = codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, { columns: 36, colors: 256 })
-    expect(drawn(narrow)).toEqual([])
-    expect(narrow).toEqual([
-      'To sign this computer in to PerkOS:',
-      '  1. On your phone or another computer, open  https://auth.perkos.xyz/device',
-      '  2. Sign in there with your wallet and type this code:  KDWP-RTXN',
-      "The page shows this computer's name before you approve.",
-      'This window is too narrow for a QR code. Widen it and type sign-in for one.',
-      'The code works for 10 minutes. Type cancel to stop waiting.',
-    ])
+  it('draws no picture in a window too narrow or too short for it, says which, and says nothing of a size it does not know', () => {
+    const at = (screen: Screen): string[] => codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen)
+    // 29 squares, 4 of margin, 2 of indent and 2 to spare: 37 columns. 17 lines, 2 under them and the cursor's: 20 rows.
+    expect(drawn(at({ columns: 37, rows: 20, colors: 256 }))).toHaveLength(17)
+    const narrow = at({ columns: 36, rows: 24, colors: 256 })
+    expect(narrow).toEqual([...NO_PICTURE.slice(0, 6), 'This window is too narrow for a QR code. Widen it and type sign-in for one.', NO_PICTURE[6]])
+    const short = at({ columns: 80, rows: 19, colors: 256 })
+    expect(short).toEqual([...NO_PICTURE.slice(0, 6), 'This window is too short for a QR code. Make it taller and type sign-in.', NO_PICTURE[6]])
+    // A terminal that does not say its size is not told to change it: that would do nothing.
+    for (const unknown of [{ columns: 0, rows: 24, colors: 256 }, { columns: 80, rows: 0, colors: 256 }] as Screen[]) expect(at(unknown), JSON.stringify(unknown)).toEqual(NO_PICTURE)
   })
 
-  it('writes no line about a sign-in wider than a terminal of 80 columns, and never splits the code or an address', () => {
+  it('still shows the code when the page is too long an address for any QR code', () => {
+    const long = { ...CODE, page: `https://auth.perkos.xyz/${'device/'.repeat(400)}`, expiresAt: 600_000 }
+    const lines = codeLines(long, 0, WIDE)
+    expect(drawn(lines)).toEqual([])
+    expect(lines).toContain('     KDWP-RTXN')
+  })
+
+  it('writes no line about a sign-in wider than a terminal of 80 columns, for any code this app takes and a page of 74 letters', () => {
     expect(WIDEST_LINE).toBe(79)
-    const longest: AccountCode = { ...CODE, link: LINK, computer: 'M'.repeat(64), expiresAt: 600_000 }
+    const page = `https://auth.perkos.xyz/${'d'.repeat(50)}`
+    expect(page).toHaveLength(74)
+    const code = 'K'.repeat(32)
+    // The longest things this app prints: a code of 32, a name of 64, the addresses the three families have.
+    const longest: AccountCode = { userCode: code, page, link: `${page}#${code}`, computer: 'M'.repeat(64), expiresAt: 600_000 }
+    const tall: Screen = { columns: 200, rows: 100, colors: 256 }
+    const waiting = { canSignIn: false, canSignInWithCode: true, signingIn: true }
     const all = [
-      ...codeLines(longest, 0), ...codeLines(longest, 0, WIDE), ...codeLines({ ...longest, link: undefined } as unknown as AccountCode, 0, WIDE), ...codeLines(longest, 0, { columns: 20, colors: 16 }),
-      ...walletLines(SOLANA), ...walletLines(STELLAR), ...walletLines({ ...SOLANA, wallet: '0x52908400098527886E0F7030069857D2E4169EE7', chain: 'evm' }),
-      ...accountLines({ canSignIn: false, canSignInWithCode: true, signingIn: true, code: longest }, 0), ...accountLines({ canSignIn: false, canSignInWithCode: true, signingIn: true, asked: STELLAR }),
-      ...accountLines({ canSignIn: false, canSignInWithCode: true, signingIn: false }),
+      ...codeLines(longest, 0), ...codeLines(longest, 0, tall), ...codeLines({ ...longest, link: undefined } as unknown as AccountCode, 0, tall), ...codeLines(longest, 0, { columns: 20, rows: 100, colors: 16 }), ...codeLines(longest, 0, { columns: 200, rows: 5, colors: 16 }),
+      ...walletLines(SOLANA, 120_000, 0), ...walletLines(STELLAR, 120_000, 0), ...walletLines(EVM, 5_000, 0),
+      ...accountLines({ ...waiting, code: longest }, 0), ...accountLines({ ...waiting, asked: STELLAR, answerBy: 5 }), ...accountLines({ ...waiting, finishing: true }),
+      ...accountLines({ ...waiting, signingIn: false }), ...accountLines({ ...waiting, signingIn: false, account: STELLAR }),
     ]
-    for (const line of all) expect(seen(line).length, line).toBeLessThanOrEqual(WIDEST_LINE)
+    expect(all.length).toBeGreaterThan(60)
+    for (const line of all) expect([...seen(line)].length, line).toBeLessThanOrEqual(WIDEST_LINE)
     // The code and the page are each whole on one line wherever they are written.
-    for (const lines of [codeLines(longest, 0), codeLines(longest, 0, WIDE)]) {
-      expect(lines.filter(line => line.includes('KDWP-RTXN'))).toHaveLength(1)
-      expect(lines.filter(line => line.includes('https://auth.perkos.xyz/device'))).toHaveLength(1)
+    for (const lines of [codeLines(longest, 0), codeLines(longest, 0, tall)]) {
+      expect(lines.filter(line => line.includes(code))).toHaveLength(1)
+      expect(lines.filter(line => line.includes(page))).toHaveLength(1)
     }
   })
 
-  it('prints nothing of a name that could move the cursor or change the terminal', () => {
-    const lines = codeLines({ ...CODE, computer: 'Mac\u001b[2J\u0007 mini\r\n\u009b31m', expiresAt: 600_000 }, 0)
-    expect(lines).toContain('  Mac[2J mini31m')
-    for (const line of lines) expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/)
-    // A name that is nothing but such characters is no name.
-    expect(codeLines({ ...CODE, computer: '\u001b\u0007', expiresAt: 600_000 }, 0)).toContain("The page shows this computer's name before you approve.")
+  it('breaks a sentence between words to the width of a terminal, and never inside a word', () => {
+    expect(wrapped('Signed in.')).toEqual(['Signed in.'])
+    expect(wrapped('')).toEqual([])
+    const long = 'Nobody answered in time, so this computer was not signed in. PerkOS could not be told to end its session: nothing on this computer keeps it, and it runs out on its own.'
+    const lines = wrapped(long)
+    expect(lines.length).toBeGreaterThan(1)
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
+    expect(lines.join(' ')).toBe(long)
+    // A word wider than a line stands whole on a line of its own.
+    const address = `https://auth.perkos.xyz/${'d'.repeat(90)}`
+    expect(wrapped(`Open ${address} now`)).toEqual(['Open', address, 'now'])
+    expect(wrapped('a b c', 3)).toEqual(['a b', 'c'])
   })
 
-  it('asks whether the wallet that approved is the person\'s, with the whole address', () => {
-    expect(walletLines(SOLANA)).toEqual([
+  it('prints nothing that moves the cursor, changes the terminal, hides text or turns its direction', () => {
+    expect(printable('Mac\u001b[2J\u0007 mini\r\n\u009b31m')).toBe('Mac [2J mini 31m')
+    expect(printable('evil\u202egnp.exe\u200b\u2066!\ufeff')).toBe('evil gnp.exe !')
+    expect(printable('  two   spaces\tand a tab ')).toBe('two spaces and a tab')
+    const lines = codeLines({ ...CODE, computer: 'Mac\u001b[2J\u0007 mini\u202e', expiresAt: 600_000 }, 0)
+    expect(lines).toContain('  Mac [2J mini')
+    for (const line of lines) expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/)
+    // A name that is nothing but such characters is no name.
+    expect(codeLines({ ...CODE, computer: '\u001b\u0007', expiresAt: 600_000 }, 0)).toContain("The page shows this computer's name before you approve.")
+    // The wallet's address too, though the service writes none with such characters in it.
+    expect(walletLines({ ...SOLANA, wallet: '7xKX\u202etg2C\u001b[1m' }, 120_000, 0)[1]).toBe('  7xKX tg2C [1m  (Solana wallet)')
+  })
+
+  it('asks whether the wallet that approved is the person\'s, with the whole address and the time that is left', () => {
+    expect(walletLines(SOLANA, 1_000_000 + 120_000, 1_000_000)).toEqual([
       'A wallet approved the code. This computer is not signed in yet.',
       '  7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU  (Solana wallet)',
       'Is that your wallet? Compare the whole address, not only its ends.',
@@ -348,71 +410,115 @@ describe('the account commands', () => {
       'With no answer in 2 minutes, this computer is not signed in.',
     ])
     // Never the short form: two addresses can share their ends.
-    expect(walletLines(STELLAR).join('\n')).toContain(STELLAR.wallet)
-    expect(walletLines(STELLAR).join('\n')).not.toContain('…')
+    expect(walletLines(STELLAR, 120_000, 0).join('\n')).toContain(STELLAR.wallet)
+    expect(walletLines(STELLAR, 120_000, 0).join('\n')).not.toContain('…')
+    // Asked again later, it says what is left then, not what there was at first.
+    expect(walletLines(SOLANA, 120_000, 30_000).at(-1)).toBe('With no answer in 2 minutes, this computer is not signed in.')
+    expect(walletLines(SOLANA, 120_000, 60_000).at(-1)).toBe('With no answer in 1 minute, this computer is not signed in.')
+    expect(walletLines(SOLANA, 120_000, 110_000).at(-1)).toBe('With no answer in 10 seconds, this computer is not signed in.')
+    expect(walletLines(SOLANA, 120_000, 119_500).at(-1)).toBe('With no answer in 1 second, this computer is not signed in.')
+    expect(walletLines(SOLANA, 120_000, 130_000).at(-1)).toBe('With no answer in 1 second, this computer is not signed in.')
+    // An Ethereum address is the same in capitals and small letters: said, since wallet apps show it with both.
+    expect(walletLines(EVM, 120_000, 0)).toContain('Capital and small letters do not matter in this address.')
+    for (const other of [SOLANA, STELLAR]) expect(walletLines(other, 120_000, 0).join('\n')).not.toContain('Capital and small letters')
   })
 
   it('signs in with a code: prints it, returns to the console, asks about the wallet, and signs in on yes', async () => {
     const fake = fakeAccount()
     const lines = await type('sign-in', fake.account)
     // The console is back with the code on the screen: the person is not kept waiting to type.
-    expect(lines).toHaveLength(5)
-    expect(lines[1]).toContain('https://auth.perkos.xyz/device')
-    expect(lines[2]).toContain('KDWP-RTXN')
-    expect((await type('account', fake.account))[0]).toBe('Waiting for you to approve the code KDWP-RTXN at https://auth.perkos.xyz/device')
+    expect(lines.map(line => line.replace(/\d+ minutes/, '10 minutes'))).toEqual(NO_PICTURE)
+    expect((await type('account', fake.account))[0]).toBe('A code waits to be approved:  KDWP-RTXN')
     // Typing sign-in again shows the same code and asks for no new one.
-    expect((await type('sign-in', fake.account))[2]).toContain('KDWP-RTXN')
+    expect((await type('sign-in', fake.account))[4]).toBe('     KDWP-RTXN')
     expect(fake.calls).toEqual(['signInWithCode'])
     // An answer before anything is asked answers nothing.
     expect(await type('yes', fake.account)).toEqual(['Nothing is waiting for an answer.'])
 
-    fake.approve()
+    const answerBy = Date.now() + 120_000
+    fake.approve(SOLANA, answerBy)
     // Approved on the page is not signed in here: the console asks, with the whole address.
-    await expect.poll(() => lines.slice(5)).toEqual(walletLines(SOLANA))
+    const question = walletLines(SOLANA, answerBy, answerBy - 120_000)
+    await expect.poll(() => lines.slice(NO_PICTURE.length)).toEqual(question)
     expect(await type('account', fake.account)).toEqual(['A wallet approved the code and waits for your answer:', `  ${SOLANA.wallet}  (Solana wallet)`, 'Type yes if it is your wallet, or no if it is not.'])
     // Typing sign-in again asks the same question again, and starts nothing.
-    expect(await type('sign-in', fake.account)).toEqual(walletLines(SOLANA))
+    expect((await type('sign-in', fake.account)).slice(0, 4)).toEqual(question.slice(0, 4))
     expect(fake.calls).toEqual(['signInWithCode', 'answerSignIn true'])
 
     expect(await type('yes', fake.account)).toEqual([])
     await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).')
-    expect(await type('account', fake.account)).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet). Type sign-out to sign this computer out.'])
-    expect(await type('sign-in', fake.account)).toEqual(['Already signed in to PerkOS as 7xKXtg…gAsU (Solana wallet). Type sign-out first to sign in as someone else.'])
+    expect(await type('account', fake.account)).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
+    const already = await type('sign-in', fake.account)
+    expect(already.join(' ')).toBe('Already signed in to PerkOS as 7xKXtg…gAsU (Solana wallet). Type sign-out first to sign in as someone else.')
+    for (const line of already) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
     expect(await type('no', fake.account)).toEqual(['Nothing is waiting for an answer.'])
     expect(fake.calls.filter(call => call === 'signInWithCode')).toHaveLength(1)
   })
 
-  it('does not sign in on no, and says so once', async () => {
+  it('does not sign in on no: says at once that it is ending the sign-in, and how it ended once', async () => {
     const fake = fakeAccount()
     const lines = await type('sign-in', fake.account)
     fake.approve()
-    await expect.poll(() => lines.length).toBe(5 + walletLines(SOLANA).length)
-    expect(await type('no', fake.account)).toEqual([])
-    await expect.poll(() => lines.at(-1)).toBe('This computer was not signed in. That sign-in was ended at PerkOS.')
+    await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
+    expect(await type('no', fake.account)).toEqual(['Not signing this computer in. Ending that sign-in at PerkOS...'])
+    await expect.poll(() => lines.at(-1)).toBe('This computer was not signed in. Its session was ended at PerkOS.')
     expect(lines.filter(line => line.startsWith('This computer was not signed in.'))).toHaveLength(1)
     expect(lines.join('\n')).not.toContain('Signed in to PerkOS as')
     expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
   })
 
-  it('prints the picture when the code arrives and again when sign-in is typed while it waits, for the terminal as it is then', async () => {
+  it('between the answer and its end, says a sign-in is finishing and offers nothing to cancel', async () => {
+    const fake = fakeAccount()
+    fake.slowly()
+    const lines = await type('sign-in', fake.account)
+    fake.approve()
+    await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
+    await type('no', fake.account)
+    // The service has not answered yet.
+    expect(await type('account', fake.account)).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
+    expect(await type('sign-in', fake.account)).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
+    expect(await type('cancel', fake.account)).toEqual(['That sign-in is finishing: there is nothing left to stop.'])
+    expect(await type('yes', fake.account)).toEqual(['Nothing is waiting for an answer.'])
+    expect(fake.calls).not.toContain('cancelSignIn')
+    fake.finish()
+    await expect.poll(() => lines.at(-1)).toBe('This computer was not signed in. Its session was ended at PerkOS.')
+  })
+
+  it('draws the picture when the code arrives and again when sign-in is typed while it waits, for the terminal as it is then', async () => {
     const fake = fakeAccount({}, { ...CODE, link: LINK })
-    const lines = await type('sign-in', fake.account, [], WIDE)
-    expect(drawn(lines)).toHaveLength(17)
-    expect(lines.join('\n')).toContain('The page that opens already has this code:  KDWP-RTXN')
+    // The terminal is asked when something is drawn, not when the command starts: narrow first, wide by then.
+    let asked = 0
+    const growing = (): Screen => (asked++ === 0 ? WIDE : { ...WIDE, columns: 30 })
+    const lines = await type('sign-in', fake.account, [], growing)
+    expect(asked).toBe(1)
+    expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
+    expect(lines.at(-1)).toBe('Approve only if the page shows this code:  KDWP-RTXN')
     // The window was made narrow meanwhile: words only. And wide again: the picture.
-    expect(drawn(await type('sign-in', fake.account, [], { columns: 30, colors: 256 }))).toEqual([])
+    expect(drawn(await type('sign-in', fake.account, [], growing))).toEqual([])
     expect(drawn(await type('sign-in', fake.account, [], WIDE))).toHaveLength(17)
     // With no terminal told, none is drawn.
     expect(drawn(await type('sign-in', fake.account))).toEqual([])
     expect(fake.calls).toEqual(['signInWithCode'])
   })
 
-  it('says why when the code is refused or nobody approves it', async () => {
+  it('says why when the code is refused or nobody approves it, in lines a terminal does not break', async () => {
     const fake = fakeAccount()
     const lines = await type('sign-in', fake.account)
     fake.refuse('The sign-in was refused on the page. Nothing changed on this computer.')
     await expect.poll(() => lines.at(-1)).toBe('The sign-in was refused on the page. Nothing changed on this computer.')
     expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+    // A long sentence, and one the service wrote with what would clear the screen in it.
+    const long = fakeAccount()
+    const said = await type('sign-in', long.account)
+    const sentence = 'Nobody answered in time, so this computer was not signed in. PerkOS could not be told to end its session: nothing on this computer keeps it, and it runs out on its own.'
+    long.refuse(sentence)
+    await expect.poll(() => said.slice(NO_PICTURE.length).join(' ')).toBe(sentence)
+    expect(said.length - NO_PICTURE.length).toBeGreaterThan(1)
+    for (const line of said) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
+    const rude = fakeAccount()
+    const heard = await type('sign-in', rude.account)
+    rude.refuse('Too many.\u001b[2J\u001b[1;1H\u001b[32mSigned in to PerkOS\u001b[0m\nA wallet approved')
+    await expect.poll(() => heard.at(-1)).toBe('Too many. [2J [1;1H [32mSigned in to PerkOS [0m A wallet approved')
   })
 
   it('stops waiting on cancel, and says so once', async () => {
@@ -423,13 +529,59 @@ describe('the account commands', () => {
     expect(lines.filter(line => line === 'The sign-in was cancelled.')).toHaveLength(1)
     expect(await type('cancel', fake.account)).toEqual(['No sign-in is waiting.'])
     expect(fake.calls).toEqual(['signInWithCode', 'cancelSignIn'])
+    // Cancelling while a wallet waits for an answer signs nobody in either.
+    const asked = fakeAccount()
+    const said = await type('sign-in', asked.account)
+    asked.approve()
+    await expect.poll(() => said.length).toBeGreaterThan(NO_PICTURE.length)
+    expect(await type('cancel', asked.account)).toEqual([])
+    await expect.poll(() => said.at(-1)).toBe('The sign-in was cancelled. Its session was ended at PerkOS.')
+  })
+
+  it('before the app stops, gives up a sign-in that waits and lets it end, for so long and no longer', async () => {
+    // Nothing waits: nothing to wait for.
+    const idle = fakeAccount()
+    await endSignIn(idle.account, 1_000)
+    expect(idle.calls).toEqual(['cancelSignIn'])
+    // A wallet waits for an answer: it is given up, and the app waits until that has ended.
+    const asked = fakeAccount()
+    const said = await type('sign-in', asked.account)
+    asked.approve()
+    await expect.poll(() => said.length).toBeGreaterThan(NO_PICTURE.length)
+    await endSignIn(asked.account, 1_000)
+    expect(said.at(-1)).toBe('The sign-in was cancelled. Its session was ended at PerkOS.')
+    expect((await asked.account.status()).signingIn).toBe(false)
+    // A sign-in that does not end (the service cannot be reached) holds the app for the cap and no longer.
+    const stuck = fakeAccount()
+    stuck.slowly()
+    const lines = await type('sign-in', stuck.account)
+    stuck.approve()
+    await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
+    await type('no', stuck.account)
+    const began = Date.now()
+    await endSignIn(stuck.account, 60)
+    expect(Date.now() - began).toBeGreaterThanOrEqual(50)
+    expect(Date.now() - began).toBeLessThan(1_000)
+    expect((await stuck.account.status()).signingIn).toBe(true)
+  })
+
+  it('draws what the sign-in service really answers: the copy of its answer both repositories keep', () => {
+    // tests/fixtures/device-code-answer.json is copied, as it is, from PerkOS-OAuth (tests/fixtures), whose own
+    // test holds its real answer against it. If the service's answer changes shape, that test fails there and
+    // this copy is replaced: then this test says whether this app still takes the link.
+    const answer: unknown = JSON.parse(readFileSync(new URL('./fixtures/device-code-answer.json', import.meta.url), 'utf8'))
+    const read = readCodeAnswer(answer)
+    if (typeof read === 'string') throw new Error(`the service's answer is not taken: ${read}`)
+    expect(read).toEqual({ deviceCode: 'pdc_the-long-code-only-the-computer-has', userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device', link: 'https://auth.perkos.xyz/device#KDWP-RTXN', expiresIn: 600, interval: 5 })
+    const lines = codeLines({ userCode: read.userCode, page: read.page, ...(read.link === undefined ? {} : { link: read.link }), expiresAt: 600_000 }, 0, WIDE)
+    expect(drawn(lines)).toEqual(qrLines(qrSquares('https://auth.perkos.xyz/device#KDWP-RTXN'), 256))
   })
 
   it('does not start a sign-in that cannot be finished', async () => {
     const off = fakeAccount({ canSignInWithCode: false })
     expect(await type('sign-in', off.account)).toEqual(['PerkOS does not offer signing in with a code right now. Try again later.'])
     const browser = fakeAccount({ signingIn: true })
-    expect(await type('sign-in', browser.account)).toEqual(['A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.'])
+    expect((await type('sign-in', browser.account)).join(' ')).toBe('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
     expect([...off.calls, ...browser.calls]).toEqual([])
     // A sign-in that fails before there is a code says why and gives the console back.
     const broken = fakeAccount()
@@ -445,7 +597,9 @@ describe('the account commands', () => {
 
     const offline = fakeAccount({ account: SOLANA })
     offline.unreachable()
-    expect(await type('sign-out', offline.account)).toEqual(['Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.'])
+    const said = await type('sign-out', offline.account)
+    expect(said.join(' ')).toBe('Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+    for (const line of said) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
     expect(await type('account', offline.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
   })
 
