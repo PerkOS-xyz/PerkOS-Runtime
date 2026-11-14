@@ -283,8 +283,6 @@ export class Account extends Service {
   private decide: ((mine: boolean) => void) | undefined
   /** Until when their answer is waited for. */
   private answerBy: number | undefined
-  /** Which question is up, counted: a question takes down only what it put up itself. */
-  private question = 0
   /** True from the answer until the session is kept here or ended at the service: nothing is left to cancel. */
   private finishing = false
   /** Which way the sign-in that waits is going. */
@@ -853,15 +851,11 @@ export class Account extends Service {
    */
   private confirmWallet(account: AccountView, ask: (wallet: AccountView, answerBy: number) => void, signal: AbortSignal): Promise<'yes' | 'no' | 'silent' | 'cancelled'> {
     return new Promise((resolve, reject) => {
-      // Told apart by a number, not by the function: a service's own properties do not come back the same object.
-      this.question += 1
-      const mine = this.question
-      /** Stop waiting. Only what this question put up is taken down: a later sign-in's question is not this one's. */
+      /** Stop waiting, on every way out: a wait left running would later take down another sign-in's question. */
       const over = (): void => {
         clearTimeout(timer)
         signal.removeEventListener('abort', stopped)
         this.closing.signal.removeEventListener('abort', stopped)
-        if (this.question !== mine) return
         this.asked = undefined
         this.decide = undefined
         this.answerBy = undefined

@@ -658,17 +658,21 @@ it('asks nobody about a wallet it cannot verify, and ends the session that came 
 
 it('ends the session when the question cannot be shown, and leaves nothing behind for the next sign-in', async () => {
   offersCodes()
-  const service = await account(() => undefined, undefined, 150)
+  // The person has 400 ms to answer in this test.
+  const service = await account(() => undefined, undefined, 400)
   decisions = ['approved']
+  const failedAt = Date.now()
   await expect(service.signInWithCode(() => undefined, () => { throw new Error('the screen is gone') })).rejects.toThrow('the screen is gone')
   expect(ended).toEqual(['refresh-from-a-code'])
   await nothingKept(service)
   expect(await service.status()).toMatchObject({ signingIn: false })
   expect((await service.status()).asked).toBeUndefined()
-  // The next sign-in's question is its own: the first one's wait, had it been left running, would end by now.
+  // The next sign-in's question is its own. It is asked 300 ms later, and looked at 500 ms after the first one
+  // failed: had the first one's wait been left running, it would have ended by then and taken this one down.
   ended.length = 0
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, failedAt + 300 - Date.now())))
   const next = await untilAsked(service)
-  await new Promise(resolve => setTimeout(resolve, 100))
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, failedAt + 500 - Date.now())))
   expect((await service.status()).asked).toMatchObject({ wallet: EVM })
   expect(service.answerSignIn(true)).toBe(true)
   await expect(next.waiting).resolves.toMatchObject({ wallet: EVM })
@@ -850,14 +854,16 @@ it('cleans this computer\'s name the way the service will, so the name printed i
   // 64 characters at most, which is what the service takes, and never ending on a space.
   expect(shownName(`${'x'.repeat(63)} ${'y'.repeat(20)}`)).toBe('x'.repeat(63))
   expect(shownName('\u001b\u0007')).toBe('')
-  // What the app sends is what it shows.
+  // What the app sends is what it shows, for a computer whose name the service would change.
   offersCodes()
   decisions = ['approved']
+  ctx.provide('nodes')
+  ctx.set('nodes', { self: () => ({ id: 'node-test', name: 'Mac\t  mini\u202e in the\u001b[2J studio' }) })
   const signedIn = await account(() => undefined)
   const shown: Array<{ computer?: string }> = []
   await signedIn.signInWithCode(code => shown.push(code), mine)
-  expect(shown[0]!.computer).toBe(asked[0]!['node_name'])
-  expect(shown[0]!.computer).toBe(shownName(shown[0]!.computer!))
+  expect(asked[0]!['node_name']).toBe('Mac mini in the [2J studio')
+  expect(shown[0]!.computer).toBe('Mac mini in the [2J studio')
 })
 
 // A session is renewed by exchanging its refresh token for the next one, and ended at the service on sign out.
