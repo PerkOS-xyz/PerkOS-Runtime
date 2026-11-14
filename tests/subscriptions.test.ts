@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -265,6 +265,83 @@ echo '{"type":"result","subtype":"success","is_error":true,"result":"You have hi
     for (const other of ['OAuth access token has been revoked', 'Not signed in. Run grok login.', 'spawn ENOENT', 'The model is overloaded. Try again in 5 minutes.', 'upgrade required']) expect(usageLimit(other, now), other).toBeUndefined()
   })
 
+  it('gives the agents a sign-in of their own when the person chooses it: the vendor\'s program runs in a home of its own, and goes back to the person\'s on their word', async () => {
+    // A program that keeps its sign-in in its home folder, as the vendors' do, and says where its home is.
+    fakeCli('homed-claude', `
+home="\${CLAUDE_CONFIG_DIR:-personal}"
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ "$home" = "personal" ] || [ -f "$home/auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; else echo '{"loggedIn":false}'; fi
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then echo signed-in > "$home/auth"; exit 0; fi
+echo "$home" >> "${dir}/homed-claude.homes"
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+    const homes = (): string[] => readFileSync(join(dir, 'homed-claude.homes'), 'utf8').trim().split('\n')
+    const own = join(dir, 'accounts', 'claude-code')
+    let ctx = await core([as(CLAUDE_CODE, 'homed-claude')])
+    const runtime = (): NonNullable<ReturnType<typeof ctx.runtimes.get>> => ctx.runtimes.get('claude-code')!
+
+    // As it always was: the person's own sign-in, and the switch on the card.
+    const before = await runtime().status()
+    expect(before.state).toBe('ready')
+    expect(before.actions.map(action => action.id)).toEqual(['test', 'own-home', 'disconnect'])
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    expect(homes()).toEqual(['personal'])
+    expect(existsSync(own)).toBe(false)
+
+    // The person chooses a sign-in of their own for the agents: it is not signed in yet, and the card says so.
+    await runtime().act?.('own-home')
+    const apart = await runtime().status()
+    expect(apart.state).toBe('needs-setup')
+    expect(apart.detail).toBe('Your agents have a sign-in of their own to Claude Code here, apart from yours, and it is not signed in yet. Sign in for them; your browser opens to finish.')
+    expect(apart.actions.map(action => action.id)).toEqual(['login', 'check', 'shared-home'])
+    // The home is this subscription's alone, in the app's data, and only this account on the computer reads it.
+    expect(statSync(own).mode & 0o777).toBe(0o700)
+    expect(JSON.parse(readFileSync(join(dir, 'subscriptions.json'), 'utf8'))).toMatchObject({ ownHome: ['claude-code'] })
+
+    // Signing in is the vendor's own login, run in that home.
+    await runtime().act?.('login')
+    for (let turn = 0; turn < 100 && !existsSync(join(own, 'auth')); turn += 1) await new Promise(resolve => setTimeout(resolve, 20))
+    expect(existsSync(join(own, 'auth'))).toBe(true)
+    await runtime().act?.('check')
+    for (let turn = 0; turn < 100 && (await runtime().status()).state !== 'ready'; turn += 1) await new Promise(resolve => setTimeout(resolve, 20))
+    const signedIn = await runtime().status()
+    expect(signedIn.state).toBe('ready')
+    expect(signedIn.detail).toContain('Your agents use a sign-in of their own here, apart from yours.')
+    expect(signedIn.actions.map(action => action.id)).toEqual(['test', 'shared-home', 'disconnect'])
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    expect(homes()).toEqual(['personal', own])
+
+    // Kept across a restart.
+    await ctx.fiber.dispose()
+    ctx = await core([as(CLAUDE_CODE, 'homed-claude')])
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    expect(homes()).toEqual(['personal', own, own])
+
+    // Back to the person's own sign-in on their word; the home of the agents is left as it is.
+    await runtime().act?.('shared-home')
+    expect((await runtime().status()).actions.map(action => action.id)).toEqual(['test', 'own-home', 'disconnect'])
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    expect(homes()).toEqual(['personal', own, own, 'personal'])
+    expect(JSON.parse(readFileSync(join(dir, 'subscriptions.json'), 'utf8'))).not.toHaveProperty('ownHome')
+    expect(existsSync(join(own, 'auth'))).toBe(true)
+    await ctx.fiber.dispose()
+  })
+
+  it('offers no separate sign-in for a vendor whose program cannot move its home, and names the variable for the three that can', async () => {
+    fakeCli('fixed-claude', `
+if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; exit 0; fi
+echo ok`)
+    const { home: _none, ...fixed } = as(CLAUDE_CODE, 'fixed-claude')
+    const ctx = await core([fixed])
+    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['test', 'disconnect'])
+    await expect(ctx.runtimes.get('claude-code')?.act?.('own-home')).rejects.toThrow('Claude Code cannot keep a separate sign-in for agents.')
+    expect([CLAUDE_CODE.home, CODEX.home, GROK.home]).toEqual(['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME'])
+    await ctx.fiber.dispose()
+  })
+
   it('skips project tools that npm puts on PATH, and asks to update a Claude Code too old to check', async () => {
     const tools = join(dir, 'node_modules', '.bin')
     mkdirSync(tools, { recursive: true })
@@ -344,7 +421,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
     await expect(answer(ctx, 'claude-code')).rejects.toThrow('Claude Code is not connected.')
 
     await ctx.runtimes.act('claude-code', 'connect')
-    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['test', 'disconnect'])
+    expect((await ctx.runtimes.get('claude-code')?.status())?.actions.map(action => action.id)).toEqual(['test', 'own-home', 'disconnect'])
     await ctx.runtimes.act('claude-code', 'test')
     expect((await ctx.runtimes.get('claude-code')?.status())?.detail).toMatch(/Tested just now: it answered in \d+\.\d s\./)
     await ctx.fiber.dispose()
@@ -395,7 +472,7 @@ JSON`)
     expect(stale?.actions[0]).toMatchObject({ id: 'update', primary: true })
     expect(stale?.detail).toContain('is outdated')
     await ctx.runtimes.act('grok', 'update')
-    expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['test', 'disconnect'])
+    expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['test', 'own-home', 'disconnect'])
     await ctx.fiber.dispose()
   })
 })
