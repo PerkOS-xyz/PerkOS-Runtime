@@ -3,7 +3,8 @@
  * person reaches from their other devices (a Mac mini at home, a Linux box).
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
- * press Enter for a new code. Typed commands (`help`, `status`, `connect`,
+ * press Enter for a new code. Where nobody is signed in to PerkOS and a person
+ * is at the terminal, it also shows a QR code to sign in. Typed commands (`help`, `status`, `connect`,
  * `disconnect`, `test`) manage the subscriptions, and `account`, `sign-in`,
  * `yes`, `no`, `cancel` and `sign-out` the person's PerkOS account, see
  * `console.ts`.
@@ -21,7 +22,7 @@ import { join, resolve } from 'node:path'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
-import { accountLines, endSignIn, parseCommand, runCommand } from './console'
+import { accountAtStart, endSignIn, parseCommand, runCommand } from './console'
 import { type Screen, screenOf } from './qr'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
@@ -61,8 +62,6 @@ const showCode = (): void => {
   console.log('Type help to manage subscriptions (Claude Code, Codex, Grok) from here.')
 }
 showCode()
-// Who is signed in to PerkOS here, once, so the person knows without asking. The account is optional.
-void ctx.account.status().then(status => accountLines(status).forEach(line => console.log(line)), () => undefined)
 // A session that ends by itself (ended from somewhere else, or run out) is said when it happens. Signing out
 // from this console says so itself.
 let signingOut = false
@@ -75,6 +74,10 @@ ctx.on('account/changed', account => {
  * resized, and output sent to a file or a service's log is no terminal at all.
  */
 const screen = (): Screen => screenOf(process.stdout)
+
+// Who is signed in to PerkOS here, once, so the person knows without asking. Where nobody is and a person is at
+// this terminal, the QR code to sign in is shown at once: the account is optional, and cancel skips it.
+void accountAtStart(ctx.account, line => console.log(line), screen, process.stdin.isTTY === true && process.stdout.isTTY === true).catch(() => undefined)
 
 // An empty line prints a new code; anything else is a command, run by the person at this computer.
 createInterface({ input: process.stdin }).on('line', line => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus } from '../src/shared/contract'
-import { type ConsoleAccount, type ConsoleRuntimes, HELP, WIDEST_LINE, accountLines, codeLines, endSignIn, parseCommand, printable, runCommand, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
+import { type ConsoleAccount, type ConsoleRuntimes, HELP, WIDEST_LINE, accountAtStart, accountLines, signsInAtStart, codeLines, endSignIn, parseCommand, printable, runCommand, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
 import { readFileSync } from 'node:fs'
 import { readCodeAnswer } from '../src/main/core/account'
 import { type Screen, qrLines, qrSquares } from '../src/server/qr'
@@ -724,5 +724,72 @@ describe('the account commands', () => {
     expect(await type('account', undefined)).toEqual(['The PerkOS account is not available on this computer.'])
     expect(await type('yes', undefined)).toEqual(['The PerkOS account is not available on this computer.'])
     expect(await run('status', fakeRuntimes([sub('claude-code')]))).toEqual(['claude-code (Claude Code): installed, signed in, connected'])
+  })
+})
+
+describe('the account when the console starts', () => {
+  /** Everything the console says about the account at start. */
+  async function starts(account: ConsoleAccount, atTerminal: boolean, screen?: Screen): Promise<string[]> {
+    const lines: string[] = []
+    await accountAtStart(account, text => lines.push(text), screen === undefined ? undefined : () => screen, atTerminal)
+    return lines
+  }
+
+  it('shows the QR code and the page at once where a person is at the terminal and nobody is signed in', async () => {
+    const fake = fakeAccount({}, { ...CODE, link: LINK })
+    const lines = await starts(fake.account, true, WIDE)
+    // First that it is optional and how to skip it, then everything sign-in prints: nothing was typed.
+    expect(lines[0]).toBe('Not signed in to PerkOS. Signing in is optional: type cancel to skip it.')
+    expect(lines[1]).toBe('To sign this computer in to PerkOS, scan the QR code below with your phone.')
+    expect(lines).toContain('  https://auth.perkos.xyz/device')
+    expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
+    expect(lines.at(-1)).toBe('Approve only if the page shows this code:  KDWP-RTXN')
+    expect(fake.calls).toEqual(['signInWithCode'])
+    // Skipping it is one word, said once.
+    expect(await type('cancel', fake.account)).toEqual([])
+    await expect.poll(() => lines.at(-1)).toBe('The sign-in was cancelled.')
+    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+  })
+
+  it('shows the page and the code in words where the terminal cannot draw the picture', async () => {
+    const fake = fakeAccount()
+    const lines = await starts(fake.account, true, { columns: 80, rows: 24, colors: 0 })
+    expect(lines[0]).toBe('Not signed in to PerkOS. Signing in is optional: type cancel to skip it.')
+    expect(lines.slice(1).map(line => line.replace(/\d+ minutes/, '10 minutes'))).toEqual(NO_PICTURE)
+    expect(drawn(lines)).toEqual([])
+  })
+
+  it('asks PerkOS for nothing where nobody is at the terminal: it says how to sign in', async () => {
+    const fake = fakeAccount()
+    expect(await starts(fake.account, false, WIDE)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+    expect(fake.calls).toEqual([])
+  })
+
+  it('starts no sign-in where one is not wanted or cannot be had', async () => {
+    const signedIn = fakeAccount({ account: SOLANA })
+    expect(await starts(signedIn.account, true, WIDE)).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
+    const off = fakeAccount({ canSignInWithCode: false })
+    expect(await starts(off.account, true, WIDE)).toEqual(['Not signed in to PerkOS. Signing in with a code is not available right now.'])
+    const waiting = fakeAccount({ signingIn: true })
+    expect(await starts(waiting.account, true, WIDE)).toEqual(['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'])
+    expect([...signedIn.calls, ...off.calls, ...waiting.calls]).toEqual([])
+  })
+
+  it('decides by four things: a person at the terminal, nobody signed in, a code on offer, no sign-in under way', () => {
+    const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
+    expect(signsInAtStart(none, true)).toBe(true)
+    expect(signsInAtStart(none, false)).toBe(false)
+    expect(signsInAtStart({ ...none, account: SOLANA }, true)).toBe(false)
+    expect(signsInAtStart({ ...none, canSignInWithCode: false }, true)).toBe(false)
+    expect(signsInAtStart({ ...none, signingIn: true }, true)).toBe(false)
+  })
+
+  it('gives the console back when the sign-in cannot start, and says why', async () => {
+    const broken = fakeAccount()
+    broken.account.signInWithCode = () => Promise.reject(new Error('Cannot reach PerkOS to start signing in. Check the connection and try again.'))
+    expect(await starts(broken.account, true, WIDE)).toEqual([
+      'Not signed in to PerkOS. Signing in is optional: type cancel to skip it.',
+      'Cannot reach PerkOS to start signing in. Check the connection and try again.',
+    ])
   })
 })

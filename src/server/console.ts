@@ -11,8 +11,13 @@
  * on the sign-in page from their phone or another computer. Whoever sees
  * that screen could approve the code with a wallet of their own, so the
  * console then shows the whole address of the wallet that approved and signs
- * this computer in only when the person types `yes`. The account is
- * optional, so it is never asked for: the person types `sign-in`.
+ * this computer in only when the person types `yes`.
+ *
+ * The account is optional. Where a person is at the terminal and nobody is
+ * signed in, the console shows the QR code and the page when it starts,
+ * without being asked, and says that `cancel` skips it: a line that only
+ * named the command was read past. Where nobody is at the terminal it asks
+ * PerkOS for nothing, and the person types `sign-in` when they want it.
  */
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus, WalletChain } from '../shared/contract'
 import { cannotDraw, qrLines, qrSquares, type NoPicture, type Screen } from './qr'
@@ -342,6 +347,31 @@ async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 
       .then(signedIn => say(`Signed in to PerkOS as ${who(signedIn)}.`), (problem: unknown) => tell(problem instanceof Error ? problem.message : String(problem)))
       .finally(shown)
   })
+}
+
+/**
+ * Whether the console starts a sign-in by itself when it starts: only where a person is at the terminal to see
+ * it and answer, nobody is signed in, PerkOS offers a code, and no sign-in is under way already.
+ */
+export const signsInAtStart = (status: AccountStatus, atTerminal: boolean): boolean =>
+  atTerminal && status.account === undefined && status.canSignInWithCode && !status.signingIn
+
+/**
+ * What the console says about the person's PerkOS account when it starts.
+ *
+ * Where it starts a sign-in by itself ({@link signsInAtStart}) it gets a code and shows the QR code and the
+ * page at once, after one line that says signing in is optional and how to skip it. Everywhere else it says
+ * who is signed in or how to sign in, and asks PerkOS for nothing: a code would wait ten minutes for nobody,
+ * and a computer nobody is sitting at would have told PerkOS its name.
+ *
+ * @param screen - what the terminal can show, asked when the QR code is about to be drawn.
+ * @param atTerminal - true when a person can read this and type an answer: input and output are a terminal.
+ */
+export async function accountAtStart(account: ConsoleAccount, say: (line: string) => void, screen: (() => Screen) | undefined, atTerminal: boolean): Promise<void> {
+  const status = await account.status()
+  if (!signsInAtStart(status, atTerminal)) return accountLines(status).forEach(line => say(line))
+  say('Not signed in to PerkOS. Signing in is optional: type cancel to skip it.')
+  await runAccount('sign-in', account, say, screen)
 }
 
 /** The subscriptions among the runtimes. */
