@@ -69,15 +69,16 @@ export function keyboard(deps: KeyboardDeps): Keyboard {
   let waiting: Stage = 'none'
   let stopping = false
   let closed = false
-  /** Goes up with every key, so that a list that was asked for is not opened under a person who moved on. */
-  let keys = 0
+  /** True while the subscriptions are read for the connect list: keys wait, so the next Enter cannot run another row. */
+  let opening = false
 
   /** The rows as things are now: who is signed in is read from this computer, never asked of PerkOS. */
   const rows = (): ReturnType<typeof menuRows> => menuRows(deps.account.get() !== undefined, deps.screen().colors > 0)
   let menu: Menu = menuOf('main', MENU_HEADING, rows())
 
   const draw = (): void => { if (!closed) deps.board.show(frame(menu, deps.screen())) }
-  const print = (lines: readonly string[]): void => { if (!closed && lines.length > 0) deps.board.say(lines) }
+  // Once the menu is taken down the board has no block, so a line said then is printed as it is.
+  const print = (lines: readonly string[]): void => { if (lines.length > 0) deps.board.say(lines) }
   const clean = (lines: readonly string[]): string[] => lines.flatMap(line => wrapped(printable(line)))
 
   /**
@@ -104,7 +105,11 @@ export function keyboard(deps: KeyboardDeps): Keyboard {
   const account: ConsoleAccount = {
     status: () => deps.account.status(),
     get: () => deps.account.get(),
-    cancelSignIn: () => deps.account.cancelSignIn(),
+    cancelSignIn: () => {
+      deps.account.cancelSignIn()
+      // The question is given up at once; ending its session at PerkOS takes a moment more.
+      if (waiting === 'asked') stage('none')
+    },
     settled: () => deps.account.settled(),
     signOut: () => deps.account.signOut(),
     answerSignIn: mine => {
@@ -151,20 +156,23 @@ export function keyboard(deps: KeyboardDeps): Keyboard {
     }
   }
 
-  /** Show a second list. The subscriptions are asked for, so the list opens only if no key came meanwhile. */
+  /** Show a second list. The subscriptions are read first, which can take a moment: keys wait for it. */
   const open = async (list: 'connect' | 'sign-out'): Promise<void> => {
     if (list === 'sign-out') {
       menu = withRows(menu, 'sign-out', SIGN_OUT_HEADING, signOutRows())
       return draw()
     }
-    const asked = keys
+    opening = true
     try {
       const statuses = await deps.runtimes.statuses()
-      if (asked !== keys || stopping) return
+      // A sign-in that began to wait meanwhile keeps the screen: its code or its question is not covered.
+      if (stopping || waiting !== 'none') return
       menu = withRows(menu, 'connect', CONNECT_HEADING, connectRows(statuses))
       draw()
     } catch (error) {
       print(clean([reason(error)]))
+    } finally {
+      opening = false
     }
   }
 
@@ -176,7 +184,7 @@ export function keyboard(deps: KeyboardDeps): Keyboard {
     key(key) {
       // While the program stops, keys do nothing: it is already on its way out.
       if (stopping || closed) return
-      keys += 1
+      if (opening && key.kind !== 'stop') return
       const stepped = step(menu, key)
       menu = stepped.menu
       if (stepped.stop === true) {

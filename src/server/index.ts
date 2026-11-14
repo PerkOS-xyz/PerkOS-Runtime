@@ -91,6 +91,8 @@ const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && sc
 /** Said when a session ends by itself (ended from somewhere else, or run out). Signing out from here says so itself. */
 const ENDED = 'This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.'
 let signingOut = false
+/** Puts the terminal back as it was found. Does something only where the arrow keys choose. */
+let restore = (): void => undefined
 
 if (keys) {
   // What a key does, what is printed and where is decided in `keyboard.ts`, which the tests run. Here the
@@ -106,11 +108,13 @@ if (keys) {
     ran: (command, when) => { if (command.name === 'sign-out') signingOut = when === 'began' },
   })
   // The terminal is put back on every way out: a terminal left reading keys one by one shows nothing typed.
-  const restore = (): void => {
+  const printing = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug }
+  restore = (): void => {
     menu.close()
     rawMode(false)
+    Object.assign(console, printing)
   }
-  process.once('exit', restore)
+  process.once('exit', () => restore())
   const crashed = (error: unknown): void => {
     restore()
     process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
@@ -124,6 +128,7 @@ if (keys) {
   console.info = routed
   console.warn = routed
   console.error = routed
+  console.debug = routed
   ctx.on('account/changed', account => {
     if (account === undefined && !signingOut) menu.say([ENDED])
     menu.accountChanged()
@@ -155,7 +160,14 @@ if (keys) {
   })
 }
 
+let stopping = false
 const stop = async (): Promise<void> => {
+  // Asked a second time while it stops (Ctrl+C again, which is a signal once the terminal is put back): out now.
+  if (stopping) process.exit(1)
+  stopping = true
+  // The menu goes first and the terminal is put back, so the screen says it is stopping and Ctrl+C is a signal again.
+  restore()
+  if (keys) console.log('Stopping PerkOS Runtime...')
   // A sign-in that waits is given up first, and given a moment to end at the service what it held.
   await endSignIn(ctx.account)
   await remote.dispose()
