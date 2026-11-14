@@ -95,3 +95,5 @@ const stop = async (): Promise<void> => {
 }
 process.on('SIGINT', () => void stop())
 process.on('SIGTERM', () => void stop())
+// A terminal window that is closed, or an SSH connection that drops, says so with this one.
+process.on('SIGHUP', () => void stop())

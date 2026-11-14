@@ -171,6 +171,8 @@ function fakeAccount(start: Partial<AccountStatus> = {}, code: AccountCode = COD
   let later: (() => void) | undefined
   let slow = false
   const calls: string[] = []
+  /** True from the moment the code is being shown. */
+  let codeShown = false
   const account: ConsoleAccount = {
     status: async () => ({ ...status }),
     signInWithCode: (show, ask) => {
@@ -179,7 +181,7 @@ function fakeAccount(start: Partial<AccountStatus> = {}, code: AccountCode = COD
       status = { ...status, signingIn: true, code: showing }
       asking = ask
       const ended = (): void => { const { code: _gone, asked: _answered, answerBy: _by, finishing: _done, ...rest } = status; status = { ...rest, signingIn: false }; waiting = undefined }
-      queueMicrotask(() => show(showing))
+      queueMicrotask(() => { codeShown = true; show(showing) })
       waiting = new Promise<AccountView>((resolve, reject) => { settle = { resolve, reject } })
         .then(signedIn => { ended(); status = { ...status, account: signedIn }; return signedIn }, problem => { ended(); throw problem })
       return waiting
@@ -207,6 +209,7 @@ function fakeAccount(start: Partial<AccountStatus> = {}, code: AccountCode = COD
   }
   return {
     account, calls,
+    codeShown: (): boolean => codeShown,
     /** Someone approves the code on the page with this wallet: the computer now asks whether it is the person's. */
     approve: (who: AccountView = SOLANA, answerBy = Date.now() + 120_000): void => {
       const { code: _used, ...rest } = status
@@ -289,7 +292,7 @@ describe('the account commands', () => {
     expect(codeLines({ ...CODE, expiresAt: 1_000_000 + 50_000 }, 1_000_000).at(-1)).toBe('The code works for 1 minute. Type cancel to stop waiting.')
   })
 
-  it('draws a QR code of the link the service gave, last, with the code under it', () => {
+  it('draws a QR code of the link the service gave, last, with this computer\'s name right above it and the code under it', () => {
     const lines = codeLines({ ...CODE, link: LINK, computer: 'Mac mini in the studio', expiresAt: 1_000_000 + 600_000 }, 1_000_000, WIDE)
     // The picture is of the link, square for square: not of the page, and not of a link put together here.
     expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
@@ -297,22 +300,41 @@ describe('the account commands', () => {
     expect(lines.filter(line => !line.includes('\u001b['))).toEqual([
       'To sign this computer in to PerkOS, scan the QR code below with your phone.',
       'Sign in on the page that opens, with your wallet.',
-      'Before you approve, the page shows this computer as:',
-      '  Mac mini in the studio',
       'No camera? Open this page and type the code there:',
       '  https://auth.perkos.xyz/device',
       'The code works for 10 minutes. Type cancel to stop waiting.',
+      'Before you approve, the page shows this computer as:',
+      '  Mac mini in the studio',
       '',
       '',
       'Approve only if the page shows this code:  KDWP-RTXN',
     ])
-    // The picture stands between two empty lines, and only the code comes after it: in a window of 24 rows the
-    // whole picture and the code are on screen together, with the line the cursor stands on.
+    // The picture stands between two empty lines, the name with its label right above and only the code after.
     const first = lines.findIndex(line => line.includes('\u001b['))
-    expect(lines[first - 1]).toBe('')
+    expect(lines.slice(first - 3, first)).toEqual(['Before you approve, the page shows this computer as:', '  Mac mini in the studio', ''])
     expect(lines.slice(first, first + 17)).toEqual(drawn(lines))
     expect(lines.slice(first + 17)).toEqual(['', 'Approve only if the page shows this code:  KDWP-RTXN'])
-    expect(lines.length - first + 1).toBeLessThanOrEqual(24)
+  })
+
+  it('keeps this computer\'s name, the whole picture and the code on a screen of 80 columns by 24 rows, and by 23', () => {
+    /** What is still on screen once every line is printed and the cursor stands on the row after the last. */
+    const onScreen = (lines: string[], screen: Screen): string[] => {
+      // No line here is as wide as the window, so a line is a row.
+      for (const line of lines) expect([...seen(line)].length, line).toBeLessThan(screen.columns)
+      return lines.slice(Math.max(0, lines.length - (screen.rows - 1)))
+    }
+    for (const rows of [24, 23]) {
+      const screen: Screen = { columns: 80, rows, colors: 256 }
+      // A name as a person gives one and the longest a computer has, with the service's link and without.
+      for (const code of [{ ...CODE, link: LINK, computer: 'Mac mini in the studio' }, { ...CODE, link: LINK, computer: 'M'.repeat(64) }, { ...CODE, computer: 'M'.repeat(64) }]) {
+        const visible = onScreen(codeLines({ ...code, expiresAt: 600_000 }, 0, screen), screen)
+        const said = `${rows} rows, ${code.computer.length} letters`
+        expect(drawn(visible), said).toHaveLength(17)
+        expect(visible, said).toContain('Before you approve, the page shows this computer as:')
+        expect(visible, said).toContain(`  ${code.computer}`)
+        expect(visible.at(-1), said).toContain('KDWP-RTXN')
+      }
+    }
   })
 
   it('draws a QR code of the page alone when the service gave no link, and then asks for the code to be typed', () => {
@@ -321,10 +343,10 @@ describe('the account commands', () => {
     expect(lines.filter(line => !line.includes('\u001b[') && line !== '')).toEqual([
       'To sign this computer in to PerkOS, scan the QR code below with your phone.',
       'Sign in on the page that opens, with your wallet.',
-      "The page shows this computer's name before you approve.",
       'No camera? Open this page on any device:',
       '  https://auth.perkos.xyz/device',
       'The code works for 10 minutes. Type cancel to stop waiting.',
+      "The page shows this computer's name before you approve.",
       'Then type this code on the page:  KDWP-RTXN',
     ])
     // With 16 colours it is the same picture, written with the terminal's own black and white.
@@ -333,14 +355,54 @@ describe('the account commands', () => {
 
   it('draws no picture in a window too narrow or too short for it, says which, and says nothing of a size it does not know', () => {
     const at = (screen: Screen): string[] => codeLines({ ...CODE, link: LINK, expiresAt: 1_000_000 + 600_000 }, 1_000_000, screen)
-    // 29 squares, 4 of margin, 2 of indent and 2 to spare: 37 columns. 17 lines, 2 under them and the cursor's: 20 rows.
-    expect(drawn(at({ columns: 37, rows: 20, colors: 256 }))).toHaveLength(17)
+    // 29 squares, 4 of margin, 2 of indent and 2 to spare: 37 columns. 17 lines, 2 under them and the cursor's:
+    // 20 rows where the line with the code fits the width, and one more where it does not.
+    expect(drawn(at({ columns: 52, rows: 20, colors: 256 }))).toHaveLength(17)
+    expect(drawn(at({ columns: 37, rows: 21, colors: 256 }))).toHaveLength(17)
     const narrow = at({ columns: 36, rows: 24, colors: 256 })
     expect(narrow).toEqual([...NO_PICTURE.slice(0, 6), 'This window is too narrow for a QR code. Widen it and type sign-in for one.', NO_PICTURE[6]])
     const short = at({ columns: 80, rows: 19, colors: 256 })
     expect(short).toEqual([...NO_PICTURE.slice(0, 6), 'This window is too short for a QR code. Make it taller and type sign-in.', NO_PICTURE[6]])
     // A terminal that does not say its size is not told to change it: that would do nothing.
     for (const unknown of [{ columns: 0, rows: 24, colors: 256 }, { columns: 80, rows: 0, colors: 256 }] as Screen[]) expect(at(unknown), JSON.stringify(unknown)).toEqual(NO_PICTURE)
+  })
+
+  it('counts the rows the line under the picture takes: where the window wraps it, the picture needs one row more', () => {
+    const tooShort = 'This window is too short for a QR code. Make it taller and type sign-in.'
+    const withLink = (columns: number, rows: number): string[] => codeLines({ ...CODE, link: LINK, expiresAt: 600_000 }, 0, { columns, rows, colors: 256 })
+    const pageOnly = (columns: number, rows: number): string[] => codeLines({ ...CODE, expiresAt: 600_000 }, 0, { columns, rows, colors: 256 })
+    /** The rows from the picture's first line to the line the cursor stands on, in a window so wide. */
+    const taken = (lines: string[], columns: number): number => {
+      const first = lines.findIndex(line => line.includes('\u001b['))
+      return lines.slice(first).reduce((rows, line) => rows + Math.max(1, Math.ceil([...seen(line)].length / columns)), 0) + 1
+    }
+    // The line under a picture of the link is 52 columns: a window that wide and 20 rows tall holds it all.
+    expect(withLink(52, 20).at(-1)).toBe('Approve only if the page shows this code:  KDWP-RTXN')
+    expect(withLink(52, 20).at(-1)).toHaveLength(52)
+    expect(drawn(withLink(52, 20))).toHaveLength(17)
+    expect(taken(withLink(52, 20), 52)).toBe(20)
+    // One column less, or twelve, and the line takes two rows: the picture's top would be off a screen of 20
+    // rows. Words only there, with the reason, and the picture on 21.
+    for (const columns of [51, 40]) {
+      const lines = withLink(columns, 20)
+      expect(drawn(lines), `${columns}x20`).toEqual([])
+      expect(lines, `${columns}x20`).toContain(tooShort)
+      expect(lines, `${columns}x20`).toContain('     KDWP-RTXN')
+      expect(drawn(withLink(columns, 21)), `${columns}x21`).toHaveLength(17)
+      expect(taken(withLink(columns, 21), columns), `${columns}x21`).toBe(21)
+    }
+    // The line under a picture of the page alone is 43 columns.
+    expect(pageOnly(43, 20).at(-1)).toBe('Then type this code on the page:  KDWP-RTXN')
+    expect(pageOnly(43, 20).at(-1)).toHaveLength(43)
+    expect(drawn(pageOnly(43, 20))).toHaveLength(17)
+    expect(taken(pageOnly(43, 20), 43)).toBe(20)
+    for (const columns of [42, 40]) {
+      const lines = pageOnly(columns, 20)
+      expect(drawn(lines), `${columns}x20`).toEqual([])
+      expect(lines, `${columns}x20`).toContain(tooShort)
+      expect(drawn(pageOnly(columns, 21)), `${columns}x21`).toHaveLength(17)
+      expect(taken(pageOnly(columns, 21), columns), `${columns}x21`).toBe(21)
+    }
   })
 
   it('still shows the code when the page is too long an address for any QR code', () => {
@@ -399,6 +461,35 @@ describe('the account commands', () => {
     expect(codeLines({ ...CODE, computer: '\u001b\u0007', expiresAt: 600_000 }, 0)).toContain("The page shows this computer's name before you approve.")
     // The wallet's address too, though the service writes none with such characters in it.
     expect(walletLines({ ...SOLANA, wallet: '7xKX\u202etg2C\u001b[1m' }, 120_000, 0)[1]).toBe('  7xKX tg2C [1m  (Solana wallet)')
+  })
+
+  it('makes a wallet printable before it is cut short: who is signed in is said with no escape and no turn of direction', async () => {
+    // Made from their numbers, so that neither stands in this file: the character that starts an escape
+    // sequence, and the one that turns the direction text reads in.
+    const escape = String.fromCharCode(0x1b)
+    const turn = String.fromCharCode(0x202e)
+    const long: AccountView = { ...EVM, wallet: `${escape}[2J0x52908400098527886e0f7030069857d2e4169e${turn}e7` }
+    const brief: AccountView = { ...EVM, wallet: `${escape}[1;1Hx${turn}` }
+    const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
+    // Cleaned first and cut after: the short form is the two ends of what the question showed whole.
+    expect(walletLines(long, 120_000, 0)[1]).toBe('  [2J0x52908400098527886e0f7030069857d2e4169e e7  (Ethereum wallet)')
+    expect(accountLines({ ...none, account: long })[0]).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
+    expect(accountLines({ ...none, account: brief })[0]).toBe('Signed in to PerkOS as [1;1Hx (Ethereum wallet).')
+    // The same through the console: when the sign-in ends, when asked who is signed in, and when sign-in is typed again.
+    const fake = fakeAccount()
+    const lines = await type('sign-in', fake.account)
+    fake.approve(long)
+    await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
+    await type('yes', fake.account)
+    await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
+    const asked = await type('account', fake.account)
+    expect(asked[0]).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
+    const again = await type('sign-in', fake.account)
+    expect(again.join(' ')).toBe('Already signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet). Type sign-out first to sign in as someone else.')
+    for (const line of [...lines, ...asked, ...again, ...accountLines({ ...none, account: brief })]) {
+      expect(line.includes(escape), JSON.stringify(line)).toBe(false)
+      expect(line.includes(turn), JSON.stringify(line)).toBe(false)
+    }
   })
 
   it('asks whether the wallet that approved is the person\'s, with the whole address and the time that is left', () => {
@@ -486,15 +577,16 @@ describe('the account commands', () => {
 
   it('draws the picture when the code arrives and again when sign-in is typed while it waits, for the terminal as it is then', async () => {
     const fake = fakeAccount({}, { ...CODE, link: LINK })
-    // The terminal is asked when something is drawn, not when the command starts: narrow first, wide by then.
+    // The terminal is asked when something is drawn, not before: the window is too narrow until the code is
+    // being shown, and wide from then on.
     let asked = 0
-    const growing = (): Screen => (asked++ === 0 ? WIDE : { ...WIDE, columns: 30 })
-    const lines = await type('sign-in', fake.account, [], growing)
+    const widened = (): Screen => { asked += 1; return fake.codeShown() ? WIDE : { ...WIDE, columns: 30 } }
+    const lines = await type('sign-in', fake.account, [], widened)
     expect(asked).toBe(1)
     expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
     expect(lines.at(-1)).toBe('Approve only if the page shows this code:  KDWP-RTXN')
     // The window was made narrow meanwhile: words only. And wide again: the picture.
-    expect(drawn(await type('sign-in', fake.account, [], growing))).toEqual([])
+    expect(drawn(await type('sign-in', fake.account, [], { ...WIDE, columns: 30 }))).toEqual([])
     expect(drawn(await type('sign-in', fake.account, [], WIDE))).toHaveLength(17)
     // With no terminal told, none is drawn.
     expect(drawn(await type('sign-in', fake.account))).toEqual([])
@@ -534,8 +626,26 @@ describe('the account commands', () => {
     const said = await type('sign-in', asked.account)
     asked.approve()
     await expect.poll(() => said.length).toBeGreaterThan(NO_PICTURE.length)
-    expect(await type('cancel', asked.account)).toEqual([])
+    await type('cancel', asked.account)
     await expect.poll(() => said.at(-1)).toBe('The sign-in was cancelled. Its session was ended at PerkOS.')
+  })
+
+  it('on cancel while a wallet waits for an answer, says at once that the sign-in is being ended, and only then', async () => {
+    const fake = fakeAccount()
+    const lines = await type('sign-in', fake.account)
+    fake.approve()
+    await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
+    // A session came with the wallet, and ending it takes the service a moment: the command itself says a line.
+    expect(await type('cancel', fake.account)).toEqual(['Stopping. Ending that sign-in at PerkOS...'])
+    await expect.poll(() => lines.at(-1)).toBe('The sign-in was cancelled. Its session was ended at PerkOS.')
+    expect(lines.filter(line => line.startsWith('The sign-in was cancelled.'))).toHaveLength(1)
+    // A code that waits, or a sign-in in the browser, holds no session: cancel prints nothing of its own.
+    const code = fakeAccount()
+    await type('sign-in', code.account)
+    expect(await type('cancel', code.account)).toEqual([])
+    const browser = fakeAccount({ signingIn: true })
+    expect(await type('cancel', browser.account)).toEqual([])
+    expect(browser.calls).toEqual(['cancelSignIn'])
   })
 
   it('before the app stops, gives up a sign-in that waits and lets it end, for so long and no longer', async () => {
@@ -598,9 +708,15 @@ describe('the account commands', () => {
     const offline = fakeAccount({ account: SOLANA })
     offline.unreachable()
     const said = await type('sign-out', offline.account)
-    expect(said.join(' ')).toBe('Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+    expect(said.join(' ')).toBe('Signed out of PerkOS on this computer. PerkOS could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
     for (const line of said) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
     expect(await type('account', offline.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+  })
+
+  it('names SIGHUP, which a closed terminal or a dropped connection sends, among the signals the entry file gives to stop (read from its text: running it starts the server)', () => {
+    const entry = readFileSync(new URL('../src/server/index.ts', import.meta.url), 'utf8')
+    const given = [...entry.matchAll(/^process\.on\('(SIG[A-Z]+)', \(\) => void stop\(\)\)$/gm)].map(match => match[1])
+    expect([...given].sort()).toEqual(['SIGHUP', 'SIGINT', 'SIGTERM'])
   })
 
   it('says so on a computer whose account is not there, and leaves the other commands as they were', async () => {

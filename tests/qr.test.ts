@@ -73,7 +73,8 @@ describe('the QR code in a terminal', () => {
     // The widest line printed is as wide as it says.
     const widest = Math.max(...qrLines(squares, 256).map(line => [...line.replace(/\u001b\[[0-9;]*m/g, '')].length))
     expect(widest).toBe(35)
-    const why = (screen: Screen | undefined, under = 2): string | undefined => cannotDraw(screen, squares, under)
+    // Under the picture: an empty line and a short one, unless a test says otherwise.
+    const why = (screen: Screen | undefined, under: string[] = ['', 'The code']): string | undefined => cannotDraw(screen, squares, under)
     expect(why({ columns: 80, rows: 24, colors: 256 })).toBeUndefined()
     expect(why({ columns: 80, rows: 24, colors: 16 })).toBeUndefined()
     // Two columns to spare, so a terminal that wraps at its last column does not break a line.
@@ -82,8 +83,8 @@ describe('the QR code in a terminal', () => {
     // The picture, what is printed under it, and the line the cursor then stands on: 17 + 2 + 1.
     expect(why({ columns: 80, rows: 20, colors: 256 })).toBeUndefined()
     expect(why({ columns: 80, rows: 19, colors: 256 })).toBe('short')
-    expect(why({ columns: 80, rows: 18, colors: 256 }, 0)).toBeUndefined()
-    expect(why({ columns: 80, rows: 17, colors: 256 }, 0)).toBe('short')
+    expect(why({ columns: 80, rows: 18, colors: 256 }, [])).toBeUndefined()
+    expect(why({ columns: 80, rows: 17, colors: 256 }, [])).toBe('short')
     // Not a terminal, or one with no colours: black on white cannot be set, so nothing is drawn.
     expect(why({ columns: 200, rows: 50, colors: 0 })).toBe('no-colours')
     expect(why(undefined)).toBe('no-colours')
@@ -93,12 +94,39 @@ describe('the QR code in a terminal', () => {
     expect(why({ columns: Number.NaN, rows: 24, colors: 256 })).toBe('unknown-size')
   })
 
+  it('counts what is under the picture in rows: a line wider than the window takes more than one', () => {
+    const squares = qrSquares(LINK)
+    // The line the console prints under a picture of the link, and the one under a picture of the page alone.
+    const withLink = ['', 'Approve only if the page shows this code:  KDWP-RTXN']
+    const pageOnly = ['', 'Then type this code on the page:  KDWP-RTXN']
+    expect(withLink[1]).toHaveLength(52)
+    expect(pageOnly[1]).toHaveLength(43)
+    const why = (columns: number, rows: number, under: string[]): string | undefined => cannotDraw({ columns, rows, colors: 256 }, squares, under)
+    // 52 columns hold the line in one row: 17 + 1 + 1 and the cursor's are 20 rows.
+    expect(why(52, 20, withLink)).toBeUndefined()
+    // One column less and it takes two: the picture's top would be off a screen of 20 rows, and is whole on 21.
+    expect(why(51, 20, withLink)).toBe('short')
+    expect(why(51, 21, withLink)).toBeUndefined()
+    expect(why(40, 20, withLink)).toBe('short')
+    expect(why(40, 21, withLink)).toBeUndefined()
+    // The shorter line fits a narrower window.
+    expect(why(43, 20, pageOnly)).toBeUndefined()
+    expect(why(42, 20, pageOnly)).toBe('short')
+    expect(why(42, 21, pageOnly)).toBeUndefined()
+    expect(why(40, 20, pageOnly)).toBe('short')
+    // A line three windows wide takes three rows, and an empty one still takes its row.
+    expect(why(40, 21, ['', 'x'.repeat(81)])).toBe('short')
+    expect(why(40, 22, ['', 'x'.repeat(81)])).toBeUndefined()
+    expect(why(40, 19, ['', ''])).toBe('short')
+    expect(why(40, 20, ['', ''])).toBeUndefined()
+  })
+
   it('needs more room for a longer text, and says so by its size', () => {
     const longer = qrSquares(`https://auth.perkos.xyz/device#${'KDWP-RTXN'.repeat(8)}`)
     expect(longer.length).toBeGreaterThan(29)
     expect(qrWidth(longer)).toBe(longer.length + 6)
     expect(qrHeight(longer)).toBe(Math.ceil((longer.length + 4) / 2))
-    expect(cannotDraw({ columns: 37, rows: 50, colors: 256 }, longer, 2)).toBe('narrow')
+    expect(cannotDraw({ columns: 37, rows: 50, colors: 256 }, longer, ['', 'The code'])).toBe('narrow')
     // And a text too long for any QR code is said by a throw, for the caller to fall back on words.
     expect(() => qrSquares('x'.repeat(3000))).toThrow()
   })

@@ -73,13 +73,18 @@ export type NoPicture = 'no-colours' | 'unknown-size' | 'narrow' | 'short'
  * that keeps the picture on screen with what is printed under it and the line the cursor then stands on. A
  * picture whose top has scrolled away is one no camera reads.
  *
- * @param under - how many lines are printed after the picture.
+ * What is under the picture is counted in rows, not in lines: a line wider than the window goes on to the next
+ * row, and pushes the picture up as one more line would.
+ *
+ * @param under - the lines printed after the picture, as they are printed: plain text, a column to a character.
  */
-export function cannotDraw(screen: Screen | undefined, squares: boolean[][], under: number): NoPicture | undefined {
+export function cannotDraw(screen: Screen | undefined, squares: boolean[][], under: readonly string[]): NoPicture | undefined {
   if (screen === undefined || screen.colors === 0) return 'no-colours'
   if (!(screen.columns > 0) || !(screen.rows > 0)) return 'unknown-size'
   if (screen.columns < qrWidth(squares) + 2) return 'narrow'
-  if (screen.rows < qrHeight(squares) + under + 1) return 'short'
+  const { columns } = screen
+  const below = under.reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / columns)), 0)
+  if (screen.rows < qrHeight(squares) + below + 1) return 'short'
   return undefined
 }
 
