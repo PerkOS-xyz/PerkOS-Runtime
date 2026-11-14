@@ -342,7 +342,8 @@ it('does not keep a statement that is not about this computer, and signs in all 
 it('signs in with a code tied to its key too, with a new proof on every ask', async () => {
   pendingAsks = 2
   const { account } = await computer()
-  await account.signInWithCode(() => undefined)
+  // The person at the computer says the wallet that approved is theirs.
+  await account.signInWithCode(() => undefined, () => { account.answerSignIn(true) })
   expect(refusals).toEqual([])
   expect(proofs.map(each => each.grant)).toEqual([CODE_GRANT, CODE_GRANT, CODE_GRANT])
   expect(new Set(proofs.map(each => each.jti)).size).toBe(3)

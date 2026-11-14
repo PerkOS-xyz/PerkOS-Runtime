@@ -12,6 +12,10 @@
  * code and shows it; the person opens the sign-in page on any phone or
  * computer, signs in there, types the code and approves; this computer,
  * which has been asking every few seconds, is then given the same session.
+ * Whoever sees the code, or the QR code drawn from it, can approve it with a
+ * wallet of their own, and this computer would then be in their account. So
+ * the session is held, not kept, until the person at this computer has read
+ * the whole address of the wallet that approved and said it is theirs.
  *
  * The session's refresh token is kept in the system keychain (the `secrets`
  * service). `<dataDir>/account.json` holds only who signed in, so the app
@@ -57,6 +61,8 @@ const REFRESH = 'account/refresh'
 const CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 /** How much longer to wait between asks each time the service says this computer asks too fast. */
 const SLOWER_MS = 5_000
+/** How long the person at this computer has to say that the wallet that approved a code is theirs. */
+export const CONFIRM_WALLET_MS = 2 * 60_000
 /** How long after starting the session is first renewed, and how often after that. */
 const RENEW_FIRST_MS = 60_000
 const RENEW_EVERY_MS = 12 * 3_600_000
@@ -149,6 +155,8 @@ export interface AccountConfig {
   waitMs?: number
   /** How long to wait between asks while a code waits to be approved, for tests. When absent the service says. */
   codePollMs?: number
+  /** How long to wait for the person to say the wallet that approved a code is theirs, for tests. */
+  confirmWalletMs?: number
   /** How often the session is renewed while the app runs. 0 never renews by itself, for tests. */
   renewEveryMs?: number
 }
@@ -173,6 +181,57 @@ const base64url = (data: Buffer): string => data.toString('base64url')
 /** The page the browser shows when it comes back; nothing in it comes from the request. */
 function page(title: string, line: string): string {
   return `<!doctype html><meta charset="utf-8"><title>PerkOS Runtime</title><body style="font-family:system-ui;background:#0e0b0a;color:#f4ede8;display:grid;place-items:center;height:100vh;margin:0"><main style="text-align:center"><h1 style="font-size:20px">${title}</h1><p style="color:#b8aca5">${line}</p></main>`
+}
+
+/** What the sign-in service answers a computer that asks for a code, as much of it as is used. */
+export interface CodeAnswer {
+  /** The long code only this computer has. Never shown. */
+  deviceCode: string
+  /** The short code the person reads off this computer. */
+  userCode: string
+  /** The page they open. */
+  page: string
+  /** The page's address with the code in it, when the service gave one that is exactly that. */
+  link?: string
+  /** For how many seconds the code works. */
+  expiresIn: number
+  /** How many seconds to wait between asks, when the service said. */
+  interval?: number
+}
+
+/**
+ * Read the service's answer to "give me a code", strictly: what comes of it is printed in a terminal, drawn as a
+ * QR code and opened on the person's phone.
+ *
+ * - The code is letters, digits and dashes, 32 at most: nothing that could move a terminal's cursor or pass for
+ *   part of an address.
+ * - The page is an address exactly as an address parser writes it back, with no user name, no query and nothing
+ *   after `#`. Whether it is a page this app trusts is the caller's to decide.
+ * - A link with the code in it is taken only when it is, letter for letter, the page, `#` and the code. Anything
+ *   else is ignored: the person then types the code. This app never puts a link together itself.
+ *
+ * @returns the answer, or which part of it cannot be used.
+ */
+export function readCodeAnswer(answer: unknown): CodeAnswer | 'no-code' | 'no-page' {
+  const deviceCode = field(answer, 'device_code')
+  const userCode = field(answer, 'user_code')
+  const expiresIn = field(answer, 'expires_in')
+  if (typeof deviceCode !== 'string' || deviceCode === '' || typeof userCode !== 'string' || !/^[A-Za-z0-9-]{1,32}$/.test(userCode) || typeof expiresIn !== 'number' || !(expiresIn > 0)) return 'no-code'
+  const page = field(answer, 'verification_uri')
+  if (typeof page !== 'string') return 'no-page'
+  try {
+    const read = new URL(page)
+    if (read.href !== page || read.username !== '' || read.password !== '' || read.search !== '' || read.hash !== '' || page.includes('?') || page.includes('#')) return 'no-page'
+  } catch { return 'no-page' }
+  const interval = field(answer, 'interval')
+  return {
+    deviceCode,
+    userCode,
+    page,
+    ...(field(answer, 'verification_uri_complete') === `${page}#${userCode}` ? { link: `${page}#${userCode}` } : {}),
+    expiresIn,
+    ...(typeof interval === 'number' ? { interval } : {}),
+  }
 }
 
 /** A sentence from the service's error, when it sent a short one. */
@@ -201,6 +260,10 @@ export class Account extends Service {
   private known: { offers: Offers; at: number } | undefined
   /** The code this computer is showing while it waits to be approved. */
   private showing: AccountCode | undefined
+  /** The wallet that approved the code, while the person at this computer has not yet said it is theirs. */
+  private asked: AccountView | undefined
+  /** Takes their answer while it is waited for. */
+  private decide: ((mine: boolean) => void) | undefined
   /** A renewal that is under way: a second ask joins it, since a refresh token is good once. */
   private renewing: Promise<Renewal> | undefined
   /** Gives up the sign-in that is waiting, when the person cancels it. */
@@ -369,6 +432,7 @@ export class Account extends Service {
       canSignInWithCode: offers.code !== undefined,
       signingIn: this.waiting !== undefined,
       ...(this.showing === undefined ? {} : { code: { ...this.showing } }),
+      ...(this.asked === undefined ? {} : { asked: { ...this.asked } }),
     }
   }
 
@@ -421,20 +485,36 @@ export class Account extends Service {
    */
   signIn(signal?: AbortSignal): Promise<AccountView> {
     // A code that waits to be approved is another sign-in: its answer would not come through the browser.
-    if (this.showing !== undefined) return Promise.reject(new Error('This computer is already signing in with a code. Cancel that first.'))
+    if (this.showing !== undefined || this.asked !== undefined) return Promise.reject(new Error('This computer is already signing in with a code. Cancel that first.'))
     return this.wait(stop => this.browserSignIn(stop), signal)
   }
 
   /**
    * Sign in a computer that has no window: ask for a code, show it, and wait for the person to approve it on
    * the sign-in page from another device. One sign-in waits at a time.
+   *
+   * Approving on the page does not sign this computer in by itself: whoever saw the code can approve it with a
+   * wallet of their own. The session is held until the person at this computer says the wallet is theirs
+   * ({@link answerSignIn}); on no, on silence or on cancelling it is ended at the service and nothing is kept.
+   *
    * @param show - shows the code and the page to type it on. Called once, as soon as the service gives them.
+   * @param ask - shows the wallet that approved, whole, and asks whether it is the person's. Called once.
    * @param signal - gives up, such as when the app closes.
    * @returns who signed in.
    */
-  signInWithCode(show: (code: AccountCode) => void, signal?: AbortSignal): Promise<AccountView> {
-    if (this.waiting !== undefined) return Promise.reject(new Error(this.showing === undefined ? 'This computer is already signing in through the browser. Cancel that first.' : 'This computer is already signing in with a code.'))
-    return this.wait(stop => this.codeSignIn(show, stop), signal)
+  signInWithCode(show: (code: AccountCode) => void, ask: (wallet: AccountView) => void, signal?: AbortSignal): Promise<AccountView> {
+    if (this.waiting !== undefined) return Promise.reject(new Error(this.showing === undefined && this.asked === undefined ? 'This computer is already signing in through the browser. Cancel that first.' : 'This computer is already signing in with a code.'))
+    return this.wait(stop => this.codeSignIn(show, ask, stop), signal)
+  }
+
+  /**
+   * The person at this computer says whether the wallet that approved the code is theirs.
+   * @returns false when nothing was asked: there is no answer to take.
+   */
+  answerSignIn(mine: boolean): boolean {
+    if (this.decide === undefined) return false
+    this.decide(mine)
+    return true
   }
 
   /** Run one sign-in, and say when it starts and stops waiting. Asking again while one waits joins it. */
@@ -445,6 +525,8 @@ export class Account extends Service {
       this.waiting = run(signal === undefined ? giveUp.signal : AbortSignal.any([signal, giveUp.signal])).finally(() => {
         this.waiting = undefined
         this.showing = undefined
+        this.asked = undefined
+        this.decide = undefined
         if (this.giveUp === giveUp) this.giveUp = undefined
         // Nobody is left to tell when the app itself is closing.
         if (!this.closing.signal.aborted) this.ctx.emit('account/waiting', false)
@@ -471,6 +553,14 @@ export class Account extends Service {
     this.forget()
     const refresh = await reading
     if (refresh === undefined) return true
+    return this.end(refresh)
+  }
+
+  /**
+   * Tell the service a session is over.
+   * @returns true when it confirmed, false when it could not be told. The token is then left to lapse.
+   */
+  private async end(refresh: string): Promise<boolean> {
     const { revoke } = await this.offers()
     if (revoke === undefined) return false
     try {
@@ -716,18 +806,50 @@ export class Account extends Service {
     })
   }
 
-  /** Ask for a code, show it, and ask for the session until the person approves, refuses or runs out of time. */
-  private async codeSignIn(show: (code: AccountCode) => void, signal: AbortSignal): Promise<AccountView> {
+  /**
+   * Hold a session a code brought until the person at this computer says the wallet that approved is theirs.
+   * @returns how it ended: they said yes, they said no, nobody answered in time, or the sign-in was given up.
+   */
+  private confirmWallet(account: AccountView, ask: (wallet: AccountView) => void, signal: AbortSignal): Promise<'yes' | 'no' | 'silent' | 'cancelled'> {
+    return new Promise(resolve => {
+      const done = (how: 'yes' | 'no' | 'silent' | 'cancelled'): void => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', stopped)
+        this.closing.signal.removeEventListener('abort', stopped)
+        this.asked = undefined
+        this.decide = undefined
+        resolve(how)
+      }
+      const stopped = (): void => done('cancelled')
+      const timer = setTimeout(() => done('silent'), this.config.confirmWalletMs ?? CONFIRM_WALLET_MS)
+      signal.addEventListener('abort', stopped, { once: true })
+      this.closing.signal.addEventListener('abort', stopped, { once: true })
+      if (signal.aborted || this.closing.signal.aborted) return stopped()
+      // The code did its work: what waits now is the answer.
+      this.showing = undefined
+      this.asked = { ...account }
+      this.decide = mine => done(mine ? 'yes' : 'no')
+      this.ctx.emit('account/waiting', true)
+      ask({ ...account })
+    })
+  }
+
+  /**
+   * Ask for a code, show it, and ask for the session until the person approves, refuses or runs out of time.
+   * Then hold the session until the person here says the wallet that approved is theirs.
+   */
+  private async codeSignIn(show: (code: AccountCode) => void, ask: (wallet: AccountView) => void, signal: AbortSignal): Promise<AccountView> {
     const offers = await this.offers()
     if (offers.code === undefined) throw new Error('Signing in with a code is not available right now. Try again later.')
     // The name the person is shown before they approve, so they can tell this computer from another.
     const node = this.ctx.get('nodes')?.self()
+    const computer = (node?.name ?? computerName()).slice(0, 64)
     let response: Response
     try {
       response = await fetch(offers.code, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ client_id: ACCOUNT_CLIENT, scope: 'openid', node_name: (node?.name ?? computerName()).slice(0, 64), ...(node === undefined ? {} : { node_id: node.id }) }),
+        body: JSON.stringify({ client_id: ACCOUNT_CLIENT, scope: 'openid', node_name: computer, ...(node === undefined ? {} : { node_id: node.id }) }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       })
     } catch {
@@ -736,27 +858,22 @@ export class Account extends Service {
     }
     const asked: unknown = await response.json().catch(() => undefined)
     if (!response.ok) throw new Error(described(asked) ?? 'PerkOS could not start the sign-in. Try again.')
-    const deviceCode = field(asked, 'device_code')
-    const userCode = field(asked, 'user_code')
-    const page = field(asked, 'verification_uri')
-    const expiresIn = field(asked, 'expires_in')
-    const interval = field(asked, 'interval')
-    if (typeof deviceCode !== 'string' || deviceCode === '' || typeof userCode !== 'string' || userCode === '' || userCode.length > 32 || typeof expiresIn !== 'number' || !(expiresIn > 0)) {
-      throw new Error('PerkOS answered without a code to show. Try again.')
-    }
+    const read = readCodeAnswer(asked)
+    if (read === 'no-code') throw new Error('PerkOS answered without a code to show. Try again.')
     // The person is sent to this address with a code that signs this computer in: it must be the sign-in page's
-    // own site, reached with encryption.
-    if (!this.safe(page) || (offers.page !== undefined && new URL(page).origin !== new URL(offers.page).origin)) {
+    // own site, reached with encryption, and nothing but a plain address.
+    if (read === 'no-page' || !this.safe(read.page) || (offers.page !== undefined && new URL(read.page).origin !== new URL(offers.page).origin)) {
       throw new Error('PerkOS answered with a page this app does not trust. Nobody was signed in.')
     }
-    const code: AccountCode = { userCode, page, expiresAt: Date.now() + expiresIn * 1000 }
+    const { deviceCode, interval } = read
+    const code: AccountCode = { userCode: read.userCode, page: read.page, ...(read.link === undefined ? {} : { link: read.link }), computer, expiresAt: Date.now() + read.expiresIn * 1000 }
     this.showing = code
     this.ctx.emit('account/waiting', true)
     show({ ...code })
 
     // The session is tied to this computer's key from the start: every ask carries a new proof from it.
     const key = await this.proving(true)
-    let gap = this.config.codePollMs ?? Math.max(1, typeof interval === 'number' ? interval : 5) * 1000
+    let gap = this.config.codePollMs ?? Math.max(1, interval ?? 5) * 1000
     while (Date.now() < code.expiresAt) {
       await this.pause(gap, signal)
       let answer: Response
@@ -772,7 +889,21 @@ export class Account extends Service {
         continue
       }
       const said: unknown = await answer.json().catch(() => undefined)
-      if (answer.ok) return this.keep(this.session(said), key)
+      if (answer.ok) {
+        const tokens = this.session(said)
+        // Someone approved. Whether it was the person at this computer is theirs to say, with the whole address
+        // in front of them: nothing is kept before that.
+        const answered = await this.confirmWallet(await this.identity(tokens.idToken), ask, signal)
+        if (answered === 'yes') return this.keep(tokens, key)
+        const ended = await this.end(tokens.refreshToken)
+        const tail = ended
+          ? 'That sign-in was ended at PerkOS.'
+          : 'PerkOS could not be reached to end that sign-in there: nothing on this computer keeps it, and it runs out on its own.'
+        const head = answered === 'no'
+          ? 'This computer was not signed in.'
+          : answered === 'silent' ? 'Nobody answered in time, so this computer was not signed in.' : 'The sign-in was cancelled.'
+        throw new Error(`${head} ${tail}`)
+      }
       const error = field(said, 'error')
       if (error === 'authorization_pending') continue
       if (error === 'slow_down') { gap += this.config.codePollMs === undefined ? SLOWER_MS : this.config.codePollMs; continue }

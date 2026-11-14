@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { Account, ACCOUNT_CLIENT, type AccountView } from '../src/main/core/account'
+import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, type AccountView } from '../src/main/core/account'
 import { fileBox } from '../src/main/core/file-box'
 import { Secrets } from '../src/main/core/secrets'
 
@@ -149,10 +149,13 @@ afterEach(async () => {
  * Start the account service with a browser the test drives.
  * @param browser - what the person's browser does with the sign-in address.
  */
-async function account(browser: (url: URL) => void, waitMs?: number): Promise<Account> {
-  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: url => browser(new URL(url)), ...(waitMs === undefined ? {} : { waitMs }), codePollMs: 15, renewEveryMs: 0 })
+async function account(browser: (url: URL) => void, waitMs?: number, confirmWalletMs?: number): Promise<Account> {
+  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: url => browser(new URL(url)), ...(waitMs === undefined ? {} : { waitMs }), ...(confirmWalletMs === undefined ? {} : { confirmWalletMs }), codePollMs: 15, renewEveryMs: 0 })
   return ctx.account
 }
+
+/** The person at the computer says at once that the wallet that approved the code is theirs. */
+const mine = (): void => { ctx.account.answerSignIn(true) }
 
 /** The service also signs in a computer with no window, and says where a session is ended. */
 const offersCodes = (): void => {
@@ -393,11 +396,15 @@ it('signs in with a code: shows it, asks until the person approves, and keeps th
 
   const shown: Array<{ userCode: string; page: string; expiresAt: number }> = []
   let whileWaiting: Awaited<ReturnType<Account['status']>> | undefined
-  const signedIn = await service.signInWithCode(code => { shown.push(code); void service.status().then(status => { whileWaiting = status }) })
+  const signedIn = await service.signInWithCode(code => { shown.push(code); void service.status().then(status => { whileWaiting = status }) }, mine)
 
   // The person is shown the short code and the page, once. The long code stays in this computer.
   expect(shown).toHaveLength(1)
   expect(shown[0]).toMatchObject({ userCode: 'KDWP-RTXN', page: `${issuer}/device` })
+  // With the name this computer gave the service, which the page shows before the person approves.
+  expect((shown[0] as { computer?: string }).computer).toBe(asked[0]!['node_name'])
+  // The service gave no link with the code in it, so there is none: this app builds none.
+  expect(shown[0]).not.toHaveProperty('link')
   expect(shown[0]!.expiresAt - Date.now()).toBeGreaterThan(590_000)
   expect(JSON.stringify(shown)).not.toContain('the-long-code')
   // While it waits, anyone asking is told a sign-in is under way and which code is showing.
@@ -415,8 +422,9 @@ it('signs in with a code: shows it, asks until the person approves, and keeps th
   expect(changes).toEqual([signedIn])
   expect(await ctx.secrets.get('account/refresh')).toBe('refresh-from-a-code')
   expect(JSON.parse(readFileSync(join(dataDir, 'account.json'), 'utf8'))).toEqual(signedIn)
-  // It said when it started waiting, again when there was a code to show, and when it stopped.
-  expect(said).toEqual([true, true, false])
+  // It said when it started waiting, again when there was a code to show, again when a wallet had approved and
+  // the person here was asked about it, and when it stopped.
+  expect(said).toEqual([true, true, true, false])
   expect(await service.status()).toMatchObject({ signingIn: false, account: signedIn })
   expect((await service.status()).code).toBeUndefined()
 })
@@ -426,7 +434,7 @@ it('asks more slowly when told to, and keeps asking through trouble at the servi
   decisions = ['slow_down', 'trouble', 'pending', 'approved']
   const service = await account(() => undefined)
   const started = Date.now()
-  await service.signInWithCode(() => undefined)
+  await service.signInWithCode(() => undefined, mine)
   expect(asks).toBe(4)
   // 15 ms, then 30 ms three times once it was told to slow down: never as fast as before.
   expect(Date.now() - started).toBeGreaterThanOrEqual(15 + 30 * 3 - 10)
@@ -436,16 +444,16 @@ it('says so when the person refuses, when nobody approves in time, and when the 
   offersCodes()
   const service = await account(() => undefined)
   decisions = ['pending', 'denied']
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('The sign-in was refused on the page. Nothing changed on this computer.')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('The sign-in was refused on the page. Nothing changed on this computer.')
   decisions = ['expired']
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('Nobody approved the code in time. Start again to get a new one.')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('Nobody approved the code in time. Start again to get a new one.')
   // A code that runs out while this computer is still asking ends the same way.
   codeAnswer = { ...codeAnswer, expires_in: 0.05 }
   decisions = []
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('Nobody approved the code in time.')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('Nobody approved the code in time.')
   // An answer the service cannot mean: said as the service said it.
   codeAnswer = { ...codeAnswer, expires_in: 600, device_code: 'another-code' }
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('The device code is not valid for this app, or was already used.')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('The device code is not valid for this app, or was already used.')
   expect(service.get()).toBeUndefined()
   expect(await ctx.secrets.get('account/refresh')).toBeUndefined()
   expect((await service.status()).signingIn).toBe(false)
@@ -454,18 +462,18 @@ it('says so when the person refuses, when nobody approves in time, and when the 
 it('gives up a code that waits when the person cancels, and takes one sign-in at a time', async () => {
   offersCodes()
   const service = await account(() => undefined)
-  const waiting = service.signInWithCode(() => undefined)
+  const waiting = service.signInWithCode(() => undefined, mine)
   // Until the code is on screen it is one sign-in under way; then it is a code that waits.
   await expect.poll(async () => (await service.status()).code?.userCode).toBe('KDWP-RTXN')
   await expect(service.signIn()).rejects.toThrow('already signing in with a code')
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('already signing in with a code')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('already signing in with a code')
   service.cancelSignIn()
   await expect(waiting).rejects.toThrow('The sign-in was cancelled.')
   expect((await service.status()).signingIn).toBe(false)
   expect((await service.status()).code).toBeUndefined()
   // And the other way round: a browser sign-in that waits is not replaced by a code.
   const browser = service.signIn()
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('already signing in through the browser')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('already signing in through the browser')
   service.cancelSignIn()
   await expect(browser).rejects.toThrow('The sign-in was cancelled.')
   expect(asked).toHaveLength(1)
@@ -475,7 +483,7 @@ it('offers a code only where the service lists it at its own address, and shows 
   const service = await account(() => undefined)
   // Not listed at all.
   expect((await service.status()).canSignInWithCode).toBe(false)
-  await expect(service.signInWithCode(() => undefined)).rejects.toThrow('Signing in with a code is not available right now.')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('Signing in with a code is not available right now.')
   expect(asked).toHaveLength(0)
 })
 
@@ -489,7 +497,7 @@ it('does not send a code request to an address that is not the service\'s own', 
     metadata = { ...metadata, device_authorization_endpoint: `${other}/oauth2/device_authorization`, revocation_endpoint: `${other}/oauth2/revoke` }
     const service = await account(signsIn)
     expect((await service.status()).canSignInWithCode).toBe(false)
-    await expect(service.signInWithCode(() => undefined)).rejects.toThrow('not available right now')
+    await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('not available right now')
     // Nor is another site told which session to end.
     await service.signIn()
     expect(await service.signOut()).toBe(false)
@@ -504,13 +512,202 @@ it('does not show a page on another site, even when the service answers with one
   codeAnswer = { ...codeAnswer, verification_uri: 'http://127.0.0.1:9/device' }
   const service = await account(() => undefined)
   const shown: unknown[] = []
-  await expect(service.signInWithCode(code => shown.push(code))).rejects.toThrow('a page this app does not trust')
+  await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('a page this app does not trust')
   expect(shown).toEqual([])
   expect(asks).toBe(0)
   // And an answer with no code to show is not shown either.
   codeAnswer = { device_code: 'the-long-code-only-this-computer-has', verification_uri: `${issuer}/device`, expires_in: 600, interval: 5 }
-  await expect(service.signInWithCode(code => shown.push(code))).rejects.toThrow('without a code to show')
+  await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('without a code to show')
   expect(shown).toEqual([])
+})
+
+// A code can be approved by whoever sees it. The computer keeps a session only once the person at it says the
+// wallet that approved is theirs.
+
+/** Start a sign-in with a code that the page approves at once, and stop at the question. */
+async function untilAsked(service: Account): Promise<{ waiting: Promise<AccountView>; wallets: AccountView[] }> {
+  decisions = ['approved']
+  const wallets: AccountView[] = []
+  const waiting = service.signInWithCode(() => undefined, wallet => wallets.push(wallet))
+  // Nobody may be waiting on it when a test looks elsewhere first.
+  waiting.catch(() => undefined)
+  await expect.poll(() => wallets.length).toBe(1)
+  return { waiting, wallets }
+}
+
+/** Nothing of a session is on this computer. */
+async function nothingKept(service: Account): Promise<void> {
+  expect(service.get()).toBeUndefined()
+  expect(await ctx.secrets.get('account/refresh')).toBeUndefined()
+  expect(existsSync(join(dataDir, 'account.json'))).toBe(false)
+  expect(existsSync(join(dataDir, 'account-device.json'))).toBe(false)
+}
+
+it('keeps nothing of a session a code brought until the person at this computer says the wallet is theirs', async () => {
+  offersCodes()
+  identity = { ...identity, sub: SOLANA, wallet_chain: 'solana' }
+  const service = await account(() => undefined)
+  const changes: Array<AccountView | undefined> = []
+  ctx.on('account/changed', next => changes.push(next))
+  // With nothing asked there is no answer to take.
+  expect(service.answerSignIn(true)).toBe(false)
+  const { waiting, wallets } = await untilAsked(service)
+
+  // The person is shown the wallet that approved, whole and as the service wrote it.
+  expect(wallets[0]).toMatchObject({ wallet: SOLANA, chain: 'solana' })
+  // The service handed the session over, and this computer holds it without keeping it.
+  expect(live.has('refresh-from-a-code')).toBe(true)
+  await nothingKept(service)
+  expect(changes).toEqual([])
+  const status = await service.status()
+  expect(status).toMatchObject({ signingIn: true, asked: { wallet: SOLANA, chain: 'solana' } })
+  // The code did its work: it is no longer what waits.
+  expect(status.code).toBeUndefined()
+  expect(status.account).toBeUndefined()
+  // One sign-in at a time, also while the question waits.
+  await expect(service.signIn()).rejects.toThrow('already signing in with a code')
+  await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('already signing in with a code')
+
+  expect(service.answerSignIn(true)).toBe(true)
+  const signedIn = await waiting
+  expect(signedIn).toMatchObject({ wallet: SOLANA, chain: 'solana' })
+  expect(service.get()).toEqual(signedIn)
+  expect(changes).toEqual([signedIn])
+  expect(await ctx.secrets.get('account/refresh')).toBe('refresh-from-a-code')
+  expect(ended).toEqual([])
+  expect((await service.status()).asked).toBeUndefined()
+  // Answered once: a second answer has nothing to answer.
+  expect(service.answerSignIn(false)).toBe(false)
+  expect(service.get()).toEqual(signedIn)
+})
+
+it('ends the session at the service and keeps nothing when the person says the wallet is not theirs', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  const said: boolean[] = []
+  ctx.on('account/waiting', waiting => said.push(waiting))
+  const { waiting } = await untilAsked(service)
+  expect(service.answerSignIn(false)).toBe(true)
+  await expect(waiting).rejects.toThrow('This computer was not signed in. That sign-in was ended at PerkOS.')
+  // The service was told which session to end, and it is over there.
+  expect(ended).toEqual(['refresh-from-a-code'])
+  expect(live.has('refresh-from-a-code')).toBe(false)
+  await nothingKept(service)
+  expect(await service.status()).toMatchObject({ signingIn: false })
+  expect((await service.status()).asked).toBeUndefined()
+  expect(said.at(-1)).toBe(false)
+  expect(service.answerSignIn(true)).toBe(false)
+})
+
+it('does not sign in when nobody answers in time, or when the sign-in is cancelled while it asks', async () => {
+  offersCodes()
+  expect(CONFIRM_WALLET_MS).toBe(120_000)
+  const service = await account(() => undefined, undefined, 60)
+  const silent = await untilAsked(service)
+  await expect(silent.waiting).rejects.toThrow('Nobody answered in time, so this computer was not signed in. That sign-in was ended at PerkOS.')
+  expect(ended).toEqual(['refresh-from-a-code'])
+  await nothingKept(service)
+  // An answer that comes after that answers nothing.
+  expect(service.answerSignIn(true)).toBe(false)
+  await nothingKept(service)
+
+  await ctx.fiber.dispose()
+  ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  ended.length = 0
+  const patient = await account(() => undefined)
+  const cancelled = await untilAsked(patient)
+  patient.cancelSignIn()
+  await expect(cancelled.waiting).rejects.toThrow('The sign-in was cancelled. That sign-in was ended at PerkOS.')
+  expect(ended).toEqual(['refresh-from-a-code'])
+  await nothingKept(patient)
+  expect((await patient.status()).signingIn).toBe(false)
+})
+
+it('says so when the service could not be told to end a session nobody vouched for', async () => {
+  offersCodes()
+  ending = 'trouble'
+  const service = await account(() => undefined)
+  const { waiting } = await untilAsked(service)
+  service.answerSignIn(false)
+  await expect(waiting).rejects.toThrow('This computer was not signed in. PerkOS could not be reached to end that sign-in there: nothing on this computer keeps it, and it runs out on its own.')
+  expect(ended).toEqual(['refresh-from-a-code'])
+  await nothingKept(service)
+})
+
+it('asks nobody about a wallet it cannot verify', async () => {
+  offersCodes()
+  signer = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+  decisions = ['approved']
+  const service = await account(() => undefined)
+  const wallets: AccountView[] = []
+  await expect(service.signInWithCode(() => undefined, wallet => wallets.push(wallet))).rejects.toThrow('an identity this app cannot verify')
+  expect(wallets).toEqual([])
+  await nothingKept(service)
+})
+
+// What the service answers when asked for a code is printed in a terminal and drawn as a QR code.
+
+it('reads the answer to "give me a code" strictly, and takes a link only when it is the page, # and the code', () => {
+  const good = { device_code: 'long', user_code: 'KDWP-RTXN', verification_uri: 'https://auth.perkos.xyz/device', expires_in: 600, interval: 5 }
+  expect(readCodeAnswer(good)).toEqual({ deviceCode: 'long', userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device', expiresIn: 600, interval: 5 })
+  expect(readCodeAnswer({ ...good, interval: 'soon' })).toEqual({ deviceCode: 'long', userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device', expiresIn: 600 })
+  // The link, exactly.
+  expect(readCodeAnswer({ ...good, verification_uri_complete: 'https://auth.perkos.xyz/device#KDWP-RTXN' })).toMatchObject({ link: 'https://auth.perkos.xyz/device#KDWP-RTXN' })
+  for (const link of [
+    // Another code, another page, another site, the code where a server would see it, something after it, not a text.
+    'https://auth.perkos.xyz/device#BCDF-GHJK', 'https://auth.perkos.xyz/other#KDWP-RTXN', 'https://auth.perkos.example/device#KDWP-RTXN', 'https://auth.perkos.xyz/device?user_code=KDWP-RTXN',
+    'https://auth.perkos.xyz/device#KDWP-RTXN&next=https://elsewhere.example', 'https://auth.perkos.xyz/device#kdwp-rtxn', 'https://auth.perkos.xyz/device#KDWPRTXN', ' https://auth.perkos.xyz/device#KDWP-RTXN',
+    'https://auth.perkos.xyz/device', '', 5, null, ['https://auth.perkos.xyz/device#KDWP-RTXN'],
+  ]) {
+    const read = readCodeAnswer({ ...good, verification_uri_complete: link })
+    expect(read, JSON.stringify(link)).toMatchObject({ userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device' })
+    expect(read, JSON.stringify(link)).not.toHaveProperty('link')
+  }
+  // A code is letters, digits and dashes, 32 at most: nothing that moves a cursor or passes for part of an address.
+  for (const code of ['', 'KDWP RTXN', 'KDWP-RTXN\n', '\u001b[2JKDWP', 'KDWP#RTXN', 'KDWP/RTXN', 'KDWP?RTXN', 'KDWP-RTXÑ', 'A'.repeat(33), 5, null, undefined]) {
+    expect(readCodeAnswer({ ...good, user_code: code }), JSON.stringify(code)).toBe('no-code')
+  }
+  expect(readCodeAnswer({ ...good, user_code: 'A'.repeat(32) })).toMatchObject({ userCode: 'A'.repeat(32) })
+  for (const without of [{ device_code: '' }, { device_code: 5 }, { expires_in: 0 }, { expires_in: -1 }, { expires_in: '600' }, { expires_in: Number.NaN }]) {
+    expect(readCodeAnswer({ ...good, ...without }), JSON.stringify(without)).toBe('no-code')
+  }
+  expect(readCodeAnswer(undefined)).toBe('no-code')
+  expect(readCodeAnswer('a code')).toBe('no-code')
+  // The page is a plain address as an address parser writes it back: no user, no query, nothing after #.
+  for (const page of [
+    'https://auth.perkos.xyz/device?next=1', 'https://auth.perkos.xyz/device?', 'https://auth.perkos.xyz/device#KDWP-RTXN', 'https://auth.perkos.xyz/device#', 'https://someone@auth.perkos.xyz/device',
+    'https://someone:secret@auth.perkos.xyz/device', 'HTTPS://AUTH.PERKOS.XYZ/device', 'https://auth.perkos.xyz', 'https://auth.perkos.xyz/a/../device', 'https://auth.perkos.xyz/device\n', ' https://auth.perkos.xyz/device',
+    'auth.perkos.xyz/device', '/device', '', 5, null, undefined,
+  ]) {
+    expect(readCodeAnswer({ ...good, verification_uri: page }), JSON.stringify(page)).toBe('no-page')
+  }
+})
+
+it('shows the link the service gave only when it is exactly its own page and code, and shows no page that is not a plain address', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  const shown: Array<{ link?: string; page: string }> = []
+  const tried = async (answer: Record<string, unknown>): Promise<void> => {
+    codeAnswer = { ...codeAnswer, ...answer }
+    decisions = ['approved']
+    await service.signInWithCode(code => shown.push(code), mine)
+    await service.signOut()
+  }
+  await tried({ verification_uri_complete: `${issuer}/device#KDWP-RTXN` })
+  expect(shown.at(-1)).toMatchObject({ page: `${issuer}/device`, link: `${issuer}/device#KDWP-RTXN` })
+  // A link to somewhere else, or with another code in it, is not shown: the person types the code on the page.
+  await tried({ verification_uri_complete: 'https://elsewhere.example/device#KDWP-RTXN' })
+  expect(shown.at(-1)).not.toHaveProperty('link')
+  await tried({ verification_uri_complete: `${issuer}/device#BCDF-GHJK` })
+  expect(shown.at(-1)).not.toHaveProperty('link')
+  expect(shown).toHaveLength(3)
+  // A page with something after its address is no page to send a person to.
+  codeAnswer = { ...codeAnswer, verification_uri: `${issuer}/device?next=https://elsewhere.example`, verification_uri_complete: undefined }
+  await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('a page this app does not trust')
+  codeAnswer = { ...codeAnswer, verification_uri: `${issuer}/device`, user_code: 'KDWP\u001b[2J' }
+  await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('without a code to show')
+  expect(shown).toHaveLength(3)
 })
 
 // A session is renewed by exchanging its refresh token for the next one, and ended at the service on sign out.
