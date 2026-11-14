@@ -339,10 +339,33 @@ it('does not keep a statement that is not about this computer, and signs in all 
   }
 })
 
+it('keeps no place in the account, and no session, when the person says the wallet that approved is not theirs', async () => {
+  // Against a service that ties the session and hands back this computer's place, as the real one does.
+  for (const answer of ['no', 'silence'] as const) {
+    const dataDir = mkdtempSync(join(tmpdir(), 'perkos-node-key-'))
+    const ctx = new Context()
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: () => undefined, codePollMs: 15, renewEveryMs: 0, confirmWalletMs: 80 })
+    const account = ctx.account
+    const before = sessions.size
+    await expect(account.signInWithCode(() => undefined, () => { if (answer === 'no') account.answerSignIn(false) })).rejects.toThrow('this computer was not signed in'.slice(5))
+    // The service had written this computer down and tied a session to its key: the session is ended there.
+    expect(sessions.size, answer).toBe(before)
+    // And nothing of it is on this computer: no session, no place in the account, no statement.
+    expect(account.get(), answer).toBeUndefined()
+    expect(account.device(), answer).toBeUndefined()
+    expect(existsSync(join(dataDir, 'account.json')), answer).toBe(false)
+    expect(existsSync(join(dataDir, 'account-device.json')), answer).toBe(false)
+    expect(await ctx.secrets.get('account/refresh'), answer).toBeUndefined()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('signs in with a code tied to its key too, with a new proof on every ask', async () => {
   pendingAsks = 2
   const { account } = await computer()
-  await account.signInWithCode(() => undefined)
+  // The person at the computer says the wallet that approved is theirs.
+  await account.signInWithCode(() => undefined, () => { account.answerSignIn(true) })
   expect(refusals).toEqual([])
   expect(proofs.map(each => each.grant)).toEqual([CODE_GRANT, CODE_GRANT, CODE_GRANT])
   expect(new Set(proofs.map(each => each.jti)).size).toBe(3)

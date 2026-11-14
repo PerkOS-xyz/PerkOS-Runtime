@@ -937,6 +937,13 @@ export interface AccountCode {
   userCode: string
   /** The page they type it on. */
   page: string
+  /**
+   * The page's address with the code in it, to draw as a QR code. Only when the sign-in service gave one that is
+   * exactly the page, `#` and the code: this app never builds one.
+   */
+  link?: string
+  /** What this computer called itself when it asked: the name the page shows before the person approves. */
+  computer?: string
   /** When the code stops working, in milliseconds since 1970. */
   expiresAt: number
 }
@@ -966,6 +973,15 @@ export interface AccountStatus {
   signingIn: boolean
   /** The code this computer is showing while it waits to be approved. */
   code?: AccountCode
+  /**
+   * The wallet that approved the code, while this computer waits for the person at it to say the wallet is
+   * theirs. Nobody is signed in until they do.
+   */
+  asked?: AccountView
+  /** Until when their answer is waited for, in milliseconds since 1970. With `asked`. */
+  answerBy?: number
+  /** True from their answer until the session is kept here or ended at the service: nothing is left to cancel. */
+  finishing?: true
 }
 
 export type CoreEvent =

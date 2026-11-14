@@ -400,7 +400,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'home.summary': () => ctx.home.summary(),
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
-    'account.status': () => ctx.account.status(),
+    // A code that waits, the link that carries it and the wallet that approved it are for the person at the
+    // computer: whoever can read the code can approve it, so a paired device or another computer is not told.
+    'account.status': async () => {
+      const status = await ctx.account.status()
+      if (host.local) return status
+      const { code: _code, asked: _asked, answerBy: _answerBy, ...rest } = status
+      return rest
+    },
     'account.signIn': () => { accountHere(); return ctx.account.signIn() },
     'account.cancelSignIn': () => { accountHere(); ctx.account.cancelSignIn() },
     // Reading the list asks the sign-in service with this computer's session, and may renew it on the way: not

@@ -6,12 +6,16 @@
  * printed for the person to run and never run here.
  *
  * The person's PerkOS account is signed in from here too, with a code: a
- * computer with no window has no browser to open, so it shows a short code
- * and the person approves it on the sign-in page from their phone or another
- * computer. The account is optional, so it is never asked for: the person
- * types `sign-in`.
+ * computer with no window has no browser to open, so it shows a short code,
+ * and a QR code where the terminal can draw one, and the person approves it
+ * on the sign-in page from their phone or another computer. Whoever sees
+ * that screen could approve the code with a wallet of their own, so the
+ * console then shows the whole address of the wallet that approved and signs
+ * this computer in only when the person types `yes`. The account is
+ * optional, so it is never asked for: the person types `sign-in`.
  */
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus, WalletChain } from '../shared/contract'
+import { cannotDraw, qrLines, qrSquares, type NoPicture, type Screen } from './qr'
 
 /** One line the person typed, read. */
 export type Command =
@@ -19,7 +23,7 @@ export type Command =
   | { name: 'help' }
   | { name: 'status' }
   | { name: 'connect' | 'disconnect' | 'test'; id: string }
-  | { name: 'account' | 'sign-in' | 'sign-out' | 'cancel' }
+  | { name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 'yes' | 'no' }
   | { name: 'error'; text: string }
 
 /** The runtimes, as much of them as the console uses. */
@@ -31,8 +35,12 @@ export interface ConsoleRuntimes {
 /** The person's PerkOS account, as much of it as the console uses. */
 export interface ConsoleAccount {
   status(): Promise<AccountStatus>
-  signInWithCode(show: (code: AccountCode) => void): Promise<AccountView>
+  signInWithCode(show: (code: AccountCode) => void, ask: (wallet: AccountView, answerBy: number) => void): Promise<AccountView>
+  /** The person's answer to whether the wallet that approved is theirs. False when nothing was asked. */
+  answerSignIn(mine: boolean): boolean
   cancelSignIn(): void
+  /** When the sign-in that waits has ended, however it ends; at once when none waits. */
+  settled(): Promise<void>
   signOut(): Promise<boolean>
 }
 
@@ -45,7 +53,8 @@ export const HELP: readonly string[] = [
   '  disconnect <id>    stop using a subscription on this computer',
   '  test <id>          ask a subscription for a one-word answer',
   '  account            who is signed in to PerkOS on this computer',
-  '  sign-in            sign this computer in to PerkOS with a code you approve on your phone (optional)',
+  '  sign-in            sign this computer in to PerkOS from your phone (optional)',
+  '  yes, no            answer when sign-in asks whether a wallet is yours',
   '  cancel             stop waiting for a sign-in',
   '  sign-out           sign this computer out of PerkOS',
   '  help               this list',
@@ -62,7 +71,8 @@ export function parseCommand(line: string): Command {
   if (name === '') return { name: 'code' }
   if ((name === 'help' || name === 'status') && id === undefined) return { name }
   const about = name === 'signin' ? 'sign-in' : name === 'signout' ? 'sign-out' : name
-  if (about === 'account' || about === 'sign-in' || about === 'sign-out' || about === 'cancel') {
+  // The whole word, so one stray key does not answer whether a wallet is the person's.
+  if (about === 'account' || about === 'sign-in' || about === 'sign-out' || about === 'cancel' || about === 'yes' || about === 'no') {
     return id === undefined ? { name: about } : { name: 'error', text: `Type ${about} by itself.` }
   }
   if (name === 'connect' || name === 'disconnect' || name === 'test') {
@@ -114,66 +124,220 @@ const who = (account: AccountView): string => `${short(account.wallet)} (${FAMIL
 const minutesLeft = (code: AccountCode, now: number): number => Math.max(1, Math.ceil((code.expiresAt - now) / 60_000))
 
 /**
+ * Text another program gave, as it is printed: one line, with nothing in it that moves the cursor, changes the
+ * terminal, hides text or turns the direction it reads in.
+ */
+// eslint-disable-next-line no-control-regex
+export const printable = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+
+/** The widest a line about signing in is written: it fits a terminal of 80 columns without wrapping. */
+export const WIDEST_LINE = 79
+
+/**
+ * A sentence, or a few, as lines no wider than a terminal: broken between words, never inside one. A word that
+ * is wider than a line by itself (an address) stands whole on a line of its own.
+ */
+export function wrapped(text: string, width: number = WIDEST_LINE): string[] {
+  const lines: string[] = []
+  let line = ''
+  for (const word of text.split(' ').filter(each => each !== '')) {
+    if (line !== '' && line.length + 1 + word.length > width) { lines.push(line); line = '' }
+    line = line === '' ? word : `${line} ${word}`
+  }
+  if (line !== '') lines.push(line)
+  return lines
+}
+
+/** A length of time in the words a person uses: whole minutes above one, seconds below. */
+const span = (ms: number): string => {
+  if (ms > 60_000) { const minutes = Math.ceil(ms / 60_000); return `${minutes} minutes` }
+  const seconds = Math.max(1, Math.ceil(ms / 1000))
+  return seconds === 60 ? '1 minute' : `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`
+}
+
+/** Why there is no picture, said only when the person can do something about it. */
+const NO_PICTURE: Partial<Record<NoPicture, string>> = {
+  narrow: 'This window is too narrow for a QR code. Widen it and type sign-in for one.',
+  short: 'This window is too short for a QR code. Make it taller and type sign-in.',
+}
+
+/** How many lines are printed under the picture: an empty one and the line with the code. */
+const UNDER_THE_PICTURE = 2
+
+/**
  * How to approve a code, for the person to read off this screen.
- * @param code - the code and the page to type it on.
+ *
+ * Where the terminal can show one whole there is a QR code: of the link the service gave, which opens the page
+ * with the code filled in, or of the page alone when the service gave none (the person then types the code).
+ * The picture comes last, with the code under it, so that both are on screen together in a window of 24 rows.
+ * The page and the code are always there as text too, each on a line of its own, for whoever has no camera at
+ * hand. No line is wider than 79 columns for a page of up to 74 characters and any code this app takes.
+ *
+ * @param code - the code, the page to type it on and, when the service gave one, the link that carries it.
  * @param now - the time, to say how long the code still works.
+ * @param screen - what the terminal can show. Without it there is no picture.
  * @returns the lines.
  */
-export function codeLines(code: AccountCode, now: number = Date.now()): string[] {
+export function codeLines(code: AccountCode, now: number = Date.now(), screen?: Screen): string[] {
   const minutes = minutesLeft(code, now)
+  const lasts = `The code works for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. Type cancel to stop waiting.`
+  const name = code.computer === undefined ? '' : printable(code.computer)
+  const named = name === '' ? ['The page shows this computer\'s name before you approve.'] : ['Before you approve, the page shows this computer as:', `  ${name}`]
+  // The picture is made only where it may be shown, and a text too long for one is no reason to show no code.
+  let squares: boolean[][] | undefined
+  let why: NoPicture | undefined = screen === undefined || screen.colors === 0 ? 'no-colours' : undefined
+  if (why === undefined) {
+    try {
+      squares = qrSquares(code.link ?? code.page)
+      why = cannotDraw(screen, squares, UNDER_THE_PICTURE)
+    } catch { why = 'no-colours' }
+  }
+  if (squares === undefined || why !== undefined || screen === undefined || screen.colors === 0) {
+    const hint = why === undefined ? undefined : NO_PICTURE[why]
+    return [
+      'To sign this computer in to PerkOS:',
+      '  1. On your phone or another computer, open this page:',
+      `     ${code.page}`,
+      '  2. Sign in there with your wallet, then type this code:',
+      `     ${code.userCode}`,
+      ...named,
+      ...(hint === undefined ? [] : [hint]),
+      lasts,
+    ]
+  }
+  const picture = ['', ...qrLines(squares, screen.colors), '']
+  if (code.link !== undefined) {
+    return [
+      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+      'Sign in on the page that opens, with your wallet.',
+      ...named,
+      'No camera? Open this page and type the code there:',
+      `  ${code.page}`,
+      lasts,
+      ...picture,
+      `Approve only if the page shows this code:  ${code.userCode}`,
+    ]
+  }
   return [
-    'To sign this computer in to PerkOS:',
-    `  1. On your phone or another computer, open  ${code.page}`,
-    `  2. Sign in there with your wallet and type this code:  ${code.userCode}`,
-    `The code works for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. The page shows this computer's name before you approve.`,
-    'Type cancel to stop waiting.',
+    'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+    'Sign in on the page that opens, with your wallet.',
+    ...named,
+    'No camera? Open this page on any device:',
+    `  ${code.page}`,
+    lasts,
+    ...picture,
+    `Then type this code on the page:  ${code.userCode}`,
+  ]
+}
+
+/** The wallet that approved, whole, with its family. Two addresses can be made to share their ends. */
+const whole = (wallet: AccountView): string => `  ${printable(wallet.wallet)}  (${FAMILY[wallet.chain]})`
+
+/**
+ * The question asked before this computer keeps a session a code brought: is the wallet that approved yours?
+ * The address is written whole: the short form people are used to is not enough to tell one's own from a
+ * stranger's made to look like it.
+ * @param wallet - who approved the code on the page.
+ * @param answerBy - until when the answer is waited for.
+ * @param now - the time, to say how long that still is.
+ * @returns the lines.
+ */
+export function walletLines(wallet: AccountView, answerBy: number, now: number = Date.now()): string[] {
+  return [
+    'A wallet approved the code. This computer is not signed in yet.',
+    whole(wallet),
+    'Is that your wallet? Compare the whole address, not only its ends.',
+    // An Ethereum address is the same in capitals and small letters, and wallet apps show it with both.
+    ...(wallet.chain === 'evm' ? ['Capital and small letters do not matter in this address.'] : []),
+    'Type yes to sign this computer in as that wallet, or no if it is not yours.',
+    `With no answer in ${span(answerBy - now)}, this computer is not signed in.`,
   ]
 }
 
 /**
- * Who is signed in to PerkOS on this computer, in one line.
+ * Who is signed in to PerkOS on this computer, or what a sign-in is waiting for.
  * @param status - the account's status.
  * @param now - the time, to say how long a waiting code still works.
- * @returns the line.
+ * @returns the lines: one or two, or a few while a sign-in waits.
  */
-export function accountLine(status: AccountStatus, now: number = Date.now()): string {
-  if (status.account !== undefined) return `Signed in to PerkOS as ${who(status.account)}. Type sign-out to sign this computer out.`
+export function accountLines(status: AccountStatus, now: number = Date.now()): string[] {
+  if (status.account !== undefined) return [`Signed in to PerkOS as ${who(status.account)}.`, 'Type sign-out to sign this computer out.']
+  if (status.finishing === true) return ['A sign-in to PerkOS is finishing on this computer. Wait a moment.']
+  if (status.asked !== undefined) {
+    return [
+      'A wallet approved the code and waits for your answer:',
+      whole(status.asked),
+      'Type yes if it is your wallet, or no if it is not.',
+    ]
+  }
   if (status.code !== undefined) {
     const minutes = minutesLeft(status.code, now)
-    return `Waiting for you to approve the code ${status.code.userCode} at ${status.code.page} (${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left). Type cancel to stop.`
+    return [
+      `A code waits to be approved:  ${status.code.userCode}`,
+      `  ${status.code.page}`,
+      `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left. Type sign-in to see it again, or cancel to stop.`,
+    ]
   }
-  if (status.signingIn) return 'A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'
-  return status.canSignInWithCode
-    ? 'Not signed in to PerkOS. It is optional: type sign-in to sign this computer in with a code.'
-    : 'Not signed in to PerkOS. Signing in with a code is not available right now.'
+  if (status.signingIn) return ['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.']
+  return [status.canSignInWithCode
+    ? 'Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'
+    : 'Not signed in to PerkOS. Signing in with a code is not available right now.']
+}
+
+/**
+ * Before the app stops: give up the sign-in that waits and let it end. A session held for an answer is ended at
+ * the sign-in service on the way out, which takes a moment; without the wait the app would be gone first.
+ * @param capMs - the longest to wait: the service may not be reachable.
+ */
+export async function endSignIn(account: Pick<ConsoleAccount, 'cancelSignIn' | 'settled'>, capMs = 5_000): Promise<void> {
+  account.cancelSignIn()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([account.settled(), new Promise<void>(resolve => { timer = setTimeout(resolve, capMs) })])
+  clearTimeout(timer)
 }
 
 /**
  * Run one account command, printing as it goes. `sign-in` returns once the code is on the screen, or once it
  * is known there will be none; what happens after is printed when it happens.
+ * @param screen - what the terminal can show now, asked each time something is drawn: a window can be resized.
  */
-async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel', account: ConsoleAccount, say: (line: string) => void): Promise<void> {
+async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 'yes' | 'no', account: ConsoleAccount, say: (line: string) => void, screen?: () => Screen): Promise<void> {
+  /** A sentence that is not this file's own layout: made printable, and broken to the width of a terminal. */
+  const tell = (text: string): void => wrapped(printable(text)).forEach(line => say(line))
+  if (name === 'yes' || name === 'no') {
+    if (!account.answerSignIn(name === 'yes')) return say('Nothing is waiting for an answer.')
+    // How it ended is said by the sign-in that was waiting for the answer. Ending a session takes the service a
+    // moment, so that a no is not met with silence.
+    if (name === 'no') say('Not signing this computer in. Ending that sign-in at PerkOS...')
+    return
+  }
   const status = await account.status()
-  if (name === 'account') return say(accountLine(status))
+  if (name === 'account') return accountLines(status).forEach(line => say(line))
   if (name === 'cancel') {
     if (!status.signingIn) return say('No sign-in is waiting.')
+    if (status.finishing === true) return say('That sign-in is finishing: there is nothing left to stop.')
     // The sign-in that was waiting says it stopped: one line, from one place.
     return account.cancelSignIn()
   }
   if (name === 'sign-out') {
     if (status.account === undefined) return say('Nobody is signed in to PerkOS on this computer.')
     const told = await account.signOut()
-    return say(told
+    return tell(told
       ? 'Signed out of PerkOS on this computer, and the session is ended at PerkOS.'
       : 'Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
   }
-  if (status.account !== undefined) return say(`Already signed in to PerkOS as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
-  if (status.code !== undefined) return codeLines(status.code).forEach(line => say(line))
-  if (status.signingIn) return say('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
+  if (status.account !== undefined) return tell(`Already signed in to PerkOS as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
+  if (status.finishing === true) return say('A sign-in to PerkOS is finishing on this computer. Wait a moment.')
+  if (status.asked !== undefined && status.answerBy !== undefined) return walletLines(status.asked, status.answerBy).forEach(line => say(line))
+  if (status.code !== undefined) return codeLines(status.code, Date.now(), screen?.()).forEach(line => say(line))
+  if (status.signingIn) return tell('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
   if (!status.canSignInWithCode) return say('PerkOS does not offer signing in with a code right now. Try again later.')
   await new Promise<void>(shown => {
-    account.signInWithCode(code => { codeLines(code).forEach(line => say(line)); shown() })
-      .then(signedIn => say(`Signed in to PerkOS as ${who(signedIn)}.`), (problem: unknown) => say(problem instanceof Error ? problem.message : String(problem)))
+    account.signInWithCode(
+      code => { codeLines(code, Date.now(), screen?.()).forEach(line => say(line)); shown() },
+      (wallet, answerBy) => walletLines(wallet, answerBy).forEach(line => say(line)),
+    )
+      .then(signedIn => say(`Signed in to PerkOS as ${who(signedIn)}.`), (problem: unknown) => tell(problem instanceof Error ? problem.message : String(problem)))
       .finally(shown)
   })
 }
@@ -204,8 +368,9 @@ function notReady(status: RuntimeStatus, id: string): string | undefined {
  * @param runtimes - the core's runtimes.
  * @param say - prints one line.
  * @param account - the person's PerkOS account on this computer; without it the account commands say so.
+ * @param screen - what the terminal can show, asked when a QR code is about to be drawn. Without it none is.
  */
-export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void, account?: ConsoleAccount): Promise<void> {
+export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void, account?: ConsoleAccount, screen?: () => Screen): Promise<void> {
   if (command.name === 'code') return
   if (command.name === 'error') return say(command.text)
   if (command.name === 'help') return HELP.forEach(line => say(line))
@@ -216,7 +381,7 @@ export async function runCommand(command: Command, runtimes: ConsoleRuntimes, sa
   }
   // What is left with no id is about the person's PerkOS account.
   if (!('id' in command)) {
-    return account === undefined ? say('The PerkOS account is not available on this computer.') : runAccount(command.name, account, say)
+    return account === undefined ? say('The PerkOS account is not available on this computer.') : runAccount(command.name, account, say, screen)
   }
   const found = await find(runtimes, command.id)
   if (typeof found === 'string') return say(found)
