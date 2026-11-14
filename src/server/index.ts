@@ -3,11 +3,21 @@
  * person reaches from their other devices (a Mac mini at home, a Linux box).
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
- * press Enter for a new code. Where nobody is signed in to PerkOS and a person
- * is at the terminal, it also shows a QR code to sign in. Typed commands (`help`, `status`, `connect`,
- * `disconnect`, `test`) manage the subscriptions, and `account`, `sign-in`,
- * `yes`, `no`, `cancel` and `sign-out` the person's PerkOS account, see
- * `console.ts`.
+ * press Enter for a new code. Where someone can type it also prints a short
+ * menu of commands, and where input and output are terminals the arrow keys
+ * choose among them (`keyboard.ts`). It starts no sign-in by itself: signing
+ * in to PerkOS Cloud is optional and is one of the commands. Typed commands (`help`,
+ * `status`, `connect`, `disconnect`, `test`) manage the subscriptions, and
+ * `account`, `sign-in`, `yes`, `no`, `cancel` and `sign-out` the person's
+ * PerkOS account, see `console.ts`.
+ *
+ * What the start and an empty line print is decided in `console.ts`, which
+ * the tests run. For those this file only reads the process's streams, the
+ * data folder, the port and what the core gives, and prints what comes back.
+ * Three sentences are worded here: that the app already runs for this data
+ * folder, a link to open on another device, and that a session ended by
+ * itself. No test runs this file, so the tests read its text: what it hands
+ * over at the start and for an empty line, and each call that prints.
  *
  *   npm run build && npm run serve
  *
@@ -16,13 +26,17 @@
  * PERKOS_KNOWLEDGE_DIR (default the data folder's `knowledge`).
  */
 import { acquireInstanceLock } from '../main/instance-lock'
-import { createInterface } from 'node:readline'
+import { createInterface, emitKeypressEvents } from 'node:readline'
 import { homedir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
+import { format } from 'node:util'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
-import { accountAtStart, endSignIn, parseCommand, runCommand } from './console'
+import { board } from './board'
+import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
+import { keyboard } from './keyboard'
+import { keyOf } from './menu'
 import { type Screen, screenOf } from './qr'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
@@ -47,47 +61,99 @@ const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: perso
 const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
 await remote.start()
 
-const showCode = (): void => {
-  const status = remote.pair()
-  if (status.problem !== undefined) {
-    console.error(`PerkOS Runtime could not open port ${port}: ${status.problem}`)
-    return
-  }
-  console.log('')
-  console.log('PerkOS Runtime is running. Open it on your phone or another computer:')
-  for (const url of status.urls) console.log(`  ${url}`)
-  if (status.urls.length === 0) console.log(`  (no network found; http://127.0.0.1:${port} works on this computer)`)
-  console.log(`Pairing code: ${status.pairing?.code ?? ''}  (works once, for 10 minutes; press Enter for a new one)`)
-  console.log(`Data: ${dataDir}`)
-  console.log('Type help to manage subscriptions (Claude Code, Codex, Grok) from here.')
-}
-showCode()
-// A session that ends by itself (ended from somewhere else, or run out) is said when it happens. Signing out
-// from this console says so itself.
-let signingOut = false
-ctx.on('account/changed', account => {
-  if (account === undefined && !signingOut) console.log('This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.')
-})
-
 /**
- * What the terminal can show right now. Asked each time a QR code is about to be drawn: a window can be
- * resized, and output sent to a file or a service's log is no terminal at all.
+ * What the terminal can show right now. Asked each time a QR code is about to be drawn, and once at the start
+ * to word the menu's sign-in row: a window can be resized, and output sent to a file or a service's log is no
+ * terminal at all.
  */
 const screen = (): Screen => screenOf(process.stdout)
 
-// Who is signed in to PerkOS here, once, so the person knows without asking. Where nobody is and a person is at
-// this terminal, the QR code to sign in is shown at once: the account is optional, and cancel skips it.
-void accountAtStart(ctx.account, line => console.log(line), screen, process.stdin.isTTY === true && process.stdout.isTTY === true).catch(() => undefined)
+/** Prints what the console returns: its lines to the output, a problem to the error output. */
+const print = (said: Printed): void => {
+  for (const line of said.problem) console.error(line)
+  for (const line of said.lines) console.log(line)
+}
 
-// An empty line prints a new code; anything else is a command, run by the person at this computer.
-createInterface({ input: process.stdin }).on('line', line => {
-  const command = parseCommand(line)
-  if (command.name === 'code') return showCode()
-  signingOut = command.name === 'sign-out'
-  runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error))
-  }).finally(() => { if (command.name === 'sign-out') signingOut = false })
-})
+/** Turns reading keys one by one on or off. False where the terminal cannot: the console then reads lines. */
+const rawMode = (on: boolean): boolean => {
+  try {
+    process.stdin.setRawMode(on)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// The arrow keys choose only where a person can see a menu and press them: input and output are terminals, the
+// window says its size, and keys can be read one by one. Everywhere else the console reads lines, as before.
+const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && screen().columns > 0 && rawMode(true)
+
+/** Said when a session ends by itself (ended from somewhere else, or run out). Signing out from here says so itself. */
+const ENDED = 'This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.'
+let signingOut = false
+
+if (keys) {
+  // What a key does, what is printed and where is decided in `keyboard.ts`, which the tests run. Here the
+  // process is connected to it: the keys, the window, the core's events, and the ways out.
+  const menu = keyboard({
+    board: board(text => { process.stdout.write(text) }, screen),
+    screen,
+    pair: () => remote.pair(),
+    served: { port, dataDir },
+    runtimes: ctx.runtimes,
+    account: ctx.account,
+    stop: () => void stop(),
+    ran: (command, when) => { if (command.name === 'sign-out') signingOut = when === 'began' },
+  })
+  // The terminal is put back on every way out: a terminal left reading keys one by one shows nothing typed.
+  const restore = (): void => {
+    menu.close()
+    rawMode(false)
+  }
+  process.once('exit', restore)
+  const crashed = (error: unknown): void => {
+    restore()
+    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
+    process.exit(1)
+  }
+  process.on('uncaughtException', crashed)
+  process.on('unhandledRejection', crashed)
+  // Whatever else in this process prints goes through the menu's writer, so it cannot print into the rows.
+  const routed = (...said: unknown[]): void => menu.say(format(...said).split('\n'))
+  console.log = routed
+  console.info = routed
+  console.warn = routed
+  console.error = routed
+  ctx.on('account/changed', account => {
+    if (account === undefined && !signingOut) menu.say([ENDED])
+    menu.accountChanged()
+  })
+  ctx.on('account/waiting', waiting => { if (!waiting) menu.stage('none') })
+  process.stdout.on('resize', () => menu.resized())
+  emitKeypressEvents(process.stdin)
+  process.stdin.on('keypress', (text: string | undefined, key: Parameters<typeof keyOf>[1]) => menu.key(keyOf(text, key)))
+  process.stdin.resume()
+  menu.open()
+} else {
+  // The start, whole, in one print. Who is signed in is read from this computer and PerkOS is asked nothing, so
+  // no line arrives later, among what the person is typing. Keys reach the program where its input is a
+  // terminal: with output sent through tee the person still types, and under a service nobody can.
+  print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))
+
+  ctx.on('account/changed', account => {
+    if (account === undefined && !signingOut) console.log(ENDED)
+  })
+
+  // An empty line prints a new code; anything else is a command, run by the person at this computer.
+  createInterface({ input: process.stdin }).on('line', line => {
+    const command = parseCommand(line)
+    if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))
+    signingOut = command.name === 'sign-out'
+    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error))
+    }).finally(() => { if (command.name === 'sign-out') signingOut = false })
+  })
+}
 
 const stop = async (): Promise<void> => {
   // A sign-in that waits is given up first, and given a moment to end at the service what it held.

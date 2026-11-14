@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus } from '../src/shared/contract'
-import { type ConsoleAccount, type ConsoleRuntimes, HELP, WIDEST_LINE, accountAtStart, accountLines, signsInAtStart, codeLines, endSignIn, parseCommand, printable, runCommand, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
+import { type ConsoleAccount, type ConsoleRuntimes, HELP, type Pairing, type Served, type StartAt, WIDEST_LINE, accountLines, codeLines, endSignIn, enterLines, parseCommand, printable, runCommand, startLines, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
 import { readFileSync } from 'node:fs'
 import { readCodeAnswer } from '../src/main/core/account'
+import { VENDORS } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { type Screen, qrLines, qrSquares } from '../src/server/qr'
 
 /** A subscription's status, signed in and connected unless told otherwise. */
@@ -727,69 +728,285 @@ describe('the account commands', () => {
   })
 })
 
-describe('the account when the console starts', () => {
-  /** Everything the console says about the account at start. */
-  async function starts(account: ConsoleAccount, atTerminal: boolean, screen?: Screen): Promise<string[]> {
-    const lines: string[] = []
-    await accountAtStart(account, text => lines.push(text), screen === undefined ? undefined : () => screen, atTerminal)
-    return lines
-  }
+describe('what the console prints when it starts', () => {
+  /** A pairing just opened: its code, and the addresses other devices can open. */
+  const paired = (code = '042917', urls: string[] = ['http://192.168.1.20:3170']): Pairing => ({ urls, pairing: { code, expiresAt: 0 } })
+  const HOME: Served = { port: 3170, dataDir: '/Users/sam/.perkos-agent/data' }
+  /** A terminal someone types at that can draw a QR code, with nobody signed in. */
+  const AT_TERMINAL: StartAt = { ...HOME, account: undefined, typed: true, picture: true }
+  /** The pairing block where someone can type, for the code 042917. */
+  const BLOCK = [
+    '',
+    'PerkOS Runtime is running. Open it on your phone or another computer:',
+    '  http://192.168.1.20:3170',
+    'Pairing code: 042917  (works once, for 10 minutes; press Enter for a new one)',
+    'Data: /Users/sam/.perkos-agent/data',
+  ]
+  const MENU = 'Commands (type one and press Enter):'
+  const entry = (): string => readFileSync(new URL('../src/server/index.ts', import.meta.url), 'utf8')
 
-  it('shows the QR code and the page at once where a person is at the terminal and nobody is signed in', async () => {
-    const fake = fakeAccount({}, { ...CODE, link: LINK })
-    const lines = await starts(fake.account, true, WIDE)
-    // First that it is optional and how to skip it, then everything sign-in prints: nothing was typed.
-    expect(lines[0]).toBe('Not signed in to PerkOS. Signing in is optional: type cancel to skip it.')
-    expect(lines[1]).toBe('To sign this computer in to PerkOS, scan the QR code below with your phone.')
-    expect(lines).toContain('  https://auth.perkos.xyz/device')
-    expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
-    expect(lines.at(-1)).toBe('Approve only if the page shows this code:  KDWP-RTXN')
-    expect(fake.calls).toEqual(['signInWithCode'])
-    // Skipping it is one word, said once.
-    expect(await type('cancel', fake.account)).toEqual([])
-    await expect.poll(() => lines.at(-1)).toBe('The sign-in was cancelled.')
-    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
-  })
-
-  it('shows the page and the code in words where the terminal cannot draw the picture', async () => {
-    const fake = fakeAccount()
-    const lines = await starts(fake.account, true, { columns: 80, rows: 24, colors: 0 })
-    expect(lines[0]).toBe('Not signed in to PerkOS. Signing in is optional: type cancel to skip it.')
-    expect(lines.slice(1).map(line => line.replace(/\d+ minutes/, '10 minutes'))).toEqual(NO_PICTURE)
-    expect(drawn(lines)).toEqual([])
-  })
-
-  it('asks PerkOS for nothing where nobody is at the terminal: it says how to sign in', async () => {
-    const fake = fakeAccount()
-    expect(await starts(fake.account, false, WIDE)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
-    expect(fake.calls).toEqual([])
-  })
-
-  it('starts no sign-in where one is not wanted or cannot be had', async () => {
-    const signedIn = fakeAccount({ account: SOLANA })
-    expect(await starts(signedIn.account, true, WIDE)).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
-    const off = fakeAccount({ canSignInWithCode: false })
-    expect(await starts(off.account, true, WIDE)).toEqual(['Not signed in to PerkOS. Signing in with a code is not available right now.'])
-    const waiting = fakeAccount({ signingIn: true })
-    expect(await starts(waiting.account, true, WIDE)).toEqual(['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'])
-    expect([...signedIn.calls, ...off.calls, ...waiting.calls]).toEqual([])
-  })
-
-  it('decides by four things: a person at the terminal, nobody signed in, a code on offer, no sign-in under way', () => {
-    const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
-    expect(signsInAtStart(none, true)).toBe(true)
-    expect(signsInAtStart(none, false)).toBe(false)
-    expect(signsInAtStart({ ...none, account: SOLANA }, true)).toBe(false)
-    expect(signsInAtStart({ ...none, canSignInWithCode: false }, true)).toBe(false)
-    expect(signsInAtStart({ ...none, signingIn: true }, true)).toBe(false)
-  })
-
-  it('gives the console back when the sign-in cannot start, and says why', async () => {
-    const broken = fakeAccount()
-    broken.account.signInWithCode = () => Promise.reject(new Error('Cannot reach PerkOS to start signing in. Check the connection and try again.'))
-    expect(await starts(broken.account, true, WIDE)).toEqual([
-      'Not signed in to PerkOS. Signing in is optional: type cancel to skip it.',
-      'Cannot reach PerkOS to start signing in. Check the connection and try again.',
+  it('where someone can type and nobody is signed in, prints the pairing block and a menu that opens with what sign-in gives', () => {
+    const start = startLines(paired(), AT_TERMINAL)
+    expect(start).toEqual({
+      problem: [],
+      lines: [
+        ...BLOCK,
+        '',
+        MENU,
+        '  sign-in  show a QR code to sign in to PerkOS Cloud with your phone (optional)',
+        '  status   PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+        '  connect  let agents here use a subscription, for example: connect codex',
+        '  help     every command',
+      ],
+    })
+    // Where the output cannot draw a QR code the row promises none, and nothing else changes.
+    const words = startLines(paired(), { ...AT_TERMINAL, picture: false })
+    expect(words.lines[7]).toBe('  sign-in  sign this computer in to PerkOS Cloud from your phone (optional)')
+    expect(words).toEqual({ problem: [], lines: [...start.lines.slice(0, 7), words.lines[7], ...start.lines.slice(8)] })
+    // Every address the pairing gives, in its order.
+    expect(startLines(paired('042917', ['http://192.168.1.20:3170', 'http://100.101.102.103:3170']), AT_TERMINAL).lines.slice(1, 5)).toEqual([
+      BLOCK[1], '  http://192.168.1.20:3170', '  http://100.101.102.103:3170', BLOCK[3],
     ])
+    // The data folder it was handed, whichever it is.
+    expect(startLines(paired(), { ...AT_TERMINAL, dataDir: '/srv/perkos/data' }).lines[4]).toBe('Data: /srv/perkos/data')
+  })
+
+  it('where someone is signed in, says who right after the data folder, and offers sign-out, never first, in place of sign-in', () => {
+    for (const picture of [true, false]) {
+      expect(startLines(paired(), { ...AT_TERMINAL, account: SOLANA, picture }), `picture ${picture}`).toEqual({
+        problem: [],
+        lines: [
+          ...BLOCK,
+          'Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).',
+          '',
+          MENU,
+          '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+          '  connect   let agents here use a subscription, for example: connect codex',
+          '  sign-out  sign this computer out of PerkOS Cloud',
+          '  help      every command',
+        ],
+      })
+    }
+  })
+
+  it('where nobody can type, prints the facts only: no menu, a restart as the way to a new code, and none of the words type, press, Enter or Commands', () => {
+    const log = [...BLOCK.slice(0, 3), 'Pairing code: 042917  (works once, for 10 minutes; restart for a new one)', BLOCK[4]]
+    const signedIn = 'Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).'
+    for (const picture of [true, false]) {
+      const nobody = startLines(paired(), { ...AT_TERMINAL, typed: false, picture })
+      const someone = startLines(paired(), { ...AT_TERMINAL, typed: false, picture, account: SOLANA })
+      expect(nobody, `picture ${picture}`).toEqual({ problem: [], lines: log })
+      expect(someone, `picture ${picture}`).toEqual({ problem: [], lines: [...log, signedIn] })
+      for (const line of [...nobody.lines, ...someone.lines]) expect(line, line).not.toMatch(/\b(type|press|enter|commands)\b/i)
+    }
+  })
+
+  it('after an empty line, prints the pairing block with the new code and one pointer to help', () => {
+    expect(enterLines(paired('518203'), HOME)).toEqual({
+      problem: [],
+      lines: [
+        ...BLOCK.slice(0, 3),
+        'Pairing code: 518203  (works once, for 10 minutes; press Enter for a new one)',
+        BLOCK[4],
+        'Type help to see every command.',
+      ],
+    })
+    // The data folder it was handed, whichever it is.
+    expect(enterLines(paired('518203'), { ...HOME, dataDir: '/srv/perkos/data' }).lines[4]).toBe('Data: /srv/perkos/data')
+  })
+
+  it('when the port could not be opened, gives the one problem line for the error output and nothing else, at the start and after an empty line, with the port it was given and the reason as it came', () => {
+    const closed: Pairing = { urls: [], problem: 'listen EADDRINUSE: address already in use :::3170' }
+    const said = { lines: [], problem: ['PerkOS Runtime could not open port 3170: listen EADDRINUSE: address already in use :::3170'] }
+    for (const at of [AT_TERMINAL, { ...AT_TERMINAL, account: SOLANA }, { ...AT_TERMINAL, typed: false }]) expect(startLines(closed, at), JSON.stringify(at)).toEqual(said)
+    expect(enterLines(closed, HOME)).toEqual(said)
+    // Another port, refused for another reason.
+    const denied: Pairing = { urls: [], problem: 'listen EACCES: permission denied 0.0.0.0:80' }
+    const refused = { lines: [], problem: ['PerkOS Runtime could not open port 80: listen EACCES: permission denied 0.0.0.0:80'] }
+    expect(startLines(denied, { ...AT_TERMINAL, port: 80 })).toEqual(refused)
+    expect(enterLines(denied, { ...HOME, port: 80 })).toEqual(refused)
+  })
+
+  it('with no network, names the address that works on this computer, with the port it was given', () => {
+    const alone = '  (no network found; http://127.0.0.1:3170 works on this computer)'
+    expect(startLines(paired('042917', []), AT_TERMINAL).lines.slice(0, 4)).toEqual([BLOCK[0], BLOCK[1], alone, BLOCK[3]])
+    expect(startLines(paired('042917', []), { ...AT_TERMINAL, typed: false }).lines[2]).toBe(alone)
+    expect(enterLines(paired('518203', []), HOME).lines.slice(0, 3)).toEqual([BLOCK[0], BLOCK[1], alone])
+    expect(startLines(paired('042917', []), { ...AT_TERMINAL, port: 8080 }).lines[2]).toBe('  (no network found; http://127.0.0.1:8080 works on this computer)')
+    expect(enterLines(paired('518203', []), { ...HOME, port: 8080 }).lines[2]).toBe('  (no network found; http://127.0.0.1:8080 works on this computer)')
+  })
+
+  it('leaves the place of the code empty for a status that holds none', () => {
+    const none: Pairing = { urls: ['http://192.168.1.20:3170'] }
+    expect(startLines(none, AT_TERMINAL).lines[3]).toBe('Pairing code:   (works once, for 10 minutes; press Enter for a new one)')
+  })
+
+  it('writes the wallet of who is signed in as account does, printable and cut short, and names PerkOS Cloud where account says PerkOS', () => {
+    const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
+    // Made from their numbers, so that neither stands in this file: the character that starts an escape
+    // sequence, and the one that turns the direction text reads in.
+    const rude: AccountView = { ...EVM, wallet: `${String.fromCharCode(0x1b)}[2J0x52908400098527886e0f7030069857d2e4169e${String.fromCharCode(0x202e)}e7` }
+    for (const account of [SOLANA, STELLAR, EVM, rude]) {
+      const [asked = ''] = accountLines({ ...none, account })
+      expect(asked.startsWith('Signed in to PerkOS as '), asked).toBe(true)
+      expect(startLines(paired(), { ...AT_TERMINAL, account }).lines[5], asked).toBe(asked.replace('Signed in to PerkOS as ', 'Signed in to PerkOS Cloud as '))
+    }
+    expect(startLines(paired(), { ...AT_TERMINAL, account: rude }).lines[5]).toBe('Signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet).')
+  })
+
+  it('reads from who is signed in the wallet and its family and nothing else, and answers at once: a value is all it is handed', () => {
+    const read = new Set<string>()
+    const watched = new Proxy({ ...SOLANA }, { get: (account, key, receiver): unknown => { read.add(String(key)); return Reflect.get(account, key, receiver) } })
+    const start = startLines(paired(), { ...AT_TERMINAL, account: watched })
+    // The lines are there when the call returns: nothing was waited for.
+    expect(start.lines[5]).toBe('Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).')
+    expect([...read].sort()).toEqual(['chain', 'wallet'])
+  })
+
+  it('offers in its menus only what the console takes: each row\'s word, or the example where the row gives one, is read as that command, and the word stands in help; the example names a subscription and the status row names them all', () => {
+    /** The rows of a start's menu: the word to type and what the row says it does. */
+    const rows = (at: StartAt): Array<{ word: string; does: string }> => {
+      const { lines } = startLines(paired(), at)
+      return lines.slice(lines.indexOf(MENU) + 1).map(line => {
+        const [, word = '', does = ''] = /^ {2}(\S+) {2,}(.+)$/.exec(line) ?? []
+        return { word, does }
+      })
+    }
+    const menus = [rows(AT_TERMINAL), rows({ ...AT_TERMINAL, picture: false }), rows({ ...AT_TERMINAL, account: SOLANA })]
+    expect(menus.map(menu => menu.map(row => row.word))).toEqual([
+      ['sign-in', 'status', 'connect', 'help'],
+      ['sign-in', 'status', 'connect', 'help'],
+      ['status', 'connect', 'sign-out', 'help'],
+    ])
+    const ids = VENDORS.map(vendor => vendor.id)
+    for (const { word, does } of menus.flat()) {
+      // A row that gives an example is typed as the example: connect by itself asks for an id.
+      const command = parseCommand(/for example: (.+)$/.exec(does)?.[1] ?? word)
+      expect(command.name, word).toBe(word)
+      if ('id' in command) expect(ids, does).toContain(command.id)
+      expect(HELP.some(line => line.startsWith(`  ${word} `)), word).toBe(true)
+      if (word === 'status') for (const vendor of VENDORS) expect(does, vendor.label).toContain(vendor.label)
+    }
+  })
+
+  it('writes no line wider than 79 columns for the default data folder of a user name of 32 letters, IPv4 addresses with a port, a code of six digits and the longest line about who is signed in', () => {
+    const addresses = ['http://255.255.255.255:65535', 'http://100.100.100.100:65535']
+    // The longest form a wallet is written in: 14 letters are still written whole, and Ethereum is the longest family.
+    const longest: AccountView = { ...EVM, wallet: 'W'.repeat(14) }
+    const all: string[] = []
+    for (const dataDir of [`/Users/${'u'.repeat(32)}/.perkos-agent/data`, `/home/${'u'.repeat(32)}/.perkos-agent/data`]) {
+      const at: Served = { port: 65535, dataDir }
+      for (const urls of [addresses, []]) {
+        const status = paired('000000', urls)
+        for (const account of [undefined, EVM, STELLAR, longest]) {
+          for (const typed of [true, false]) for (const picture of [true, false]) all.push(...startLines(status, { ...at, account, typed, picture }).lines)
+        }
+        all.push(...enterLines(status, at).lines)
+      }
+    }
+    expect(all).toContain(`Signed in to PerkOS Cloud as ${'W'.repeat(14)} (Ethereum wallet).`)
+    expect(all).toContain('  (no network found; http://127.0.0.1:65535 works on this computer)')
+    for (const line of all) expect(line.length, line).toBeLessThanOrEqual(WIDEST_LINE)
+  })
+
+  it('takes no more than 24 rows at 80 columns, the cursor\'s line counted, with two addresses and someone signed in', () => {
+    const { lines } = startLines(paired('042917', ['http://192.168.1.20:3170', 'http://100.101.102.103:3170']), { ...AT_TERMINAL, account: EVM })
+    // A line wider than the window would go on to the next row; the last row is the one the cursor stands on.
+    const rows = lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 80)), 0) + 1
+    expect(rows).toBeLessThanOrEqual(24)
+  })
+
+  /** The lines of a text that run: without the empty ones and the comments. */
+  const running = (text: string): string[] => text.split('\n').filter(line => line.trim() !== '' && !/^\s*(\/\/|\/\*\*|\*)/.test(line))
+
+  it('where lines are typed, the entry file prints once what startLines returns, lines to the output and a problem to the error output, and hands it the pairing, the port, the data folder, who is signed in as read from this computer, whether input is a terminal and whether the output has colours (read from its text: running it starts the server)', () => {
+    const lines = running(entry())
+    expect(lines).toContain('const screen = (): Screen => screenOf(process.stdout)')
+    const print = lines.indexOf('const print = (said: Printed): void => {')
+    expect(lines.slice(print + 1, print + 4)).toEqual([
+      '  for (const line of said.problem) console.error(line)',
+      '  for (const line of said.lines) console.log(line)',
+      '}',
+    ])
+    expect(lines).toContain('  print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))')
+    expect(entry().match(/startLines\(/g)).toHaveLength(1)
+  })
+
+  it('for an empty typed line, the entry file prints what enterLines returns for a new pairing, the port and the data folder, before anything else is done with the line (read from its text)', () => {
+    const lines = running(entry())
+    const typed = lines.indexOf("  createInterface({ input: process.stdin }).on('line', line => {")
+    expect(lines.slice(typed + 1, typed + 3)).toEqual([
+      '    const command = parseCommand(line)',
+      "    if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))",
+    ])
+    expect(entry().match(/enterLines\(/g)).toHaveLength(1)
+    // The start and the empty line are the two prints there are.
+    expect(entry().match(/\bprint\(/g)).toHaveLength(2)
+  })
+
+  it('the entry file asks the account for no status, runs a command itself only for a typed line, and holds no sentence that the start, an empty line or the menu can print (read from its text)', () => {
+    expect(entry()).not.toMatch(/\.status\(/)
+    expect(entry()).not.toMatch(/accountAtStart|signInWithCode/)
+    // The one place this file runs a command is the line the person typed. Where the arrow keys choose,
+    // keyboard.ts runs it, for a key: nothing signs in by itself.
+    expect(entry().match(/runCommand\(/g)).toHaveLength(1)
+    expect(running(entry())).toContain('    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {')
+    // A piece of each sentence: of the pairing block, the port's problem, who is signed in, and the menus. The
+    // pointer to help ends as the menu's help row does, so that piece stands for both.
+    const pieces = [
+      'PerkOS Runtime is running', 'no network found', 'Pairing code', 'Data: ', 'could not open port', 'Signed in to PerkOS Cloud',
+      'Commands (type one', 'show a QR code', 'sign this computer in', 'your subscriptions:', 'let agents here', 'sign this computer out', 'every command',
+      'Use the arrow keys', 'Waiting for your phone', 'Is that your wallet', 'Connect which',
+    ]
+    for (const piece of pieces) expect(entry(), piece).not.toContain(piece)
+    // The list leaves no sentence out: every line the two functions return, an address aside, holds one of the pieces.
+    const closed: Pairing = { urls: [], problem: 'listen EADDRINUSE: address already in use :::3170' }
+    const said = [
+      startLines(paired('042917', []), AT_TERMINAL), startLines(paired(), { ...AT_TERMINAL, picture: false }), startLines(paired(), { ...AT_TERMINAL, account: SOLANA }),
+      startLines(paired(), { ...AT_TERMINAL, typed: false }), startLines(closed, AT_TERMINAL), enterLines(paired(), HOME),
+    ].flatMap(printed => [...printed.lines, ...printed.problem])
+    for (const line of said) if (line !== '' && !line.startsWith('  http')) expect(pieces.some(piece => line.includes(piece)), line).toBe(true)
+  })
+
+  it('the entry file calls the console seven times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
+    // The file's code: its text without the comments, which speak of the console too.
+    const code = entry().replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    // Each call that prints, in the file's order: where it prints and what. A print added anywhere in the file is one more.
+    const prints = [...code.matchAll(/\bconsole\.(\w+)\(((?:[^()\n]|\([^()\n]*\))*)\)/g)].map(([, to = '', what = '']) => `${to}: ${what}`)
+    expect(prints).toEqual([
+      "error: 'PerkOS Runtime is already running for ' + dataDir",
+      'log: `  Open this link on any device: ${url}`',
+      'error: line',
+      'log: line',
+      'log: ENDED',
+      'log: text',
+      'error: error instanceof Error ? error.message : String(error)',
+    ])
+    // Besides those seven and the import of console.ts, the code names the console only to send what anything
+    // else in the process prints through the menu's writer.
+    expect(code.match(/^\s*console\.(log|info|warn|error) = routed$/gm)).toHaveLength(4)
+    expect(code.match(/\bconsole\b/g)).toHaveLength(prints.length + 1 + 4)
+    // It writes to the output in one place, the board's writer, and to the error output in one, a crash.
+    expect(code.match(/process\.stdout\.write\(/g)).toHaveLength(1)
+    expect(code.match(/process\.stderr\.write\(/g)).toHaveLength(1)
+  })
+
+  it('the entry file lets the arrow keys choose only where input and output are terminals, the window says its size and keys can be read one by one, and puts the terminal back on every way out (read from its text)', () => {
+    const lines = running(entry())
+    expect(lines).toContain('const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && screen().columns > 0 && rawMode(true)')
+    // Everything about keys is under that one condition; the rest of the file reads lines as before.
+    expect(entry().match(/\bif \(keys\) \{/g)).toHaveLength(1)
+    expect(entry().match(/setRawMode\(/g)).toHaveLength(1)
+    const restore = lines.indexOf('  const restore = (): void => {')
+    expect(lines.slice(restore + 1, restore + 4)).toEqual(['    menu.close()', '    rawMode(false)', '  }'])
+    // On the way out by itself, and when the process dies of an error nobody caught.
+    expect(lines).toContain("  process.once('exit', restore)")
+    const crashed = lines.indexOf('  const crashed = (error: unknown): void => {')
+    expect(lines[crashed + 1]).toBe('    restore()')
+    expect(lines).toContain("  process.on('uncaughtException', crashed)")
+    expect(lines).toContain("  process.on('unhandledRejection', crashed)")
+    // Ctrl+C is a key there, and reaches the stop the signals reach.
+    expect(lines).toContain('    stop: () => void stop(),')
+    expect(lines).toContain("  process.stdin.on('keypress', (text: string | undefined, key: Parameters<typeof keyOf>[1]) => menu.key(keyOf(text, key)))")
   })
 })
