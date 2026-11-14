@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { realpath, readFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
-import { git as hardenedGit, githubRepo } from '../../core/git'
+import { git as hardenedGit, githubRepo, notItsOwn } from '../../core/git'
 import { findCli } from '../../core/cli'
 
 const exec = promisify(execFile)
@@ -40,6 +40,9 @@ export async function startGitHubServer(options: GitHubOptions) {
     const result = await hardenedGit(options.cwd, args, 10000, signal)
     signal.throwIfAborted()
     if (result.code !== 0) {
+      // The host runs no git in a folder tied to a repository that is not its own. For these tools that is a
+      // folder that is no longer the one the chat started in.
+      if (notItsOwn(result)) throw new Error('GitHub identity drift: the folder is tied to another repository.')
       const empty = result.code !== null && ((args[0] === 'config' && result.code === 1 && !result.stderr) || (result.code === 128 && /not a git repository|cannot use bare repository/i.test(result.stderr)) || (args[0] === 'remote' && result.code === 2 && /no such remote/i.test(result.stderr)) || (args[0] === 'symbolic-ref' && result.code === 128 && /not a symbolic ref/i.test(result.stderr)))
       if (!empty) throw new Error('Git identity read failed.')
       return ''
