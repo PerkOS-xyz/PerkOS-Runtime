@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
  * The subscription runtime starts the HTTP server, multiplexes approvals onto
  * the chunk stream, and lets the test allow or refuse each one.
  */
-import { realpathSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { realpathSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -60,8 +60,11 @@ function fakeClaude(): void {
 }
 
 const FAKE_CLAUDE_SCRIPT = `
+import { writeFileSync } from 'node:fs'
 import { argv, env, stdout } from 'node:process'
 function arg(name) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined }
+// For the test that asks where a turn ran: its home, and whether it was given the key to ask for approvals.
+if (env.PERKOS_FAKE_SEEN && arg('--mcp-config')) writeFileSync(env.PERKOS_FAKE_SEEN, JSON.stringify({ home: env.CLAUDE_CONFIG_DIR ?? null, key: Boolean(env.PERKOS_APPROVAL_MCP_BEARER) }))
 const mcpConfig = JSON.parse(arg('--mcp-config') ?? '{}')
 const server = Object.values(mcpConfig.mcpServers ?? {})[0]
 const url = server.url
@@ -393,6 +396,30 @@ describe('Claude Code live approvals, end to end', () => {
     } finally {
       await ctx.fiber.dispose()
       delete process.env['PERKOS_FAKE_CALLS']
+    }
+  })
+
+  it('runs a turn with live approvals in the agents\' own home when the person chose one, with the key to ask for approvals', async () => {
+    fakeClaude()
+    process.env['PERKOS_FAKE_CALLS'] = JSON.stringify([{ name: 'Bash', input: { command: 'ls' }, id: 'tu_1' }])
+    process.env['PERKOS_FAKE_SEEN'] = join(dir, 'seen.json')
+    const ctx = await core(as(CLAUDE_CODE, 'fake-claude'))
+    const runtime = ctx.runtimes.get('claude-code')!
+    const folder = mkdtempSync(join(tmpdir(), 'folder-'))
+    const turn = async (): Promise<{ home: string | null; key: boolean }> => {
+      const chunks: RuntimeChunk[] = []
+      for await (const chunk of runtime.chat({ bot, model: '', messages: [{ role: 'user', content: 'hi', at: 0 }], signal: AbortSignal.timeout(10_000), workspace: { folder, access: 'ask', live: true } })) chunks.push(chunk)
+      expect(chunks.filter(c => c.type === 'tool').at(-1)).toMatchObject({ type: 'tool', tool: { state: 'done' } })
+      return JSON.parse(readFileSync(join(dir, 'seen.json'), 'utf8')) as { home: string | null; key: boolean }
+    }
+    try {
+      expect(await turn()).toEqual({ home: null, key: true })
+      await runtime.act?.('own-home')
+      expect(await turn()).toEqual({ home: join(dir, 'accounts', 'claude-code'), key: true })
+    } finally {
+      await ctx.fiber.dispose()
+      delete process.env['PERKOS_FAKE_CALLS']
+      delete process.env['PERKOS_FAKE_SEEN']
     }
   })
 

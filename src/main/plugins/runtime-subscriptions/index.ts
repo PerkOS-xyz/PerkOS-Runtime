@@ -7,7 +7,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, realpathSync } from 'node:fs'
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
@@ -191,6 +191,8 @@ class SubscriptionRuntime implements BotRuntime {
   readonly worksInFolders: boolean
   private cached: { at: number; account: Account } | undefined
   private accountReading: Promise<Account> | undefined
+  /** How many times the person moved the agents between their own sign-in and a separate one. */
+  private switched = 0
   private login: ChildProcess | undefined
   private prompt: LoginPrompt = {}
   private loginError: string | undefined
@@ -225,11 +227,31 @@ class SubscriptionRuntime implements BotRuntime {
    * person's. The folder is this subscription's alone, and only the person's own account on this computer reads it.
    */
   private env(): NodeJS.ProcessEnv {
+    const home = this.home()
+    if (home === undefined) return {}
+    mkdirSync(home.folder, { recursive: true, mode: 0o700 })
+    // A folder that was already there, restored or copied, keeps the mode it came with: set it every time.
+    if (process.platform !== 'win32') chmodSync(home.folder, 0o700)
+    return { [home.name]: home.folder }
+  }
+
+  /** The agents' own home for this subscription, when the person chose one: the variable that names it, and the folder. */
+  private home(): { name: string; folder: string } | undefined {
     const name = this.vendor.home
-    if (name === undefined || !this.connected.own(this.vendor.id)) return {}
-    const folder = join(this.homes, this.vendor.id)
-    mkdirSync(folder, { recursive: true, mode: 0o700 })
-    return { [name]: folder }
+    if (name === undefined || !this.connected.own(this.vendor.id)) return undefined
+    return { name, folder: join(this.homes, this.vendor.id) }
+  }
+
+  /**
+   * The vendor's sign-in command as the person types it in a terminal. With a sign-in of their own for the agents
+   * it names their home, since a terminal knows nothing of it and would sign in the person's own.
+   */
+  private loginCommand(): string {
+    const command = `${this.vendor.binary} ${this.vendor.loginArgs.join(' ')}`
+    const home = this.home()
+    if (home === undefined) return command
+    if (process.platform === 'win32') return `set "${home.name}=${home.folder}" && ${command}`
+    return `${home.name}='${home.folder.replaceAll("'", "'\\''")}' ${command}`
   }
 
   /**
@@ -256,27 +278,32 @@ class SubscriptionRuntime implements BotRuntime {
   private async account(binary: string): Promise<Account> {
     // A sign-out is read again sooner: the person may be signing in in a terminal or the browser right now.
     if (this.cached !== undefined && Date.now() - this.cached.at < (this.cached.account.signedIn ? ACCOUNT_TTL_MS : SIGNED_OUT_TTL_MS)) return this.cached.account
-    if (this.accountReading !== undefined) return this.accountReading
-    this.accountReading = (async () => {
+    // Which sign-in this read is of. One that ends after the person moved the agents to the other sign-in says
+    // nothing of that one: it is not kept, and the other is read.
+    const round = this.switched
+    const reading = this.accountReading ?? (this.accountReading = (async () => {
       const previous = this.cached?.account
+      const keep = (account: Account): Account => {
+        if (round === this.switched) this.cached = { at: Date.now(), account }
+        return account
+      }
       try {
         let account = await this.vendor.account(binary, this.env())
         if (previous?.signedIn && !account.signedIn) {
-          for (let retry = 0; retry < 2 && !account.signedIn; retry++) {
+          for (let retry = 0; retry < 2 && !account.signedIn && round === this.switched; retry++) {
             await new Promise(resolve => setTimeout(resolve, 2_000))
             account = await this.vendor.account(binary, this.env())
           }
         }
-        this.cached = { at: Date.now(), account }
-        return account
+        return keep(account)
       } catch {
         // A failed probe says nothing about whether the person is signed in.
-        const account = previous ?? { signedIn: false, detail: '', models: [], defaultModel: '' }
-        this.cached = { at: Date.now(), account }
-        return account
+        return keep(previous ?? { signedIn: false, detail: '', models: [], defaultModel: '' })
       }
-    })()
-    try { return await this.accountReading } finally { this.accountReading = undefined }
+    })())
+    let account: Account
+    try { account = await reading } finally { if (this.accountReading === reading) this.accountReading = undefined }
+    return round === this.switched ? account : this.account(binary)
   }
 
   /** The card, with what a console with no window needs to say: installed, signed in, connected, and how to sign in. */
@@ -285,7 +312,7 @@ class SubscriptionRuntime implements BotRuntime {
     const installed = status.state !== 'unavailable'
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
-    const login = `${this.vendor.binary} ${this.vendor.loginArgs.join(' ')}`
+    const login = this.loginCommand()
     return { ...status, cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
   }
 
@@ -330,15 +357,23 @@ class SubscriptionRuntime implements BotRuntime {
       return { ...base, state: 'needs-setup', detail: vendor.updateArgs === undefined ? account.fix : `${account.fix.replace(/ Run `[^`]+`, then press Check again\.$/, '')} Update it here, or run \`${vendor.binary} ${vendor.updateArgs.join(' ')}\` in a terminal.`, actions: updateFirst }
     }
     if (!this.connected.has(vendor.id)) {
+      // With a sign-in of their own for the agents, these cards are about that one: they say so, and offer the
+      // way back to the person's own, so that signing the agents out is never a dead end.
+      const own = this.connected.own(vendor.id)
       return {
         ...base,
         state: 'needs-setup',
         detail: account.signedIn
-          ? `${account.detail} Connect it so your agents on this computer can use your plan.`
-          : this.loginError ?? `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`,
-        actions: account.signedIn
-          ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }]
-          : [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }],
+          ? `${account.detail} Connect it so your agents on this computer can use your plan.${own ? ' This is the sign-in your agents have of their own here, apart from yours.' : ''}`
+          : this.loginError ?? (own
+            ? `Not connected. Your agents have a sign-in of their own to ${vendor.label} here, apart from yours, and it is not signed in. Sign in for them, then connect it here.`
+            : `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`),
+        actions: [
+          ...(account.signedIn
+            ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }]
+            : [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }]),
+          ...(own ? this.homeActions() : []),
+        ],
       }
     }
     if (!account.signedIn) {
@@ -347,7 +382,7 @@ class SubscriptionRuntime implements BotRuntime {
         state: 'needs-setup',
         detail: this.loginError ?? (this.connected.own(vendor.id)
           ? `Your agents have a sign-in of their own to ${vendor.label} here, apart from yours, and it is not signed in yet. Sign in for them; your browser opens to finish.`
-          : `Sign in to ${vendor.label} to use your plan here. You can also run \`${vendor.binary} ${vendor.loginArgs.join(' ')}\` in a terminal.`),
+          : `Sign in to ${vendor.label} to use your plan here. You can also run \`${this.loginCommand()}\` in a terminal.`),
         actions: [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }, ...(this.connected.own(vendor.id) ? this.homeActions() : [])],
       }
     }
@@ -392,7 +427,14 @@ class SubscriptionRuntime implements BotRuntime {
     if (actionId === 'own-home' || actionId === 'shared-home') {
       if (this.vendor.home === undefined) throw new Error(`${this.vendor.label} cannot keep a separate sign-in for agents.`)
       this.connected.setOwn(this.vendor.id, actionId === 'own-home')
-      // Another sign-in: what was known of the one before says nothing about it.
+      // Another sign-in: what was known of the one before says nothing about it, and neither does what is still
+      // on its way: a status read, a turn, a sign-in that had begun for the other one.
+      this.switched += 1
+      this.accountReading = undefined
+      const signingIn = this.login
+      this.login = undefined
+      this.prompt = {}
+      signingIn?.kill()
       this.tested = undefined
       this.cached = undefined
       this.lapsed = false
@@ -413,7 +455,9 @@ class SubscriptionRuntime implements BotRuntime {
         this.onChange()
       }
       try {
-        const result = await runCli(binary, args, actionId === 'update' ? 5 * 60_000 : 30_000, this.env())
+        // Signing out is of the sign-in the agents use. Updating is of the program, which both sign-ins share and
+        // which may place itself by the same variable: it runs as the person runs it.
+        const result = await runCli(binary, args, actionId === 'update' ? 5 * 60_000 : 30_000, actionId === 'logout' ? this.env() : {})
         if (actionId === 'update' && result.code === 0) this.outdated = undefined
         if (actionId === 'update' && result.code !== 0) this.outdated = `Updating did not finish. Run \`${this.vendor.binary} ${args.join(' ')}\` in a terminal.`
       } finally {
@@ -459,7 +503,7 @@ class SubscriptionRuntime implements BotRuntime {
       this.login = undefined
       this.prompt = {}
       this.cached = undefined
-      if (failed) this.loginError = `Signing in did not finish. Run \`${this.vendor.binary} ${this.vendor.loginArgs.join(' ')}\` in a terminal, then press Check again.`
+      if (failed) this.loginError = `Signing in did not finish. Run \`${this.loginCommand()}\` in a terminal, then press Check again.`
       else this.lapsed = false
       this.onChange()
     }
@@ -525,6 +569,8 @@ class SubscriptionRuntime implements BotRuntime {
     // The vendor said its limit was reached: asking again before it is over only fails again.
     const resting = this.resting()
     if (resting !== undefined) throw new Error(resting)
+    // Which sign-in this turn runs with: what its end says of the sign-in is kept only while that is still the one.
+    const round = this.switched
     const binary = findCli(this.vendor.binary)
     if (binary === undefined) throw new Error(`${this.vendor.label} is not installed. ${this.vendor.install.detail}`)
     const version = await runCli(binary, ['--version'], undefined, this.env()).catch(() => undefined)
@@ -563,7 +609,7 @@ class SubscriptionRuntime implements BotRuntime {
       } else {
         yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, { PERKOS_APPROVAL_MCP_BEARER: approvals.server.token, ...(github ? { [GITHUB_TOKEN_ENV]: github.token } : {}) })
       }
-      if (this.lapsed) {
+      if (this.lapsed && round === this.switched) {
         this.lapsed = false
         this.onChange()
       }
@@ -571,7 +617,7 @@ class SubscriptionRuntime implements BotRuntime {
       const message = error instanceof Error ? error.message : String(error)
       // The vendor no longer accepts this computer's sign-in: say so plainly, and the card asks to sign in again.
       if (signedOut(message)) {
-        if (!this.lapsed) {
+        if (!this.lapsed && round === this.switched) {
           this.lapsed = true
           this.onChange()
         }
@@ -579,7 +625,7 @@ class SubscriptionRuntime implements BotRuntime {
       }
       // The plan's usage limit was reached: the agents rest with the reason in sight, and go on when it is over.
       const limit = usageLimit(message)
-      if (limit !== undefined) {
+      if (limit !== undefined && round === this.switched) {
         this.limited = { until: limit.until ?? Date.now() + LIMIT_REST_MS, said: limit.until !== undefined }
         this.onChange()
         // Whoever shows this subscription is told when the rest is over, so the card goes back to ready by itself.
