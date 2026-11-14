@@ -1,4 +1,4 @@
-/** Test-only transport: record the isolated HTTPS push and deliver it to a local bare repo. */
+/** Test-only transport: record the isolated HTTPS push and deliver it, and what the host fetches, to a local bare repo. */
 import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -14,10 +14,10 @@ export function scratchPush(dir: string, origin: string): string {
 const {execFileSync}=require('node:child_process');
 const fs=require('node:fs');
 let args=process.argv.slice(2);
-if(args.includes('push') && args.some(a=>a.startsWith('https://github.com/'))) {
- fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args,cwd:process.cwd()}));
- args=args.map(a=>a.startsWith('https://github.com/')?${JSON.stringify(origin)}:a);
-}
+const reaches=args.some(a=>a.startsWith('https://github.com/'));
+if(args.includes('push') && reaches) fs.writeFileSync(${JSON.stringify(log)},JSON.stringify({args,cwd:process.cwd()}));
+// What the host brings goes the same way: it reads no setting of the repository, so no rewrite there reaches it.
+if((args.includes('push') || args.includes('fetch') || args.includes('ls-remote')) && reaches) args=args.map(a=>a.startsWith('https://github.com/')?${JSON.stringify(origin)}:a);
 try { process.stdout.write(execFileSync(${JSON.stringify(binary)},args,{stdio:['ignore','pipe','pipe']})); }
 catch(e) { if(e.stdout) process.stdout.write(e.stdout); process.stderr.write(e.stderr||e.message); process.exit(1); }
 `)

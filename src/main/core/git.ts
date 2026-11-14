@@ -6,8 +6,8 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
-import { statSync } from 'node:fs'
-import { appendFile, mkdir, readFile, mkdtemp, rm } from 'node:fs/promises'
+import { realpathSync, statSync } from 'node:fs'
+import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
@@ -48,8 +48,8 @@ function gitBinary(): string {
 }
 
 export async function git(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
-  // Fetching the project's origin remains a host operation.
-  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return run(gitBinary(), args, folder, timeoutMs)
+  // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
+  if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs)
   const isolated = agentEnvironment()
   for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
   isolated.env.LC_ALL = 'C'
@@ -60,6 +60,129 @@ export async function git(folder: string, args: readonly string[], timeoutMs?: n
     const overrides = config.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
     return await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args)], folder, timeoutMs, isolated.env, signal)
   } finally { isolated.dispose() }
+}
+
+/** A failed run with one sentence, for the callers that show git's first line. */
+const refused = (sentence: string): Run => ({ code: 1, stdout: '', stderr: sentence })
+
+/**
+ * Where the host brings from, for a repository's origin as its config names it.
+ *
+ * A repository on GitHub is always reached at its https address, whatever form the config has, so that the only
+ * sign-in used is the host's own `gh` and it is only ever offered to github.com. Another host or a folder is
+ * reached as it is written, when it is one of the plain forms: a web or ssh address, `user@host:path`, or a
+ * folder. Anything else is refused: a remote helper (`ext::...`) runs a command of the config's choosing.
+ * @param url - `remote.origin.url` as the config has it.
+ * @param folder - the repository's folder, for an address that is a folder next to it.
+ * @returns the address and whether it is GitHub, or undefined when it is none the host fetches from.
+ */
+export function originAddress(url: string, folder: string): { url: string; github: boolean } | undefined {
+  const text = url.trim()
+  // One line, and nothing git would read as an option or as a remote helper.
+  // eslint-disable-next-line no-control-regex
+  if (text === '' || text.startsWith('-') || /[\u0000-\u001f\u007f]/.test(text)) return undefined
+  const repo = githubRepo(text)
+  if (repo !== undefined) return { url: `https://github.com/${repo}.git`, github: true }
+  if (/^(https?|ssh|git|file):\/\/[^\s]+$/i.test(text)) return { url: text, github: false }
+  if (isAbsolute(text)) return { url: text, github: false }
+  if (text.includes('::')) return undefined
+  // `user@host:path`, as ssh writes it. A host is letters, digits, dots and dashes, and does not start with a dash.
+  if (/^(?:[\w.+-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*:(?!\/\/)\S+$/.test(text)) return { url: text, github: false }
+  // A folder written from the repository's own.
+  if (!text.includes(':')) return { url: resolve(folder, text), github: false }
+  return undefined
+}
+
+/** The parts of a repository a clean folder shares with it, so that what is brought lands in the repository itself. */
+const SHARED = ['objects', 'refs', 'packed-refs', 'shallow', 'reftable'] as const
+
+/**
+ * Run `git fetch`, `git ls-remote` or `git pull --ff-only` against the project's origin, as the host and with the
+ * host's sign-in, without loading anything an agent can write.
+ *
+ * An agent works in a worktree of the project's repository and can write its config and its hooks. A plain
+ * `git fetch` there reads them: an ssh command, a credential helper, a file-system monitor, a hook or a rewritten
+ * address would run with the host's environment and its sign-in to GitHub. So the command does not run in the
+ * repository. It runs in a folder made for it, whose config is written here and has no hooks, and which shares
+ * the repository's objects and refs: what is fetched lands in the repository, and nothing of the repository's
+ * own settings is read. The address is read from the config as data and checked (see `originAddress`).
+ *
+ * Checked with git 2.54 on macOS: refs kept loose and packed, a pruned branch, a linked worktree, and a
+ * repository with an ssh command, a monitor, a credential helper, a hook and a rewritten address planted in it.
+ * Not tried on Windows, where sharing a file needs a link the system may refuse: there the packed refs are
+ * copied, and a branch the origin dropped may stay listed until the next fetch that can link.
+ *
+ * @param folder - the project's folder or a task's worktree.
+ * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
+ * `pull --ff-only`.
+ */
+async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number): Promise<Run> {
+  const [command, ...rest] = args
+  const flags = rest.filter(arg => arg.startsWith('-'))
+  const words = rest.filter(arg => !arg.startsWith('-'))
+  const allowed = command === 'fetch' ? ['--no-tags', '--prune'] : command === 'ls-remote' ? ['--symref'] : ['--ff-only']
+  if (flags.some(flag => !allowed.includes(flag))) throw new Error(`git ${args.join(' ')} is not a way the host brings from origin.`)
+  if (command === 'pull') {
+    if (!flags.includes('--ff-only') || words.length > 0) throw new Error('The host only pulls when the branch can move forward without a merge.')
+    // What the branch follows, read as data: only a branch of origin is brought.
+    const branch = (await git(folder, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim()
+    const [remote, merge] = branch === '' ? [] : await Promise.all(['remote', 'merge'].map(async key => (await git(folder, ['config', '--get', `branch.${branch}.${key}`])).stdout.trim()))
+    const name = merge?.startsWith('refs/heads/') === true ? merge.slice('refs/heads/'.length) : ''
+    if (remote !== 'origin' || name === '' || (await git(folder, ['check-ref-format', `refs/heads/${name}`])).code !== 0) return refused('This branch does not follow a branch of origin, so there is nothing to bring it up to date from.')
+    const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs)
+    if (fetched.code !== 0) return fetched
+    return git(folder, ['merge', '--ff-only', `refs/remotes/origin/${name}`], timeoutMs)
+  }
+  if (words[0] !== 'origin') throw new Error('The host brings from origin only.')
+  const refs = words.slice(1)
+
+  const [common, origin, objectFormat, refStorage] = await Promise.all([
+    git(folder, ['rev-parse', '--git-common-dir']),
+    git(folder, ['config', '--get', 'remote.origin.url']),
+    git(folder, ['config', '--get', 'extensions.objectformat']),
+    git(folder, ['config', '--get', 'extensions.refstorage']),
+  ])
+  if (common.code !== 0) return common
+  const address = origin.code === 0 ? originAddress(origin.stdout, folder) : undefined
+  if (address === undefined) return refused(origin.code === 0 ? 'This project\'s origin is not an address this computer brings from. Set it to a web or ssh address, or a folder.' : 'This project has no origin to bring from.')
+  // How the repository keeps its objects and refs, which the clean folder has to say too. Only the known ways.
+  const hash = objectFormat.stdout.trim().toLowerCase()
+  const storage = refStorage.stdout.trim().toLowerCase()
+  if ((hash !== '' && hash !== 'sha1' && hash !== 'sha256') || (storage !== '' && storage !== 'files' && storage !== 'reftable')) return refused('This repository is kept in a way this version of PerkOS Runtime does not bring into.')
+  const extensions = [...(hash === '' ? [] : [`\tobjectformat = ${hash}`]), ...(storage === '' ? [] : [`\trefstorage = ${storage}`])]
+
+  const shared = realpathSync(resolve(folder, common.stdout.trim()))
+  const clean = await mkdtemp(join(tmpdir(), 'perkos-origin-'))
+  try {
+    await writeFile(join(clean, 'HEAD'), 'ref: refs/heads/perkos-host-brings\n')
+    await writeFile(join(clean, 'config'), `[core]\n\trepositoryformatversion = ${extensions.length > 0 ? 1 : 0}\n\tbare = true\n${extensions.length > 0 ? `[extensions]\n${extensions.join('\n')}\n` : ''}`)
+    for (const name of SHARED) {
+      const target = join(shared, name)
+      const found = statSync(target, { throwIfNoEntry: false })
+      if (found === undefined) continue
+      // A folder is linked as a junction on Windows, which needs no special right there.
+      await symlink(target, join(clean, name), found.isDirectory() ? 'junction' : 'file').catch(async (error: unknown) => {
+        if (found.isDirectory()) throw error
+        await copyFile(target, join(clean, name))
+      })
+    }
+    const env = { ...process.env }
+    for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+    Object.assign(env, { GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', LANG: 'C' })
+    const settings = [
+      '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+      // No housekeeping from here: this folder does not see the worktrees' own heads, and would take their work for unused.
+      '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.writeCommitGraph=false',
+    ]
+    if (address.github) {
+      // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
+      Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' })
+      const gh = findCli('gh')
+      settings.push('-c', 'credential.helper=', ...(gh === undefined ? [] : ['-c', `credential.helper=!"${gh.replaceAll('"', '\\"')}" auth git-credential`]))
+    }
+    const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
+    return await run(gitBinary(), [`--git-dir=${clean}`, ...settings, command ?? '', ...flags, '--end-of-options', address.url, ...spec], clean, timeoutMs, env)
+  } finally { await rm(clean, { recursive: true, force: true }) }
 }
 
 /** The first useful line of what git or gh printed when it failed. */
