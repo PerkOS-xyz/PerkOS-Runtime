@@ -668,12 +668,12 @@ export const GROK: Vendor = {
   install: { detail: 'Install the Grok CLI from xAI and sign in, and your agents can think with Grok.' },
   setup: { text: 'Install the Grok CLI with xAI\'s official installer.', unix: 'curl -fsSL https://x.ai/cli/install.sh | bash', account: 'your SuperGrok or X Premium account (a code appears here to confirm on x.ai)' },
   // With no terminal, `grok login` prints a device code and a link instead of opening the browser.
+  signInEnv: () => ['XAI_API_KEY'],
   loginArgs: ['login', '--device-auth'],
   loginHosts: ['x.ai'],
   loginOpensBrowser: false,
   logoutArgs: ['logout'],
   updateArgs: ['update'],
-  signInEnv: () => ['XAI_API_KEY'],
   // Named in the program itself; not in its help. Not tried with a real sign-in.
   home: 'GROK_HOME',
   async account(binary, env) {
