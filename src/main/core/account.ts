@@ -189,9 +189,11 @@ declare module '@deepseek-ai/cordis' {
     'account/waiting'(waiting: boolean): void
     /**
      * The account's computers were just read: their ids there. `undefined` when they could not be read, as with
-     * no connection. The links made by the account are checked against it.
+     * no connection, or when what came back was not a whole list with this computer in it. The links made by
+     * the account are checked against it.
+     * @param asked - when the reading was asked for: a link made or confirmed after that is not judged by it.
      */
-    'account/listed'(deviceIds: readonly string[] | undefined): void
+    'account/listed'(deviceIds: readonly string[] | undefined, asked: number): void
     /** Asked before the computers are read by themselves: whoever holds a link made by the account calls `want`. */
     'account/list-wanted'(want: () => void): void
   }
@@ -390,7 +392,7 @@ export class Account extends Service {
         if (this.current === undefined) return
       }
     }
-    this.ctx.emit('account/listed', undefined)
+    this.ctx.emit('account/listed', undefined, Date.now())
   }
 
   private read(): AccountView | undefined {
@@ -879,6 +881,7 @@ export class Account extends Service {
     // A session tied to this computer's key shows the key with the token, for this request and this token.
     const key = access.tied ? await this.proving(false) : undefined
     if (access.tied && key === undefined) throw unreachable
+    const asked = Date.now()
     let response: Response
     try {
       response = await fetch(devices, {
@@ -902,11 +905,15 @@ export class Account extends Service {
       const at = typeof value === 'string' ? Date.parse(value) : Number.NaN
       return Number.isFinite(at) ? at : undefined
     }
-    // Every computer the service listed, also one whose entry this app cannot show: a link is checked by the id alone.
-    this.ctx.emit('account/listed', listed.flatMap(each => {
-      const id = field(each, 'device_id')
-      return typeof id === 'string' && id !== '' ? [id] : []
-    }))
+    // Every computer the service listed, also one whose entry this app cannot show: a link is checked by the id
+    // alone. Links are closed on what this says, so it is taken only when it can be a true list: every entry
+    // names a computer, and this computer is among them, as it always is where the service takes its token. An
+    // empty list, or one in a shape this app does not know, closes nothing.
+    const ids = listed.map(each => field(each, 'device_id'))
+    const own = this.device()?.deviceId
+    const whole = own !== undefined && ids.every((id): id is string => typeof id === 'string' && id !== '') && ids.includes(own)
+    if (whole) this.listedAt = Date.now()
+    this.ctx.emit('account/listed', whole ? ids as string[] : undefined, asked)
     const computers: AccountComputer[] = []
     for (const each of listed.slice(0, MOST_COMPUTERS)) {
       const id = field(each, 'device_id')

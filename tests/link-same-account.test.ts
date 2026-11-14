@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { WebSocket } from 'ws'
 import { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -50,6 +51,8 @@ const takenOut = new Set<string>()
 const ended = new Set<string>()
 /** How many times the service was asked for an account's computers. */
 let listAsked = 0
+/** What the service answers in place of the list, when a test bends it: given the true entries and the id of the computer that asks. */
+let listAnswer: ((entries: Array<Record<string, unknown>>, mine: string) => unknown) | undefined
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 const jwt = (header: Record<string, unknown>, claims: Record<string, unknown>, key: KeyObject): string => {
@@ -87,6 +90,7 @@ beforeEach(async () => {
   takenOut.clear()
   ended.clear()
   listAsked = 0
+  listAnswer = undefined
   const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   serviceKey = pair.privateKey
   jwks = { keys: [{ ...pair.publicKey.export({ format: 'jwk' }), kid: 'service-key', alg: 'ES256', use: 'sig' }] }
@@ -104,7 +108,8 @@ beforeEach(async () => {
         const mine = accessTokens.get(String(request.headers['authorization'] ?? '').split(' ')[1] ?? '')
         const wallet = [...devices.values()].find(each => each.id === mine)?.wallet
         if (wallet === undefined || ended.has(mine ?? '')) return send(401, { error: 'invalid_token' })
-        return send(200, { devices: [...devices.values()].filter(each => each.wallet === wallet && !takenOut.has(each.id)).map(each => ({ device_id: each.id, node_id: each.nodeId, name: each.name, first_seen_at: '2026-11-13T15:00:00.000Z', last_seen_at: '2026-11-13T15:00:00.000Z', current: each.id === mine })) })
+        const entries: Array<Record<string, unknown>> = [...devices.values()].filter(each => each.wallet === wallet && !takenOut.has(each.id)).map(each => ({ device_id: each.id, node_id: each.nodeId, name: each.name, first_seen_at: '2026-11-13T15:00:00.000Z', last_seen_at: '2026-11-13T15:00:00.000Z', current: each.id === mine }))
+        return send(200, listAnswer === undefined ? { devices: entries } : listAnswer(entries, mine ?? ''))
       }
       if (request.url !== '/oauth2/token') return send(404, { error: 'not_found' })
       const body = JSON.parse(raw) as Record<string, string>
@@ -150,7 +155,7 @@ async function freePort(): Promise<number> {
  * @param wallet - the wallet it signs in with; none leaves it signed out.
  * @param serve - whether Devices is turned on there, so another computer can reach it.
  */
-async function computer(options: { wallet?: string; serve?: boolean; dataDir?: string } = {}): Promise<Computer> {
+async function computer(options: { wallet?: string; serve?: boolean; dataDir?: string; listEveryMs?: number } = {}): Promise<Computer> {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'perkos-link-account-'))
   const ctx = new Context()
   await ctx.plugin(Runtimes)
@@ -164,7 +169,7 @@ async function computer(options: { wallet?: string; serve?: boolean; dataDir?: s
     const asked = new URL(url)
     void fetch(`${asked.searchParams.get('redirect_uri')}?code=${wallet}&state=${asked.searchParams.get('state')}`).catch(() => undefined)
   }
-  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0, listEveryMs: 0 })
+  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0, listEveryMs: options.listEveryMs ?? 0 })
   if (wallet !== undefined && ctx.account.get() === undefined) await ctx.account.signIn()
   const port = await freePort()
   const machine: Computer = { ctx, dataDir, port, address: `127.0.0.1:${port}` }
@@ -660,4 +665,172 @@ it('does not connect a link made by the account that went unconfirmed for 7 days
   await new Promise(resolve => setTimeout(resolve, 300))
   expect(again.ctx.nodes.list()[0]).toMatchObject({ state: 'offline' })
   expect(again.ctx.nodes.list()[0]?.problem).toContain('is paused')
+})
+
+it.each([
+  ['an empty list', (): unknown => ({ devices: [] })],
+  ['entries that name no computer', (entries: Array<Record<string, unknown>>): unknown => ({ devices: entries.map(({ device_id: id, ...rest }) => ({ id, ...rest })) })],
+  ['entries that are not entries', (entries: Array<Record<string, unknown>>): unknown => ({ devices: entries.map(each => String(each['device_id'])) })],
+  ['a list without the computer that asks', (entries: Array<Record<string, unknown>>, mine: string): unknown => ({ devices: entries.filter(each => each['device_id'] !== mine) })],
+  ['one true entry beside one that names no computer', (entries: Array<Record<string, unknown>>, mine: string): unknown => ({ devices: [...entries.filter(each => each['device_id'] === mine), { name: 'Unnamed' }] })],
+])('closes nothing when the service answers %s: that is no list to judge a link by', async (_name, answer) => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const node = await laptop.ctx.nodes.link(home.address, '')
+  laptop.ctx.nodes.send(node.id, 'some-agent', 'Keep this for when you are back.')
+  const said = [...closedOn(laptop), ...closedOn(home)]
+  listAnswer = answer
+  await laptop.ctx.account.checkLinks()
+  await home.ctx.account.checkLinks()
+  expect(laptop.ctx.nodes.list().map(each => each.id)).toEqual([node.id])
+  expect(laptop.ctx.nodes.list()[0]?.queued).toHaveLength(1)
+  expect(letInBy(home)).toHaveLength(1)
+  expect(await served(laptop, home)).toBe(true)
+  expect(said).toEqual([])
+})
+
+it('judges a link by a computer\'s id alone: an entry the app cannot show still counts, and a computer that left the list is still put out', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const desk = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await desk.ctx.nodes.link(home.address, '')
+  // The other computers' entries come with no name: the list the person sees leaves them out.
+  listAnswer = (entries, mine) => ({ devices: entries.map(each => (each['device_id'] === mine ? each : { device_id: each['device_id'] })) })
+  takeOut(desk)
+  await home.ctx.account.checkLinks()
+  expect(letInBy(home).map(each => each.nodeId)).toEqual([laptop.ctx.nodes.self().id])
+})
+
+it('resumes a paused link by itself whichever computer reads the list first: the one that let it in answers that it waits, not that it forgot', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  up = false
+  aged(join(home.dataDir, 'devices.json'), UNCHECKED_MS + 60_000)
+  await home.ctx.account.checkLinks()
+  // Known and not served: 403, where a computer it never let in gets 401.
+  const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
+  expect((await fetch(`http://${home.address}/auth`, { headers: { authorization: `Bearer ${token}` } })).status).toBe(403)
+  expect((await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })).status).toBe(403)
+  expect((await fetch(`http://${home.address}/auth`, { headers: { authorization: 'Bearer someone-else' } })).status).toBe(401)
+  // And no connection is opened for it, with its token or with a ticket it had.
+  const refused = await new Promise<number>(resolve => {
+    const socket = new WebSocket(`ws://${home.address}/ws`, { headers: { authorization: `Bearer ${token}` } })
+    socket.once('unexpected-response', (_request, response) => { resolve(response.statusCode ?? 0); socket.terminate() })
+    socket.once('open', () => { resolve(101); socket.terminate() })
+    socket.once('error', () => undefined)
+  })
+  expect(refused).toBe(401)
+  // Its open connection is ended, and the computer that linked keeps trying: it is not told it was unpaired.
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+  await new Promise(resolve => setTimeout(resolve, 400))
+  expect(laptop.ctx.nodes.list()[0]?.problem).toBeUndefined()
+  // The connection is back and only the computer that let it in has read the list: the link comes back by itself.
+  up = true
+  await home.ctx.account.checkLinks()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+})
+
+it('ends a connection a computer taken out already has open, without waiting for it to agree', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
+  const { ticket } = await (await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })).json() as { ticket: string }
+  const socket = new WebSocket(`ws://${home.address}/ws?ticket=${ticket}`)
+  await new Promise(resolve => socket.once('open', resolve))
+  const closed = new Promise<number>(resolve => socket.once('close', code => resolve(code)))
+  takeOut(laptop)
+  await home.ctx.account.checkLinks()
+  // 1006: the connection was dropped. A polite close would say 4401 and wait for this side to answer it.
+  expect(await closed).toBe(1006)
+})
+
+it('keeps a computer let in with a code when the computer that let it in signs out', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const desk = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await linkWithCode(desk, home)
+  await home.ctx.account.signOut()
+  expect(letInBy(home).map(each => each.nodeId)).toEqual([desk.ctx.nodes.self().id])
+  expect(await served(desk, home)).toBe(true)
+})
+
+it('does not judge a link by a reading that was asked for before the link was made', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  const mine = laptop.ctx.account.device()!.deviceId
+  // An answer that left before the other computer signed in arrives now: it does not have it.
+  laptop.ctx.emit('account/listed', [mine], Date.now() - 60_000)
+  home.ctx.emit('account/listed', [home.ctx.account.device()!.deviceId], Date.now() - 60_000)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  expect(laptop.ctx.nodes.list()).toHaveLength(1)
+  expect(letInBy(home)).toHaveLength(1)
+  // The same answer to a reading asked for after the link was made does close it.
+  laptop.ctx.emit('account/listed', [mine], Date.now())
+  await until(() => laptop.ctx.nodes.list().length === 0)
+})
+
+it('reads the list once when a link made by the account connects after a restart, and not again for the same link within a minute', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  // Linking read the list on each side, to see that the other is in the account: connecting right after does not read it again.
+  expect(listAsked).toBe(2)
+  await laptop.ctx.fiber.dispose()
+  running.splice(running.indexOf(laptop), 1)
+  const again = await computer({ dataDir: laptop.dataDir })
+  await until(() => again.ctx.nodes.list()[0]?.state === 'online')
+  await until(() => listAsked === 3)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  expect(listAsked).toBe(3)
+})
+
+it('reads the list once on the computer that let the other in, when that one restarts and the link connects again', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(listAsked).toBe(2)
+  await home.remote?.dispose()
+  await home.ctx.fiber.dispose()
+  running.splice(running.indexOf(home), 1)
+  const port = home.port
+  const ctxAgain = await computer({ dataDir: home.dataDir })
+  ctxAgain.remote = new RemoteAccess(ctxAgain.ctx, { dataDir: home.dataDir, webRoot: join(home.dataDir, 'web'), port })
+  await ctxAgain.remote.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online', 8000)
+  await until(() => listAsked === 3)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  expect(listAsked).toBe(3)
+})
+
+it('reads the list by itself, again and again, while a link depends on the account, and never while none does', async () => {
+  const home = await computer({ wallet: JULIA, serve: true, listEveryMs: 60 })
+  const laptop = await computer({ wallet: JULIA, listEveryMs: 60 })
+  await linkWithCode(laptop, home)
+  listAsked = 0
+  await new Promise(resolve => setTimeout(resolve, 400))
+  expect(listAsked).toBe(0)
+  await laptop.ctx.nodes.link(home.address, '')
+  listAsked = 0
+  await until(() => listAsked >= 4)
+  // A computer taken out is found by those readings, with nobody asking.
+  takeOut(laptop)
+  await until(() => letInBy(home).length === 0)
+})
+
+it('does nothing more with the account\'s list once the computer stopped serving others', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await home.remote?.dispose()
+  home.ctx.emit('account/listed', [home.ctx.account.device()!.deviceId], Date.now())
+  home.ctx.emit('account/changed', undefined)
+  expect(letInBy(home)).toHaveLength(1)
 })
