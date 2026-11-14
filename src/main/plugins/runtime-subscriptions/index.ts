@@ -18,7 +18,7 @@ import { readJson, writeJson } from '../../core/store'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { startGitHubServer, GITHUB_TOKEN_ENV } from './github'
 import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
-import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, type Vendor, VENDORS } from './vendors'
+import { reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, signedOut, LIMIT_REST_MS, usageLimit, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
 export const inject = ['runtimes']
@@ -186,6 +186,10 @@ class SubscriptionRuntime implements BotRuntime {
   private tested: TestResult | undefined
   /** The vendor refused this computer's sign-in (revoked or expired) though its CLI still reads signed in, until a sign-in or an answer works. */
   private lapsed = false
+  /** Set while the vendor's usage limit is reached: until when agents on this subscription rest, and whether the vendor said when. */
+  private limited: { until: number; said: boolean } | undefined
+  /** Tells whoever shows this subscription when its rest is over. */
+  private rested: NodeJS.Timeout | undefined
 
   constructor(
     private readonly vendor: Vendor,
@@ -264,6 +268,11 @@ class SubscriptionRuntime implements BotRuntime {
       return { ...base, state: 'busy', detail, actions }
     }
     if (this.updating) return { ...base, state: 'busy', detail: `Updating ${vendor.label}…`, actions: [] }
+    const resting = this.resting()
+    if (resting !== undefined) {
+      // Not ready: work that would start here waits, and starts by itself when the limit is over.
+      return { ...base, state: 'busy', detail: resting, cooling: [{ label: vendor.label, until: this.limited?.until ?? 0, reason: 'usage limit reached' }], actions: [{ id: 'test', label: 'Test connection' }] }
+    }
     if (this.testing) return { ...base, state: 'busy', detail: `Testing ${vendor.label}: asking it for a one-word answer…`, actions: [] }
     const account = await this.account(binary)
     // A CLI too old to say whether it is signed in cannot sign in either: the vendor's update comes first.
@@ -405,6 +414,8 @@ class SubscriptionRuntime implements BotRuntime {
     if (this.testing) return
     this.testing = true
     this.tested = undefined
+    // The person asks the vendor now: a rest is not in the way, and it starts again if the vendor still says no.
+    this.limited = undefined
     this.onChange()
     const started = Date.now()
     try {
@@ -427,13 +438,33 @@ class SubscriptionRuntime implements BotRuntime {
     }
   }
 
-  /** Stop a sign-in that is still waiting, when the plugin unloads. */
+  /** Stop a sign-in that is still waiting, and the word that a rest is over, when the plugin unloads. */
   stop(): void {
+    clearTimeout(this.rested)
     this.login?.kill()
+  }
+
+  /**
+   * The sentence that says this subscription rests, while the vendor's usage limit is reached; undefined when
+   * it does not. Once the time is over it is ready again, with nobody doing anything.
+   */
+  private resting(now: number = Date.now()): string | undefined {
+    if (this.limited === undefined) return undefined
+    if (this.limited.until <= now) {
+      this.limited = undefined
+      return undefined
+    }
+    const at = new Date(this.limited.until).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+    return this.limited.said
+      ? `${this.vendor.label} on ${computerName()} reached its plan's usage limit. Agents on it rest until ${at} and go on by themselves then.`
+      : `${this.vendor.label} on ${computerName()} reached its plan's usage limit and did not say until when. Agents on it rest and try again at ${at}.`
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     if (!this.connected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is not connected. Connect it in Settings, under Models, on the computer it runs on.`)
+    // The vendor said its limit was reached: asking again before it is over only fails again.
+    const resting = this.resting()
+    if (resting !== undefined) throw new Error(resting)
     const binary = findCli(this.vendor.binary)
     if (binary === undefined) throw new Error(`${this.vendor.label} is not installed. ${this.vendor.install.detail}`)
     const version = await runCli(binary, ['--version']).catch(() => undefined)
@@ -485,6 +516,17 @@ class SubscriptionRuntime implements BotRuntime {
           this.onChange()
         }
         throw new Error(`${this.vendor.label} on ${computerName()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
+      }
+      // The plan's usage limit was reached: the agents rest with the reason in sight, and go on when it is over.
+      const limit = usageLimit(message)
+      if (limit !== undefined) {
+        this.limited = { until: limit.until ?? Date.now() + LIMIT_REST_MS, said: limit.until !== undefined }
+        this.onChange()
+        // Whoever shows this subscription is told when the rest is over, so the card goes back to ready by itself.
+        clearTimeout(this.rested)
+        this.rested = setTimeout(() => this.onChange(), Math.min(this.limited.until - Date.now() + 250, 2 ** 31 - 1))
+        this.rested.unref()
+        throw new Error(this.resting() ?? message)
       }
       // The vendor refuses an old CLI: the card offers the vendor's update until one runs.
       if (needsUpdate(message) && this.outdated === undefined) {

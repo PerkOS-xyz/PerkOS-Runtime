@@ -8,7 +8,7 @@ import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
-import { CLAUDE_CODE, CODEX, GROK, readLogin, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { CLAUDE_CODE, CODEX, GROK, readLogin, usageLimit, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 // These tests start real processes (stand-in CLIs) and whole cores: a busy machine needs more than five seconds.
 vi.setConfig({ testTimeout: 20_000 })
@@ -191,6 +191,78 @@ echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to a
     expect(await answer(ctx, 'claude-code')).toBe('OK')
     expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
     await ctx.fiber.dispose()
+  })
+
+  it('rests a subscription whose vendor says its usage limit was reached, says until when, asks it nothing meanwhile, and is ready again by itself', async () => {
+    fakeCli('limited-claude', `
+if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+echo run >> "${dir}/limited-claude.runs"
+if [ -f "${dir}/limit-over" ]; then
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+  exit 0
+fi
+echo '{"type":"result","subtype":"success","is_error":true,"result":"5-hour limit reached. Try again in 1 second."}'`)
+    const ctx = await core([as(CLAUDE_CODE, 'limited-claude')])
+    const runs = (): number => (existsSync(join(dir, 'limited-claude.runs')) ? readFileSync(join(dir, 'limited-claude.runs'), 'utf8').trim().split('\n').length : 0)
+    expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow(/Claude Code on .+ reached its plan's usage limit\. Agents on it rest until .+ and go on by themselves then\./)
+    expect(runs()).toBe(1)
+    // Not ready while it rests: work that would start on it waits, and the reason is in sight.
+    const resting = await ctx.runtimes.get('claude-code')?.status()
+    expect(resting?.state).toBe('busy')
+    expect(resting?.detail).toMatch(/reached its plan's usage limit/)
+    expect(resting?.cooling).toMatchObject([{ label: 'Claude Code', reason: 'usage limit reached' }])
+    // Asked again meanwhile, the vendor's program is not started: it would only fail again.
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow(/usage limit/)
+    expect(runs()).toBe(1)
+    // The time the vendor named is over: ready again, with nobody doing anything.
+    writeFileSync(join(dir, 'limit-over'), '')
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    expect(await answer(ctx, 'claude-code')).toBe('OK')
+    await ctx.fiber.dispose()
+  })
+
+  it('lets the person ask the vendor again with Test connection while a subscription rests, and rests it again if the vendor still says no', async () => {
+    fakeCli('limited-codex-like', `
+if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+echo run >> "${dir}/limited-codex-like.runs"
+echo '{"type":"result","subtype":"success","is_error":true,"result":"You have hit your usage limit."}'`)
+    const ctx = await core([as(CLAUDE_CODE, 'limited-codex-like')])
+    const runs = (): number => readFileSync(join(dir, 'limited-codex-like.runs'), 'utf8').trim().split('\n').length
+    // The vendor did not say until when: it rests for the usual time, and the sentence says so.
+    await expect(answer(ctx, 'claude-code')).rejects.toThrow(/did not say until when\. Agents on it rest and try again at /)
+    expect(runs()).toBe(1)
+    await ctx.runtimes.get('claude-code')?.act?.('test')
+    expect(runs()).toBe(2)
+    const after = await ctx.runtimes.get('claude-code')?.status()
+    expect(after?.state).toBe('busy')
+    await ctx.fiber.dispose()
+  })
+
+  it('reads a usage limit in the vendors\' own words, and when it is over where they say', () => {
+    const now = new Date(2026, 10, 14, 15, 0, 0).getTime()
+    const at = (hour: number, minute = 0, day = 14): number => new Date(2026, 10, day, hour, minute, 0).getTime()
+    expect(usageLimit(`Claude AI usage limit reached|${Math.floor(at(19) / 1000)}`, now)).toEqual({ until: at(19) })
+    expect(usageLimit('5-hour limit reached ∙ resets 7pm', now)).toEqual({ until: at(19) })
+    expect(usageLimit('Weekly limit reached. Your limit resets at 9:30 AM', now)).toEqual({ until: at(9, 30, 15) })
+    expect(usageLimit("You've hit your usage limit. Upgrade to Pro, or try again in 2 hours 13 minutes.", now)).toEqual({ until: now + (2 * 60 + 13) * 60_000 })
+    expect(usageLimit('You have hit your usage limit. Try again at 9:41 PM.', now)).toEqual({ until: at(21, 41) })
+    // Twelve is noon with pm and midnight with am.
+    expect(usageLimit('Limit reached, resets 12pm', now)).toEqual({ until: at(12, 0, 15) })
+    expect(usageLimit('Limit reached, resets 12am', now)).toEqual({ until: at(0, 0, 15) })
+    expect(usageLimit('Try again in 5 days 3 hours: usage limit', now)).toEqual({ until: now + (5 * 24 + 3) * 3_600_000 })
+    // It says there is a limit and not until when: the caller rests it for the usual time.
+    expect(usageLimit('API Error: 429 Too Many Requests', now)).toEqual({})
+    expect(usageLimit('Rate limit exceeded for this plan', now)).toEqual({})
+    expect(usageLimit('Quota exceeded.', now)).toEqual({})
+    // A moment already past is no moment to wait for.
+    expect(usageLimit(`usage limit reached|${Math.floor(at(9) / 1000)}`, now)).toEqual({})
+    // Other failures are not a limit.
+    for (const other of ['OAuth access token has been revoked', 'Not signed in. Run grok login.', 'spawn ENOENT', 'The model is overloaded. Try again in 5 minutes.', 'upgrade required']) expect(usageLimit(other, now), other).toBeUndefined()
   })
 
   it('skips project tools that npm puts on PATH, and asks to update a Claude Code too old to check', async () => {
