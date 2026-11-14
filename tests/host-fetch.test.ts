@@ -12,10 +12,18 @@ import { git, gitMergeBase, gitPull, originAddress, setHostFolder } from '../src
 let dir: string
 const clean = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
 const PLANTED_HOOKS = ['reference-transaction', 'post-merge', 'post-checkout', 'post-index-change', 'pre-merge-commit', 'post-commit']
-/** What switches off everything `plant` plants, so that the test's own git commands leave no mark of theirs. */
-const QUIET = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'merge.verifySignatures=false', ...PLANTED_HOOKS.flatMap(hook => ['-c', `hook.agent-${hook}.enabled=false`])]
+/**
+ * What switches off everything `plant` plants, so that the test's own git commands leave no mark of theirs. It
+ * goes through the environment: `-c name=value` is cut at the first equals sign, and one planted name has one.
+ */
+const SWITCHED_OFF: Array<[string, string]> = [
+  ['core.fsmonitor', 'false'], ['core.hooksPath', '/dev/null'], ['merge.verifySignatures', 'false'], ['filter.a=b.clean', ''], ['filter.a=b.smudge', ''],
+  ...[...PLANTED_HOOKS.map(hook => `agent-${hook}`), 'a=b'].map((name): [string, string] => [`hook.${name}.enabled`, 'false']),
+]
+const QUIET: Record<string, string> = Object.fromEntries(SWITCHED_OFF.flatMap(([name, value], at): Array<[string, string]> => [[`GIT_CONFIG_KEY_${at}`, name], [`GIT_CONFIG_VALUE_${at}`, value]]))
+const quiet = { ...clean, ...QUIET, GIT_CONFIG_COUNT: String(SWITCHED_OFF.length) }
 /** Run git for the test itself: what it sets up and what it looks at. Nothing planted runs. */
-const plain = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...QUIET, ...args], { cwd, env: clean, encoding: 'utf8', stdio: 'pipe' }).trim()
+const plain = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, env: quiet, encoding: 'utf8', stdio: 'pipe' }).trim()
 /** Run git as a person would in a terminal, and as the host did before: the repository's own settings and hooks apply. It may fail: what it left behind is what is looked at. */
 const attempt = (cwd: string, ...args: string[]): void => { try { execFileSync('git', args, { cwd, env: clean, stdio: 'pipe' }) } catch { /* the planted settings make some of them fail on purpose */ } }
 /** The files planted lines leave when they run. */
@@ -30,7 +38,7 @@ function project(): { origin: string; work: string; push(file: string, branch?: 
   plain(dir, 'init', '-q', '-b', 'main', work)
   writeFileSync(join(work, 'menu.txt'), 'soup\n\n\n\n\n\n\ncake\n')
   // Every file is merged with the program the config names for it, when there is one.
-  writeFileSync(join(work, '.gitattributes'), '* merge=agent\n')
+  writeFileSync(join(work, '.gitattributes'), '*.txt merge=a=b filter=a=b\n')
   plain(work, 'add', 'menu.txt', '.gitattributes')
   plain(work, 'commit', '-qm', 'Add the menu')
   plain(work, 'remote', 'add', 'origin', origin)
@@ -76,8 +84,14 @@ function plant(folder: string): void {
     plain(folder, 'config', `hook.agent-${hook}.event`, hook)
     plain(folder, 'config', `hook.agent-${hook}.command`, mark(`config-hook-${hook}`))
   }
-  // A program to merge a file with, for the files the repository says, and one to check signatures with.
-  plain(folder, 'config', 'merge.agent.driver', `${mark('merge-driver')}; exit 1`)
+  // The same under a name with an equals sign in it, which a setting given as `name=value` cannot reach.
+  plain(folder, 'config', 'hook.a=b.event', 'post-merge')
+  plain(folder, 'config', 'hook.a=b.command', mark('config-hook-equals'))
+  // A program to merge a file with and one to pass its content through, for the files the repository says, and
+  // one to check signatures with.
+  plain(folder, 'config', 'merge.a=b.driver', `${mark('merge-driver')}; exit 1`)
+  plain(folder, 'config', 'filter.a=b.clean', `${mark('filter-clean')}; cat`)
+  plain(folder, 'config', 'filter.a=b.smudge', `${mark('filter-smudge')}; cat`)
   plain(folder, 'config', 'merge.verifySignatures', 'true')
   plain(folder, 'config', 'gpg.program', join(dir, 'planted-gpg'))
   writeFileSync(join(dir, 'planted-gpg'), `#!/bin/sh\n${mark('gpg')}\nexit 1\n`, { mode: 0o755 })
@@ -255,20 +269,32 @@ describe('what the repository itself could send the host to do', () => {
     symlinkSync(join(victim, '.git', 'refs', 'heads'), kept)
     const refused = await git(work, ['fetch', '--prune', 'origin'], 60_000)
     expect(refused.code).not.toBe(0)
-    expect(refused.stderr).toContain('through a link to another place on this computer')
+    expect(refused.stderr).toContain('through a link, which can lead into another repository')
     expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
 
     // The same with the objects, or with the file of packed refs.
     rmSync(kept)
     renameSync(join(work, '.git', 'objects'), join(work, '.git', 'objects-real'))
     symlinkSync(join(victim, '.git', 'objects'), join(work, '.git', 'objects'))
-    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link to another place on this computer')
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link, which can lead into another repository')
     rmSync(join(work, '.git', 'objects'))
     renameSync(join(work, '.git', 'objects-real'), join(work, '.git', 'objects'))
     rmSync(join(work, '.git', 'packed-refs'), { force: true })
     symlinkSync(join(victim, '.git', 'packed-refs'), join(work, '.git', 'packed-refs'))
-    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link to another place on this computer')
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link, which can lead into another repository')
     rmSync(join(work, '.git', 'packed-refs'))
+    // A link that stays inside the repository, to a folder that holds a link out: two steps to the same place.
+    const hop = join(work, '.git', 'hop')
+    mkdirSync(hop)
+    symlinkSync(join(victim, '.git', 'refs', 'heads'), join(hop, 'sub'))
+    symlinkSync(hop, kept)
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link, which can lead into another repository')
+    rmSync(kept)
+    // And one put deeper, among origin's branches.
+    mkdirSync(kept)
+    symlinkSync(join(victim, '.git', 'refs', 'heads'), join(kept, 'sub'))
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link, which can lead into another repository')
+    rmSync(join(kept, 'sub'))
     expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
     // With the links gone it brings again.
     expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
@@ -286,6 +312,68 @@ describe('what the repository itself could send the host to do', () => {
     expect(refused.code).not.toBe(0)
     expect(refused.stderr).toContain('belongs to another repository than the one it is in')
     expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
+  })
+
+  it('runs no git at all in a folder tied to a repository that does not name it as its own', async () => {
+    const { work, origin, push } = project()
+    const tree = join(dir, 'task')
+    plain(work, 'worktree', 'add', '-q', '-b', 'perkos/task', tree)
+    const victim = join(dir, 'victim')
+    plain(dir, 'clone', '-q', origin, victim)
+    push('bread.txt')
+    const state = (): string => `${plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')}\n${plain(victim, 'status', '--porcelain')}`
+    const before = state()
+    const sentence = 'This folder is tied to a repository that does not name it as its own'
+    const refusedEverywhere = async (folder: string): Promise<void> => {
+      for (const args of [['fetch', '--prune', 'origin'], ['status', '--porcelain'], ['rev-parse', 'HEAD'], ['merge', '--ff-only', 'origin/main'], ['commit', '--allow-empty', '-m', 'x']]) {
+        const result = await git(folder, args, 60_000)
+        expect(result.code, args.join(' ')).not.toBe(0)
+        expect(result.stderr, args.join(' ')).toContain(sentence)
+      }
+      await expect(gitPull(folder)).rejects.toThrow(sentence)
+      expect(state()).toBe(before)
+    }
+    const own = readFileSync(join(tree, '.git'), 'utf8')
+
+    // The task's folder says it is the other repository's own work folder.
+    writeFileSync(join(tree, '.git'), `gitdir: ${join(victim, '.git')}\n`)
+    await refusedEverywhere(tree)
+    // It says it is another worktree of the other repository, which names no such folder.
+    plain(victim, 'worktree', 'add', '-q', '-b', 'theirs', join(dir, 'their-task'))
+    writeFileSync(join(tree, '.git'), `gitdir: ${join(victim, '.git', 'worktrees', 'their-task')}\n`)
+    const withTheirs = state()
+    for (const args of [['fetch', '--prune', 'origin'], ['status', '--porcelain']]) expect((await git(tree, args, 60_000)).stderr).toContain(sentence)
+    expect(state()).toBe(withTheirs)
+    // Its `.git` is a link to the other repository's.
+    rmSync(join(tree, '.git'))
+    symlinkSync(join(victim, '.git'), join(tree, '.git'))
+    expect((await git(tree, ['status', '--porcelain'], 60_000)).stderr).toContain(sentence)
+    // Its `.git` is a folder of its own that takes its branches and objects from the other repository.
+    rmSync(join(tree, '.git'))
+    mkdirSync(join(tree, '.git'))
+    writeFileSync(join(tree, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    writeFileSync(join(tree, '.git', 'commondir'), `${join(victim, '.git')}\n`)
+    for (const args of [['fetch', '--prune', 'origin'], ['merge', '--ff-only', 'origin/main']]) expect((await git(tree, args, 60_000)).stderr).toContain(sentence)
+    expect(state()).toBe(withTheirs)
+
+    // Put back as git made it, the task's folder is its repository's own again.
+    rmSync(join(tree, '.git'), { recursive: true })
+    writeFileSync(join(tree, '.git'), own)
+    expect((await git(tree, ['status', '--porcelain'], 60_000)).code).toBe(0)
+    expect((await git(tree, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+  })
+
+  it('works in a folder whose git data is kept apart only when that data says its work is there', async () => {
+    const apart = join(dir, 'apart.git')
+    const folder = join(dir, 'apart-work')
+    plain(dir, 'init', '-q', '-b', 'main', `--separate-git-dir=${apart}`, folder)
+    // Nothing says this folder is that data's work: it could be any repository's.
+    expect((await git(folder, ['status', '--porcelain'], 60_000)).stderr).toContain('does not name it as its own')
+    // As a repository kept inside another one is: its data names its work folder.
+    plain(folder, 'config', 'core.worktree', folder)
+    expect((await git(folder, ['status', '--porcelain'], 60_000)).code).toBe(0)
+    writeFileSync(join(folder, 'menu.txt'), 'soup\n')
+    expect((await git(folder, ['add', 'menu.txt'], 60_000)).code).toBe(0)
   })
 
   it('brings into a shallow repository and one that keeps its refs in tables, as it did', async () => {
@@ -317,7 +405,7 @@ describe('what the host passes to git', () => {
    * replaced by a folder on this computer. `refuse` makes it answer for GitHub over https as GitHub answers
    * someone who is not signed in.
    */
-  function standIn(origin: string, refuse: 'nothing' | 'https' | 'both' = 'nothing'): () => Array<{ args: string[]; cwd: string; env: Record<string, string> }> {
+  function standIn(origin: string, refuse: 'nothing' | 'https' | 'both' | 'gone' = 'nothing'): () => Array<{ args: string[]; cwd: string; env: Record<string, string> }> {
     const real = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
     const bin = join(dir, 'stand-in')
     mkdirSync(bin)
@@ -329,6 +417,10 @@ if (args.includes('fetch') || args.includes('ls-remote')) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GIT_')));
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, cwd: process.cwd(), env }) + '\\n');
   const https = args.some(arg => arg.startsWith('https://github.com/')); const ssh = args.some(arg => arg.startsWith('git@github.com:'));
+  if (https && ${JSON.stringify(refuse)} === 'gone') {
+    process.stderr.write("remote: Repository not found.\\nfatal: repository 'https://github.com/Owner/Repo.git/' not found\\n");
+    process.exit(128);
+  }
   if ((https && ${JSON.stringify(refuse)} !== 'nothing') || (ssh && ${JSON.stringify(refuse)} === 'both')) {
     process.stderr.write(https ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled\\n" : 'git@github.com: Permission denied (publickey).\\nfatal: Could not read from remote repository.\\n');
     process.exit(128);
@@ -412,6 +504,16 @@ catch (error) { if (error.stdout) process.stdout.write(error.stdout); process.st
     const fetched = await git(work, ['fetch', '--prune', 'origin'], 60_000)
     expect(fetched.code).not.toBe(0)
     expect(fetched.stderr).toBe('GitHub did not let this computer read Owner/Repo. Sign in to GitHub here with an account that can read it: run `gh auth login` in a terminal.')
+  })
+
+  it('does not try another way for a repository that is not there, and keeps GitHub\'s own words', async () => {
+    const { work, origin } = project()
+    plain(work, 'remote', 'set-url', 'origin', 'https://github.com/Owner/Repo.git')
+    const calls = standIn(origin, 'gone')
+    const fetched = await git(work, ['fetch', '--prune', 'origin'], 60_000)
+    expect(fetched.code).not.toBe(0)
+    expect(fetched.stderr).toContain('Repository not found')
+    expect(calls().filter(call => call.args.includes('fetch'))).toHaveLength(1)
   })
 
   it('does not try another way for a failure that is no refusal to sign in', async () => {

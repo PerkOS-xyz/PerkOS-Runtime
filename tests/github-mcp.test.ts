@@ -433,7 +433,7 @@ process.stdout.write(JSON.stringify({ LANG: process.env.LANG, LC_ALL: process.en
      expect(await realpath(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: sub, encoding: 'utf8' }).trim())).toBe(await realpath(sub))
      // Refused either way. With no `.git` of its own in the folder, git itself is not run there at all: the
      // repository's settings send its files to another folder than the one they are in.
-     await expect(startGitHubServer({ cwd: sub, api }).then(value => { server = value; return value })).rejects.toThrow(planted ? 'no GitHub origin' : 'Git identity read failed.')
+     await expect(startGitHubServer({ cwd: sub, api }).then(value => { server = value; return value })).rejects.toThrow(planted ? 'no GitHub origin' : 'identity drift')
      expect(api).not.toHaveBeenCalled()
    } finally { await server?.stop(); await rm(root, { recursive: true, force: true }) }
  })
