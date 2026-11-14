@@ -89,7 +89,7 @@ const rawMode = (on: boolean): boolean => {
 const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && screen().columns > 0 && rawMode(true)
 
 /** Said when a session ends by itself (ended from somewhere else, or run out). Signing out from here says so itself. */
-const ENDED = 'This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.'
+const ENDED = 'This computer was signed out of PerkOS Cloud: its session ended. Type sign-in to sign in again.'
 let signingOut = false
 /** Puts the terminal back as it was found. Does something only where the arrow keys choose. */
 let restore = (): void => undefined

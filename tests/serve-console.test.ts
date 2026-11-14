@@ -152,7 +152,7 @@ const drawn = (lines: string[]): string[] => lines.filter(line => line.includes(
 /** A line as it is counted on screen: without what sets its colours. */
 const seen = (line: string): string => line.replace(/\u001b\[[0-9;]*m/g, '')
 const NO_PICTURE = [
-  'To sign this computer in to PerkOS:',
+  'To sign this computer in to PerkOS Cloud:',
   '  1. On your phone or another computer, open this page:',
   '     https://auth.perkos.xyz/device',
   '  2. Sign in there with your wallet, then type this code:',
@@ -258,16 +258,16 @@ describe('the account commands', () => {
 
   it('says who is signed in, that nobody is, or what is waiting', () => {
     const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
-    expect(accountLines(none)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
-    expect(accountLines({ ...none, canSignInWithCode: false })).toEqual(['Not signed in to PerkOS. Signing in with a code is not available right now.'])
-    expect(accountLines({ ...none, account: SOLANA })).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
+    expect(accountLines(none)).toEqual(['Not signed in to PerkOS Cloud (optional). Type sign-in to sign in.'])
+    expect(accountLines({ ...none, canSignInWithCode: false })).toEqual(['Not signed in to PerkOS Cloud. Signing in with a code is not available now.'])
+    expect(accountLines({ ...none, account: SOLANA })).toEqual(['Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
     expect(accountLines({ ...none, signingIn: true, code: { ...CODE, expiresAt: 1_000_000 + 9 * 60_000 + 1 } }, 1_000_000)).toEqual([
       'A code waits to be approved:  KDWP-RTXN',
       '  https://auth.perkos.xyz/device',
       '10 minutes left. Type sign-in to see it again, or cancel to stop.',
     ])
     expect(accountLines({ ...none, signingIn: true, code: { ...CODE, expiresAt: 1_000_000 + 20_000 } }, 1_000_000)[2]).toContain('1 minute left.')
-    expect(accountLines({ ...none, signingIn: true })).toEqual(['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.'])
+    expect(accountLines({ ...none, signingIn: true })).toEqual(['A sign-in to PerkOS Cloud is waiting on this computer. Type cancel to stop it.'])
     // A wallet that approved and waits for the person's answer is written whole.
     expect(accountLines({ ...none, signingIn: true, asked: SOLANA, answerBy: 5 })).toEqual([
       'A wallet approved the code and waits for your answer:',
@@ -275,7 +275,7 @@ describe('the account commands', () => {
       'Type yes if it is your wallet, or no if it is not.',
     ])
     // Between the answer and its end nothing is waited for and nothing can be cancelled, and it is said so.
-    expect(accountLines({ ...none, signingIn: true, finishing: true })).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
+    expect(accountLines({ ...none, signingIn: true, finishing: true })).toEqual(['A sign-in to PerkOS Cloud is finishing on this computer. Wait a moment.'])
   })
 
   it('tells the person where to go and what to type, in the order they do it, where there is no picture', () => {
@@ -299,7 +299,7 @@ describe('the account commands', () => {
     expect(drawn(lines)).toEqual(qrLines(qrSquares(LINK), 256))
     expect(drawn(lines)).not.toEqual(qrLines(qrSquares(CODE.page), 256))
     expect(lines.filter(line => !line.includes('\u001b['))).toEqual([
-      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+      'To sign in to PerkOS Cloud, scan the QR code below with your phone.',
       'Sign in on the page that opens, with your wallet.',
       'No camera? Open this page and type the code there:',
       '  https://auth.perkos.xyz/device',
@@ -342,7 +342,7 @@ describe('the account commands', () => {
     const lines = codeLines({ ...CODE, expiresAt: 1_000_000 + 600_000 }, 1_000_000, WIDE)
     expect(drawn(lines)).toEqual(qrLines(qrSquares(CODE.page), 256))
     expect(lines.filter(line => !line.includes('\u001b[') && line !== '')).toEqual([
-      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+      'To sign in to PerkOS Cloud, scan the QR code below with your phone.',
       'Sign in on the page that opens, with your wallet.',
       'No camera? Open this page on any device:',
       '  https://auth.perkos.xyz/device',
@@ -474,19 +474,19 @@ describe('the account commands', () => {
     const none: AccountStatus = { canSignIn: false, canSignInWithCode: true, signingIn: false }
     // Cleaned first and cut after: the short form is the two ends of what the question showed whole.
     expect(walletLines(long, 120_000, 0)[1]).toBe('  [2J0x52908400098527886e0f7030069857d2e4169e e7  (Ethereum wallet)')
-    expect(accountLines({ ...none, account: long })[0]).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
-    expect(accountLines({ ...none, account: brief })[0]).toBe('Signed in to PerkOS as [1;1Hx (Ethereum wallet).')
+    expect(accountLines({ ...none, account: long })[0]).toBe('Signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet).')
+    expect(accountLines({ ...none, account: brief })[0]).toBe('Signed in to PerkOS Cloud as [1;1Hx (Ethereum wallet).')
     // The same through the console: when the sign-in ends, when asked who is signed in, and when sign-in is typed again.
     const fake = fakeAccount()
     const lines = await type('sign-in', fake.account)
     fake.approve(long)
     await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
     await type('yes', fake.account)
-    await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
+    await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet).')
     const asked = await type('account', fake.account)
-    expect(asked[0]).toBe('Signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet).')
+    expect(asked[0]).toBe('Signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet).')
     const again = await type('sign-in', fake.account)
-    expect(again.join(' ')).toBe('Already signed in to PerkOS as [2J0x5…e e7 (Ethereum wallet). Type sign-out first to sign in as someone else.')
+    expect(again.join(' ')).toBe('Already signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet). Type sign-out first to sign in as someone else.')
     for (const line of [...lines, ...asked, ...again, ...accountLines({ ...none, account: brief })]) {
       expect(line.includes(escape), JSON.stringify(line)).toBe(false)
       expect(line.includes(turn), JSON.stringify(line)).toBe(false)
@@ -538,10 +538,10 @@ describe('the account commands', () => {
     expect(fake.calls).toEqual(['signInWithCode', 'answerSignIn true'])
 
     expect(await type('yes', fake.account)).toEqual([])
-    await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).')
-    expect(await type('account', fake.account)).toEqual(['Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
+    await expect.poll(() => lines.at(-1)).toBe('Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).')
+    expect(await type('account', fake.account)).toEqual(['Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).', 'Type sign-out to sign this computer out.'])
     const already = await type('sign-in', fake.account)
-    expect(already.join(' ')).toBe('Already signed in to PerkOS as 7xKXtg…gAsU (Solana wallet). Type sign-out first to sign in as someone else.')
+    expect(already.join(' ')).toBe('Already signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet). Type sign-out first to sign in as someone else.')
     for (const line of already) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
     expect(await type('no', fake.account)).toEqual(['Nothing is waiting for an answer.'])
     expect(fake.calls.filter(call => call === 'signInWithCode')).toHaveLength(1)
@@ -552,11 +552,11 @@ describe('the account commands', () => {
     const lines = await type('sign-in', fake.account)
     fake.approve()
     await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
-    expect(await type('no', fake.account)).toEqual(['Not signing this computer in. Ending that sign-in at PerkOS...'])
+    expect(await type('no', fake.account)).toEqual(['Not signing this computer in. Ending that sign-in at PerkOS Cloud...'])
     await expect.poll(() => lines.at(-1)).toBe('This computer was not signed in. Its session was ended at PerkOS.')
     expect(lines.filter(line => line.startsWith('This computer was not signed in.'))).toHaveLength(1)
     expect(lines.join('\n')).not.toContain('Signed in to PerkOS as')
-    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS Cloud (optional). Type sign-in to sign in.'])
   })
 
   it('between the answer and its end, says a sign-in is finishing and offers nothing to cancel', async () => {
@@ -567,8 +567,8 @@ describe('the account commands', () => {
     await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
     await type('no', fake.account)
     // The service has not answered yet.
-    expect(await type('account', fake.account)).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
-    expect(await type('sign-in', fake.account)).toEqual(['A sign-in to PerkOS is finishing on this computer. Wait a moment.'])
+    expect(await type('account', fake.account)).toEqual(['A sign-in to PerkOS Cloud is finishing on this computer. Wait a moment.'])
+    expect(await type('sign-in', fake.account)).toEqual(['A sign-in to PerkOS Cloud is finishing on this computer. Wait a moment.'])
     expect(await type('cancel', fake.account)).toEqual(['That sign-in is finishing: there is nothing left to stop.'])
     expect(await type('yes', fake.account)).toEqual(['Nothing is waiting for an answer.'])
     expect(fake.calls).not.toContain('cancelSignIn')
@@ -599,7 +599,7 @@ describe('the account commands', () => {
     const lines = await type('sign-in', fake.account)
     fake.refuse('The sign-in was refused on the page. Nothing changed on this computer.')
     await expect.poll(() => lines.at(-1)).toBe('The sign-in was refused on the page. Nothing changed on this computer.')
-    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+    expect(await type('account', fake.account)).toEqual(['Not signed in to PerkOS Cloud (optional). Type sign-in to sign in.'])
     // A long sentence, and one the service wrote with what would clear the screen in it.
     const long = fakeAccount()
     const said = await type('sign-in', long.account)
@@ -637,7 +637,7 @@ describe('the account commands', () => {
     fake.approve()
     await expect.poll(() => lines.length).toBeGreaterThan(NO_PICTURE.length)
     // A session came with the wallet, and ending it takes the service a moment: the command itself says a line.
-    expect(await type('cancel', fake.account)).toEqual(['Stopping. Ending that sign-in at PerkOS...'])
+    expect(await type('cancel', fake.account)).toEqual(['Stopping. Ending that sign-in at PerkOS Cloud...'])
     await expect.poll(() => lines.at(-1)).toBe('The sign-in was cancelled. Its session was ended at PerkOS.')
     expect(lines.filter(line => line.startsWith('The sign-in was cancelled.'))).toHaveLength(1)
     // A code that waits, or a sign-in in the browser, holds no session: cancel prints nothing of its own.
@@ -690,9 +690,9 @@ describe('the account commands', () => {
 
   it('does not start a sign-in that cannot be finished', async () => {
     const off = fakeAccount({ canSignInWithCode: false })
-    expect(await type('sign-in', off.account)).toEqual(['PerkOS does not offer signing in with a code right now. Try again later.'])
+    expect(await type('sign-in', off.account)).toEqual(['PerkOS Cloud does not offer signing in with a code right now. Try again later.'])
     const browser = fakeAccount({ signingIn: true })
-    expect((await type('sign-in', browser.account)).join(' ')).toBe('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
+    expect((await type('sign-in', browser.account)).join(' ')).toBe('A sign-in to PerkOS Cloud is already waiting on this computer. Type cancel to stop it.')
     expect([...off.calls, ...browser.calls]).toEqual([])
     // A sign-in that fails before there is a code says why and gives the console back.
     const broken = fakeAccount()
@@ -702,16 +702,16 @@ describe('the account commands', () => {
 
   it('signs out, and says plainly when PerkOS could not be told', async () => {
     const fake = fakeAccount({ account: SOLANA })
-    expect(await type('sign-out', fake.account)).toEqual(['Signed out of PerkOS on this computer, and the session is ended at PerkOS.'])
-    expect(await type('sign-out', fake.account)).toEqual(['Nobody is signed in to PerkOS on this computer.'])
+    expect(await type('sign-out', fake.account)).toEqual(['Signed out of PerkOS Cloud on this computer. The session there is ended too.'])
+    expect(await type('sign-out', fake.account)).toEqual(['Nobody is signed in to PerkOS Cloud on this computer.'])
     expect(fake.calls).toEqual(['signOut'])
 
     const offline = fakeAccount({ account: SOLANA })
     offline.unreachable()
     const said = await type('sign-out', offline.account)
-    expect(said.join(' ')).toBe('Signed out of PerkOS on this computer. PerkOS could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+    expect(said.join(' ')).toBe('Signed out of PerkOS Cloud on this computer. PerkOS Cloud could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
     for (const line of said) expect(line.length).toBeLessThanOrEqual(WIDEST_LINE)
-    expect(await type('account', offline.account)).toEqual(['Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'])
+    expect(await type('account', offline.account)).toEqual(['Not signed in to PerkOS Cloud (optional). Type sign-in to sign in.'])
   })
 
   it('names SIGHUP, which a closed terminal or a dropped connection sends, among the signals the entry file gives to stop (read from its text: running it starts the server)', () => {
@@ -721,9 +721,9 @@ describe('the account commands', () => {
   })
 
   it('says so on a computer whose account is not there, and leaves the other commands as they were', async () => {
-    expect(await type('sign-in', undefined)).toEqual(['The PerkOS account is not available on this computer.'])
-    expect(await type('account', undefined)).toEqual(['The PerkOS account is not available on this computer.'])
-    expect(await type('yes', undefined)).toEqual(['The PerkOS account is not available on this computer.'])
+    expect(await type('sign-in', undefined)).toEqual(['The PerkOS Cloud account is not available on this computer.'])
+    expect(await type('account', undefined)).toEqual(['The PerkOS Cloud account is not available on this computer.'])
+    expect(await type('yes', undefined)).toEqual(['The PerkOS Cloud account is not available on this computer.'])
     expect(await run('status', fakeRuntimes([sub('claude-code')]))).toEqual(['claude-code (Claude Code): installed, signed in, connected'])
   })
 })
@@ -848,8 +848,8 @@ describe('what the console prints when it starts', () => {
     const rude: AccountView = { ...EVM, wallet: `${String.fromCharCode(0x1b)}[2J0x52908400098527886e0f7030069857d2e4169e${String.fromCharCode(0x202e)}e7` }
     for (const account of [SOLANA, STELLAR, EVM, rude]) {
       const [asked = ''] = accountLines({ ...none, account })
-      expect(asked.startsWith('Signed in to PerkOS as '), asked).toBe(true)
-      expect(startLines(paired(), { ...AT_TERMINAL, account }).lines[5], asked).toBe(asked.replace('Signed in to PerkOS as ', 'Signed in to PerkOS Cloud as '))
+      expect(asked.startsWith('Signed in to PerkOS Cloud as '), asked).toBe(true)
+      expect(startLines(paired(), { ...AT_TERMINAL, account }).lines[5], asked).toBe(asked.replace('Signed in to PerkOS Cloud as ', 'Signed in to PerkOS Cloud as '))
     }
     expect(startLines(paired(), { ...AT_TERMINAL, account: rude }).lines[5]).toBe('Signed in to PerkOS Cloud as [2J0x5…e e7 (Ethereum wallet).')
   })
