@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -162,7 +162,9 @@ describe('linked computers', () => {
     await expect(laptop.ctx.nodes.call(nodeId, 'chats.send', [builder.id, 'direct'], AT_THE_WINDOW)).rejects.toThrow(/not reachable/)
 
     const queued = laptop.ctx.nodes.send(nodeId, builder.id, 'written on the plane', AT_THE_WINDOW)
-    expect(laptop.ctx.nodes.list()[0]?.queued).toEqual([queued])
+    // The list shows the message as it waits, without who wrote it.
+    const { asking: _asking, ...waiting } = queued
+    expect(laptop.ctx.nodes.list()[0]?.queued).toEqual([waiting])
 
     // Back on the network.
     await home.remote?.enable()
@@ -248,7 +250,7 @@ describe('who asks, said with each call to a linked computer', () => {
   const sent = (): Array<{ method: string; asking: unknown }> => {
     const calls: Array<{ method: string; asking: unknown }> = []
     const real = NodeLink.prototype.call
-    vi.spyOn(NodeLink.prototype, 'call').mockImplementation(async function (this: NodeLink, method: string, args?: unknown[], asking?: Asking) {
+    vi.spyOn(NodeLink.prototype, 'call').mockImplementation(async function (this: NodeLink, method: string, args: unknown[], asking: Asking | undefined) {
       calls.push({ method, asking })
       return real.call(this, method, args, asking)
     })
@@ -288,9 +290,17 @@ describe('who asks, said with each call to a linked computer', () => {
     await ask(windowHost, 'bots.list')
     await ask(paired('Phone', 'act'), 'bots.list')
     await ask(paired('Tablet', 'view'), 'bots.list')
-    // A name longer than a statement carries is cut, so the other computer still reads it.
-    await ask(paired('P'.repeat(200), 'act'), 'bots.list')
-    expect(calls.map(each => each.asking)).toEqual([AT_THE_WINDOW, PHONE, LOOKING, { for: { kind: 'person', device: 'P'.repeat(80) }, scope: 'act' }])
+    // A name longer than a statement carries is cut, and one with a line break is made one line, so the other
+    // computer still reads it: it answers, and does not refuse the call for the name.
+    expect(await ask(paired('P'.repeat(200), 'act'), 'bots.list')).toHaveLength(home.ctx.bots.list().length)
+    expect(await ask(paired('Kitchen\ntablet\u2028 ', 'act'), 'bots.list')).toHaveLength(home.ctx.bots.list().length)
+    expect(await ask(paired('\n', 'act'), 'bots.list')).toHaveLength(home.ctx.bots.list().length)
+    expect(calls.map(each => each.asking)).toEqual([
+      AT_THE_WINDOW, PHONE, LOOKING,
+      { for: { kind: 'person', device: 'P'.repeat(80) }, scope: 'act' },
+      { for: { kind: 'person', device: 'Kitchen tablet' }, scope: 'act' },
+      { for: { kind: 'person', device: 'a paired device' }, scope: 'act' },
+    ])
 
     // A message written from a phone waits with who wrote it, and goes with it.
     calls.length = 0
@@ -309,6 +319,11 @@ describe('who asks, said with each call to a linked computer', () => {
     const queued = laptop.ctx.nodes.send(nodeId, builder.id, 'written on the plane', PHONE)
     expect(queued.asking).toEqual(PHONE)
     // Kept where the messages wait, so it holds after the app restarts.
-    expect(laptop.ctx.nodes.list()[0]?.queued[0]?.asking).toEqual(PHONE)
+    const saved = JSON.parse(readFileSync(join(laptop.dataDir, 'nodes', nodeId, 'outbox.json'), 'utf8')) as Array<{ text: string; asking?: Asking }>
+    expect(saved).toMatchObject([{ text: 'written on the plane', asking: PHONE }])
+    // The list every device and computer that may look gets shows the message, and not which device wrote it.
+    const shown = laptop.ctx.nodes.list()[0]?.queued[0]
+    expect(shown).toMatchObject({ text: 'written on the plane', state: 'waiting' })
+    expect(shown).not.toHaveProperty('asking')
   })
 })

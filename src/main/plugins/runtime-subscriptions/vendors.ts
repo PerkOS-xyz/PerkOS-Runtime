@@ -206,6 +206,13 @@ export interface Vendor {
   logoutArgs: string[]
   /** The vendor's own update command, when it has one. */
   updateArgs?: string[]
+  /**
+   * The variables of the app's environment that are this program's own sign-in, for a person who signs it in that
+   * way (a key, or a cloud account) and not with its login. A turn keeps these; every other secret of the app's
+   * environment is kept from it. Names as each vendor documents them; not tried here with a real key.
+   * @param env - the app's environment, since some names count only with a switch set.
+   */
+  signInEnv(env: NodeJS.ProcessEnv): string[]
   /** Explicit model ids only: unknown models keep the review fallback. */
   contextWindows?: Readonly<Record<string, number>>
   /**
@@ -442,6 +449,9 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
   return ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: allowList(allow) } })]
 }
 
+/** Whether a switch of the environment is on: set, and not to a word for off. */
+const switchedOn = (value: string | undefined): boolean => value !== undefined && !/^(|0|false|no|off)$/i.test(value.trim())
+
 export const CLAUDE_CODE: Vendor = {
   // Claude Code's ordinary window stays 200K, even for models with optional 1M support.
   contextWindows: {
@@ -468,6 +478,17 @@ export const CLAUDE_CODE: Vendor = {
   loginOpensBrowser: true,
   logoutArgs: ['auth', 'logout'],
   updateArgs: ['update'],
+  // Its key, its token for a headless sign-in, the key of its client certificate, and the cloud accounts it can
+  // bill instead, each only with its switch on. Names as the program has them; not tried here with a real key.
+  signInEnv: env => [
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_CLIENT_KEY', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE',
+    ...(switchedOn(env['CLAUDE_CODE_USE_BEDROCK']) ? [
+      'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'AWS_SHARED_CREDENTIALS_FILE', 'AWS_WEB_IDENTITY_TOKEN_FILE',
+      'AWS_CONTAINER_CREDENTIALS_FULL_URI', 'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'AWS_CONTAINER_AUTHORIZATION_TOKEN', 'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE',
+    ] : []),
+    ...(switchedOn(env['CLAUDE_CODE_USE_VERTEX']) ? ['GOOGLE_APPLICATION_CREDENTIALS'] : []),
+    ...(switchedOn(env['CLAUDE_CODE_USE_FOUNDRY']) ? ['ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'AZURE_CLIENT_SECRET', 'AZURE_FEDERATED_TOKEN_FILE'] : []),
+  ],
   home: 'CLAUDE_CONFIG_DIR',
   async account(binary, env) {
     const result = await runCli(binary, ['auth', 'status', '--json'], undefined, env)
@@ -553,6 +574,8 @@ export const CODEX: Vendor = {
   loginHosts: ['openai.com', 'chatgpt.com'],
   loginOpensBrowser: true,
   logoutArgs: ['logout'],
+  // A Codex set up with another provider names its key's variable in its own settings: that one is not known here.
+  signInEnv: () => ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'],
   home: 'CODEX_HOME',
   async account(binary, env) {
     const result = await runCli(binary, ['login', 'status'], undefined, env)
@@ -654,6 +677,7 @@ export const GROK: Vendor = {
   install: { detail: 'Install the Grok CLI from xAI and sign in, and your agents can think with Grok.' },
   setup: { text: 'Install the Grok CLI with xAI\'s official installer.', unix: 'curl -fsSL https://x.ai/cli/install.sh | bash', account: 'your SuperGrok or X Premium account (a code appears here to confirm on x.ai)' },
   // With no terminal, `grok login` prints a device code and a link instead of opening the browser.
+  signInEnv: () => ['XAI_API_KEY'],
   loginArgs: ['login', '--device-auth'],
   loginHosts: ['x.ai'],
   loginOpensBrowser: false,

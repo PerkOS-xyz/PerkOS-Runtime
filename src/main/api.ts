@@ -24,7 +24,7 @@ import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
-import { ASKING_NAME, AT_THE_WINDOW, type Asking, type Initiator } from '../shared/initiator'
+import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -89,8 +89,11 @@ const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'ru
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
 
-/** What a linked computer is told when it forwards a merge decision without saying its own window made it. */
-export const WINDOW_DECIDES = 'A merge is accepted by the person at the window of a linked computer. If PerkOS Runtime there is older than here, update it.'
+/**
+ * What a linked computer is told when it forwards a merge decision without saying its own window made it. It is
+ * read at that computer, by the person who pressed the button there: a version from before computers said who asks.
+ */
+export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The computer that merges this project runs a newer version, and takes a merge decision only from a version that says who made it.'
 
 /**
  * Every call a device that may only look can make: each one reads, and none starts, changes or removes anything.
@@ -212,7 +215,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const through = (): Asking => {
     if (host.peer !== undefined) throw new Error(NO_CHAINS)
     if (host.local) return AT_THE_WINDOW
-    return { for: { kind: 'person', device: (host.device ?? 'a paired device').slice(0, ASKING_NAME) }, scope: host.scope ?? 'act' }
+    return { for: { kind: 'person', device: sayable(host.device ?? '') || 'a paired device' }, scope: host.scope ?? 'act' }
   }
   const linkedOnly = (): void => {
     if (device) throw new Error('Only linked computers sync knowledge.')
@@ -548,6 +551,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'knowledge.sync.now': async () => {
       linkedOnly()
+      // It has this computer sync with every computer linked to it: not for one of them to set going.
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
       const online = ctx.nodes.list().filter(node => node.state === 'online')
       return Promise.all(online.map(async node => ({ nodeId: node.id, scopes: await ctx.knowledgeSync.sync(node.id).catch(() => []) })))
     },
@@ -581,7 +586,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // The other computer is told who asks, and keeps the call under what they could do at it.
       return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [], through())
     },
-    'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message'), through()),
+    'nodes.send': (nodeId, botId, message) => {
+      // The message as the list shows it: who wrote it is kept on this computer, for when it goes.
+      const { asking: _asking, ...waiting } = ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message'), through())
+      return waiting
+    },
     'nodes.cancel': (nodeId, messageId) => {
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
       ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))

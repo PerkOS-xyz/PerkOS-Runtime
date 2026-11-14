@@ -22,7 +22,8 @@ const KEEP_LINES = 50
 /**
  * @param options.command - the command line, run by the shell.
  * @param options.cwd - the folder it runs in.
- * @param options.env - variables added to this process's environment.
+ * @param options.env - variables the caller gives the command. They are added to the app's environment, which
+ * goes without the variables that hold a secret (see `agentEnvironment`).
  * @param options.signal - stops the command; the promise rejects with its reason.
  * @param options.timeoutMs - stops the command after this long; it resolves with `timedOut`.
  * @returns how it ended and what it printed last.
@@ -35,7 +36,9 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
     // Bound memory even when a command prints a very long line.
     output = (output + chunk).slice(-KEEP_CHARS).split('\n').slice(-KEEP_LINES).join('\n')
   }
-  const isolated = agentEnvironment({ ...process.env, ...env })
+  // What the caller adds is its own to give; the app's environment goes without its secrets.
+  const isolated = agentEnvironment()
+  Object.assign(isolated.env, env, { GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR })
   try {
     return await new Promise<ShellResult>((resolve, reject) => {
       const child = spawn(command, {
