@@ -70,6 +70,24 @@ describe('what a paired device may do', () => {
     expect(remote.setScope(phone?.id ?? '', 'act').devices[0]?.scope).toBe('act')
   })
 
+  it('says someone may act only while a device that may act is connected: one that may only look cannot answer an approval', async () => {
+    expect(remote.someoneMayAct()).toBe(false)
+    const token = await pair({ name: 'Phone' })
+    const phone = remote.status().devices[0]?.id ?? ''
+    // Paired and not connected: nobody is there.
+    expect(remote.someoneMayAct()).toBe(false)
+    const acting = await connect(token)
+    expect(remote.someoneMayAct()).toBe(true)
+    // Its limits change to looking only: the connection ends, and when it comes back it cannot answer.
+    const ended = new Promise(resolve => acting.socket.once('close', resolve))
+    remote.setScope(phone, 'view')
+    await ended
+    expect(remote.someoneMayAct()).toBe(false)
+    const looking = await connect(token)
+    expect(remote.someoneMayAct()).toBe(false)
+    looking.socket.terminate()
+  })
+
   it('ends an open connection when its limits change, and holds the new ones when the device comes back', async () => {
     const token = await pair({ name: 'Phone' })
     const phone = remote.status().devices[0]?.id ?? ''

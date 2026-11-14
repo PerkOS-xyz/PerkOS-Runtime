@@ -190,6 +190,15 @@ export class RemoteAccess {
         for (const device of this.devices()) if (device.account !== undefined) this.close(device, 'signed-out')
       }),
     ]
+    // A connected device that may act, or a linked computer, can answer an approval asked on this one.
+    const chats = ctx.get('chats')
+    if (chats !== undefined) this.stopAccount.push(chats.watching(() => this.someoneMayAct()))
+  }
+
+  /** @returns true while a paired device that may act, or a linked computer, is connected. One that may only look cannot answer an approval. */
+  someoneMayAct(): boolean {
+    const connected = new Set([...this.sockets.clients].map(client => (client as WebSocket & { deviceId?: string }).deviceId))
+    return this.devices().some(device => connected.has(device.id) && (device.nodeId !== undefined || (device.scope ?? 'act') === 'act'))
   }
 
   /**

@@ -28,7 +28,14 @@ declare module '@deepseek-ai/cordis' {
 
 export interface ChatsConfig {
   dataDir: string
+  /** How long an approval waits for someone who can answer it to appear, when nobody can. For tests. */
+  unwatchedMs?: number
 }
+
+/** How long an approval waits for someone to appear on a computer where nobody can answer it, before it is refused. */
+const UNWATCHED_MS = 60_000
+/** Said to the model and in the chat when an approval is refused because nobody could answer it. */
+export const NOBODY_HERE = 'Nobody was here to allow this: no window is open on this computer and no device that may act is connected. It was refused. Ask again when someone is.'
 
 /** A conversation and who answers in it. */
 export interface ChatThread {
@@ -96,10 +103,48 @@ export class Chats extends Service {
   private readonly running = new Map<string, AbortController>()
   private readonly briefs = new Set<(bot: Bot) => string>()
   /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
-  private readonly pendingApprovals = new Map<string, (allow: boolean) => void>()
+  private readonly pendingApprovals = new Map<string, (allow: boolean, why?: string) => void>()
+  /** Who could answer an approval: each says whether someone it knows of can, right now. */
+  private readonly watchers = new Set<() => boolean>()
+  private readonly unwatchedMs: number
+
+  /**
+   * Say who could answer an approval on this computer: the app's window, a paired device that may act, a linked
+   * computer. With none registered the chat behaves as it always did.
+   * @param someone - true while someone this caller knows of could answer.
+   * @returns how to take it back.
+   */
+  watching(someone: () => boolean): () => void {
+    this.watchers.add(someone)
+    return () => { this.watchers.delete(someone) }
+  }
+
+  /** True when someone could answer an approval right now, or when nobody ever said who could. */
+  private watched(): boolean {
+    return this.watchers.size === 0 || [...this.watchers].some(someone => someone())
+  }
+
+  /**
+   * An approval started asking. On a computer that runs by itself, with no window and no device that may act,
+   * it would wait for nobody: it is given a moment for someone to appear and then refused, with the reason said
+   * to the model and in the chat, so the agent goes on with what it can do.
+   * @param approvalId - the approval.
+   * @param say - writes one line in the chat.
+   */
+  private unwatched(approvalId: string, say: (text: string) => void): void {
+    if (this.watched()) return
+    const timer = setTimeout(() => {
+      // Answered meanwhile, or someone is here now and can answer.
+      if (this.watched() || (!this.pendingApprovals.has(approvalId) && this.ctx.get('engine')?.asks(approvalId) !== true)) return
+      say(NOBODY_HERE)
+      this.answer(approvalId, false, NOBODY_HERE)
+    }, this.unwatchedMs)
+    timer.unref()
+  }
 
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
+    this.unwatchedMs = config.unwatchedMs ?? UNWATCHED_MS
     this.dir = join(config.dataDir, 'chats')
     this.foldersFile = join(config.dataDir, 'folders.json')
     this.accessFile = join(config.dataDir, 'access.json')
@@ -252,11 +297,11 @@ export class Chats extends Service {
    * @param approvalId - from the approval event.
    * @param allow - true lets the tool go further once.
    */
-  answer(approvalId: string, allow: boolean): void {
+  answer(approvalId: string, allow: boolean, why?: string): void {
     const runtime = this.pendingApprovals.get(approvalId)
     if (runtime !== undefined) {
       this.pendingApprovals.delete(approvalId)
-      runtime(allow)
+      runtime(allow, why)
       return
     }
     this.ctx.get('engine')?.answer(approvalId, allow)
@@ -425,6 +470,7 @@ export class Chats extends Service {
             if (chunk.answer !== undefined) {
               asked.add(chunk.approval.id)
               this.pendingApprovals.set(chunk.approval.id, chunk.answer)
+              this.unwatched(chunk.approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
             } else {
               this.pendingApprovals.delete(chunk.approval.id)
             }
@@ -521,7 +567,10 @@ export class Chats extends Service {
           afterTool = true
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
-        onApproval: approval => emit({ type: 'turn/approval', botId, chatId, turnId, approval }),
+        onApproval: approval => {
+          emit({ type: 'turn/approval', botId, chatId, turnId, approval })
+          if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
+        },
         onIdentity: model => this.ctx.bots.observe(botId, { model }),
         onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
       })

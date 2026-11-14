@@ -225,6 +225,11 @@ export class Engine extends Service {
     this.waiting.get(approvalId)?.(allow)
   }
 
+  /** @returns true while this approval still waits for an answer. */
+  asks(approvalId: string): boolean {
+    return this.waiting.has(approvalId)
+  }
+
   /**
    * Start the conversation's next turn in a new session, such as after the chat is cleared or its folder changes.
    * @param chatId - the conversation.

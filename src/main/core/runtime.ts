@@ -19,7 +19,7 @@ export type RuntimeChunk =
    * The approval starts in `asking` and comes again with a settled state. On `asking`
    * the chunk carries an `answer` closure chats routes to from the API.
    */
-  | { type: 'approval'; approval: ApprovalView; answer?: (allow: boolean) => void }
+  | { type: 'approval'; approval: ApprovalView; answer?: (allow: boolean, why?: string) => void }
 
 export interface RuntimeChatRequest {
   bot: Bot
