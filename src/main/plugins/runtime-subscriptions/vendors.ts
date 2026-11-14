@@ -659,7 +659,9 @@ export const GROK: Vendor = {
   loginOpensBrowser: false,
   logoutArgs: ['logout'],
   updateArgs: ['update'],
-  // Named in the program itself; not in its help. Not tried with a real sign-in.
+  // Named in the program itself; not in its help. Tried with the real program on 2026-11-14: with an empty
+  // folder here it says it is not signed in, while the person's own stays signed in. Signing in inside that folder
+  // was not tried.
   home: 'GROK_HOME',
   async account(binary, env) {
     const result = await runCli(binary, ['models'], undefined, env)

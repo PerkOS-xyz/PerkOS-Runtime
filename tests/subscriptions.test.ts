@@ -330,6 +330,248 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
     await ctx.fiber.dispose()
   })
 
+  describe('with a sign-in of their own for the agents', () => {
+    /**
+     * A program that keeps its sign-in in its home folder and writes down each run with the home it ran in. Files
+     * in the test's folder change how it behaves: `slow` makes its status read, its sign-in and its turns take a
+     * moment, `fail-login` makes its sign-in fail, `limit` makes its turns say the plan's limit was reached.
+     */
+    const homed = (name: string): void => fakeCli(name, `
+home="\${CLAUDE_CONFIG_DIR:-personal}"
+echo "$1 $2 $home" >> "${dir}/${name}.runs"
+if [ "$1" = "--version" ]; then echo '2.1.0'; exit 0; fi
+if [ "$1" = "update" ]; then exit 0; fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if [ -f "${dir}/slow" ]; then sleep 0.4; fi
+  if [ "$home" = "personal" ] || [ -f "$home/auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; else echo '{"loggedIn":false}'; fi
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  if [ -f "${dir}/slow" ]; then sleep 0.5; fi
+  if [ -f "${dir}/fail-login" ]; then exit 1; fi
+  echo signed-in > "$home/auth"; exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "logout" ]; then rm -f "$home/auth"; exit 0; fi
+if [ -f "${dir}/slow" ]; then sleep 0.4; fi
+if [ -f "${dir}/limit" ]; then echo '{"type":"result","subtype":"success","is_error":true,"result":"You have hit your usage limit."}'; exit 0; fi
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+    const runs = (name: string): string[] => readFileSync(join(dir, `${name}.runs`), 'utf8').trim().split('\n')
+    const own = (): string => join(dir, 'accounts', 'claude-code')
+    const ids = (status: { actions: Array<{ id: string }> }): string[] => status.actions.map(action => action.id)
+    /** Sign the agents in, in their own home, and wait for the card to say so. */
+    const signIn = async (ctx: Context): Promise<void> => {
+      const runtime = ctx.runtimes.get('claude-code')
+      await runtime?.act?.('login')
+      for (let turn = 0; turn < 100 && !existsSync(join(own(), 'auth')); turn += 1) await new Promise(resolve => setTimeout(resolve, 20))
+      await runtime?.act?.('check')
+      for (let turn = 0; turn < 100 && (await runtime?.status())?.cli?.signedIn !== true; turn += 1) await new Promise(resolve => setTimeout(resolve, 20))
+    }
+
+    it('always offers the way back to the person\'s own sign-in: disconnected and signed out too', async () => {
+      homed('way-back')
+      const ctx = await core([as(CLAUDE_CODE, 'way-back')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      await runtime.act?.('own-home')
+      await signIn(ctx)
+      expect((await runtime.status()).state).toBe('ready')
+
+      // Disconnected: the card is about the agents' sign-in, says so, and offers the person's own.
+      await runtime.act?.('disconnect')
+      const disconnected = await runtime.status()
+      expect(ids(disconnected)).toEqual(['connect', 'logout', 'shared-home'])
+      expect(disconnected.detail).toContain('This is the sign-in your agents have of their own here, apart from yours.')
+
+      // Signed out: it is the agents' sign-in that ends, in their home. The person's own is not touched.
+      await runtime.act?.('logout')
+      expect(runs('way-back')).toContain(`auth logout ${own()}`)
+      expect(runs('way-back')).not.toContain('auth logout personal')
+      expect(existsSync(join(own(), 'auth'))).toBe(false)
+      const signedOut = await runtime.status()
+      expect(ids(signedOut)).toEqual(['login', 'check', 'shared-home'])
+      expect(signedOut.detail).toBe('Not connected. Your agents have a sign-in of their own to Claude Code here, apart from yours, and it is not signed in. Sign in for them, then connect it here.')
+
+      // One press, and the card is the person's own sign-in again, which was signed in all along.
+      await runtime.act?.('shared-home')
+      const back = await runtime.status()
+      expect(ids(back)).toEqual(['connect', 'logout'])
+      expect(back.detail).not.toContain('of their own')
+      expect(JSON.parse(readFileSync(join(dir, 'subscriptions.json'), 'utf8'))).not.toHaveProperty('ownHome')
+      await ctx.fiber.dispose()
+    })
+
+    it('says the cards of the person\'s own sign-in as before, with no switch on them', async () => {
+      homed('as-before')
+      const ctx = await core([as(CLAUDE_CODE, 'as-before')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      await runtime.act?.('disconnect')
+      const disconnected = await runtime.status()
+      expect(ids(disconnected)).toEqual(['connect', 'logout'])
+      expect(disconnected.detail).toBe('Signed in with Claude Max. Connect it so your agents on this computer can use your plan.')
+      await ctx.fiber.dispose()
+    })
+
+    it('runs every read and every turn in the agents\' home, and the update as the person runs it', async () => {
+      homed('every-run')
+      const ctx = await core([as(CLAUDE_CODE, 'every-run')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      await runtime.act?.('own-home')
+      await signIn(ctx)
+      writeFileSync(join(dir, 'every-run.runs'), '')
+      expect(await answer(ctx, 'claude-code')).toBe('OK')
+      // The version read and the turn itself.
+      expect(runs('every-run').filter(line => line.startsWith('--version'))).toEqual([`--version  ${own()}`])
+      expect(runs('every-run').every(line => line.endsWith(` ${own()}`))).toBe(true)
+      // Updating is of the program both sign-ins share: it is not sent to look for it in the agents' home.
+      await runtime.act?.('update')
+      expect(runs('every-run').at(-1)).toBe('update  personal')
+      await ctx.fiber.dispose()
+    })
+
+    it('goes before a home the app itself was started with, and leaves that one alone when the person uses their own', async () => {
+      homed('preset')
+      vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'started-with'))
+      try {
+        const ctx = await core([as(CLAUDE_CODE, 'preset')])
+        const runtime = ctx.runtimes.get('claude-code')!
+        // The person's own sign-in is wherever their environment says it is.
+        await runtime.status()
+        expect(runs('preset').at(-1)).toBe(`auth status ${join(dir, 'started-with')}`)
+        await runtime.act?.('own-home')
+        await runtime.status()
+        expect(runs('preset').at(-1)).toBe(`auth status ${own()}`)
+        await ctx.fiber.dispose()
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    })
+
+    it('does not take a status read of the other sign-in, still on its way at the switch, for this one\'s', async () => {
+      homed('in-flight')
+      const ctx = await core([as(CLAUDE_CODE, 'in-flight')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      writeFileSync(join(dir, 'slow'), '')
+      // A read of the person's own sign-in begins, and before it ends the person moves the agents to their own.
+      const early = runtime.status()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      await runtime.act?.('own-home')
+      // Neither the card that was being made, nor one asked for while that read is still on its way, nor the next
+      // one says ready: that home was never signed in.
+      const during = runtime.status()
+      expect((await early).state).toBe('needs-setup')
+      expect((await during).state).toBe('needs-setup')
+      const next = await runtime.status()
+      expect(next.state).toBe('needs-setup')
+      expect(ids(next)).toEqual(['login', 'check', 'shared-home'])
+      expect(runs('in-flight')).toContain(`auth status ${own()}`)
+      // And the other way: back to the person's own while a read of the agents' is on its way.
+      await runtime.act?.('check')
+      const late = runtime.status()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      await runtime.act?.('shared-home')
+      expect((await late).state).toBe('ready')
+      expect((await runtime.status()).state).toBe('ready')
+      await ctx.fiber.dispose()
+    })
+
+    it('names the agents\' home in the command for a terminal, which knows nothing of it', async () => {
+      homed('hint')
+      const ctx = await core([as(CLAUDE_CODE, 'hint')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      expect((await runtime.status()).cli?.login).toBe('hint auth login --claudeai')
+      await runtime.act?.('own-home')
+      const command = `CLAUDE_CONFIG_DIR='${own()}' hint auth login --claudeai`
+      expect((await runtime.status()).cli?.login).toBe(command)
+      // A sign-in that fails says the same command: run as it is, it signs in the agents' home and not the person's.
+      writeFileSync(join(dir, 'fail-login'), '')
+      await runtime.act?.('login')
+      for (let turn = 0; turn < 100 && !(await runtime.status()).detail.startsWith('Signing in did not finish.'); turn += 1) await new Promise(resolve => setTimeout(resolve, 20))
+      expect((await runtime.status()).detail).toBe(`Signing in did not finish. Run \`${command}\` in a terminal, then press Check again.`)
+      // What was known of one sign-in is dropped at the switch: the failure was of the agents' sign-in.
+      await runtime.act?.('shared-home')
+      expect((await runtime.status()).state).toBe('ready')
+      await runtime.act?.('own-home')
+      expect((await runtime.status()).detail).toBe('Your agents have a sign-in of their own to Claude Code here, apart from yours, and it is not signed in yet. Sign in for them; your browser opens to finish.')
+      await ctx.fiber.dispose()
+    })
+
+    it('drops a rest for the plan\'s limit at the switch: the other sign-in may be another plan', async () => {
+      homed('rested')
+      const ctx = await core([as(CLAUDE_CODE, 'rested')])
+      const runtime = ctx.runtimes.get('claude-code')!
+      writeFileSync(join(dir, 'limit'), '')
+      await expect(answer(ctx, 'claude-code')).rejects.toThrow(/usage limit/)
+      expect((await runtime.status()).state).toBe('busy')
+      rmSync(join(dir, 'limit'))
+      await runtime.act?.('own-home')
+      expect((await runtime.status()).state).toBe('needs-setup')
+      await runtime.act?.('shared-home')
+      expect((await runtime.status()).state).toBe('ready')
+
+      // A turn still running at the switch ends in the sign-in it began with: what it says of that one's limit is
+      // not put on the other.
+      writeFileSync(join(dir, 'limit'), '')
+      writeFileSync(join(dir, 'slow'), '')
+      const turn = answer(ctx, 'claude-code').then(() => 'answered', () => 'failed')
+      await new Promise(resolve => setTimeout(resolve, 150))
+      await runtime.act?.('own-home')
+      expect(await turn).toBe('failed')
+      rmSync(join(dir, 'slow'))
+      // The agents' own sign-in is not resting: it is only not signed in.
+      expect((await runtime.status()).state).toBe('needs-setup')
+      await runtime.act?.('shared-home')
+      expect((await runtime.status()).state).toBe('ready')
+      await ctx.fiber.dispose()
+    })
+
+    it('ends a sign-in that was on its way for the other sign-in, at the switch', async () => {
+      homed('half-way')
+      const ctx = await core([as(CLAUDE_CODE, 'half-way')], undefined, [])
+      const runtime = ctx.runtimes.get('claude-code')!
+      await runtime.act?.('connect')
+      await runtime.act?.('own-home')
+      writeFileSync(join(dir, 'slow'), '')
+      // The agents' sign-in begins, and before it ends the person goes back to their own.
+      await runtime.act?.('login')
+      expect((await runtime.status()).state).toBe('busy')
+      rmSync(join(dir, 'slow'))
+      await runtime.act?.('shared-home')
+      // The card is the person's own at once, and that sign-in is stopped: it does not finish behind their back.
+      expect((await runtime.status()).state).toBe('ready')
+      await new Promise(resolve => setTimeout(resolve, 800))
+      expect(existsSync(join(own(), 'auth'))).toBe(false)
+      expect((await runtime.status()).state).toBe('ready')
+      await ctx.fiber.dispose()
+    })
+
+    it('sets the home\'s mode again when the folder was already there with a wider one', async () => {
+      homed('wide')
+      mkdirSync(own(), { recursive: true })
+      chmodSync(own(), 0o755)
+      const ctx = await core([as(CLAUDE_CODE, 'wide')])
+      await ctx.runtimes.get('claude-code')?.act?.('own-home')
+      await ctx.runtimes.get('claude-code')?.status()
+      expect(statSync(own()).mode & 0o777).toBe(0o700)
+      await ctx.fiber.dispose()
+    })
+
+    it('reads Codex and Grok in their own homes too', async () => {
+      fakeCli('homed-codex', `echo "$1 $2 \${CODEX_HOME:-personal}" >> "${dir}/homed-codex.runs"\nif [ "$1" = "login" ]; then echo 'Logged in using ChatGPT'; exit 0; fi`)
+      fakeCli('homed-grok', `echo "$1 $2 \${GROK_HOME:-personal}" >> "${dir}/homed-grok.runs"\necho "Default model: grok-4.6"; echo "  * grok-4.6 (default)"`)
+      const ctx = await core([as(CODEX, 'homed-codex'), as(GROK, 'homed-grok')])
+      for (const id of ['codex', 'grok']) {
+        await ctx.runtimes.get(id)?.status()
+        expect(runs(`homed-${id}`).every(line => line.endsWith(' personal')), id).toBe(true)
+        await ctx.runtimes.get(id)?.act?.('own-home')
+        writeFileSync(join(dir, `homed-${id}.runs`), '')
+        await ctx.runtimes.get(id)?.status()
+        expect(runs(`homed-${id}`).length, id).toBeGreaterThan(0)
+        expect(runs(`homed-${id}`).every(line => line.endsWith(` ${join(dir, 'accounts', id)}`)), id).toBe(true)
+      }
+      await ctx.fiber.dispose()
+    })
+  })
+
   it('offers no separate sign-in for a vendor whose program cannot move its home, and names the variable for the three that can', async () => {
     fakeCli('fixed-claude', `
 if [ "$1" = "auth" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'; exit 0; fi
