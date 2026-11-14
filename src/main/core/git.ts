@@ -6,10 +6,10 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
-import { realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
@@ -55,11 +55,49 @@ export async function git(folder: string, args: readonly string[], timeoutMs?: n
   isolated.env.LC_ALL = 'C'
   isolated.env.LANG = 'C'
   try {
-    // Read filter names as data, then override every executable driver before touching files.
-    const config = await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', 'config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'], folder, timeoutMs, isolated.env, signal)
-    const overrides = config.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
-    return await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args)], folder, timeoutMs, isolated.env, signal)
+    // Read as data, before touching files, everything in the repository's config that runs a program or moves
+    // the work when git works: content filters, hooks written in the config, merge drivers, and a work folder
+    // set somewhere else. An agent can write that config.
+    const config = await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', 'config', '-z', '--get-regexp', PROGRAMS_IN_CONFIG], folder, timeoutMs, isolated.env, signal)
+    const names = [...new Set(config.stdout.split('\0').map(entry => entry.split('\n')[0] ?? '').filter(name => name !== ''))]
+    if (names.includes('core.worktree') && await worksElsewhere(folder, isolated.env)) return refused(WORKS_ELSEWHERE)
+    const overrides = [...new Set(names.flatMap(name => {
+      if (name.startsWith('filter.')) return [name + (name.endsWith('.required') ? '=false' : '=')]
+      // A merge driver is replaced by git's own merge of a file, run as a driver: with no command at all git
+      // would not merge the file, and every merge of it would stop as a conflict.
+      if (name.startsWith('merge.')) return [`${name}="${gitBinary().replaceAll('"', '\\"')}" merge-file -q --marker-size=%L %A %O %B`]
+      // `core.hooksPath` only covers the hooks folder: one written in the config is switched off by its name.
+      if (name.startsWith('hook.')) return [`${name.replace(/\.(event|command)$/, '')}.enabled=false`]
+      return []
+    }))].flatMap(setting => ['-c', setting])
+    return await run(gitBinary(), [
+      '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
+      // A merge that checks signatures runs the program the config names for it.
+      '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
+      ...overrides, ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
+    ], folder, timeoutMs, isolated.env, signal)
   } finally { isolated.dispose() }
+}
+
+/** What a person is told when a repository's settings put its files in another folder than the one they are in. */
+const WORKS_ELSEWHERE = 'This repository\'s settings send its files to another folder (core.worktree). Remove that setting to work on it here.'
+
+/** What in a repository's config runs a program when git works, or moves where its files go. */
+const PROGRAMS_IN_CONFIG = '^(filter\\..*\\.(clean|smudge|process|required)|hook\\..*\\.(event|command)|merge\\..*\\.driver|core\\.worktree)$'
+
+/**
+ * Whether git would put this folder's files somewhere other than the folder they are in. A repository's config can
+ * name another work folder; a repository inside another one names its own, which is no move.
+ * @param folder - a folder inside the work.
+ * @param env - the environment git runs with.
+ */
+async function worksElsewhere(folder: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const top = await run(gitBinary(), ['-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'], folder, undefined, env)
+  // A repository with no work folder has nowhere to send files.
+  if (top.code !== 0 || top.stdout.trim() === '') return false
+  let here = realpathSync(folder)
+  while (!existsSync(join(here, '.git')) && dirname(here) !== here) here = dirname(here)
+  try { return realpathSync(top.stdout.trim()) !== here } catch { return true }
 }
 
 /** A failed run with one sentence, for the callers that show git's first line. */
@@ -76,14 +114,18 @@ const refused = (sentence: string): Run => ({ code: 1, stdout: '', stderr: sente
  * @param folder - the repository's folder, for an address that is a folder next to it.
  * @returns the address and whether it is GitHub, or undefined when it is none the host fetches from.
  */
-export function originAddress(url: string, folder: string): { url: string; github: boolean } | undefined {
+export function originAddress(url: string, folder: string): { url: string; github: boolean; repo?: string } | undefined {
   const text = url.trim()
   // One line, and nothing git would read as an option or as a remote helper.
   // eslint-disable-next-line no-control-regex
   if (text === '' || text.startsWith('-') || /[\u0000-\u001f\u007f]/.test(text)) return undefined
-  const repo = githubRepo(text)
-  if (repo !== undefined) return { url: `https://github.com/${repo}.git`, github: true }
-  if (/^(https?|ssh|git|file):\/\/[^\s]+$/i.test(text)) return { url: text, github: false }
+  // GitHub, however it is written: with a port, a user, no user, over http. One address is used for all of them.
+  const hub = /^(?:https?|ssh|git):\/\/(?:[^@/\s]*@)?github\.com(?::\d+)?\/+([\w-]+)\/([\w.-]+?)(?:\.git)?\/*$/i.exec(text) ?? /^(?:[^@/:\s]+@)?github\.com:\/*([\w-]+)\/([\w.-]+?)(?:\.git)?\/*$/i.exec(text)
+  if (hub !== null && hub[2] !== '.' && hub[2] !== '..') return { url: `https://github.com/${hub[1]}/${hub[2]}.git`, github: true, repo: `${hub[1]}/${hub[2]}` }
+  // Something at GitHub that is no repository's address is not guessed at.
+  if (/(^|[@/])github\.com([:/]|$)/i.test(text)) return undefined
+  // The scheme in small letters, as git knows it: any other spelling makes git look for a program of that name.
+  if (/^(https?|ssh|git|file):\/\/[^\s]+$/.test(text)) return { url: text, github: false }
   if (isAbsolute(text)) return { url: text, github: false }
   if (text.includes('::')) return undefined
   // `user@host:path`, as ssh writes it. A host is letters, digits, dots and dashes, and does not start with a dash.
@@ -96,6 +138,49 @@ export function originAddress(url: string, folder: string): { url: string; githu
 /** The parts of a repository a clean folder shares with it, so that what is brought lands in the repository itself. */
 const SHARED = ['objects', 'refs', 'packed-refs', 'shallow', 'reftable'] as const
 
+/** Where the folders the host makes for its own git work go. The system's temporary folder until the app names one. */
+let hostFolder: string | undefined
+
+/**
+ * Name the folder the host makes its own git folders in: one of the app's own, which an agent kept to its work
+ * folder cannot write. In the shared temporary folder, another program of the same person could add to a folder's
+ * settings while git reads them. What an earlier run left there is removed.
+ * @param folder - a folder of the app's data; undefined to go back to the system's temporary folder.
+ */
+export function setHostFolder(folder: string | undefined): void {
+  hostFolder = folder
+  if (folder === undefined) return
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') chmodSync(folder, 0o700)
+  for (const name of readdirSync(folder)) if (name.startsWith('perkos-')) rmSync(join(folder, name), { recursive: true, force: true })
+}
+
+/** A new folder for one piece of the host's git work. */
+const hostTemp = (prefix: string): Promise<string> => mkdtemp(join(hostFolder ?? tmpdir(), prefix))
+
+/** Whether a path is the folder or inside it, both as they really are on disk. */
+const inside = (path: string, folder: string): boolean => path === folder || path.startsWith(folder + sep)
+
+/**
+ * Whether anything under a part of the repository is a link that leads out of the repository. The host writes
+ * through these names: a link put there by an agent would have it write into another repository on this computer.
+ * @param path - the part: a folder or a file.
+ * @param home - the repository's own folder, as it really is on disk.
+ * @param depth - how many folders down to look. The refs are looked at whole, since that is where a branch is
+ * moved; the objects one folder down, since a repository can hold very many and a link there only adds files.
+ */
+function leadsOut(path: string, home: string, depth: number): boolean {
+  const found = lstatSync(path, { throwIfNoEntry: false })
+  if (found === undefined) return false
+  if (found.isSymbolicLink()) {
+    try { return !inside(realpathSync(path), home) } catch { return true }
+  }
+  return depth > 0 && found.isDirectory() && readdirSync(path).some(name => leadsOut(join(path, name), home, depth - 1))
+}
+
+/** What the person is told when GitHub does not let this computer read a repository. */
+const signInToGitHub = (repo: string): string => `GitHub did not let this computer read ${repo}. Sign in to GitHub here with an account that can read it: run \`gh auth login\` in a terminal.`
+
 /**
  * Run `git fetch`, `git ls-remote` or `git pull --ff-only` against the project's origin, as the host and with the
  * host's sign-in, without loading anything an agent can write.
@@ -107,10 +192,19 @@ const SHARED = ['objects', 'refs', 'packed-refs', 'shallow', 'reftable'] as cons
  * the repository's objects and refs: what is fetched lands in the repository, and nothing of the repository's
  * own settings is read. The address is read from the config as data and checked (see `originAddress`).
  *
+ * The shared parts are the repository's own: a part that is a link out of it, or has one inside, is refused, so
+ * the host never writes into another repository on an agent's word. That folder is made in a folder of the app's
+ * (see `setHostFolder`), and git is told to do no housekeeping from it: it does not see the worktrees' own heads
+ * and would take their work for unused.
+ *
+ * GitHub is reached at its https address with `gh` as the only helper. When that is refused, as for a person who
+ * reads their repositories with an ssh key and never signed in with `gh`, it is tried once more at GitHub's ssh
+ * address, still with no setting of the repository.
+ *
  * Checked with git 2.54 on macOS: refs kept loose and packed, a pruned branch, a linked worktree, and a
- * repository with an ssh command, a monitor, a credential helper, a hook and a rewritten address planted in it.
- * Not tried on Windows, where sharing a file needs a link the system may refuse: there the packed refs are
- * copied, and a branch the origin dropped may stay listed until the next fetch that can link.
+ * repository with an ssh command, a monitor, a credential helper, hooks in a folder and in the config, and a
+ * rewritten address planted in it. Not tried on Windows, where sharing a file needs a link the system may refuse:
+ * there the packed refs are copied, and a branch the origin dropped may stay listed until a fetch that can link.
  *
  * @param folder - the project's folder or a task's worktree.
  * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
@@ -125,9 +219,12 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
   if (command === 'pull') {
     if (!flags.includes('--ff-only') || words.length > 0) throw new Error('The host only pulls when the branch can move forward without a merge.')
     // What the branch follows, read as data: only a branch of origin is brought.
-    const branch = (await git(folder, ['symbolic-ref', '--quiet', '--short', 'HEAD'])).stdout.trim()
+    const head = await git(folder, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+    if (head.stderr === WORKS_ELSEWHERE) return head
+    const branch = head.stdout.trim()
     const [remote, merge] = branch === '' ? [] : await Promise.all(['remote', 'merge'].map(async key => (await git(folder, ['config', '--get', `branch.${branch}.${key}`])).stdout.trim()))
     const name = merge?.startsWith('refs/heads/') === true ? merge.slice('refs/heads/'.length) : ''
+    if (remote !== undefined && remote !== '' && remote !== 'origin') return refused(`This branch follows ${remote.slice(0, 60)}, not origin. This computer brings from origin only: bring it up to date in a terminal.`)
     if (remote !== 'origin' || name === '' || (await git(folder, ['check-ref-format', `refs/heads/${name}`])).code !== 0) return refused('This branch does not follow a branch of origin, so there is nothing to bring it up to date from.')
     const fetched = await fromOrigin(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${name}:refs/remotes/origin/${name}`], timeoutMs)
     if (fetched.code !== 0) return fetched
@@ -136,8 +233,9 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
   if (words[0] !== 'origin') throw new Error('The host brings from origin only.')
   const refs = words.slice(1)
 
-  const [common, origin, objectFormat, refStorage] = await Promise.all([
+  const [common, own, origin, objectFormat, refStorage] = await Promise.all([
     git(folder, ['rev-parse', '--git-common-dir']),
+    git(folder, ['rev-parse', '--absolute-git-dir']),
     git(folder, ['config', '--get', 'remote.origin.url']),
     git(folder, ['config', '--get', 'extensions.objectformat']),
     git(folder, ['config', '--get', 'extensions.refstorage']),
@@ -152,16 +250,24 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
   const extensions = [...(hash === '' ? [] : [`\tobjectformat = ${hash}`]), ...(storage === '' ? [] : [`\trefstorage = ${storage}`])]
 
   const shared = realpathSync(resolve(folder, common.stdout.trim()))
-  const clean = await mkdtemp(join(tmpdir(), 'perkos-origin-'))
+  // A worktree's own folder sits inside the repository it belongs to. One that names another repository as its
+  // own would have the host bring that repository's origin into it.
+  const gitDir = own.code === 0 ? realpathSync(own.stdout.trim()) : shared
+  if (gitDir !== shared && dirname(gitDir) !== join(shared, 'worktrees')) return refused('This folder\'s work belongs to another repository than the one it is in. This computer does not bring into it.')
+  if (SHARED.some(name => leadsOut(join(shared, name), shared, name === 'objects' ? 1 : 64))) return refused('This repository keeps its objects or its branches through a link to another place on this computer. This computer does not bring into it.')
+
+  const clean = await hostTemp('perkos-origin-')
   try {
     await writeFile(join(clean, 'HEAD'), 'ref: refs/heads/perkos-host-brings\n')
     await writeFile(join(clean, 'config'), `[core]\n\trepositoryformatversion = ${extensions.length > 0 ? 1 : 0}\n\tbare = true\n${extensions.length > 0 ? `[extensions]\n${extensions.join('\n')}\n` : ''}`)
     for (const name of SHARED) {
       const target = join(shared, name)
       const found = statSync(target, { throwIfNoEntry: false })
-      if (found === undefined) continue
+      // The two files are linked also when the repository has none yet: one that git writes then is the repository's.
+      if (found === undefined && name !== 'packed-refs' && name !== 'shallow') continue
       // A folder is linked as a junction on Windows, which needs no special right there.
-      await symlink(target, join(clean, name), found.isDirectory() ? 'junction' : 'file').catch(async (error: unknown) => {
+      await symlink(target, join(clean, name), found?.isDirectory() === true ? 'junction' : 'file').catch(async (error: unknown) => {
+        if (found === undefined) return
         if (found.isDirectory()) throw error
         await copyFile(target, join(clean, name))
       })
@@ -174,14 +280,22 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
       // No housekeeping from here: this folder does not see the worktrees' own heads, and would take their work for unused.
       '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'fetch.writeCommitGraph=false',
     ]
-    if (address.github) {
-      // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
-      Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' })
-      const gh = findCli('gh')
-      settings.push('-c', 'credential.helper=', ...(gh === undefined ? [] : ['-c', `credential.helper=!"${gh.replaceAll('"', '\\"')}" auth git-credential`]))
-    }
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
-    return await run(gitBinary(), [`--git-dir=${clean}`, ...settings, command ?? '', ...flags, '--end-of-options', address.url, ...spec], clean, timeoutMs, env)
+    const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
+      `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
+    ], clean, timeoutMs, env)
+    if (!address.github) return await bring(address.url, [])
+
+    // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
+    Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' })
+    const gh = findCli('gh')
+    const first = await bring(address.url, ['-c', 'credential.helper=', ...(gh === undefined ? [] : ['-c', `credential.helper=!"${gh.replaceAll('"', '\\"')}" auth git-credential`])])
+    if (first.code === 0 || !/could not read Username|terminal prompts disabled|Authentication failed|Repository not found|returned error: 40[134]/i.test(first.stderr)) return first
+    // Not let in over https. A person who reads GitHub with an ssh key is let in there: the same repository, at
+    // GitHub's ssh address, with ssh told never to stop and ask.
+    Object.assign(env, { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
+    const second = await bring(`git@github.com:${address.repo}.git`, [])
+    return second.code === 0 ? second : refused(signInToGitHub(address.repo ?? 'the repository'))
   } finally { await rm(clean, { recursive: true, force: true }) }
 }
 
@@ -355,7 +469,7 @@ export async function gitPush(folder: string, destination?: { github: string; br
   if (objects.code !== 0) throw failure(objects, 'Git could not find the commit objects.')
   // No repository, global or system config from the writable worktree is loaded.
   // The host's gh is the only credential helper; URL rewrites and pushurl cannot redirect it.
-  const isolated = await mkdtemp(join(tmpdir(), 'perkos-push-'))
+  const isolated = await hostTemp('perkos-push-')
   const env = { ...process.env }
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
   Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OBJECT_DIRECTORY: resolve(folder, objects.stdout.trim()) })

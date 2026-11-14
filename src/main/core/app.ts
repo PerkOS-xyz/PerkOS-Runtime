@@ -10,6 +10,7 @@ import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { withheldNote } from './agent-env'
+import { setHostFolder } from './git'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -71,6 +72,8 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
   await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  // The host's own git folders go in the app's data, not in the temporary folder every program of the person shares.
+  setHostFolder(join(options.dataDir, 'host-git'))
   ctx.log.write('info', 'node.online')
   // Said once, by name: when a command of a project misses a variable it used to find, this is where to look.
   const withheld = withheldNote()

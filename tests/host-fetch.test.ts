@@ -3,18 +3,21 @@
  * ssh command, a file-system monitor, a credential helper, a hook, a rewritten address or a remote helper.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { git, gitMergeBase, gitPull, originAddress } from '../src/main/core/git'
+import { basename, join, resolve } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { git, gitMergeBase, gitPull, originAddress, setHostFolder } from '../src/main/core/git'
 
 let dir: string
 const clean = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
-/** Run git as a person would in a terminal: the repository's own settings and hooks apply. */
-const plain = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, env: clean, encoding: 'utf8', stdio: 'pipe' }).trim()
-/** The same, for a command that may fail: the planted settings make some of them fail on purpose. */
-const attempt = (cwd: string, ...args: string[]): void => { try { plain(cwd, ...args) } catch { /* what it left behind is what is looked at */ } }
+const PLANTED_HOOKS = ['reference-transaction', 'post-merge', 'post-checkout', 'post-index-change', 'pre-merge-commit', 'post-commit']
+/** What switches off everything `plant` plants, so that the test's own git commands leave no mark of theirs. */
+const QUIET = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'merge.verifySignatures=false', ...PLANTED_HOOKS.flatMap(hook => ['-c', `hook.agent-${hook}.enabled=false`])]
+/** Run git for the test itself: what it sets up and what it looks at. Nothing planted runs. */
+const plain = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...QUIET, ...args], { cwd, env: clean, encoding: 'utf8', stdio: 'pipe' }).trim()
+/** Run git as a person would in a terminal, and as the host did before: the repository's own settings and hooks apply. It may fail: what it left behind is what is looked at. */
+const attempt = (cwd: string, ...args: string[]): void => { try { execFileSync('git', args, { cwd, env: clean, stdio: 'pipe' }) } catch { /* the planted settings make some of them fail on purpose */ } }
 /** The files planted lines leave when they run. */
 const ran = (): string[] => readdirSync(dir).filter(name => name.startsWith('RAN-')).sort()
 
@@ -25,8 +28,10 @@ function project(): { origin: string; work: string; push(file: string, branch?: 
   const other = join(dir, 'other')
   plain(dir, 'init', '-q', '--bare', '-b', 'main', origin)
   plain(dir, 'init', '-q', '-b', 'main', work)
-  writeFileSync(join(work, 'menu.txt'), 'soup\n')
-  plain(work, 'add', 'menu.txt')
+  writeFileSync(join(work, 'menu.txt'), 'soup\n\n\n\n\n\n\ncake\n')
+  // Every file is merged with the program the config names for it, when there is one.
+  writeFileSync(join(work, '.gitattributes'), '* merge=agent\n')
+  plain(work, 'add', 'menu.txt', '.gitattributes')
   plain(work, 'commit', '-qm', 'Add the menu')
   plain(work, 'remote', 'add', 'origin', origin)
   plain(work, 'push', '-q', '-u', 'origin', 'main')
@@ -37,14 +42,22 @@ function project(): { origin: string; work: string; push(file: string, branch?: 
     push(file, branch = 'main') {
       if (branch !== 'main') plain(other, 'checkout', '-q', '-B', branch)
       writeFileSync(join(other, file), `${file}\n`)
-      plain(other, 'add', file)
-      plain(other, 'commit', '-qm', `Add ${file}`)
+      plain(other, 'add', '-A')
+      // Signed, as every commit GitHub's own merge button makes is: a merge that checks signatures runs a program.
+      plain(other, '-c', `gpg.program=${signer()}`, 'commit', '-S', '-qm', `Add ${file}`)
       plain(other, 'push', '-q', 'origin', branch)
       const sha = plain(other, 'rev-parse', 'HEAD')
       if (branch !== 'main') plain(other, 'checkout', '-q', 'main')
       return sha
     },
   }
+}
+
+/** A stand-in for the program that signs: it writes something in the shape of a signature. */
+function signer(): string {
+  const file = join(dir, 'signer')
+  if (!existsSync(file)) writeFileSync(file, '#!/bin/sh\necho "[GNUPG:] SIG_CREATED D" >&2\nprintf -- "-----BEGIN PGP SIGNATURE-----\\n\\nc3RhbmQtaW4=\\n-----END PGP SIGNATURE-----\\n"\n', { mode: 0o755 })
+  return file
 }
 
 /** What an agent with a shell in the repository could write into it, each line leaving a file when it runs. */
@@ -58,7 +71,17 @@ function plant(folder: string): void {
   const hooks = join(realpathSync(resolve(folder, plain(folder, '-c', 'core.fsmonitor=false', 'rev-parse', '--git-common-dir'))), 'hooks')
   mkdirSync(hooks, { recursive: true })
   for (const hook of ['reference-transaction', 'post-merge', 'post-checkout', 'pre-auto-gc']) writeFileSync(join(hooks, hook), `#!/bin/sh\n${mark(`hook-${hook}`)}\n`, { mode: 0o755 })
-  rmSync(join(dir, 'RAN-monitor'), { force: true })
+  // Hooks written in the config itself, which the hooks folder's setting does not cover.
+  for (const hook of PLANTED_HOOKS) {
+    plain(folder, 'config', `hook.agent-${hook}.event`, hook)
+    plain(folder, 'config', `hook.agent-${hook}.command`, mark(`config-hook-${hook}`))
+  }
+  // A program to merge a file with, for the files the repository says, and one to check signatures with.
+  plain(folder, 'config', 'merge.agent.driver', `${mark('merge-driver')}; exit 1`)
+  plain(folder, 'config', 'merge.verifySignatures', 'true')
+  plain(folder, 'config', 'gpg.program', join(dir, 'planted-gpg'))
+  writeFileSync(join(dir, 'planted-gpg'), `#!/bin/sh\n${mark('gpg')}\nexit 1\n`, { mode: 0o755 })
+  for (const name of ran()) rmSync(join(dir, name), { force: true })
 }
 
 beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-host-fetch-'))) })
@@ -121,11 +144,17 @@ describe('bringing from origin as the host', () => {
     const tree = join(dir, 'task')
     plain(work, 'worktree', 'add', '-q', '-b', 'perkos/task', tree)
     plain(work, 'config', 'branch.perkos/task.perkos-base', 'main')
+    // The task changed the end of the menu; origin, meanwhile, changes its start: a merge of one file's content.
+    writeFileSync(join(tree, 'menu.txt'), 'soup\n\n\n\n\n\n\ncake and tea\n')
+    plain(tree, 'commit', '-qam', 'Tea with the cake')
+    writeFileSync(join(dir, 'other', 'menu.txt'), 'soup of the day\n\n\n\n\n\n\ncake\n')
     const next = push('bread.txt')
     plant(tree)
     expect(await gitMergeBase(tree)).toEqual({ kind: 'merged' })
     expect(plain(tree, '-c', 'core.fsmonitor=false', 'merge-base', '--is-ancestor', next, 'HEAD')).toBe('')
     expect(existsSync(join(tree, 'bread.txt'))).toBe(true)
+    // Both changes are in the file: git's own merge did it, not the program the config named.
+    expect(readFileSync(join(tree, 'menu.txt'), 'utf8')).toBe('soup of the day\n\n\n\n\n\n\ncake and tea\n')
     expect(ran()).toEqual([])
   })
 
@@ -154,7 +183,7 @@ describe('bringing from origin as the host', () => {
     plain(work, '-c', 'core.fsmonitor=false', 'remote', 'add', 'elsewhere', origin)
     plain(work, '-c', 'core.fsmonitor=false', 'config', 'branch.alone.remote', 'elsewhere')
     plain(work, '-c', 'core.fsmonitor=false', 'config', 'branch.alone.merge', 'refs/heads/main')
-    await expect(gitPull(work)).rejects.toThrow('This branch does not follow a branch of origin')
+    await expect(gitPull(work)).rejects.toThrow('This branch follows elsewhere, not origin.')
     expect(ran()).toEqual([])
   })
 
@@ -190,11 +219,245 @@ describe('bringing from origin as the host', () => {
   })
 })
 
+describe('what the repository itself could send the host to do', () => {
+  it('does not put the files of a pull where the repository\'s settings say, and says why it stops', async () => {
+    const { work, push } = project()
+    push('bread.txt')
+    const elsewhere = join(dir, 'home-of-the-person')
+    mkdirSync(elsewhere)
+    plain(work, 'config', 'core.worktree', elsewhere)
+    await expect(gitPull(work)).rejects.toThrow('send its files to another folder (core.worktree)')
+    expect(readdirSync(elsewhere)).toEqual([])
+    // The same setting naming the folder the work is in moves nothing, as in a repository kept inside another.
+    plain(work, 'config', 'core.worktree', work)
+    await gitPull(work)
+    expect(existsSync(join(work, 'bread.txt'))).toBe(true)
+  })
+
+  it('does not bring into another repository through links put in this one', async () => {
+    const { work, origin } = project()
+    // Another repository on this computer, with branches of its own.
+    const victim = join(dir, 'victim')
+    plain(dir, 'clone', '-q', origin, victim)
+    plain(victim, 'branch', 'keep-me')
+    const before = plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')
+    // The agent's commit, in a folder it made and named as origin.
+    const made = join(dir, 'made-by-agent.git')
+    plain(dir, 'clone', '-q', '--bare', origin, made)
+    writeFileSync(join(work, 'agent.txt'), 'agent\n')
+    plain(work, 'add', 'agent.txt')
+    plain(work, 'commit', '-qm', 'Agent commit')
+    plain(work, 'push', '-q', '-f', made, 'main')
+    plain(work, 'config', 'remote.origin.url', made)
+    // Inside its own repository only: where origin's branches are kept becomes a link to the other one's branches.
+    const kept = join(work, '.git', 'refs', 'remotes', 'origin')
+    rmSync(kept, { recursive: true, force: true })
+    symlinkSync(join(victim, '.git', 'refs', 'heads'), kept)
+    const refused = await git(work, ['fetch', '--prune', 'origin'], 60_000)
+    expect(refused.code).not.toBe(0)
+    expect(refused.stderr).toContain('through a link to another place on this computer')
+    expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
+
+    // The same with the objects, or with the file of packed refs.
+    rmSync(kept)
+    renameSync(join(work, '.git', 'objects'), join(work, '.git', 'objects-real'))
+    symlinkSync(join(victim, '.git', 'objects'), join(work, '.git', 'objects'))
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link to another place on this computer')
+    rmSync(join(work, '.git', 'objects'))
+    renameSync(join(work, '.git', 'objects-real'), join(work, '.git', 'objects'))
+    rmSync(join(work, '.git', 'packed-refs'), { force: true })
+    symlinkSync(join(victim, '.git', 'packed-refs'), join(work, '.git', 'packed-refs'))
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).stderr).toContain('through a link to another place on this computer')
+    rmSync(join(work, '.git', 'packed-refs'))
+    expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
+    // With the links gone it brings again.
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+  })
+
+  it('does not bring into another repository a worktree names as its own', async () => {
+    const { work, origin } = project()
+    const tree = join(dir, 'task')
+    plain(work, 'worktree', 'add', '-q', '-b', 'perkos/task', tree)
+    const victim = join(dir, 'victim')
+    plain(dir, 'clone', '-q', origin, victim)
+    const before = plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')
+    writeFileSync(join(work, '.git', 'worktrees', 'task', 'commondir'), `${join(victim, '.git')}\n`)
+    const refused = await git(tree, ['fetch', '--prune', 'origin'], 60_000)
+    expect(refused.code).not.toBe(0)
+    expect(refused.stderr).toContain('belongs to another repository than the one it is in')
+    expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
+  })
+
+  it('brings into a shallow repository and one that keeps its refs in tables, as it did', async () => {
+    const { origin, push } = project()
+    push('bread.txt')
+    const shallow = join(dir, 'shallow')
+    plain(dir, 'clone', '-q', '--depth', '1', `file://${origin}`, shallow)
+    const next = push('tea.txt')
+    expect((await git(shallow, ['fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main'], 60_000)).code).toBe(0)
+    expect(plain(shallow, 'rev-parse', 'refs/remotes/origin/main')).toBe(next)
+    expect(existsSync(join(shallow, '.git', 'shallow'))).toBe(true)
+
+    const tables = join(dir, 'tables')
+    try { plain(dir, 'init', '-q', '-b', 'main', '--ref-format=reftable', tables) } catch { return }
+    plain(tables, 'remote', 'add', 'origin', origin)
+    push('salad.txt', 'side')
+    expect((await git(tables, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+    expect(plain(tables, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin').split('\n')).toEqual(['refs/remotes/origin/main', 'refs/remotes/origin/side'])
+    plain(origin, 'branch', '-D', 'side')
+    expect((await git(tables, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+    expect(plain(tables, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin')).toBe('refs/remotes/origin/main')
+  })
+})
+
+describe('what the host passes to git', () => {
+  /**
+   * A stand-in git first on PATH. It writes down each fetch and read of branches (the words, the folder it ran in,
+   * and the variables of the environment that are git's), then hands it to the real git, with GitHub's address
+   * replaced by a folder on this computer. `refuse` makes it answer for GitHub over https as GitHub answers
+   * someone who is not signed in.
+   */
+  function standIn(origin: string, refuse: 'nothing' | 'https' | 'both' = 'nothing'): () => Array<{ args: string[]; cwd: string; env: Record<string, string> }> {
+    const real = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+    const bin = join(dir, 'stand-in')
+    mkdirSync(bin)
+    const log = join(dir, 'calls.jsonl')
+    writeFileSync(join(bin, 'git'), `#!${process.execPath}
+const { execFileSync } = require('node:child_process'); const fs = require('node:fs');
+let args = process.argv.slice(2);
+if (args.includes('fetch') || args.includes('ls-remote')) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('GIT_')));
+  fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, cwd: process.cwd(), env }) + '\\n');
+  const https = args.some(arg => arg.startsWith('https://github.com/')); const ssh = args.some(arg => arg.startsWith('git@github.com:'));
+  if ((https && ${JSON.stringify(refuse)} !== 'nothing') || (ssh && ${JSON.stringify(refuse)} === 'both')) {
+    process.stderr.write(https ? "fatal: could not read Username for 'https://github.com': terminal prompts disabled\\n" : 'git@github.com: Permission denied (publickey).\\nfatal: Could not read from remote repository.\\n');
+    process.exit(128);
+  }
+  args = args.map(arg => (arg.startsWith('https://github.com/') || arg.startsWith('git@github.com:') ? ${JSON.stringify(origin)} : arg));
+}
+try { process.stdout.write(execFileSync(${JSON.stringify(real)}, args, { stdio: ['ignore', 'pipe', 'pipe'] })) }
+catch (error) { if (error.stdout) process.stdout.write(error.stdout); process.stderr.write(error.stderr || error.message); process.exit(1) }
+`)
+    chmodSync(join(bin, 'git'), 0o755)
+    vi.stubEnv('PATH', `${bin}:${process.env['PATH']}`)
+    return () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { args: string[]; cwd: string; env: Record<string, string> })
+  }
+
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  it('reaches GitHub at its https address only, with no setting of the person or the computer and gh as the only helper', async () => {
+    const { work, origin, push } = project()
+    const next = push('bread.txt')
+    plain(work, 'remote', 'set-url', 'origin', 'git@github.com:Owner/Repo.git')
+    const calls = standIn(origin)
+    vi.stubEnv('GIT_SSH_COMMAND', 'the-person-set-this')
+    vi.stubEnv('GIT_CONFIG_COUNT', '1')
+    vi.stubEnv('GIT_CONFIG_KEY_0', 'core.sshCommand')
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'the-person-set-this-too')
+    expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+    expect(plain(work, 'rev-parse', 'refs/remotes/origin/main')).toBe(next)
+    const [call] = calls().slice(-1)
+    const args = call?.args ?? []
+    const at = args.indexOf('https://github.com/Owner/Repo.git')
+    expect(at).toBeGreaterThan(0)
+    expect(args.some(arg => arg.includes('git@github.com'))).toBe(false)
+    // Nothing after the address but what is brought, and nothing before it that git could take for an option.
+    expect(args[at - 1]).toBe('--end-of-options')
+    expect(args.slice(at + 1)).toEqual(['+refs/heads/*:refs/remotes/origin/*'])
+    // The person's and the computer's settings are not read, and of git's own variables only these are set.
+    expect(call?.env).toEqual({ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' })
+    // gh is the only helper: the list is emptied first.
+    const helpers = args.filter(arg => arg.startsWith('credential.helper='))
+    expect(helpers[0]).toBe('credential.helper=')
+    expect(helpers.slice(1).every(helper => /auth git-credential$/.test(helper))).toBe(true)
+    // No housekeeping from the folder made for it, said three ways and once more on the command itself.
+    for (const setting of ['gc.auto=0', 'maintenance.auto=false', 'fetch.writeCommitGraph=false', 'core.hooksPath=/dev/null', 'core.fsmonitor=false']) expect(args, setting).toContain(setting)
+    expect(args).toContain('--no-auto-maintenance')
+    // It runs in the folder made for it, never in the repository.
+    expect(call?.cwd).not.toBe(work)
+    expect(basename(args.find(arg => arg.startsWith('--git-dir=')) ?? '')).toBe(basename(call?.cwd ?? 'none'))
+    expect(basename(call?.cwd ?? '')).toMatch(/^perkos-origin-/)
+  })
+
+  it('reads origin\'s branches the same way, and adds nothing of its own to that', async () => {
+    const { work, origin } = project()
+    plain(work, 'remote', 'set-url', 'origin', 'https://github.com/Owner/Repo')
+    const calls = standIn(origin)
+    const listed = await git(work, ['ls-remote', '--symref', 'origin', 'HEAD'], 60_000)
+    expect(listed.stdout).toMatch(/^ref:\s+refs\/heads\/main\s+HEAD/m)
+    const args = calls().at(-1)?.args ?? []
+    expect(args.slice(args.indexOf('ls-remote'))).toEqual(['ls-remote', '--symref', '--end-of-options', 'https://github.com/Owner/Repo.git', 'HEAD'])
+    expect(args).not.toContain('--no-auto-maintenance')
+  })
+
+  it('tries GitHub\'s ssh address when https is not let in, for a person who reads GitHub with an ssh key', async () => {
+    const { work, origin, push } = project()
+    const next = push('bread.txt')
+    plain(work, 'remote', 'set-url', 'origin', 'https://github.com/Owner/Repo.git')
+    const calls = standIn(origin, 'https')
+    expect((await git(work, ['fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main'], 60_000)).code).toBe(0)
+    expect(plain(work, 'rev-parse', 'refs/remotes/origin/main')).toBe(next)
+    const [first, second] = calls().slice(-2)
+    expect(first?.args).toContain('https://github.com/Owner/Repo.git')
+    expect(second?.args).toContain('git@github.com:Owner/Repo.git')
+    // Still no setting of the person's, and ssh is told never to stop and ask.
+    expect(second?.env).toMatchObject({ GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' })
+    expect(second?.args.some(arg => arg.startsWith('credential.helper=!'))).toBe(false)
+  })
+
+  it('says to sign in to GitHub when neither way is let in', async () => {
+    const { work, origin } = project()
+    plain(work, 'remote', 'set-url', 'origin', 'git@github.com:Owner/Repo.git')
+    standIn(origin, 'both')
+    const fetched = await git(work, ['fetch', '--prune', 'origin'], 60_000)
+    expect(fetched.code).not.toBe(0)
+    expect(fetched.stderr).toBe('GitHub did not let this computer read Owner/Repo. Sign in to GitHub here with an account that can read it: run `gh auth login` in a terminal.')
+  })
+
+  it('does not try another way for a failure that is no refusal to sign in', async () => {
+    const { work } = project()
+    plain(work, 'remote', 'set-url', 'origin', 'https://github.com/Owner/Repo.git')
+    // GitHub's address goes to a folder that is not there: a failure of another kind.
+    const calls = standIn(join(dir, 'nowhere.git'))
+    const fetched = await git(work, ['fetch', '--prune', 'origin'], 60_000)
+    expect(fetched.code).not.toBe(0)
+    expect(calls().filter(call => call.args.includes('fetch'))).toHaveLength(1)
+  })
+
+  it('makes its folders in the folder the app names for them, and clears what an earlier run left there', async () => {
+    const { work, push } = project()
+    const next = push('bread.txt')
+    const host = join(dir, 'host-git')
+    mkdirSync(join(host, 'perkos-origin-left-behind'), { recursive: true })
+    writeFileSync(join(host, 'not-ours.txt'), 'kept')
+    setHostFolder(host)
+    try {
+      expect(readdirSync(host)).toEqual(['not-ours.txt'])
+      expect(statSync(host).mode & 0o777).toBe(0o700)
+      const calls = standIn(join(dir, 'unused'))
+      expect((await git(work, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
+      expect(plain(work, 'rev-parse', 'refs/remotes/origin/main')).toBe(next)
+      // The folder was made inside it, and is gone afterwards.
+      expect(calls().at(-1)?.cwd.startsWith(join(realpathSync(host), 'perkos-origin-'))).toBe(true)
+      expect(readdirSync(host)).toEqual(['not-ours.txt'])
+    } finally { setHostFolder(undefined) }
+  })
+})
+
 describe('the address the host brings from', () => {
   it('reaches GitHub at its https address whatever form the repository has, so only gh signs in and only there', () => {
     for (const url of ['git@github.com:PerkOS-xyz/PerkOS-Runtime.git', 'https://github.com/PerkOS-xyz/PerkOS-Runtime', 'ssh://git@github.com/PerkOS-xyz/PerkOS-Runtime.git', ' https://github.com/PerkOS-xyz/PerkOS-Runtime.git\n']) {
-      expect(originAddress(url, '/repo'), url).toEqual({ url: 'https://github.com/PerkOS-xyz/PerkOS-Runtime.git', github: true })
+      expect(originAddress(url, '/repo'), url).toEqual({ url: 'https://github.com/PerkOS-xyz/PerkOS-Runtime.git', github: true, repo: 'PerkOS-xyz/PerkOS-Runtime' })
     }
+    // Written any other way it is still GitHub: with a port, a user, no user, over http, with slashes to spare.
+    for (const url of ['https://github.com:443/PerkOS-xyz/PerkOS-Runtime.git', 'https://someone@github.com/PerkOS-xyz/PerkOS-Runtime.git', 'http://github.com/PerkOS-xyz/PerkOS-Runtime.git', 'ssh://github.com/PerkOS-xyz/PerkOS-Runtime', 'github.com:PerkOS-xyz/PerkOS-Runtime', 'git@github.com:/PerkOS-xyz/PerkOS-Runtime', 'https://github.com/PerkOS-xyz/PerkOS-Runtime.git//', 'HTTPS://GitHub.com/PerkOS-xyz/PerkOS-Runtime.git']) {
+      expect(originAddress(url, '/repo'), url).toMatchObject({ url: 'https://github.com/PerkOS-xyz/PerkOS-Runtime.git', github: true })
+    }
+    // Something at GitHub that is no repository's address is refused, not passed on with the person's settings.
+    for (const url of ['https://github.com/', 'https://github.com/PerkOS-xyz', 'git@github.com:PerkOS-xyz', 'https://github.com/PerkOS-xyz/PerkOS-Runtime/tree/main', 'https://github.com/PerkOS-xyz/..']) expect(originAddress(url, '/repo'), url).toBeUndefined()
+    // Another host that only has the name in it is another host.
+    expect(originAddress('https://github.com.example.com/a/b.git', '/repo')).toEqual({ url: 'https://github.com.example.com/a/b.git', github: false })
+    expect(originAddress('https://notgithub.com/a/b.git', '/repo')).toEqual({ url: 'https://notgithub.com/a/b.git', github: false })
   })
 
   it('takes a plain address or a folder as it is, and nothing that is a command or an option', () => {
@@ -205,6 +468,8 @@ describe('the address the host brings from', () => {
     expect(originAddress('file:///srv/git/site.git', '/repo')).toEqual({ url: 'file:///srv/git/site.git', github: false })
     expect(originAddress('../site.git', '/home/cafe/repo')).toEqual({ url: '/home/cafe/site.git', github: false })
     expect(originAddress('buildhost:cafe/site.git', '/repo')).toEqual({ url: 'buildhost:cafe/site.git', github: false })
+    // A scheme in capitals makes git look for a program of that name: only the spelling git knows is taken.
+    for (const url of ['FILE:///srv/git/site.git', 'SSH://git@git.example.com/cafe/site.git', 'Https://git.example.com/cafe/site.git']) expect(originAddress(url, '/repo'), url).toBeUndefined()
     for (const url of ['', '  ', 'ext::sh -c "id"', 'fd::17', 'transport::address', '--upload-pack=id', '-oProxyCommand=id', '-host:path', 'git@-host:path', 'https://git.example.com/a b', 'two\nlines', 'a host:path', 'c:']) {
       expect(originAddress(url, '/repo'), JSON.stringify(url)).toBeUndefined()
     }
