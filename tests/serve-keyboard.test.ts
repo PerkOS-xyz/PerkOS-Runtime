@@ -320,7 +320,7 @@ describe('the console where the arrow keys choose', () => {
     await settle()
     expect(fake.calls).toContain('answer yes')
     expect(terminal.all()).toContain('> yes')
-    expect(terminal.all()).toContain('Signed in to PerkOS as 7xKXtg…gAsU (Solana wallet).')
+    expect(terminal.all()).toContain('Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).')
     expect(terminal.visible().slice(-5)).toEqual([
       '> code      show a new pairing code',
       '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',

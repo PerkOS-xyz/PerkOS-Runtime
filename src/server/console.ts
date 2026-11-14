@@ -66,11 +66,11 @@ export const HELP: readonly string[] = [
   '  connect <id>       let agents on this computer use a subscription',
   '  disconnect <id>    stop using a subscription on this computer',
   '  test <id>          ask a subscription for a one-word answer',
-  '  account            who is signed in to PerkOS on this computer',
-  '  sign-in            sign this computer in to PerkOS from your phone (optional)',
+  '  account            who is signed in to PerkOS Cloud on this computer',
+  '  sign-in            sign in to PerkOS Cloud from your phone (optional)',
   '  yes, no            answer when sign-in asks whether a wallet is yours',
   '  cancel             stop waiting for a sign-in',
-  '  sign-out           sign this computer out of PerkOS',
+  '  sign-out           sign this computer out of PerkOS Cloud',
   '  help               this list',
 ]
 
@@ -235,7 +235,7 @@ export function codeLines(code: AccountCode, now: number = Date.now(), screen?: 
   if (squares === undefined || why !== undefined || screen === undefined || screen.colors === 0) {
     const hint = why === undefined ? undefined : NO_PICTURE[why]
     return [
-      'To sign this computer in to PerkOS:',
+      'To sign this computer in to PerkOS Cloud:',
       '  1. On your phone or another computer, open this page:',
       `     ${code.page}`,
       '  2. Sign in there with your wallet, then type this code:',
@@ -248,7 +248,7 @@ export function codeLines(code: AccountCode, now: number = Date.now(), screen?: 
   // The name stands right above the picture: a window of 24 rows has room for little more than the picture, and
   // what is printed first scrolls away.
   return [
-    'To sign this computer in to PerkOS, scan the QR code below with your phone.',
+    'To sign in to PerkOS Cloud, scan the QR code below with your phone.',
     'Sign in on the page that opens, with your wallet.',
     code.link !== undefined ? 'No camera? Open this page and type the code there:' : 'No camera? Open this page on any device:',
     `  ${code.page}`,
@@ -285,14 +285,14 @@ export function walletLines(wallet: AccountView, answerBy: number, now: number =
 }
 
 /**
- * Who is signed in to PerkOS on this computer, or what a sign-in is waiting for.
+ * Who is signed in to PerkOS Cloud on this computer, or what a sign-in is waiting for.
  * @param status - the account's status.
  * @param now - the time, to say how long a waiting code still works.
  * @returns the lines: one or two, or a few while a sign-in waits.
  */
 export function accountLines(status: AccountStatus, now: number = Date.now()): string[] {
-  if (status.account !== undefined) return [`Signed in to PerkOS as ${who(status.account)}.`, 'Type sign-out to sign this computer out.']
-  if (status.finishing === true) return ['A sign-in to PerkOS is finishing on this computer. Wait a moment.']
+  if (status.account !== undefined) return [`Signed in to PerkOS Cloud as ${who(status.account)}.`, 'Type sign-out to sign this computer out.']
+  if (status.finishing === true) return ['A sign-in to PerkOS Cloud is finishing on this computer. Wait a moment.']
   if (status.asked !== undefined) {
     return [
       'A wallet approved the code and waits for your answer:',
@@ -308,10 +308,10 @@ export function accountLines(status: AccountStatus, now: number = Date.now()): s
       `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} left. Type sign-in to see it again, or cancel to stop.`,
     ]
   }
-  if (status.signingIn) return ['A sign-in to PerkOS is waiting on this computer. Type cancel to stop it.']
+  if (status.signingIn) return ['A sign-in to PerkOS Cloud is waiting on this computer. Type cancel to stop it.']
   return [status.canSignInWithCode
-    ? 'Not signed in to PerkOS (optional). Type sign-in to do it from your phone.'
-    : 'Not signed in to PerkOS. Signing in with a code is not available right now.']
+    ? 'Not signed in to PerkOS Cloud (optional). Type sign-in to sign in.'
+    : 'Not signed in to PerkOS Cloud. Signing in with a code is not available now.']
 }
 
 /**
@@ -340,7 +340,7 @@ async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 
     if (!account.answerSignIn(name === 'yes')) return say('Nothing is waiting for an answer.')
     // How it ended is said by the sign-in that was waiting for the answer. Ending a session takes the service a
     // moment, so that a no is not met with silence.
-    if (name === 'no') say('Not signing this computer in. Ending that sign-in at PerkOS...')
+    if (name === 'no') say('Not signing this computer in. Ending that sign-in at PerkOS Cloud...')
     return
   }
   const status = await account.status()
@@ -350,30 +350,30 @@ async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 
     if (status.finishing === true) return say('That sign-in is finishing: there is nothing left to stop.')
     // A wallet that waits for an answer came with a session, and ending it takes the service a moment: as for a
     // no, that is not met with silence.
-    if (status.asked !== undefined) say('Stopping. Ending that sign-in at PerkOS...')
+    if (status.asked !== undefined) say('Stopping. Ending that sign-in at PerkOS Cloud...')
     // The sign-in that was waiting says it stopped: one line, from one place.
     return account.cancelSignIn()
   }
   if (name === 'sign-out') {
-    if (status.account === undefined) return say('Nobody is signed in to PerkOS on this computer.')
+    if (status.account === undefined) return say('Nobody is signed in to PerkOS Cloud on this computer.')
     const told = await account.signOut()
     // "Could not be told", as after a code: it is said also when PerkOS was reached and refused.
     return tell(told
-      ? 'Signed out of PerkOS on this computer, and the session is ended at PerkOS.'
-      : 'Signed out of PerkOS on this computer. PerkOS could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+      ? 'Signed out of PerkOS Cloud on this computer. The session there is ended too.'
+      : 'Signed out of PerkOS Cloud on this computer. PerkOS Cloud could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
   }
-  if (status.account !== undefined) return tell(`Already signed in to PerkOS as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
-  if (status.finishing === true) return say('A sign-in to PerkOS is finishing on this computer. Wait a moment.')
+  if (status.account !== undefined) return tell(`Already signed in to PerkOS Cloud as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
+  if (status.finishing === true) return say('A sign-in to PerkOS Cloud is finishing on this computer. Wait a moment.')
   if (status.asked !== undefined && status.answerBy !== undefined) return walletLines(status.asked, status.answerBy).forEach(line => say(line))
   if (status.code !== undefined) return codeLines(status.code, Date.now(), screen?.()).forEach(line => say(line))
-  if (status.signingIn) return tell('A sign-in to PerkOS is already waiting on this computer. Type cancel to stop it.')
-  if (!status.canSignInWithCode) return say('PerkOS does not offer signing in with a code right now. Try again later.')
+  if (status.signingIn) return tell('A sign-in to PerkOS Cloud is already waiting on this computer. Type cancel to stop it.')
+  if (!status.canSignInWithCode) return say('PerkOS Cloud does not offer signing in with a code right now. Try again later.')
   await new Promise<void>(shown => {
     account.signInWithCode(
       code => { codeLines(code, Date.now(), screen?.()).forEach(line => say(line)); shown() },
       (wallet, answerBy) => walletLines(wallet, answerBy).forEach(line => say(line)),
     )
-      .then(signedIn => say(`Signed in to PerkOS as ${who(signedIn)}.`), (problem: unknown) => tell(problem instanceof Error ? problem.message : String(problem)))
+      .then(signedIn => say(`Signed in to PerkOS Cloud as ${who(signedIn)}.`), (problem: unknown) => tell(problem instanceof Error ? problem.message : String(problem)))
       .finally(shown)
   })
 }
@@ -475,7 +475,7 @@ function menuLines(signedIn: boolean, picture: boolean): string[] {
  */
 export function startLines(status: Pairing, at: StartAt): Printed {
   return pairingBlock(status, at, at.typed ? 'press Enter' : 'restart', [
-    // The wallet in the form `account` prints it. That command says PerkOS; the start names PerkOS Cloud.
+    // The wallet in the form `account` prints it.
     ...(at.account === undefined ? [] : [`Signed in to PerkOS Cloud as ${who(at.account)}.`]),
     ...(at.typed ? ['', ...menuLines(at.account !== undefined, at.picture)] : []),
   ])
@@ -601,7 +601,7 @@ export async function runCommand(command: Command, runtimes: ConsoleRuntimes, sa
   }
   // What is left with no id is about the person's PerkOS account.
   if (!('id' in command)) {
-    return account === undefined ? say('The PerkOS account is not available on this computer.') : runAccount(command.name, account, say, screen)
+    return account === undefined ? say('The PerkOS Cloud account is not available on this computer.') : runAccount(command.name, account, say, screen)
   }
   const found = await find(runtimes, command.id)
   if (typeof found === 'string') return say(found)
