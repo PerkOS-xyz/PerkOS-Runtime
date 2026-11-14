@@ -117,15 +117,20 @@ const FAMILY: Record<WalletChain, string> = { evm: 'Ethereum wallet', solana: 'S
 /** A wallet short enough to read: enough of it to tell one's own from another. */
 const short = (wallet: string): string => (wallet.length > 14 ? `${wallet.slice(0, 6)}…${wallet.slice(-4)}` : wallet)
 
-/** Who an account is, in a few words. */
-const who = (account: AccountView): string => `${short(account.wallet)} (${FAMILY[account.chain]})`
+/**
+ * Who an account is, in a few words. The address is another program's text: it is made printable, as the whole
+ * address is, before it is cut short.
+ */
+const who = (account: AccountView): string => `${short(printable(account.wallet))} (${FAMILY[account.chain]})`
 
 /** How long a code still works, in whole minutes, never less than one while it works. */
 const minutesLeft = (code: AccountCode, now: number): number => Math.max(1, Math.ceil((code.expiresAt - now) / 60_000))
 
 /**
- * Text another program gave, as it is printed: one line, with nothing in it that moves the cursor, changes the
- * terminal, hides text or turns the direction it reads in.
+ * Text another program gave, as it is printed: one line, with no control characters, so that nothing in it moves
+ * the cursor or changes the terminal, and without the invisible characters listed here, which hide text or turn
+ * the direction it reads in. The list is the sign-in service's own for a computer's name, not every such
+ * character there is.
  */
 // eslint-disable-next-line no-control-regex
 export const printable = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
@@ -161,15 +166,14 @@ const NO_PICTURE: Partial<Record<NoPicture, string>> = {
   short: 'This window is too short for a QR code. Make it taller and type sign-in.',
 }
 
-/** How many lines are printed under the picture: an empty one and the line with the code. */
-const UNDER_THE_PICTURE = 2
-
 /**
  * How to approve a code, for the person to read off this screen.
  *
  * Where the terminal can show one whole there is a QR code: of the link the service gave, which opens the page
  * with the code filled in, or of the page alone when the service gave none (the person then types the code).
- * The picture comes last, with the code under it, so that both are on screen together in a window of 24 rows.
+ * The picture comes last, with this computer's name right above it and the code under it, so that the three
+ * are on screen together in a window of 24 rows. In a window narrower than the line with the code that line
+ * takes more than one row, and the rows it takes are the ones counted.
  * The page and the code are always there as text too, each on a line of its own, for whoever has no camera at
  * hand. No line is wider than 79 columns for a page of up to 74 characters and any code this app takes.
  *
@@ -183,13 +187,15 @@ export function codeLines(code: AccountCode, now: number = Date.now(), screen?: 
   const lasts = `The code works for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. Type cancel to stop waiting.`
   const name = code.computer === undefined ? '' : printable(code.computer)
   const named = name === '' ? ['The page shows this computer\'s name before you approve.'] : ['Before you approve, the page shows this computer as:', `  ${name}`]
+  // What stands under the picture: an empty line and the line with the code.
+  const under = ['', code.link !== undefined ? `Approve only if the page shows this code:  ${code.userCode}` : `Then type this code on the page:  ${code.userCode}`]
   // The picture is made only where it may be shown, and a text too long for one is no reason to show no code.
   let squares: boolean[][] | undefined
   let why: NoPicture | undefined = screen === undefined || screen.colors === 0 ? 'no-colours' : undefined
   if (why === undefined) {
     try {
       squares = qrSquares(code.link ?? code.page)
-      why = cannotDraw(screen, squares, UNDER_THE_PICTURE)
+      why = cannotDraw(screen, squares, under)
     } catch { why = 'no-colours' }
   }
   if (squares === undefined || why !== undefined || screen === undefined || screen.colors === 0) {
@@ -205,28 +211,18 @@ export function codeLines(code: AccountCode, now: number = Date.now(), screen?: 
       lasts,
     ]
   }
-  const picture = ['', ...qrLines(squares, screen.colors), '']
-  if (code.link !== undefined) {
-    return [
-      'To sign this computer in to PerkOS, scan the QR code below with your phone.',
-      'Sign in on the page that opens, with your wallet.',
-      ...named,
-      'No camera? Open this page and type the code there:',
-      `  ${code.page}`,
-      lasts,
-      ...picture,
-      `Approve only if the page shows this code:  ${code.userCode}`,
-    ]
-  }
+  // The name stands right above the picture: a window of 24 rows has room for little more than the picture, and
+  // what is printed first scrolls away.
   return [
     'To sign this computer in to PerkOS, scan the QR code below with your phone.',
     'Sign in on the page that opens, with your wallet.',
-    ...named,
-    'No camera? Open this page on any device:',
+    code.link !== undefined ? 'No camera? Open this page and type the code there:' : 'No camera? Open this page on any device:',
     `  ${code.page}`,
     lasts,
-    ...picture,
-    `Then type this code on the page:  ${code.userCode}`,
+    ...named,
+    '',
+    ...qrLines(squares, screen.colors),
+    ...under,
   ]
 }
 
@@ -286,7 +282,9 @@ export function accountLines(status: AccountStatus, now: number = Date.now()): s
 
 /**
  * Before the app stops: give up the sign-in that waits and let it end. A session held for an answer is ended at
- * the sign-in service on the way out, which takes a moment; without the wait the app would be gone first.
+ * the sign-in service on the way out, which takes a moment; without the wait the app would be gone first. A
+ * service slower than the cap is left with the session: nothing on this computer keeps it, and it then runs out
+ * on its own.
  * @param capMs - the longest to wait: the service may not be reachable.
  */
 export async function endSignIn(account: Pick<ConsoleAccount, 'cancelSignIn' | 'settled'>, capMs = 5_000): Promise<void> {
@@ -316,15 +314,19 @@ async function runAccount(name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 
   if (name === 'cancel') {
     if (!status.signingIn) return say('No sign-in is waiting.')
     if (status.finishing === true) return say('That sign-in is finishing: there is nothing left to stop.')
+    // A wallet that waits for an answer came with a session, and ending it takes the service a moment: as for a
+    // no, that is not met with silence.
+    if (status.asked !== undefined) say('Stopping. Ending that sign-in at PerkOS...')
     // The sign-in that was waiting says it stopped: one line, from one place.
     return account.cancelSignIn()
   }
   if (name === 'sign-out') {
     if (status.account === undefined) return say('Nobody is signed in to PerkOS on this computer.')
     const told = await account.signOut()
+    // "Could not be told", as after a code: it is said also when PerkOS was reached and refused.
     return tell(told
       ? 'Signed out of PerkOS on this computer, and the session is ended at PerkOS.'
-      : 'Signed out of PerkOS on this computer. PerkOS could not be reached to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
+      : 'Signed out of PerkOS on this computer. PerkOS could not be told to end the session there: nothing on this computer can use it any more, and it runs out on its own.')
   }
   if (status.account !== undefined) return tell(`Already signed in to PerkOS as ${who(status.account)}. Type sign-out first to sign in as someone else.`)
   if (status.finishing === true) return say('A sign-in to PerkOS is finishing on this computer. Wait a moment.')
