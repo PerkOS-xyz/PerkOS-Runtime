@@ -532,7 +532,7 @@ class SubscriptionRuntime implements BotRuntime {
           queue.push({
             type: 'approval',
             approval: view,
-            answer: allow => {
+            answer: (allow, why) => {
               const entry = pending.get(view.id)
               if (entry === undefined) return
               pending.delete(view.id)
@@ -540,7 +540,8 @@ class SubscriptionRuntime implements BotRuntime {
               queue.push({ type: 'approval', approval: settled })
               entry.resolve(allow
                 ? { behavior: 'allow', updatedInput: entry.request.input }
-                : { behavior: 'deny', message: 'The person on this chat refused this tool.' })
+                // The model reads why: a person who said no, or nobody there to say anything.
+                : { behavior: 'deny', message: why ?? 'The person on this chat refused this tool.' })
             },
           })
         })

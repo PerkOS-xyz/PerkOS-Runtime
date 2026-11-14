@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
-import { Chats } from '../src/main/core/chats'
+import { Chats, NOBODY_HERE } from '../src/main/core/chats'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 
@@ -130,5 +130,114 @@ describe('turns', () => {
     expect(ctx.runtimes.get('echo')).toBeDefined()
     await dispose()
     expect(ctx.runtimes.get('echo')).toBeUndefined()
+  })
+})
+
+describe('an approval nobody can answer', () => {
+  /** A runtime whose agent asks before it uses a tool, and then says what it was told. */
+  function askingRuntime(): BotRuntime & { answered: Array<[boolean, string | undefined]> } {
+    const answered: Array<[boolean, string | undefined]> = []
+    return {
+      id: 'asker',
+      answered,
+      status: async () => ({ id: 'asker', label: 'Asker', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['ask-1'], defaultModel: 'ask-1', actions: [] }),
+      async *chat() {
+        let settle = (): void => undefined
+        const done = new Promise<void>(resolve => { settle = resolve })
+        yield { type: 'approval', approval: { id: 'ask-1', tool: 'bash', reason: 'run a command', state: 'asking' }, answer: (allow, why) => { answered.push([allow, why]); settle() } }
+        await done
+        yield { type: 'approval', approval: { id: 'ask-1', tool: 'bash', reason: 'run a command', state: answered[0]?.[0] === true ? 'allowed' : 'refused' } }
+        yield { type: 'text', delta: answered[0]?.[0] === true ? 'ran it' : 'went on without it' }
+      },
+    }
+  }
+
+  /** A chat service that waits this long for someone to appear, with a turn that asks. */
+  async function asking(unwatchedMs: number): Promise<{ root: Context; runtime: ReturnType<typeof askingRuntime>; events: CoreEvent[]; botId: string }> {
+    await ctx.fiber.dispose()
+    const root = new Context()
+    await root.plugin(Runtimes)
+    await root.plugin(Orgs, { dataDir })
+    await root.plugin(Bots, { dataDir })
+    await root.plugin(Chats, { dataDir, unwatchedMs })
+    ctx = root
+    const runtime = askingRuntime()
+    root.effect(() => root.runtimes.add(runtime))
+    const bot = root.bots.create({ name: 'Asker', role: '', runtime: 'asker', model: '', instructions: '' })
+    return { root, runtime, events: collect(root), botId: bot.id }
+  }
+  const statuses = (events: CoreEvent[]): string[] => events.flatMap(event => (event.type === 'turn/status' ? [event.text] : []))
+
+  it('is refused with the reason, said to the model and in the chat, once nobody appeared in the time it waits', async () => {
+    const { root, runtime, events, botId } = await asking(40)
+    root.chats.watching(() => false)
+    root.chats.send(botId, 'do it')
+    await until(() => events.some(event => event.type === 'turn/done'))
+    expect(runtime.answered).toEqual([[false, NOBODY_HERE]])
+    expect(statuses(events)).toContain(NOBODY_HERE)
+    expect(root.chats.history(botId).at(-1)?.content).toBe('went on without it')
+  })
+
+  it('waits for the person where someone could answer: the window, or a device that may act', async () => {
+    const { root, runtime, events, botId } = await asking(40)
+    root.chats.watching(() => false)
+    root.chats.watching(() => true)
+    root.chats.send(botId, 'do it')
+    await until(() => events.some(event => event.type === 'turn/approval'))
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(runtime.answered).toEqual([])
+    root.chats.answer('ask-1', true)
+    await until(() => events.some(event => event.type === 'turn/done'))
+    expect(runtime.answered).toEqual([[true, undefined]])
+    expect(statuses(events)).not.toContain(NOBODY_HERE)
+  })
+
+  it('keeps waiting for the person who was there when it was asked, though they step away after', async () => {
+    const { root, runtime, events, botId } = await asking(40)
+    let here = true
+    root.chats.watching(() => here)
+    root.chats.send(botId, 'do it')
+    await until(() => events.some(event => event.type === 'turn/approval'))
+    // The phone's screen sleeps a moment later: the approval it was shown is still theirs to answer.
+    here = false
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(runtime.answered).toEqual([])
+    root.chats.answer('ask-1', true)
+    await until(() => events.some(event => event.type === 'turn/done'))
+  })
+
+  it('waits as it always did where nobody ever said who could answer', async () => {
+    const { root, runtime, events, botId } = await asking(40)
+    root.chats.send(botId, 'do it')
+    await until(() => events.some(event => event.type === 'turn/approval'))
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(runtime.answered).toEqual([])
+    root.chats.answer('ask-1', false)
+    await until(() => events.some(event => event.type === 'turn/done'))
+    expect(runtime.answered).toEqual([[false, undefined]])
+  })
+
+  it('is left to the person who appears before the wait ends, and to an answer already given', async () => {
+    const appears = await asking(120)
+    let here = false
+    appears.root.chats.watching(() => here)
+    appears.root.chats.send(appears.botId, 'do it')
+    await until(() => appears.events.some(event => event.type === 'turn/approval'))
+    here = true
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(appears.runtime.answered).toEqual([])
+    appears.root.chats.answer('ask-1', true)
+    await until(() => appears.events.some(event => event.type === 'turn/done'))
+
+    const answered = await asking(120)
+    const stop = answered.root.chats.watching(() => false)
+    answered.root.chats.send(answered.botId, 'do it')
+    await until(() => answered.events.some(event => event.type === 'turn/approval'))
+    answered.root.chats.answer('ask-1', false)
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(answered.runtime.answered).toEqual([[false, undefined]])
+    expect(statuses(answered.events)).not.toContain(NOBODY_HERE)
+    // Taken back, a watcher says nothing any more.
+    stop()
   })
 })

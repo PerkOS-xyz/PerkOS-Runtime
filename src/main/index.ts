@@ -116,10 +116,13 @@ async function main(): Promise<void> {
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
+  // With the window open a person may be at this computer: an approval waits for them, as it always did.
+  const stopWatching = ctx.chats.watching(() => !window.isDestroyed())
   const stopNotices = (): void => {
     stopApprovals()
     stopWork()
     stopClosed()
+    stopWatching()
   }
   ctx.nodes.version = { version: __PERKOS_VERSION__, versionCommit: __PERKOS_COMMIT__, versionDate: __PERKOS_DATE__ }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
