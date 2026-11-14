@@ -208,7 +208,15 @@ export interface Vendor {
   updateArgs?: string[]
   /** Explicit model ids only: unknown models keep the review fallback. */
   contextWindows?: Readonly<Record<string, number>>
-  account(binary: string): Promise<Account>
+  /**
+   * The environment variable that moves the vendor's program to another home folder, where it keeps its
+   * sign-in and its settings. With it the agents can have a sign-in of their own, apart from the person's.
+   */
+  home?: string
+  /**
+   * @param env - variables for the vendor's program, such as its home folder when the agents have their own.
+   */
+  account(binary: string, env?: NodeJS.ProcessEnv): Promise<Account>
   /** Arguments for one answer, and the text sent on stdin so a message is never read as a flag. */
   chat(input: ChatInput): { args: string[]; stdin?: string }
   /** Arguments for one turn of the vendor's own agent in a folder, when it has one. */
@@ -460,8 +468,9 @@ export const CLAUDE_CODE: Vendor = {
   loginOpensBrowser: true,
   logoutArgs: ['auth', 'logout'],
   updateArgs: ['update'],
-  async account(binary) {
-    const result = await runCli(binary, ['auth', 'status', '--json'])
+  home: 'CLAUDE_CONFIG_DIR',
+  async account(binary, env) {
+    const result = await runCli(binary, ['auth', 'status', '--json'], undefined, env)
     if (result.code !== 0 && /unknown (option|command)/i.test(result.stderr)) {
       return { signedIn: false, detail: '', fix: 'This Claude Code is too old to check its sign-in. Run `claude update`, then press Check again.', models: [], defaultModel: '' }
     }
@@ -544,8 +553,9 @@ export const CODEX: Vendor = {
   loginHosts: ['openai.com', 'chatgpt.com'],
   loginOpensBrowser: true,
   logoutArgs: ['logout'],
-  async account(binary) {
-    const result = await runCli(binary, ['login', 'status'])
+  home: 'CODEX_HOME',
+  async account(binary, env) {
+    const result = await runCli(binary, ['login', 'status'], undefined, env)
     const output = `${result.stdout}\n${result.stderr}`
     if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && /logged in/i.test(output) && !/not logged in/i.test(output)
@@ -649,8 +659,10 @@ export const GROK: Vendor = {
   loginOpensBrowser: false,
   logoutArgs: ['logout'],
   updateArgs: ['update'],
-  async account(binary) {
-    const result = await runCli(binary, ['models'])
+  // Named in the program itself; not in its help. Not tried with a real sign-in.
+  home: 'GROK_HOME',
+  async account(binary, env) {
+    const result = await runCli(binary, ['models'], undefined, env)
     const output = `${result.stdout}\n${result.stderr}`
     if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && !/not authenticated|not signed in/i.test(output)

@@ -152,12 +152,13 @@ export interface CliResult {
  * @param binary - path to the CLI.
  * @param args - its arguments.
  * @param timeoutMs - how long it may run before it is stopped.
+ * @param env - variables set for this run on top of the usual ones.
  * @returns exit code and output.
  */
-export async function runCli(binary: string, args: readonly string[], timeoutMs = 15_000): Promise<CliResult> {
+export async function runCli(binary: string, args: readonly string[], timeoutMs = 15_000, env: NodeJS.ProcessEnv = {}): Promise<CliResult> {
   return new Promise(resolve => {
     const invocation = commandFor(binary, args)
-    const child = spawn(invocation.command, invocation.args, { env: envFor(binary), stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(timeoutMs) })
+    const child = spawn(invocation.command, invocation.args, { env: { ...envFor(binary), ...env }, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(timeoutMs) })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
