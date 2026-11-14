@@ -237,8 +237,10 @@ export interface Task {
   feedbackBy?: FeedbackBy
   /**
    * Who added the task and who had it started last, as the journal writes them: `person`, `person:<device>`,
-   * `computer:<node id>`, `reviewer` or `sparky`. Absent when nobody is known, never guessed. Every computer that
-   * works on the project reads the same, so each can tell work a person set going from work that runs on its own.
+   * `reviewer`, `sparky`, or for a linked computer `computer:<node id>` followed, when that computer said who was
+   * behind it there, by `/` and one of the others (`computer:<node id>/person:<device>`). A device's name is free
+   * text and always last. Absent when nobody is known, never guessed. Every computer that works on the project
+   * reads the same, so each can tell work a person set going from work that runs on its own.
    */
   createdBy?: string
   startedBy?: string

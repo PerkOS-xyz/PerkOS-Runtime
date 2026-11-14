@@ -147,8 +147,11 @@ export interface RemoteOptions {
   recentEvents?: number
 }
 
-/** What a linked computer is told when what it says of who is behind a call cannot be read. */
-export const NOT_SAID = 'That computer did not say who is asking in a way this one can read. Update PerkOS Runtime on both computers.'
+/**
+ * What a linked computer is told when what it says of who is behind a call cannot be read. It is shown at that
+ * computer, so it names neither as "this" or "that" one: the two run versions that do not read each other.
+ */
+export const NOT_SAID = 'Update PerkOS Runtime on both computers: they run versions that do not understand each other.'
 
 /** How many different someones a linked computer may name before the oldest is let go. */
 const MAX_SAID = 32
@@ -651,6 +654,9 @@ export class RemoteAccess {
         // Not a call: nothing to answer.
         return
       }
+      // Text that is JSON and no message (null, a number, a list) is no call either. Reading a field of it would
+      // throw here, where nothing catches it.
+      if (typeof message !== 'object' || message === null || Array.isArray(message)) return
       if (peer !== undefined && message.activity !== undefined) {
         this.ctx.nodes.receiveActivity(peer, message.activity)
         return
