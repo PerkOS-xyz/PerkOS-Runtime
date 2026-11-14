@@ -32,6 +32,7 @@ import { join, resolve } from 'node:path'
 import { format } from 'node:util'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
+import { closedNotice } from '../main/core/nodes'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
 import { board } from './board'
 import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
@@ -134,6 +135,7 @@ if (keys) {
     menu.accountChanged()
   })
   ctx.on('account/waiting', waiting => { if (!waiting) menu.stage('none') })
+  ctx.on('nodes/closed', (name, why) => menu.say([closedNotice(name, why)]))
   process.stdout.on('resize', () => menu.resized())
   emitKeypressEvents(process.stdin)
   process.stdin.on('keypress', (text: string | undefined, key: Parameters<typeof keyOf>[1]) => menu.key(keyOf(text, key)))
@@ -148,6 +150,7 @@ if (keys) {
   ctx.on('account/changed', account => {
     if (account === undefined && !signingOut) console.log(ENDED)
   })
+  ctx.on('nodes/closed', (name, why) => console.log(closedNotice(name, why)))
 
   // An empty line prints a new code; anything else is a command, run by the person at this computer.
   createInterface({ input: process.stdin }).on('line', line => {

@@ -69,6 +69,12 @@ const MOST_PAGE_LETTERS = 200
 const LONGEST_CODE_SECONDS = 3_600
 /** How long after starting the session is first renewed, and how often after that. */
 const RENEW_FIRST_MS = 60_000
+/** How often the account's computers are read while a link depends on the account: a computer taken out loses its links within this. */
+const LIST_EVERY_MS = 15 * 60_000
+/** How soon after starting they are read the first time. */
+const LIST_FIRST_MS = 10_000
+/** The least time between two readings asked for by a link that just connected. */
+const LIST_GAP_MS = 60_000
 const RENEW_EVERY_MS = 12 * 3_600_000
 
 /** The wallet families a person signs in with. Only an EVM address ignores case; the others are kept as written. */
@@ -165,6 +171,8 @@ export interface AccountConfig {
   confirmWalletMs?: number
   /** How often the session is renewed while the app runs. 0 never renews by itself, for tests. */
   renewEveryMs?: number
+  /** How often the account's computers are read for the links that depend on it. 0 never reads them by itself, for tests. */
+  listEveryMs?: number
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -179,6 +187,13 @@ declare module '@deepseek-ai/cordis' {
      * ran out of time. Every open view hears it, so one that did not start the sign-in still stops showing it.
      */
     'account/waiting'(waiting: boolean): void
+    /**
+     * The account's computers were just read: their ids there. `undefined` when they could not be read, as with
+     * no connection. The links made by the account are checked against it.
+     */
+    'account/listed'(deviceIds: readonly string[] | undefined): void
+    /** Asked before the computers are read by themselves: whoever holds a link made by the account calls `want`. */
+    'account/list-wanted'(want: () => void): void
   }
 }
 
@@ -329,6 +344,53 @@ export class Account extends Service {
         return () => { clearTimeout(first); clearInterval(again) }
       })
     }
+    const list = config.listEveryMs ?? LIST_EVERY_MS
+    if (list > 0) {
+      ctx.effect(() => {
+        const first = setTimeout(() => void this.checkLinks(), Math.min(LIST_FIRST_MS, list))
+        const again = setInterval(() => void this.checkLinks(), list)
+        first.unref()
+        again.unref()
+        return () => { clearTimeout(first); clearInterval(again) }
+      })
+    }
+  }
+
+  /** When the computers were last read for the links. */
+  private listedAt = 0
+
+  /**
+   * Read the account's computers for the links that depend on the account, and say what was read
+   * (`account/listed`). A computer that was taken out of the account is not in the list any more, and its
+   * links are closed by whoever holds them; with no connection they are told that it could not be read.
+   * Nothing is asked where nobody is signed in or no link depends on the account.
+   * @param soon - true when a link just connected: then not more than once a minute.
+   */
+  async checkLinks(soon = false): Promise<void> {
+    if (this.current === undefined) return
+    let wanted = false
+    this.ctx.emit('account/list-wanted', () => { wanted = true })
+    if (!wanted) return
+    if (soon && Date.now() - this.listedAt < LIST_GAP_MS) return
+    this.listedAt = Date.now()
+    try {
+      await this.computers()
+      return
+    } catch {
+      // Asking ended this computer's own session: `account/changed` already said so.
+      if (this.current === undefined) return
+    }
+    // A token the service no longer takes is replaced by renewing, so it is asked once more, at once: a
+    // computer that was taken out learns it now and not at the next reading.
+    if (this.access === undefined) {
+      try {
+        await this.computers()
+        return
+      } catch {
+        if (this.current === undefined) return
+      }
+    }
+    this.ctx.emit('account/listed', undefined)
   }
 
   private read(): AccountView | undefined {
@@ -840,6 +902,11 @@ export class Account extends Service {
       const at = typeof value === 'string' ? Date.parse(value) : Number.NaN
       return Number.isFinite(at) ? at : undefined
     }
+    // Every computer the service listed, also one whose entry this app cannot show: a link is checked by the id alone.
+    this.ctx.emit('account/listed', listed.flatMap(each => {
+      const id = field(each, 'device_id')
+      return typeof id === 'string' && id !== '' ? [id] : []
+    }))
     const computers: AccountComputer[] = []
     for (const each of listed.slice(0, MOST_COMPUTERS)) {
       const id = field(each, 'device_id')

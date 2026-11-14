@@ -36,6 +36,8 @@ declare module '@deepseek-ai/cordis' {
     'nodes/event'(nodeId: string, event: CoreEvent): void
     /** A linked computer came back after more happened than it keeps. */
     'nodes/reset'(nodeId: string): void
+    /** A link made by the PerkOS Cloud account was closed: that computer was taken out of the account, or this one signed out. */
+    'nodes/closed'(name: string, why: LinkClosed): void
   }
 }
 
@@ -56,6 +58,33 @@ const AFTER_TURN_MS = 250
 /** Events that belong to the other computer's own window, never forwarded from it. */
 const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote'])
 
+/** Why a link made by the account was closed. */
+export type LinkClosed = 'taken-out' | 'signed-out'
+
+/**
+ * How long a link made by the account stands without the account's list being read: as long as the statement a
+ * computer shows for it is good. After that nobody can say the other computer is still in the account, and the
+ * link is paused until the list can be read again.
+ */
+export const UNCHECKED_MS = 7 * 24 * 60 * 60_000
+
+/** What a link made by the account keeps about the other computer: its id in the account, and when the account's list last had it. */
+export interface ByAccount {
+  deviceId: string
+  checkedAt: number
+}
+
+/**
+ * The line that says a link was closed, for the person at this computer.
+ * @param name - the other computer.
+ * @param why - why it was closed.
+ */
+export function closedNotice(name: string, why: LinkClosed): string {
+  return why === 'taken-out'
+    ? `${name} was taken out of your PerkOS Cloud account, so its link was closed.`
+    : `This computer is no longer signed in to PerkOS Cloud, so its link with ${name} was closed.`
+}
+
 interface Linked {
   computer?: ComputerVersion
   id: string
@@ -63,6 +92,8 @@ interface Linked {
   url: string
   linkedAt: number
   lastSeenAt?: number
+  /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
+  account?: ByAccount
 }
 
 interface Cache {
@@ -148,6 +179,8 @@ export class Nodes extends Service {
   private readonly flushing = new Set<string>()
   private readonly again = new Set<string>()
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
+  /** Links made by the account that are paused: the account's list could not be read for too long. */
+  private readonly paused = new Set<string>()
 
   constructor(ctx: Context, private readonly config: NodesConfig) {
     super(ctx, 'nodes')
@@ -160,6 +193,10 @@ export class Nodes extends Service {
     ctx.on('work/activity', (taskId, text, ageMs) => {
       for (const link of this.links.values()) link.activity({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
     })
+    // A link made by the account lasts while the other computer is in the account and this one is signed in.
+    ctx.on('account/list-wanted', want => { if (this.linked().some(each => each.account !== undefined)) want() })
+    ctx.on('account/listed', listed => { void this.accountListed(listed) })
+    ctx.on('account/changed', account => { if (account === undefined) this.accountGone() })
     this.file = join(config.dataDir, 'nodes.json')
     this.dir = join(config.dataDir, 'nodes')
     const nodeFile = join(config.dataDir, 'node.json')
@@ -255,7 +292,10 @@ export class Nodes extends Service {
    */
   async link(address: string, code: string): Promise<NodeView> {
     const url = nodeAddress(address)
-    if (code.trim() === '') return this.adopt(url, await this.byAccount(url))
+    if (code.trim() === '') {
+      const { admitted, deviceId } = await this.byAccount(url)
+      return this.adopt(url, admitted, deviceId)
+    }
     const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id } })
     const body = await response.json().catch(() => ({})) as Admitted
     if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
@@ -276,9 +316,10 @@ export class Nodes extends Service {
    * statement that it belongs to the account and signs a number the other just made up, so each knows the other
    * holds the key its statement names (see `linkByAccount` in remote.ts for the other side).
    * @param url - the other computer.
-   * @returns what a code would have brought: this computer's token there, and which node that is.
+   * @returns what a code would have brought (this computer's token there, and which node that is), and the
+   *   other computer's id in the account, kept with the link.
    */
-  private async byAccount(url: string): Promise<Admitted> {
+  private async byAccount(url: string): Promise<{ admitted: Admitted; deviceId: string }> {
     const account = this.ctx.get('account')
     if (account === undefined || account.get() === undefined) throw new Error('Type the code that computer shows. To link without a code, sign in to PerkOS on both computers first.')
     const own = await account.linking()
@@ -305,11 +346,14 @@ export class Nodes extends Service {
     })
     const admitted = await second.json().catch(() => ({})) as Admitted
     if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
-    return admitted
+    return { admitted, deviceId: peer.deviceId }
   }
 
-  /** Keep the link the other computer granted: its token in the keychain, the computer in the list, and connect. */
-  private async adopt(url: string, body: Admitted): Promise<NodeView> {
+  /**
+   * Keep the link the other computer granted: its token in the keychain, the computer in the list, and connect.
+   * @param accountDeviceId - the other computer's id in the account, when the link was made by the account.
+   */
+  private async adopt(url: string, body: Admitted, accountDeviceId?: string): Promise<NodeView> {
     if (typeof body.token !== 'string') throw new Error('That computer did not finish the link. Try again.')
     const id = body.node?.id
     if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
@@ -318,8 +362,11 @@ export class Nodes extends Service {
     await this.ctx.secrets.set(`node/${id}`, body.token)
     const others = this.linked().filter(each => each.id !== id)
     const before = this.linked().find(each => each.id === id)
-    this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }) }])
+    // How this link was made, not how an older one to the same computer was: linked again with a code, it no longer depends on the account.
+    const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
+    this.save([...others, { id, name, url, linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), ...account }])
     this.problems.delete(id)
+    this.paused.delete(id)
     this.links.get(id)?.stop()
     this.links.delete(id)
     this.connect(id, url, body.token)
@@ -336,6 +383,7 @@ export class Nodes extends Service {
     this.links.get(nodeId)?.stop()
     this.links.delete(nodeId)
     this.problems.delete(nodeId)
+    this.paused.delete(nodeId)
     this.ctx.secrets.delete(`node/${nodeId}`)
     this.save(this.linked().filter(each => each.id !== nodeId))
     rmSync(this.folder(nodeId), { recursive: true, force: true })
@@ -468,8 +516,67 @@ export class Nodes extends Service {
     this.busyRetry.set(nodeId, timer)
   }
 
+  /** True for a link made by the account whose computer the account's list has not confirmed for too long. */
+  private unchecked(node: Linked, now = Date.now()): boolean {
+    return node.account !== undefined && now - node.account.checkedAt > UNCHECKED_MS
+  }
+
+  /** Pause a link made by the account: close it and say why. It is kept, and resumes when the account's list has that computer again. */
+  private pause(node: Linked): void {
+    this.links.get(node.id)?.stop()
+    this.links.delete(node.id)
+    this.paused.add(node.id)
+    this.problems.set(node.id, `The link with ${node.name} is paused: it was made with your PerkOS Cloud account, which could not be checked for 7 days. It resumes by itself when PerkOS Cloud can be reached.`)
+  }
+
+  /**
+   * The account's computers were read, or could not be. A link made by the account whose computer is not in the
+   * list is closed; one that is in it is good from now, and resumes if it was paused; and one the list has not
+   * confirmed for too long is paused.
+   * @param listed - the ids of the account's computers; undefined when they could not be read.
+   */
+  private async accountListed(listed: readonly string[] | undefined): Promise<void> {
+    const now = Date.now()
+    for (const node of this.linked()) {
+      if (node.account === undefined) continue
+      if (listed === undefined) {
+        if (this.unchecked(node, now) && !this.paused.has(node.id)) this.pause(node)
+        continue
+      }
+      if (!listed.includes(node.account.deviceId)) {
+        this.close(node, 'taken-out')
+        continue
+      }
+      const account = node.account
+      this.save(this.linked().map(each => (each.id === node.id ? { ...each, account: { ...account, checkedAt: now } } : each)))
+      if (!this.paused.has(node.id)) continue
+      this.paused.delete(node.id)
+      this.problems.delete(node.id)
+      const token = await this.ctx.secrets.get(`node/${node.id}`)
+      // Unlinked or paused again while the keychain was read.
+      if (token !== undefined && !this.links.has(node.id) && !this.paused.has(node.id) && this.linked().some(each => each.id === node.id)) this.connect(node.id, node.url, token)
+    }
+    this.changed()
+  }
+
+  /** This computer is no longer signed in: the links it made by the account are closed. Those made with a code stay. */
+  private accountGone(): void {
+    for (const node of this.linked()) if (node.account !== undefined) this.close(node, 'signed-out')
+  }
+
+  /** Close a link made by the account, as Unlink does, and say why. */
+  private close(node: Linked, why: LinkClosed): void {
+    this.unlink(node.id)
+    this.ctx.get('log')?.write('info', 'node.closed', { data: { peerNodeId: node.id, why } })
+    this.ctx.emit('nodes/closed', node.name, why)
+  }
+
   private async connectAll(): Promise<void> {
     for (const node of this.linked()) {
+      if (this.unchecked(node)) {
+        this.pause(node)
+        continue
+      }
       const token = await this.ctx.secrets.get(`node/${node.id}`)
       if (token === undefined) {
         this.problems.set(node.id, `The key for ${node.name} could not be read on this computer. Link it again with a new code.`)
@@ -492,6 +599,8 @@ export class Nodes extends Service {
           this.problems.delete(nodeId)
           void this.refresh(nodeId)
           void this.flush(nodeId)
+          // A link made by the account just connected: is that computer still in the account?
+          if (this.linked().find(each => each.id === nodeId)?.account !== undefined) void this.ctx.get('account')?.checkLinks(true)
         }
         this.changed()
       },

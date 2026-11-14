@@ -4,7 +4,7 @@
  * signs a number the other just made up.
  */
 import { createHash, generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -16,7 +16,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
 import { NodeKey } from '../src/main/core/node-key'
-import { Nodes } from '../src/main/core/nodes'
+import { type LinkClosed, Nodes, UNCHECKED_MS, closedNotice } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
@@ -46,6 +46,10 @@ const sessions = new Map<string, { jkt: string; wallet: string; said: Record<str
 const accessTokens = new Map<string, string>()
 /** Computers the person took out of the account. */
 const takenOut = new Set<string>()
+/** Computers whose session the service ended, as it does with one taken out: their token is no longer taken. */
+const ended = new Set<string>()
+/** How many times the service was asked for an account's computers. */
+let listAsked = 0
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 const jwt = (header: Record<string, unknown>, claims: Record<string, unknown>, key: KeyObject): string => {
@@ -81,6 +85,8 @@ beforeEach(async () => {
   sessions.clear()
   accessTokens.clear()
   takenOut.clear()
+  ended.clear()
+  listAsked = 0
   const pair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   serviceKey = pair.privateKey
   jwks = { keys: [{ ...pair.publicKey.export({ format: 'jwk' }), kid: 'service-key', alg: 'ES256', use: 'sig' }] }
@@ -94,9 +100,10 @@ beforeEach(async () => {
     request.on('data', chunk => { raw += String(chunk) })
     request.on('end', () => {
       if (request.url === '/oauth2/devices') {
+        listAsked += 1
         const mine = accessTokens.get(String(request.headers['authorization'] ?? '').split(' ')[1] ?? '')
         const wallet = [...devices.values()].find(each => each.id === mine)?.wallet
-        if (wallet === undefined) return send(401, { error: 'invalid_token' })
+        if (wallet === undefined || ended.has(mine ?? '')) return send(401, { error: 'invalid_token' })
         return send(200, { devices: [...devices.values()].filter(each => each.wallet === wallet && !takenOut.has(each.id)).map(each => ({ device_id: each.id, node_id: each.nodeId, name: each.name, first_seen_at: '2026-11-13T15:00:00.000Z', last_seen_at: '2026-11-13T15:00:00.000Z', current: each.id === mine })) })
       }
       if (request.url !== '/oauth2/token') return send(404, { error: 'not_found' })
@@ -106,7 +113,7 @@ beforeEach(async () => {
       const jkt = createHash('sha256').update(`{"crv":"P-256","kty":"EC","x":"${x}","y":"${y}"}`).digest('base64url')
       if (body['grant_type'] === 'refresh_token') {
         const session = sessions.get(body['refresh_token'] ?? '')
-        if (session === undefined || session.jkt !== jkt || takenOut.has(devices.get(jkt)?.id ?? '')) return send(400, { error: 'invalid_grant' })
+        if (session === undefined || session.jkt !== jkt || takenOut.has(devices.get(jkt)?.id ?? '') || ended.has(devices.get(jkt)?.id ?? '')) return send(400, { error: 'invalid_grant' })
         sessions.delete(body['refresh_token'] ?? '')
         return send(200, tokens(jkt, session.wallet, session.said))
       }
@@ -157,7 +164,7 @@ async function computer(options: { wallet?: string; serve?: boolean; dataDir?: s
     const asked = new URL(url)
     void fetch(`${asked.searchParams.get('redirect_uri')}?code=${wallet}&state=${asked.searchParams.get('state')}`).catch(() => undefined)
   }
-  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0 })
+  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0, listEveryMs: 0 })
   if (wallet !== undefined && ctx.account.get() === undefined) await ctx.account.signIn()
   const port = await freePort()
   const machine: Computer = { ctx, dataDir, port, address: `127.0.0.1:${port}` }
@@ -471,4 +478,186 @@ it('does not spend its session or ask the service each time a stranger knocks', 
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 61_000 })
   for (let n = 0; n < 4; n += 1) expect((await unknown()).status).toBe(403)
   expect(keysAsked).toBe(asked + 2)
+})
+
+// Cutting the links with a computer that was taken out of the account.
+
+type Kept = { id: string; name: string; nodeId?: string; account?: { deviceId: string; checkedAt: number } }
+/** The computers this one linked, as it wrote them down. */
+const linkedBy = (machine: Computer): Kept[] => {
+  const file = join(machine.dataDir, 'nodes.json')
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Kept[] : []
+}
+/** The devices a computer let in, with how each came in. */
+const letInBy = (machine: Computer): Kept[] => letIn(machine) as Kept[]
+/** The person takes a computer out of the account on the account page: it leaves the list and its session ends. */
+const takeOut = (machine: Computer): void => {
+  const id = machine.ctx.account.device()!.deviceId
+  takenOut.add(id)
+  ended.add(id)
+}
+/** Every link this computer said it closed, and why. */
+const closedOn = (machine: Computer): Array<[string, LinkClosed]> => {
+  const said: Array<[string, LinkClosed]> = []
+  machine.ctx.on('nodes/closed', (name, why) => { said.push([name, why]) })
+  return said
+}
+/** Link `from` to `to` with the code `to` shows. */
+const linkWithCode = async (from: Computer, to: Computer): Promise<void> => {
+  await from.ctx.nodes.link(to.address, to.remote?.pair().pairing?.code ?? '')
+}
+/** Whether `home` still takes the token it gave `machine` for their link. */
+const served = async (machine: Computer, home: Computer): Promise<boolean> => {
+  const token = await machine.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
+  return (await fetch(`http://${home.address}/auth`, { headers: { authorization: `Bearer ${token}` } })).status === 204
+}
+/** Make a link look last confirmed by the account this long ago, on the side that wrote it down. */
+const aged = (file: string, ms: number): void => {
+  const kept = JSON.parse(readFileSync(file, 'utf8')) as Kept[]
+  writeFileSync(file, JSON.stringify(kept.map(each => (each.account === undefined ? each : { ...each, account: { ...each.account, checkedAt: Date.now() - ms } }))))
+}
+
+it('notes with a link made by the account which computer of the account the other is, on both sides, and nothing with one made by a code', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const desk = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await linkWithCode(desk, home)
+  expect(linkedBy(laptop)[0]?.account?.deviceId).toBe(home.ctx.account.device()!.deviceId)
+  expect(letInBy(home).find(each => each.nodeId === laptop.ctx.nodes.self().id)?.account?.deviceId).toBe(laptop.ctx.account.device()!.deviceId)
+  expect(linkedBy(desk)[0]?.account).toBeUndefined()
+  expect(letInBy(home).find(each => each.nodeId === desk.ctx.nodes.self().id)?.account).toBeUndefined()
+  // Linked again with a code, a link no longer depends on the account.
+  await linkWithCode(laptop, home)
+  expect(linkedBy(laptop)[0]?.account).toBeUndefined()
+  // The old link is replaced, not kept beside the new one: its token is no longer taken.
+  expect(letInBy(home).filter(each => each.nodeId === laptop.ctx.nodes.self().id)).toHaveLength(1)
+  expect(letInBy(home).find(each => each.nodeId === laptop.ctx.nodes.self().id)?.account).toBeUndefined()
+})
+
+it('puts out a computer that was taken out of the account, on the computer that had let it in, and says why; one let in with a code stays', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const desk = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await linkWithCode(desk, home)
+  const said = closedOn(home)
+  expect(await served(laptop, home)).toBe(true)
+  takeOut(laptop)
+  takeOut(desk)
+  await home.ctx.account.checkLinks()
+  expect(letInBy(home).map(each => each.nodeId)).toEqual([desk.ctx.nodes.self().id])
+  expect(await served(laptop, home)).toBe(false)
+  expect(await served(desk, home)).toBe(true)
+  expect(said.map(([, why]) => why)).toEqual(['taken-out'])
+  expect(closedNotice('Mac mini', 'taken-out')).toBe('Mac mini was taken out of your PerkOS Cloud account, so its link was closed.')
+})
+
+it('closes its link to a computer that was taken out of the account, on the computer that linked it, and keeps one made with a code', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const den = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await linkWithCode(laptop, den)
+  const said = closedOn(laptop)
+  takeOut(home)
+  takeOut(den)
+  await laptop.ctx.account.checkLinks()
+  expect(laptop.ctx.nodes.list().map(node => node.id)).toEqual([den.ctx.nodes.self().id])
+  expect(await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)).toBeUndefined()
+  expect(said.map(([, why]) => why)).toEqual(['taken-out'])
+})
+
+it('closes the links it made by the account when the computer itself is taken out or signs out, on both of its sides, and keeps those made with a code', async () => {
+  for (const leave of ['taken out', 'signs out'] as const) {
+    const home = await computer({ wallet: JULIA, serve: true })
+    const den = await computer({ wallet: JULIA, serve: true })
+    const laptop = await computer({ wallet: JULIA, serve: true })
+    const desk = await computer({ wallet: JULIA })
+    await laptop.ctx.nodes.link(home.address, '')
+    await linkWithCode(laptop, den)
+    await desk.ctx.nodes.link(laptop.address, '')
+    const said = closedOn(laptop)
+    if (leave === 'taken out') {
+      takeOut(laptop)
+      // It learns it when it next reads the list: its token is no longer taken, and renewing ends the session.
+      await laptop.ctx.account.checkLinks()
+    } else await laptop.ctx.account.signOut()
+    expect(laptop.ctx.account.get()).toBeUndefined()
+    expect(laptop.ctx.nodes.list().map(node => node.id)).toEqual([den.ctx.nodes.self().id])
+    expect(letInBy(laptop)).toEqual([])
+    expect(said.map(([, why]) => why)).toEqual(['signed-out', 'signed-out'])
+    expect(closedNotice('Mac mini', 'signed-out')).toBe('This computer is no longer signed in to PerkOS Cloud, so its link with Mac mini was closed.')
+  }
+})
+
+it('reads the account\'s computers for the links only where a link depends on the account and someone is signed in', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await linkWithCode(laptop, home)
+  listAsked = 0
+  await laptop.ctx.account.checkLinks()
+  await home.ctx.account.checkLinks()
+  expect(listAsked).toBe(0)
+  await laptop.ctx.nodes.link(home.address, '')
+  listAsked = 0
+  await laptop.ctx.account.checkLinks()
+  await home.ctx.account.checkLinks()
+  expect(listAsked).toBe(2)
+  // A link that just connected asks again no sooner than a minute after the last reading.
+  await laptop.ctx.account.checkLinks(true)
+  expect(listAsked).toBe(2)
+})
+
+it('pauses a link made by the account that the account could not confirm for 7 days, keeps it, and resumes it when the list has that computer again', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  const node = await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  // Seven days pass with no connection on either computer.
+  up = false
+  aged(join(laptop.dataDir, 'nodes.json'), UNCHECKED_MS + 60_000)
+  aged(join(home.dataDir, 'devices.json'), UNCHECKED_MS + 60_000)
+  await laptop.ctx.account.checkLinks()
+  const paused = laptop.ctx.nodes.list()[0]
+  expect(paused).toMatchObject({ id: node.id, state: 'offline' })
+  expect(paused?.problem).toBe(`The link with ${node.name} is paused: it was made with your PerkOS Cloud account, which could not be checked for 7 days. It resumes by itself when PerkOS Cloud can be reached.`)
+  // The computer that had let it in serves it no more, and still has it written down.
+  expect(await served(laptop, home)).toBe(false)
+  expect(letInBy(home)).toHaveLength(1)
+  // The connection is back: both read the list, and the link is as it was.
+  up = true
+  await home.ctx.account.checkLinks()
+  await laptop.ctx.account.checkLinks()
+  expect(await served(laptop, home)).toBe(true)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(laptop.ctx.nodes.list()[0]?.problem).toBeUndefined()
+  expect(Date.now() - (linkedBy(laptop)[0]?.account?.checkedAt ?? 0)).toBeLessThan(60_000)
+})
+
+it('does not pause a link the account confirmed a minute less than 7 days ago, on either side', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  up = false
+  aged(join(laptop.dataDir, 'nodes.json'), UNCHECKED_MS - 60_000)
+  aged(join(home.dataDir, 'devices.json'), UNCHECKED_MS - 60_000)
+  await laptop.ctx.account.checkLinks()
+  expect(laptop.ctx.nodes.list()[0]).toMatchObject({ state: 'online' })
+  expect(laptop.ctx.nodes.list()[0]?.problem).toBeUndefined()
+  expect(await served(laptop, home)).toBe(true)
+})
+
+it('does not connect a link made by the account that went unconfirmed for 7 days while the app was closed', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await laptop.ctx.fiber.dispose()
+  running.splice(running.indexOf(laptop), 1)
+  aged(join(laptop.dataDir, 'nodes.json'), UNCHECKED_MS + 60_000)
+  const again = await computer({ dataDir: laptop.dataDir })
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(again.ctx.nodes.list()[0]).toMatchObject({ state: 'offline' })
+  expect(again.ctx.nodes.list()[0]?.problem).toContain('is paused')
 })
