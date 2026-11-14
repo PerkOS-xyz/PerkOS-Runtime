@@ -230,6 +230,21 @@ describe('what only a computer does', () => {
   })
 })
 
+it('tells nobody but the computer itself the code that waits, its link, or the wallet that approved it', async () => {
+  // Whoever can read the code can approve it with a wallet of their own, so a paired device is not told.
+  const waiting = { canSignIn: false, canSignInWithCode: true, signingIn: true, code: { userCode: 'KDWP-RTXN', page: 'https://auth.perkos.xyz/device', link: 'https://auth.perkos.xyz/device#KDWP-RTXN', expiresAt: 1 } }
+  const asked = { canSignIn: false, canSignInWithCode: true, signingIn: true, asked: { wallet: '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU', chain: 'solana' as const, signedInAt: 1 }, answerBy: 2 }
+  for (const status of [waiting, asked]) {
+    const account = { status: async () => ({ ...status }) }
+    const stand = Object.create(ctx, { account: { value: account } }) as typeof ctx
+    for (const host of [device, linkedComputer, { ...device, scope: 'view' as const }]) {
+      expect(await call(createApi(stand, host).handlers, 'account.status'), JSON.stringify(host)).toEqual({ canSignIn: false, canSignInWithCode: true, signingIn: true })
+    }
+    // The computer's own window is told everything.
+    expect(await call(createApi(stand, windowHost(site)).handlers, 'account.status')).toEqual(status)
+  }
+})
+
 it('lets anyone who can look see who is signed in, and signs in or out only from the computer\'s own window', async () => {
   const { Account } = await import('../src/main/core/account')
   await ctx.plugin(Account, { dataDir, issuer: 'http://127.0.0.1:9' })

@@ -978,6 +978,10 @@ export interface AccountStatus {
    * theirs. Nobody is signed in until they do.
    */
   asked?: AccountView
+  /** Until when their answer is waited for, in milliseconds since 1970. With `asked`. */
+  answerBy?: number
+  /** True from their answer until the session is kept here or ended at the service: nothing is left to cancel. */
+  finishing?: true
 }
 
 export type CoreEvent =

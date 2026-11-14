@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, type AccountView } from '../src/main/core/account'
+import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, shownName, type AccountView } from '../src/main/core/account'
 import { fileBox } from '../src/main/core/file-box'
 import { Secrets } from '../src/main/core/secrets'
 
@@ -423,8 +423,8 @@ it('signs in with a code: shows it, asks until the person approves, and keeps th
   expect(await ctx.secrets.get('account/refresh')).toBe('refresh-from-a-code')
   expect(JSON.parse(readFileSync(join(dataDir, 'account.json'), 'utf8'))).toEqual(signedIn)
   // It said when it started waiting, again when there was a code to show, again when a wallet had approved and
-  // the person here was asked about it, and when it stopped.
-  expect(said).toEqual([true, true, true, false])
+  // the person here was asked about it, again when their answer was in and it was finishing, and when it stopped.
+  expect(said).toEqual([true, true, true, true, false])
   expect(await service.status()).toMatchObject({ signingIn: false, account: signedIn })
   expect((await service.status()).code).toBeUndefined()
 })
@@ -479,7 +479,7 @@ it('gives up a code that waits when the person cancels, and takes one sign-in at
   expect(asked).toHaveLength(1)
 })
 
-it('offers a code only where the service lists it at its own address, and shows only its own page', async () => {
+it('does not offer a code where the service does not list it', async () => {
   const service = await account(() => undefined)
   // Not listed at all.
   expect((await service.status()).canSignInWithCode).toBe(false)
@@ -525,14 +525,15 @@ it('does not show a page on another site, even when the service answers with one
 // wallet that approved is theirs.
 
 /** Start a sign-in with a code that the page approves at once, and stop at the question. */
-async function untilAsked(service: Account): Promise<{ waiting: Promise<AccountView>; wallets: AccountView[] }> {
+async function untilAsked(service: Account): Promise<{ waiting: Promise<AccountView>; wallets: AccountView[]; until: number[] }> {
   decisions = ['approved']
   const wallets: AccountView[] = []
-  const waiting = service.signInWithCode(() => undefined, wallet => wallets.push(wallet))
+  const until: number[] = []
+  const waiting = service.signInWithCode(() => undefined, (wallet, answerBy) => { wallets.push(wallet); until.push(answerBy) })
   // Nobody may be waiting on it when a test looks elsewhere first.
   waiting.catch(() => undefined)
   await expect.poll(() => wallets.length).toBe(1)
-  return { waiting, wallets }
+  return { waiting, wallets, until }
 }
 
 /** Nothing of a session is on this computer. */
@@ -551,16 +552,20 @@ it('keeps nothing of a session a code brought until the person at this computer 
   ctx.on('account/changed', next => changes.push(next))
   // With nothing asked there is no answer to take.
   expect(service.answerSignIn(true)).toBe(false)
-  const { waiting, wallets } = await untilAsked(service)
+  const { waiting, wallets, until } = await untilAsked(service)
 
-  // The person is shown the wallet that approved, whole and as the service wrote it.
+  // The person is shown the wallet that approved, whole and as the service wrote it, and until when they may answer.
   expect(wallets[0]).toMatchObject({ wallet: SOLANA, chain: 'solana' })
+  expect(until[0]! - Date.now()).toBeGreaterThan(CONFIRM_WALLET_MS - 5_000)
+  expect(until[0]! - Date.now()).toBeLessThanOrEqual(CONFIRM_WALLET_MS)
   // The service handed the session over, and this computer holds it without keeping it.
   expect(live.has('refresh-from-a-code')).toBe(true)
   await nothingKept(service)
   expect(changes).toEqual([])
   const status = await service.status()
-  expect(status).toMatchObject({ signingIn: true, asked: { wallet: SOLANA, chain: 'solana' } })
+  expect(status).toMatchObject({ signingIn: true, asked: { wallet: SOLANA, chain: 'solana' }, answerBy: until[0] })
+  // Nothing is finishing yet: the answer is still waited for.
+  expect(status.finishing).toBeUndefined()
   // The code did its work: it is no longer what waits.
   expect(status.code).toBeUndefined()
   expect(status.account).toBeUndefined()
@@ -576,6 +581,8 @@ it('keeps nothing of a session a code brought until the person at this computer 
   expect(await ctx.secrets.get('account/refresh')).toBe('refresh-from-a-code')
   expect(ended).toEqual([])
   expect((await service.status()).asked).toBeUndefined()
+  expect((await service.status()).answerBy).toBeUndefined()
+  expect((await service.status()).finishing).toBeUndefined()
   // Answered once: a second answer has nothing to answer.
   expect(service.answerSignIn(false)).toBe(false)
   expect(service.get()).toEqual(signedIn)
@@ -588,7 +595,7 @@ it('ends the session at the service and keeps nothing when the person says the w
   ctx.on('account/waiting', waiting => said.push(waiting))
   const { waiting } = await untilAsked(service)
   expect(service.answerSignIn(false)).toBe(true)
-  await expect(waiting).rejects.toThrow('This computer was not signed in. That sign-in was ended at PerkOS.')
+  await expect(waiting).rejects.toThrow('This computer was not signed in. Its session was ended at PerkOS.')
   // The service was told which session to end, and it is over there.
   expect(ended).toEqual(['refresh-from-a-code'])
   expect(live.has('refresh-from-a-code')).toBe(false)
@@ -604,7 +611,7 @@ it('does not sign in when nobody answers in time, or when the sign-in is cancell
   expect(CONFIRM_WALLET_MS).toBe(120_000)
   const service = await account(() => undefined, undefined, 60)
   const silent = await untilAsked(service)
-  await expect(silent.waiting).rejects.toThrow('Nobody answered in time, so this computer was not signed in. That sign-in was ended at PerkOS.')
+  await expect(silent.waiting).rejects.toThrow('Nobody answered in time, so this computer was not signed in. Its session was ended at PerkOS.')
   expect(ended).toEqual(['refresh-from-a-code'])
   await nothingKept(service)
   // An answer that comes after that answers nothing.
@@ -618,7 +625,7 @@ it('does not sign in when nobody answers in time, or when the sign-in is cancell
   const patient = await account(() => undefined)
   const cancelled = await untilAsked(patient)
   patient.cancelSignIn()
-  await expect(cancelled.waiting).rejects.toThrow('The sign-in was cancelled. That sign-in was ended at PerkOS.')
+  await expect(cancelled.waiting).rejects.toThrow('The sign-in was cancelled. Its session was ended at PerkOS.')
   expect(ended).toEqual(['refresh-from-a-code'])
   await nothingKept(patient)
   expect((await patient.status()).signingIn).toBe(false)
@@ -630,12 +637,12 @@ it('says so when the service could not be told to end a session nobody vouched f
   const service = await account(() => undefined)
   const { waiting } = await untilAsked(service)
   service.answerSignIn(false)
-  await expect(waiting).rejects.toThrow('This computer was not signed in. PerkOS could not be reached to end that sign-in there: nothing on this computer keeps it, and it runs out on its own.')
+  await expect(waiting).rejects.toThrow('This computer was not signed in. PerkOS could not be told to end its session: nothing on this computer keeps it, and it runs out on its own.')
   expect(ended).toEqual(['refresh-from-a-code'])
   await nothingKept(service)
 })
 
-it('asks nobody about a wallet it cannot verify', async () => {
+it('asks nobody about a wallet it cannot verify, and ends the session that came with it', async () => {
   offersCodes()
   signer = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
   decisions = ['approved']
@@ -643,6 +650,97 @@ it('asks nobody about a wallet it cannot verify', async () => {
   const wallets: AccountView[] = []
   await expect(service.signInWithCode(() => undefined, wallet => wallets.push(wallet))).rejects.toThrow('an identity this app cannot verify')
   expect(wallets).toEqual([])
+  await nothingKept(service)
+  // The service handed a session over: it is not left there for nobody.
+  expect(ended).toEqual(['refresh-from-a-code'])
+  expect(live.has('refresh-from-a-code')).toBe(false)
+})
+
+it('ends the session when the question cannot be shown, and leaves nothing behind for the next sign-in', async () => {
+  offersCodes()
+  const service = await account(() => undefined, undefined, 150)
+  decisions = ['approved']
+  await expect(service.signInWithCode(() => undefined, () => { throw new Error('the screen is gone') })).rejects.toThrow('the screen is gone')
+  expect(ended).toEqual(['refresh-from-a-code'])
+  await nothingKept(service)
+  expect(await service.status()).toMatchObject({ signingIn: false })
+  expect((await service.status()).asked).toBeUndefined()
+  // The next sign-in's question is its own: the first one's wait, had it been left running, would end by now.
+  ended.length = 0
+  const next = await untilAsked(service)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect((await service.status()).asked).toMatchObject({ wallet: EVM })
+  expect(service.answerSignIn(true)).toBe(true)
+  await expect(next.waiting).resolves.toMatchObject({ wallet: EVM })
+  expect(ended).toEqual([])
+})
+
+it('checks who the session is for once: a yes given late in the wait still signs in as the wallet that was shown', async () => {
+  offersCodes()
+  // The identity is good for two seconds: long enough to be checked when it arrives, not when the person answers.
+  identity = { ...identity, exp: Math.floor(Date.now() / 1000) + 2 }
+  const service = await account(() => undefined)
+  const { waiting, wallets } = await untilAsked(service)
+  await new Promise(resolve => setTimeout(resolve, 2_200))
+  service.answerSignIn(true)
+  const signedIn = await waiting
+  expect(signedIn).toMatchObject({ wallet: wallets[0]!.wallet })
+  expect(await ctx.secrets.get('account/refresh')).toBe('refresh-from-a-code')
+  expect(ended).toEqual([])
+})
+
+it('says when a sign-in that waits has ended, and that it is finishing between the answer and its end', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  // Nothing waits: settled at once.
+  await service.settled()
+  // The service is slow to end a session: between the no and its end the sign-in is finishing.
+  const slow = createServer((request, response) => {
+    request.resume()
+    request.on('end', () => setTimeout(() => { response.writeHead(200, { 'content-type': 'application/json' }); response.end('{}') }, 300))
+  })
+  await new Promise<void>(resolve => slow.listen(0, '127.0.0.1', () => resolve()))
+  try {
+    const { waiting } = await untilAsked(service)
+    let settled = false
+    void service.settled().then(() => { settled = true })
+    // Ending goes to the slow stand-in from here on. It is the service's own address as far as the app knows: only the port differs in this test.
+    const real = globalThis.fetch
+    globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+      real(String(input).endsWith('/oauth2/revoke') ? `http://127.0.0.1:${(slow.address() as AddressInfo).port}/oauth2/revoke` : input, init)) as typeof fetch
+    try {
+      service.answerSignIn(false)
+      await new Promise(resolve => setTimeout(resolve, 80))
+      const between = await service.status()
+      expect(between).toMatchObject({ signingIn: true, finishing: true })
+      expect(between.asked).toBeUndefined()
+      expect(between.code).toBeUndefined()
+      expect(settled).toBe(false)
+      // Nothing is left to cancel, and a second sign-in is told what is really under way.
+      service.cancelSignIn()
+      await expect(service.signInWithCode(() => undefined, mine)).rejects.toThrow('This computer is already signing in with a code.')
+      await expect(service.signIn()).rejects.toThrow('already signing in with a code')
+      await expect(waiting).rejects.toThrow('This computer was not signed in. Its session was ended at PerkOS.')
+      await service.settled()
+      expect(settled).toBe(true)
+      expect((await service.status()).finishing).toBeUndefined()
+    } finally {
+      globalThis.fetch = real
+    }
+  } finally {
+    await new Promise(resolve => slow.close(resolve))
+  }
+})
+
+it('ends a held session on the way out when the app closes while it asks', async () => {
+  offersCodes()
+  const service = await account(() => undefined)
+  const { waiting } = await untilAsked(service)
+  // What the serve console does before it stops: give up, and wait for the end.
+  service.cancelSignIn()
+  await service.settled()
+  await expect(waiting).rejects.toThrow('The sign-in was cancelled. Its session was ended at PerkOS.')
+  expect(ended).toEqual(['refresh-from-a-code'])
   await nothingKept(service)
 })
 
@@ -669,6 +767,13 @@ it('reads the answer to "give me a code" strictly, and takes a link only when it
     expect(readCodeAnswer({ ...good, user_code: code }), JSON.stringify(code)).toBe('no-code')
   }
   expect(readCodeAnswer({ ...good, user_code: 'A'.repeat(32) })).toMatchObject({ userCode: 'A'.repeat(32) })
+  // Dashes alone are no code.
+  for (const code of ['-', '--------']) expect(readCodeAnswer({ ...good, user_code: code }), code).toBe('no-code')
+  // A code that says it lasts for ever is believed for an hour, and the wait between asks is a second to a minute.
+  expect(readCodeAnswer({ ...good, expires_in: 1e308 })).toMatchObject({ expiresIn: 3_600 })
+  expect(readCodeAnswer({ ...good, expires_in: 3_601 })).toMatchObject({ expiresIn: 3_600 })
+  for (const [interval, taken] of [[3_000_000, 60], [61, 60], [60, 60], [5, 5], [0.001, 1], [0, 1], [-5, 1]] as const) expect(readCodeAnswer({ ...good, interval }), String(interval)).toMatchObject({ interval: taken })
+  expect(readCodeAnswer({ ...good, interval: Number.POSITIVE_INFINITY })).not.toHaveProperty('interval')
   for (const without of [{ device_code: '' }, { device_code: 5 }, { expires_in: 0 }, { expires_in: -1 }, { expires_in: '600' }, { expires_in: Number.NaN }]) {
     expect(readCodeAnswer({ ...good, ...without }), JSON.stringify(without)).toBe('no-code')
   }
@@ -679,6 +784,8 @@ it('reads the answer to "give me a code" strictly, and takes a link only when it
     'https://auth.perkos.xyz/device?next=1', 'https://auth.perkos.xyz/device?', 'https://auth.perkos.xyz/device#KDWP-RTXN', 'https://auth.perkos.xyz/device#', 'https://someone@auth.perkos.xyz/device',
     'https://someone:secret@auth.perkos.xyz/device', 'HTTPS://AUTH.PERKOS.XYZ/device', 'https://auth.perkos.xyz', 'https://auth.perkos.xyz/a/../device', 'https://auth.perkos.xyz/device\n', ' https://auth.perkos.xyz/device',
     'auth.perkos.xyz/device', '/device', '', 5, null, undefined,
+    // Not a web address at all, or one too long to print and draw.
+    'javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd', 'phantom://browse/x', `https://auth.perkos.xyz/${'d'.repeat(180)}`,
   ]) {
     expect(readCodeAnswer({ ...good, verification_uri: page }), JSON.stringify(page)).toBe('no-page')
   }
@@ -694,6 +801,14 @@ it('shows the link the service gave only when it is exactly its own page and cod
     await service.signInWithCode(code => shown.push(code), mine)
     await service.signOut()
   }
+  // While the code waits, the status carries the link too: typing sign-in again draws the same picture.
+  codeAnswer = { ...codeAnswer, verification_uri_complete: `${issuer}/device#KDWP-RTXN` }
+  decisions = []
+  const waits = service.signInWithCode(code => shown.push(code), mine)
+  await expect.poll(async () => (await service.status()).code).toMatchObject({ link: `${issuer}/device#KDWP-RTXN`, computer: expect.any(String) })
+  service.cancelSignIn()
+  await expect(waits).rejects.toThrow('The sign-in was cancelled.')
+  shown.length = 0
   await tried({ verification_uri_complete: `${issuer}/device#KDWP-RTXN` })
   expect(shown.at(-1)).toMatchObject({ page: `${issuer}/device`, link: `${issuer}/device#KDWP-RTXN` })
   // A link to somewhere else, or with another code in it, is not shown: the person types the code on the page.
@@ -708,6 +823,41 @@ it('shows the link the service gave only when it is exactly its own page and cod
   codeAnswer = { ...codeAnswer, verification_uri: `${issuer}/device`, user_code: 'KDWP\u001b[2J' }
   await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('without a code to show')
   expect(shown).toHaveLength(3)
+})
+
+it('shows a page only on the service\'s own site when the service lists no sign-in page of its own', async () => {
+  offersCodes()
+  // No sign-in page listed, and none set by hand: the page for a code must be the service's own site.
+  metadata = { issuer, grant_types_supported: ['refresh_token', CODE_GRANT], device_authorization_endpoint: `${issuer}/oauth2/device_authorization`, revocation_endpoint: `${issuer}/oauth2/revoke` }
+  await ctx.plugin(Account, { dataDir, issuer, codePollMs: 15, renewEveryMs: 0 })
+  const service = ctx.account
+  const shown: unknown[] = []
+  codeAnswer = { ...codeAnswer, verification_uri: 'http://127.0.0.1:9/device' }
+  await expect(service.signInWithCode(code => shown.push(code), mine)).rejects.toThrow('a page this app does not trust')
+  expect(shown).toEqual([])
+  codeAnswer = { ...codeAnswer, verification_uri: `${issuer}/device` }
+  decisions = ['approved']
+  await expect(service.signInWithCode(code => shown.push(code), mine)).resolves.toMatchObject({ wallet: EVM })
+  expect(shown).toHaveLength(1)
+})
+
+it('cleans this computer\'s name the way the service will, so the name printed is the name the page shows', async () => {
+  // The service's own rule (PerkOS-OAuth src/nodeName.ts), kept beside this one: a change there is copied here.
+  const service = (raw: string): string => raw.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ').replace(/\s+/g, ' ').trim()
+  for (const name of ['Mac mini in the studio', 'Mac  mini', 'Mac\tmini', ' Julio’s Mac mini ', 'Mac\u001b[2J mini\u009b31m', 'evil\u202egnp.exe', 'a\u200bb\u2066c\ufeff', 'x'.repeat(40)]) {
+    expect(shownName(name), JSON.stringify(name)).toBe(service(name))
+  }
+  // 64 characters at most, which is what the service takes, and never ending on a space.
+  expect(shownName(`${'x'.repeat(63)} ${'y'.repeat(20)}`)).toBe('x'.repeat(63))
+  expect(shownName('\u001b\u0007')).toBe('')
+  // What the app sends is what it shows.
+  offersCodes()
+  decisions = ['approved']
+  const signedIn = await account(() => undefined)
+  const shown: Array<{ computer?: string }> = []
+  await signedIn.signInWithCode(code => shown.push(code), mine)
+  expect(shown[0]!.computer).toBe(asked[0]!['node_name'])
+  expect(shown[0]!.computer).toBe(shownName(shown[0]!.computer!))
 })
 
 // A session is renewed by exchanging its refresh token for the next one, and ended at the service on sign out.
