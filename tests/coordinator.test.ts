@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -154,8 +155,12 @@ describe('the lead of a project', () => {
 
     const before = asked.length
     const window = createApi(laptop.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+    const through = vi.spyOn(laptop.ctx.nodes, 'call')
     const plan = await window['plans.draft']?.(project.id, 'Design the booking flow.') as { id: string; byName: string }
     expect(plan.byName).toBe(studio.ctx.nodes.self().name)
+    // The lead is told the person at this computer's window asked for it.
+    expect(through).toHaveBeenCalledWith(node.id, 'plans.draft', [project.id, 'Design the booking flow.'], AT_THE_WINDOW)
+    through.mockRestore()
     // One Sparky planned it, the lead's.
     expect(asked.slice(before).filter(each => each.agent === 'Sparky')).toHaveLength(1)
     // What the person asked here reaches the lead's Sparky.

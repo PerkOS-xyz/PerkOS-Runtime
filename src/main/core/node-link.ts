@@ -6,6 +6,7 @@
  */
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
+import type { Asking } from '../../shared/initiator'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -105,9 +106,10 @@ export class NodeLink {
    * Call a method of the other computer's API.
    * @param method - such as `chats.send`.
    * @param args - its arguments.
+   * @param asking - who is behind the call here. The other computer keeps the call under what they could do at it.
    * @returns what it returned; rejects with its error, or when the link is down.
    */
-  async call<T>(method: string, args: unknown[] = []): Promise<T> {
+  async call<T>(method: string, args: unknown[] = [], asking?: Asking): Promise<T> {
     const socket = this.socket
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) throw new Error('Not connected.')
     return new Promise<T>((resolve, reject) => {
@@ -118,7 +120,7 @@ export class NodeLink {
       }, CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
-      socket.send(JSON.stringify({ id, method, args }))
+      socket.send(JSON.stringify({ id, method, args, ...(asking === undefined ? {} : { as: asking }) }))
     })
   }
 

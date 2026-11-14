@@ -24,7 +24,7 @@ import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
-import type { Initiator } from '../shared/initiator'
+import { ASKING_NAME, AT_THE_WINDOW, type Asking, type Initiator } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -48,6 +48,8 @@ export interface ApiHost {
   scope?: DeviceScope
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
+  /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
+  asking?: Asking
   /** Show a folder of this computer in the file manager; only the computer's own window can. */
   openFolder?(path: string): Promise<void>
 }
@@ -73,6 +75,22 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set(['terminal.open', 'termi
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
+/**
+ * What an agent's run at a linked computer is told when it asks for anything but a look. It may do here what a
+ * device that may only look may, less the two calls of that list that are not reads: a call is opened to it when
+ * someone decides an agent may make it across computers.
+ */
+export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
+
+/** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
+const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh'])
+
+/** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
+export const NO_CHAINS = 'That cannot be done through another computer.'
+
+/** What a linked computer is told when it forwards a merge decision without saying its own window made it. */
+export const WINDOW_DECIDES = 'A merge is accepted by the person at the window of a linked computer. If PerkOS Runtime there is older than here, update it.'
 
 /**
  * Every call a device that may only look can make: each one reads, and none starts, changes or removes anything.
@@ -167,20 +185,40 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Runtime on the computer itself.')
   }
-  // A paired phone or browser, as opposed to this computer's window or a linked computer.
-  const device = !host.local && host.peer === undefined
-  const viewOnly = device && host.scope === 'view'
+  // Who is at the far end, when a linked computer says so with its call.
+  const behind = host.peer === undefined ? undefined : host.asking
+  // A phone or browser paired to this computer, as opposed to its window or a linked computer.
+  const paired = !host.local && host.peer === undefined
+  // A paired phone or browser, here or at the linked computer that asks for it: through that computer it does no
+  // more than it could do at this one.
+  const device = paired || (behind?.for.kind === 'person' && behind.for.device !== undefined)
+  const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
+  // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
+  const agent = behind?.for.kind === 'agent' || behind?.for.kind === 'reviewer'
   const accountHere = (): void => {
     if (!host.local) throw new Error('Sign in to PerkOS, or out of it, in PerkOS Runtime on the computer itself.')
   }
   // Who is behind this client's calls, kept with each step of a task they set going. A linked computer speaks
-  // for whoever is at it, which is not known here.
-  const by: Initiator = host.local ? { kind: 'person' } : host.peer !== undefined ? { kind: 'computer', nodeId: host.peer } : { kind: 'person', device: host.device ?? 'a paired device' }
+  // for whoever is at it: who that is, when it says so.
+  const by: Initiator = host.local
+    ? { kind: 'person' }
+    : host.peer !== undefined
+      ? { kind: 'computer', nodeId: host.peer, ...(behind === undefined ? {} : { for: behind.for }) }
+      : { kind: 'person', device: host.device ?? 'a paired device' }
+  /**
+   * What this computer says to a linked one when it carries this client's call there: the person at the window,
+   * or the paired device with what it may do. A linked computer's own call is never carried on.
+   */
+  const through = (): Asking => {
+    if (host.peer !== undefined) throw new Error(NO_CHAINS)
+    if (host.local) return AT_THE_WINDOW
+    return { for: { kind: 'person', device: (host.device ?? 'a paired device').slice(0, ASKING_NAME) }, scope: host.scope ?? 'act' }
+  }
   const linkedOnly = (): void => {
-    if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync knowledge.')
+    if (device) throw new Error('Only linked computers sync knowledge.')
   }
   const sharedScope = (value: unknown): string => {
-    if (!host.local && host.peer === undefined) throw new Error('Only linked computers sync shared data.')
+    if (device) throw new Error('Only linked computers sync shared data.')
     const scope = text(value, 'scope')
     if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
     return scope
@@ -206,7 +244,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
       throw new Error(`${name} does not work on this project yet. Add the project there first.`)
     }
-    return ctx.nodes.call(node.id, method, [taskId, ...args])
+    return ctx.nodes.call(node.id, method, [taskId, ...args], through())
   }
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
@@ -314,7 +352,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.
     'plans.get': projectId => ctx.plans.get(text(projectId, 'project')),
     // Asked by a linked computer, it is planned here: a request goes to the lead once, never around.
-    'plans.draft': (projectId, brief) => ctx.plans.draft(text(projectId, 'project'), { forwarded: host.peer !== undefined, ...(typeof brief === 'string' ? { brief } : {}) }),
+    'plans.draft': (projectId, brief) => ctx.plans.draft(text(projectId, 'project'), { forwarded: host.peer !== undefined, ...(host.peer === undefined ? { asking: through() } : {}), ...(typeof brief === 'string' ? { brief } : {}) }),
     'coordination.get': projectId => ({ ...(ctx.coordinator.lead(text(projectId, 'project')) === undefined ? {} : { lead: ctx.coordinator.lead(text(projectId, 'project')) }), messages: ctx.coordinator.messages(text(projectId, 'project')) }),
     'brakes.get': () => ctx.brakes.state(),
     'brakes.stop': () => ctx.brakes.stop(),
@@ -359,7 +397,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (task && merger && merger.nodeId !== ctx.nodes.self().id) {
         return (async () => {
           await ctx.get('oplogSync')?.sync(merger.nodeId, [projectScope(task.projectId)])
-          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true])
+          return ctx.nodes.call(merger.nodeId, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
         })()
       }
       return ctx.work.mergeDecision(taskId, request, accept === true, by)
@@ -367,6 +405,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Internal forwarding from a linked desktop window. Never offered as an agent tool.
     'tasks.windowMergeDecision': (id, requestId, accept) => {
       if (host.peer === undefined) throw new Error('Only a linked desktop window can forward a merge decision.')
+      // That computer says its own window made the decision: not a phone paired to it, an agent or the app itself.
+      if (behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(WINDOW_DECIDES)
       return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true, by)
     },
     'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
@@ -383,7 +423,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       try { return (await readFile(path)).toString('base64') }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
       if (!task.ownerNode || ctx.projects.owns(task) || host.peer !== undefined) throw new Error('Proof image is unavailable on this computer.')
-      const data = await ctx.nodes.call(task.ownerNode, 'proof.image', [taskId, hash])
+      const data = await ctx.nodes.call(task.ownerNode, 'proof.image', [taskId, hash], through())
       if (typeof data !== 'string' || data.length > 12 * 1024 * 1024) throw new Error('Invalid proof image.')
       const png = Buffer.from(data, 'base64')
       if (png.length > 8 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || createHash('sha256').update(png).digest('hex') !== hash) throw new Error('Invalid proof image.')
@@ -538,10 +578,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
-      return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [])
+      // The other computer is told who asks, and keeps the call under what they could do at it.
+      return ctx.nodes.call(text(nodeId, 'computer'), text(method, 'call'), Array.isArray(args) ? args : [], through())
     },
-    'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message')),
-    'nodes.cancel': (nodeId, messageId) => ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message')),
+    'nodes.send': (nodeId, botId, message) => ctx.nodes.send(text(nodeId, 'computer'), text(botId, 'agent'), text(message, 'message'), through()),
+    'nodes.cancel': (nodeId, messageId) => {
+      if (host.peer !== undefined) throw new Error(NO_CHAINS)
+      ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))
+    },
     'remote.status': () => remoteOf(host).status(),
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),
@@ -551,7 +595,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (scope !== 'view' && scope !== 'act') throw new Error('A device can look, or look and act.')
       return remoteOf(host).setScope(text(deviceId, 'device'), scope)
     },
-    'remote.me': () => (device ? { scope: host.scope ?? 'act' } : undefined),
+    'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
       if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('Only web links can be opened.')
@@ -562,6 +606,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
+  // After those, so that an agent's run gets one answer for all it may not do.
+  if (agent) {
+    for (const name of Object.keys(handlers)) {
+      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
+    }
+  }
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
   if (viewOnly) {
     for (const name of Object.keys(handlers)) {

@@ -15,7 +15,8 @@ import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared/contract'
-import { type ApiHost, createApi } from './api'
+import { type Asking, askingOf } from '../shared/initiator'
+import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
@@ -146,6 +147,21 @@ export interface RemoteOptions {
   recentEvents?: number
 }
 
+/** What a linked computer is told when what it says of who is behind a call cannot be read. */
+export const NOT_SAID = 'That computer did not say who is asking in a way this one can read. Update PerkOS Runtime on both computers.'
+
+/** How many different someones a linked computer may name before the oldest is let go. */
+const MAX_SAID = 32
+
+/** One device's API session, kept across reconnects. */
+interface Session {
+  api: ReturnType<typeof createApi>
+  connections: number
+  idle?: NodeJS.Timeout
+  /** The handlers for a call of a linked computer that says who is behind it. */
+  said(asking: Asking): Record<string, Handler>
+}
+
 export class RemoteAccess {
   private server: Server | undefined
   private readonly sockets = new WebSocketServer({ noServer: true })
@@ -170,7 +186,7 @@ export class RemoteAccess {
   private dropped = 0
   private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
-  private readonly sessions = new Map<string, { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout }>()
+  private readonly sessions = new Map<string, Session>()
   private ticker: NodeJS.Timeout | undefined
   private readonly stopEvents: () => void
   /** Stops listening to the account, for the computers let in by it. */
@@ -263,7 +279,7 @@ export class RemoteAccess {
     for (const listener of this.listeners) listener(seq, event)
   }
 
-  private session(deviceId: string): { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout } {
+  private session(deviceId: string): Session {
     let session = this.sessions.get(deviceId)
     if (session === undefined) {
       // Another computer with PerkOS Runtime says which node it is when it links; a phone does not.
@@ -279,7 +295,35 @@ export class RemoteAccess {
           throw new Error('Open links on this device.')
         },
       }
-      session = { api: createApi(this.ctx, host), connections: 0 }
+      const own = createApi(this.ctx, host)
+      // For a linked computer: the handlers of each someone it has said is behind a call, made once for each.
+      const said = new Map<string, ReturnType<typeof createApi>>()
+      session = {
+        api: {
+          handlers: own.handlers,
+          dispose: () => {
+            own.dispose()
+            for (const each of said.values()) each.dispose()
+            said.clear()
+          },
+        },
+        connections: 0,
+        said: asking => {
+          const key = JSON.stringify([asking.for, asking.scope])
+          let api = said.get(key)
+          if (api === undefined) {
+            // Names are the other computer's to choose: only so many are kept, the oldest goes first.
+            const oldest = said.size < MAX_SAID ? undefined : said.keys().next().value
+            if (oldest !== undefined) {
+              said.get(oldest)?.dispose()
+              said.delete(oldest)
+            }
+            api = createApi(this.ctx, { ...host, asking })
+            said.set(key, api)
+          }
+          return api.handlers
+        },
+      }
       this.sessions.set(deviceId, session)
     }
     if (session.idle !== undefined) clearTimeout(session.idle)
@@ -579,7 +623,8 @@ export class RemoteAccess {
     this.changed()
     const peer = this.devices().find(device => device.id === deviceId)?.nodeId
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
-    const { api } = this.session(deviceId)
+    const session = this.session(deviceId)
+    const { api } = session
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
@@ -599,7 +644,7 @@ export class RemoteAccess {
     }
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -612,7 +657,18 @@ export class RemoteAccess {
       }
       const { id, method, args } = message
       if (typeof id !== 'number' || typeof method !== 'string') return
-      const handler = Object.hasOwn(api.handlers, method) ? api.handlers[method] : undefined
+      // A linked computer says who is behind each call there, and the call is kept under what that someone could do
+      // here. A phone or browser says nothing of the kind: what it may do is what this computer gave it.
+      let handlers = api.handlers
+      if (peer !== undefined && message.as !== undefined) {
+        const asking = askingOf(message.as)
+        if (asking === undefined) {
+          send({ id, error: NOT_SAID })
+          return
+        }
+        handlers = session.said(asking)
+      }
+      const handler = Object.hasOwn(handlers, method) ? handlers[method] : undefined
       if (handler === undefined) {
         send({ id, error: `Unknown call ${method}.` })
         return

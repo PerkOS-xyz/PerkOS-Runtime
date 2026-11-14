@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { reviewPrompt } from '../src/main/core/work'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { threeShotTask } from './fixtures/three-shot-task'
 
 it('validates ids and task membership, fetches from the owner, verifies and caches bytes', async () => {
@@ -23,7 +24,8 @@ it('validates ids and task membership, fetches from the owner, verifies and cach
     call.mockResolvedValueOnce(Buffer.from('wrong bytes').toString('base64'))
     await expect(image('task', id)).rejects.toThrow('Invalid proof image')
     expect(await image('task', id)).toBe(png.toString('base64'))
-    expect(call).toHaveBeenLastCalledWith('owner', 'proof.image', ['task', id])
+    // The owner is told the person at this computer's window asks.
+    expect(call).toHaveBeenLastCalledWith('owner', 'proof.image', ['task', id], AT_THE_WINDOW)
     expect(await readFile(join(dataDir, 'proof-images', `${id}.png`))).toEqual(png)
     call.mockClear()
     expect(await image('task', id)).toBe(png.toString('base64'))

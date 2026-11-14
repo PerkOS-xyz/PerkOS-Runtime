@@ -22,6 +22,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_PROOF, RemoteAccess } from '../src/main/remote'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
 
 const JULIA = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
 const OTHER = 'EsXvSdkQ9mTn3pRw7uYb2cHj5LfA8Zg4VxKq1oN6SLA1'
@@ -677,7 +678,7 @@ it.each([
   const home = await computer({ wallet: JULIA, serve: true })
   const laptop = await computer({ wallet: JULIA })
   const node = await laptop.ctx.nodes.link(home.address, '')
-  laptop.ctx.nodes.send(node.id, 'some-agent', 'Keep this for when you are back.')
+  laptop.ctx.nodes.send(node.id, 'some-agent', 'Keep this for when you are back.', AT_THE_WINDOW)
   const said = [...closedOn(laptop), ...closedOn(home)]
   listAnswer = answer
   await laptop.ctx.account.checkLinks()

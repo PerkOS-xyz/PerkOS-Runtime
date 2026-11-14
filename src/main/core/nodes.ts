@@ -18,6 +18,7 @@ import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
+import { type Asking, BY_ITSELF } from '../../shared/initiator'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { signedBy } from './node-key'
@@ -398,15 +399,17 @@ export class Nodes extends Service {
    * @param nodeId - the computer.
    * @param method - the call, such as `chats.history`.
    * @param args - its arguments.
+   * @param asking - who is behind the call on this computer. It goes with the call, and that computer keeps the
+   * call under what they could do at it.
    * @returns what it returned.
    */
-  async call(nodeId: string, method: string, args: unknown[]): Promise<unknown> {
+  async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const node = this.find(nodeId)
     // No chains: a linked computer's own links and devices stay its own.
     if (method.startsWith('nodes.') || method.startsWith('remote.')) throw new Error('That cannot be done through another computer.')
     const link = this.links.get(nodeId)
     if (link === undefined || !link.open) return this.saved(node, method, args)
-    const result = await link.call(method, args)
+    const result = await link.call(method, args, asking)
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
     if (method === 'runtimes.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.runtimes = result as RuntimeStatus[] })
     // Without what is happening now: a computer that is away has nothing running that this one can see.
@@ -449,13 +452,14 @@ export class Nodes extends Service {
    * @param nodeId - the computer.
    * @param botId - the agent there.
    * @param text - the message.
+   * @param asking - who wrote it. It is kept with the message and goes with it.
    * @returns the message as it waits.
    */
-  send(nodeId: string, botId: string, text: string): QueuedMessage {
+  send(nodeId: string, botId: string, text: string, asking: Asking): QueuedMessage {
     this.find(nodeId)
     const content = text.trim()
     if (content === '') throw new Error('Write a message first.')
-    const item: QueuedMessage = { id: randomUUID(), botId, text: content, at: Date.now(), state: 'waiting' }
+    const item: QueuedMessage = { id: randomUUID(), botId, text: content, at: Date.now(), state: 'waiting', asking }
     this.writeOutbox(nodeId, [...this.outbox(nodeId), item])
     void this.flush(nodeId)
     return item
@@ -485,7 +489,7 @@ export class Nodes extends Service {
         if (link === undefined || !link.open) return
         if (item.state !== 'waiting' || busy.has(item.botId)) continue
         try {
-          await link.call('chats.send', [item.botId, item.text, item.id])
+          await link.call('chats.send', [item.botId, item.text, item.id], item.asking)
           this.writeOutbox(nodeId, this.outbox(nodeId).filter(each => each.id !== item.id))
         } catch (error) {
           const reason = reasonOf(error)
@@ -630,10 +634,10 @@ export class Nodes extends Service {
     const link = this.links.get(nodeId)
     if (link === undefined) return
     try {
-      const computer = await link.call<ComputerVersion>('nodes.self')
+      const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF)
       this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer } : node))
       this.changed()
-      const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list'), link.call<RuntimeStatus[]>('runtimes.list')])
+      const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list', [], BY_ITSELF), link.call<RuntimeStatus[]>('runtimes.list', [], BY_ITSELF)])
       this.remember(nodeId, cache => {
         cache.bots = bots
         cache.runtimes = runtimes
