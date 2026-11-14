@@ -87,6 +87,8 @@ interface Offers {
   revoke?: string
   /** Where a computer asks which computers its account has. */
   devices?: string
+  /** The page where the person sees their sessions and computers, opened in their browser. */
+  account?: string
 }
 
 /** This computer as the account has it: its id there, and the statement the service signed for it. */
@@ -466,6 +468,7 @@ export class Account extends Service {
       canSignIn: this.config.openUrl !== undefined && offers.page !== undefined,
       canSignInWithCode: offers.code !== undefined,
       signingIn: this.waiting !== undefined,
+      ...(offers.account === undefined ? {} : { accountPage: offers.account }),
       ...(this.showing === undefined ? {} : { code: { ...this.showing } }),
       ...(this.asked === undefined || this.answerBy === undefined ? {} : { asked: { ...this.asked }, answerBy: this.answerBy }),
       ...(this.finishing ? { finishing: true as const } : {}),
@@ -477,6 +480,12 @@ export class Account extends Service {
     try {
       return typeof url === 'string' && (new URL(url).protocol === 'https:' || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(this.issuer))
     } catch { return false }
+  }
+
+  /** True when two addresses are on the same site, and the first carries no name or password in it. */
+  private beside(url: string, other: string): boolean {
+    const first = new URL(url)
+    return first.origin === new URL(other).origin && first.username === '' && first.password === ''
   }
 
   /** An address this computer sends a code or a token to must be the issuer's own, whatever a document says. */
@@ -507,6 +516,10 @@ export class Account extends Service {
       // The session's access token is sent there: the issuer's own address or nowhere.
       const devices = field(metadata, 'devices_endpoint')
       if (this.own(devices)) offers.devices = devices
+      // A page the person will sign on with their wallet: taken only on the site of the sign-in page itself, so
+      // a document cannot send them to a page of someone else's.
+      const account = field(metadata, 'account_page')
+      if (this.safe(account) && this.safe(page) && this.beside(account, page)) offers.account = account
     } catch { /* Not reachable, or not a sign-in service: there is nothing to offer. */ }
     // A page set by hand is for a trial: it stands in for whatever the service names.
     if (this.config.authorizeUrl !== undefined) offers.page = this.config.authorizeUrl

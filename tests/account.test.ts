@@ -320,6 +320,24 @@ it.each([
   await expect(ctx.account.signIn()).rejects.toThrow('Signing in to PerkOS is not available right now. Try again later.')
 })
 
+it('names the account page the service gives, when it is on the site of the page a person signs in on', async () => {
+  metadata = { ...metadata, account_page: `${issuer}/account` }
+  await ctx.plugin(Account, { dataDir, issuer, openUrl: () => undefined })
+  expect(await ctx.account.status()).toEqual({ canSignIn: true, canSignInWithCode: false, signingIn: false, accountPage: `${issuer}/account` })
+})
+
+it.each([
+  ['names none', () => undefined],
+  ['names one on another site', () => { metadata = { ...metadata, account_page: 'http://127.0.0.1:9/account' } }],
+  ['names one with a name and a password in it', () => { metadata = { ...metadata, account_page: `${issuer.replace('http://', 'http://someone:secret@')}/account` } }],
+  ['names one but no page to sign in on', () => { metadata = { issuer, grant_types_supported: ['refresh_token'], account_page: `${issuer}/account` } }],
+  ['names something that is no address', () => { metadata = { ...metadata, account_page: 42 } }],
+])('names no account page when the service %s', async (_name, change) => {
+  change()
+  await ctx.plugin(Account, { dataDir, issuer, openUrl: () => undefined })
+  expect((await ctx.account.status()).accountPage).toBeUndefined()
+})
+
 it('does not offer to sign in with no connection or no browser, and still says who signed in', async () => {
   const first = await account(signsIn)
   const signedIn = await first.signIn()

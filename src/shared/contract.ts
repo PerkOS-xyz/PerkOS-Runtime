@@ -971,6 +971,11 @@ export interface AccountStatus {
   canSignInWithCode: boolean
   /** True while a sign-in waits for the person, in the browser or with a code. */
   signingIn: boolean
+  /**
+   * The page where the person sees their sessions and computers and takes one out, with their wallet. Only when
+   * the sign-in service names one on the same site as the page a person signs in on.
+   */
+  accountPage?: string
   /** The code this computer is showing while it waits to be approved. */
   code?: AccountCode
   /**
