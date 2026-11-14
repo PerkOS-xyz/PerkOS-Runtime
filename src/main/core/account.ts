@@ -221,7 +221,8 @@ export function readCodeAnswer(answer: unknown): CodeAnswer | 'no-code' | 'no-pa
   if (typeof page !== 'string') return 'no-page'
   try {
     const read = new URL(page)
-    if (read.href !== page || read.username !== '' || read.password !== '' || read.search !== '' || read.hash !== '' || page.includes('?') || page.includes('#')) return 'no-page'
+    // No `?` and no `#` at all, not even with nothing after them: an address parser keeps an empty one as it came.
+    if (read.href !== page || read.username !== '' || read.password !== '' || page.includes('?') || page.includes('#')) return 'no-page'
   } catch { return 'no-page' }
   const interval = field(answer, 'interval')
   return {
