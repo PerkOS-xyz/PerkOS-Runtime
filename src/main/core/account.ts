@@ -69,6 +69,13 @@ const MOST_PAGE_LETTERS = 200
 const LONGEST_CODE_SECONDS = 3_600
 /** How long after starting the session is first renewed, and how often after that. */
 const RENEW_FIRST_MS = 60_000
+/**
+ * How soon after sending a renewal whose answer was lost it may be sent again. For a few seconds after a refresh
+ * token is exchanged the service gives another successor to whoever presents it again, for exactly this case;
+ * presented later, the same token looks like a copy and ends the session. So it is sent again only while the
+ * second request is sure to arrive inside that time.
+ */
+const RENEW_AGAIN_WITHIN_MS = 6_000
 /** How often the account's computers are read while a link depends on the account: a computer taken out loses its links within this. */
 const LIST_EVERY_MS = 15 * 60_000
 /** How soon after starting they are read the first time. */
@@ -171,6 +178,8 @@ export interface AccountConfig {
   confirmWalletMs?: number
   /** How often the session is renewed while the app runs. 0 never renews by itself, for tests. */
   renewEveryMs?: number
+  /** How soon after a renewal whose answer was lost it is sent again, for tests. 0 never sends it again. */
+  renewAgainWithinMs?: number
   /** How often the account's computers are read for the links that depend on it. 0 never reads them by itself, for tests. */
   listEveryMs?: number
 }
@@ -729,16 +738,26 @@ export class Account extends Service {
     if (refresh === undefined || this.current === undefined) return 'none'
     // A session tied to this computer's key renews only with a proof from it. One tied to nothing takes none amiss.
     const key = await this.proving(false)
+    // A proof is good once, so each sending makes its own.
+    const send = (): Promise<Response> => fetch(`${this.issuer}/oauth2/token`, {
+      method: 'POST',
+      headers: this.asking(key),
+      body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refresh, client_id: ACCOUNT_CLIENT }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    const sent = Date.now()
     let response: Response
     try {
-      response = await fetch(`${this.issuer}/oauth2/token`, {
-        method: 'POST',
-        headers: this.asking(key),
-        body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refresh, client_id: ACCOUNT_CLIENT }),
-        signal: AbortSignal.timeout(20_000),
-      })
+      response = await send()
     } catch {
-      return 'unreachable'
+      // No answer: the connection dropped. The service may have taken the token all the same, and then only a
+      // second request inside its few seconds of grace gets the next one. Later, the same token would end the session.
+      if (Date.now() - sent >= (this.config.renewAgainWithinMs ?? RENEW_AGAIN_WITHIN_MS)) return 'unreachable'
+      try {
+        response = await send()
+      } catch {
+        return 'unreachable'
+      }
     }
     const body: unknown = await response.json().catch(() => undefined)
     if (response.ok) {

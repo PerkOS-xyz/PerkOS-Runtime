@@ -48,7 +48,13 @@ let codeAnswer: Record<string, unknown>
 const live = new Set<string>()
 let minted = 0
 /** How the service answers a renewal: normally, with trouble, or with a token missing. */
-let renewals: 'ok' | 'trouble' | 'no-token' = 'ok'
+let renewals: 'ok' | 'trouble' | 'no-token' | 'lost' = 'ok'
+/** Refresh tokens the service already exchanged, and when: for a few seconds it gives another successor to whoever presents one again. */
+const spent = new Map<string, number>()
+/** How long that is, as at the service. */
+let graceMs = 10_000
+/** How many renewals reached the service. */
+let renewAsks = 0
 /** What was sent to the service to end a session. */
 const ended: string[] = []
 /** How the service answers being told to end a session. */
@@ -107,9 +113,21 @@ beforeEach(async () => {
         return send(400, { error: errors[decision], error_description: 'Not yet, or not at all.' })
       }
       if (body['grant_type'] === 'refresh_token') {
+        renewAsks += 1
         if (renewals === 'trouble') return send(503, { error: 'temporarily_unavailable' })
-        // A refresh token is good once: the one presented is spent whatever comes next.
-        if (!live.delete(body['refresh_token'] ?? '')) return send(400, { error: 'invalid_grant', error_description: 'The refresh token is not valid, was already used, or its session has ended. Sign in again.' })
+        const presented = body['refresh_token'] ?? ''
+        // A refresh token is good once: the one presented is spent whatever comes next. Presented again inside
+        // the grace it gets another successor, as the service gives for an answer that was lost on the way.
+        const again = !live.has(presented) && Date.now() - (spent.get(presented) ?? Number.NEGATIVE_INFINITY) < graceMs
+        if (!again && !live.delete(presented)) return send(400, { error: 'invalid_grant', error_description: 'The refresh token is not valid, was already used, or its session has ended. Sign in again.' })
+        spent.set(presented, spent.get(presented) ?? Date.now())
+        if (renewals === 'lost') {
+          // The service did its part and the answer never arrives: the connection drops.
+          renewals = 'ok'
+          minted += 1
+          live.add(`refresh-${minted}`)
+          return request.socket.destroy()
+        }
         if (renewals === 'no-token') return send(200, { access_token: 'access', expires_in: 900 })
         minted += 1
         live.add(`refresh-${minted}`)
@@ -137,6 +155,9 @@ beforeEach(async () => {
   live.clear()
   minted = 0
   renewals = 'ok'
+  spent.clear()
+  graceMs = 10_000
+  renewAsks = 0
   ending = 'ok'
   endingTakesMs = 0
   codeAnswer = { device_code: 'the-long-code-only-this-computer-has', user_code: 'KDWP-RTXN', verification_uri: `${issuer}/device`, expires_in: 600, interval: 5 }
@@ -1034,6 +1055,33 @@ it('signs out here when the service no longer has the session', async () => {
   expect(await ctx.secrets.get('account/refresh')).toBeUndefined()
   expect(existsSync(join(dataDir, 'account.json'))).toBe(false)
   expect(await service.renew()).toBe('none')
+})
+
+it('sends a renewal again when its answer was lost on the way, and keeps the token the second answer brings', async () => {
+  const service = await account(signsIn)
+  const signedIn = await service.signIn()
+  renewals = 'lost'
+  expect(await service.renew()).toBe('renewed')
+  // Two requests reached the service with the same token: the second, inside its grace, got the next one.
+  expect(renewAsks).toBe(2)
+  const kept = await ctx.secrets.get('account/refresh')
+  expect(kept).toBe('refresh-2')
+  expect(live.has(kept ?? '')).toBe(true)
+  expect(service.get()).toEqual(signedIn)
+  // And the session goes on from there.
+  expect(await service.renew()).toBe('renewed')
+})
+
+it('does not send a renewal again once the time for it is over: the same token later would end the session', async () => {
+  await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: url => signsIn(new URL(url)), renewAgainWithinMs: 0 })
+  const signedIn = await ctx.account.signIn()
+  const before = await ctx.secrets.get('account/refresh')
+  renewals = 'lost'
+  expect(await ctx.account.renew()).toBe('unreachable')
+  expect(renewAsks).toBe(1)
+  // Still signed in here, with the token it had: what the service makes of it next is the service's to say.
+  expect(ctx.account.get()).toEqual(signedIn)
+  expect(await ctx.secrets.get('account/refresh')).toBe(before)
 })
 
 it('keeps the session when the service has trouble or cannot be reached', async () => {
