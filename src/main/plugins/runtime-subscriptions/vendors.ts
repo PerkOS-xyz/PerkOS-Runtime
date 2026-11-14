@@ -206,6 +206,13 @@ export interface Vendor {
   logoutArgs: string[]
   /** The vendor's own update command, when it has one. */
   updateArgs?: string[]
+  /**
+   * The variables of the app's environment that are this program's own sign-in, for a person who signs it in that
+   * way (a key, or a cloud account) and not with its login. A turn keeps these; every other secret of the app's
+   * environment is kept from it. Names as each vendor documents them; not tried here with a real key.
+   * @param env - the app's environment, since some names count only with a switch set.
+   */
+  signInEnv(env: NodeJS.ProcessEnv): string[]
   /** Explicit model ids only: unknown models keep the review fallback. */
   contextWindows?: Readonly<Record<string, number>>
   /**
@@ -468,6 +475,12 @@ export const CLAUDE_CODE: Vendor = {
   loginOpensBrowser: true,
   logoutArgs: ['auth', 'logout'],
   updateArgs: ['update'],
+  // Its key, its token for a headless sign-in, and the cloud accounts it can bill instead, each only with its switch.
+  signInEnv: env => [
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+    ...(env['CLAUDE_CODE_USE_BEDROCK'] ? ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK'] : []),
+    ...(env['CLAUDE_CODE_USE_VERTEX'] ? ['GOOGLE_APPLICATION_CREDENTIALS'] : []),
+  ],
   home: 'CLAUDE_CONFIG_DIR',
   async account(binary, env) {
     const result = await runCli(binary, ['auth', 'status', '--json'], undefined, env)
@@ -553,6 +566,7 @@ export const CODEX: Vendor = {
   loginHosts: ['openai.com', 'chatgpt.com'],
   loginOpensBrowser: true,
   logoutArgs: ['logout'],
+  signInEnv: () => ['OPENAI_API_KEY', 'CODEX_API_KEY'],
   home: 'CODEX_HOME',
   async account(binary, env) {
     const result = await runCli(binary, ['login', 'status'], undefined, env)
@@ -659,6 +673,7 @@ export const GROK: Vendor = {
   loginOpensBrowser: false,
   logoutArgs: ['logout'],
   updateArgs: ['update'],
+  signInEnv: () => ['XAI_API_KEY'],
   // Named in the program itself; not in its help. Not tried with a real sign-in.
   home: 'GROK_HOME',
   async account(binary, env) {

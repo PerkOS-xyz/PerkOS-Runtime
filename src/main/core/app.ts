@@ -9,6 +9,7 @@ import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
+import { withheldFrom } from './agent-env'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -71,6 +72,9 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
   await ctx.plugin(Nodes, { dataDir: options.dataDir })
   ctx.log.write('info', 'node.online')
+  // Said once, by name: when a command of a project misses a variable it used to find, this is where to look.
+  const withheld = withheldFrom()
+  if (withheld.length > 0) ctx.log.write('info', 'agents.environment', { msg: `Kept from agents and from project commands: ${withheld.length} variables of the app's environment that hold secrets.`, data: { names: withheld } })
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
