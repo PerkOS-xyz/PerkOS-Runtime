@@ -18,7 +18,7 @@ import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared
 import { type ApiHost, createApi } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { signedBy } from './core/node-key'
-import type {} from './core/nodes'
+import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { forwardEvents } from './events'
 
@@ -88,6 +88,8 @@ interface Device {
   nodeId?: string
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
+  /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
+  account?: ByAccount
 }
 
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
@@ -171,12 +173,46 @@ export class RemoteAccess {
   private readonly sessions = new Map<string, { api: ReturnType<typeof createApi>; connections: number; idle?: NodeJS.Timeout }>()
   private ticker: NodeJS.Timeout | undefined
   private readonly stopEvents: () => void
+  /** Stops listening to the account, for the computers let in by it. */
+  private readonly stopAccount: Array<() => void>
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
     this.port = options.port ?? REMOTE_PORT
     this.stopEvents = forwardEvents(ctx, event => this.publish(event))
+    // A computer let in by the account stays in while it is in the account and this computer is signed in.
+    this.stopAccount = [
+      ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
+      ctx.on('account/listed', listed => this.accountListed(listed)),
+      ctx.on('account/changed', account => {
+        if (account !== undefined) return
+        for (const device of this.devices()) if (device.account !== undefined) this.close(device, 'signed-out')
+      }),
+    ]
+  }
+
+  /**
+   * The account's computers were read. A computer let in by the account that is not in the list any more is
+   * put out, as Unpair does; one that is in it is good from now.
+   * @param listed - the ids of the account's computers; undefined when they could not be read, and then nothing changes.
+   */
+  private accountListed(listed: readonly string[] | undefined): void {
+    if (listed === undefined) return
+    const now = Date.now()
+    for (const device of this.devices()) {
+      const account = device.account
+      if (account === undefined) continue
+      if (!listed.includes(account.deviceId)) this.close(device, 'taken-out')
+      else writeJson(this.devicesFile, this.devices().map(each => (each.id === device.id ? { ...each, account: { ...account, checkedAt: now } } : each)))
+    }
+  }
+
+  /** Put out a computer that was let in by the account, and say why. */
+  private close(device: Device, why: LinkClosed): void {
+    this.revoke(device.id)
+    this.ctx.get('log')?.write('info', 'node.closed', { data: { ...(device.nodeId === undefined ? {} : { peerNodeId: device.nodeId }), why } })
+    this.ctx.emit('nodes/closed', device.name, why)
   }
 
   private publish(event: CoreEvent): void {
@@ -397,6 +433,7 @@ export class RemoteAccess {
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
     this.stopEvents()
+    for (const stop of this.stopAccount) stop()
     await this.stop()
   }
 
@@ -437,10 +474,13 @@ export class RemoteAccess {
   private deviceOf(token: string | null | undefined): Device | undefined {
     if (token === null || token === undefined || token === '') return undefined
     const wanted = Buffer.from(hash(token))
-    return this.devices().find(device => {
+    const found = this.devices().find(device => {
       const stored = Buffer.from(device.tokenHash)
       return stored.length === wanted.length && timingSafeEqual(stored, wanted)
     })
+    // A computer let in by the account is not served once the account's list has not confirmed it for too long:
+    // nobody can say it is still in the account. It is served again when the list has it.
+    return found?.account !== undefined && Date.now() - found.account.checkedAt > UNCHECKED_MS ? undefined : found
   }
 
   /**
@@ -496,6 +536,8 @@ export class RemoteAccess {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
+    // A computer let in by the account just connected: is it still in the account?
+    if (this.devices().find(device => device.id === deviceId)?.account !== undefined) void this.ctx.get('account')?.checkLinks(true)
     client.on('pong', () => {
       watched.alive = true
     })
@@ -634,14 +676,17 @@ export class RemoteAccess {
    * Let a device in: give it its own token and write it down.
    * @param node - the computer it is, when it is another PerkOS Runtime.
    * @param name - what it called itself.
+   * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string): Record<string, unknown> {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string): Record<string, unknown> {
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }) }
+    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }) }
     // A computer that links again replaces its old link.
+    // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
     const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
-    writeJson(this.devicesFile, [...this.devices().filter(each => !replaced.includes(each)), device])
+    const gone = new Set(replaced.map(each => each.id))
+    writeJson(this.devicesFile, [...this.devices().filter(each => !gone.has(each.id)), device])
     for (const old of replaced) {
       for (const client of this.sockets.clients) {
         if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')
@@ -720,7 +765,7 @@ export class RemoteAccess {
         return
       }
       // The computer the account knows it as: its name and node id are the ones it signed in with.
-      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name))
+      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId))
       return
     }
 

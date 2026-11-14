@@ -968,7 +968,7 @@ describe('what the console prints when it starts', () => {
     for (const line of said) if (line !== '' && !line.startsWith('  http')) expect(pieces.some(piece => line.includes(piece)), line).toBe(true)
   })
 
-  it('the entry file calls the console eight times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
+  it('the entry file calls the console nine times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
     // The file's code: its text without the comments, which speak of the console too.
     const code = entry().replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     // Each call that prints, in the file's order: where it prints and what. A print added anywhere in the file is one more.
@@ -979,6 +979,7 @@ describe('what the console prints when it starts', () => {
       'error: line',
       'log: line',
       'log: ENDED',
+      'log: closedNotice(name, why)',
       'log: text',
       'error: error instanceof Error ? error.message : String(error)',
       "log: 'Stopping PerkOS Runtime...'",

@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
-import { notifyApprovals, notifyWork } from './notify'
+import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
@@ -115,9 +115,11 @@ async function main(): Promise<void> {
   // An approval waiting on a linked computer, or here while the window is behind, reaches the person anyway.
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
+  const stopClosed = notifyClosedLinks(ctx, window)
   const stopNotices = (): void => {
     stopApprovals()
     stopWork()
+    stopClosed()
   }
   ctx.nodes.version = { version: __PERKOS_VERSION__, versionCommit: __PERKOS_COMMIT__, versionDate: __PERKOS_DATE__ }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']

@@ -10,7 +10,7 @@ import type { ApprovalView, CoreEvent } from '../shared/contract'
 import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
-import type {} from './core/nodes'
+import { closedNotice } from './core/nodes'
 import type {} from './core/projects'
 import { type Notice, questionNotices, reviewNotices, Told } from './notices'
 
@@ -38,6 +38,21 @@ export function showNotice(window: BrowserWindow, title: string, body: string): 
   notice.on('failed', (_event, error) => console.error('[notice] Failed', { title, error }))
   notice.show()
   console.info('[notice] Shown', { title, body })
+}
+
+/**
+ * Tell the person that a link made by their PerkOS Cloud account was closed: the computer was taken out of the
+ * account, or this one signed out. Said whether or not the window is in front: the link is gone from the list
+ * and nothing else says why.
+ * @param ctx - the core context.
+ * @param window - the app's window.
+ * @returns a disposer.
+ */
+export function notifyClosedLinks(ctx: Context, window: BrowserWindow): () => void {
+  return ctx.on('nodes/closed', (name, why) => {
+    if (!Notification.isSupported() || window.isDestroyed()) return
+    showNotice(window, 'A link was closed', closedNotice(name, why))
+  })
 }
 
 /**
