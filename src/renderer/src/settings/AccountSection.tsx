@@ -1,3 +1,4 @@
+import { ExternalLink } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { AccountStatus, WalletChain } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
@@ -53,6 +54,7 @@ export function AccountSection() {
   }
 
   const account = status?.account
+  const page = status?.accountPage
   return (
     <>
       <div className="conn-section-head profile-setup">
@@ -72,7 +74,13 @@ export function AccountSection() {
         {status === undefined
           ? <span className="hint">Checking…</span>
           : account !== undefined
-            ? !onDevice && <button type="button" className="ghost" onClick={signOut}>Sign out</button>
+            ? !onDevice && (
+              <>
+                {/* The page is the sign-in service's own: taking a computer or a session out is done there, with the wallet. */}
+                {page !== undefined && <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(page)} title="Opens in your browser. Changes there ask for your wallet."><ExternalLink aria-hidden="true" />Manage sessions and computers</button>}
+                <button type="button" className="ghost" onClick={signOut}>Sign out</button>
+              </>
+            )
             : onDevice
               ? <span className="hint">Sign in on the computer itself, in Settings.</span>
               : status.signingIn
