@@ -35,7 +35,9 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
     // Bound memory even when a command prints a very long line.
     output = (output + chunk).slice(-KEEP_CHARS).split('\n').slice(-KEEP_LINES).join('\n')
   }
-  const isolated = agentEnvironment({ ...process.env, ...env })
+  // What the caller adds is its own to give; the app's environment goes without its secrets.
+  const isolated = agentEnvironment()
+  Object.assign(isolated.env, env, { GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR })
   try {
     return await new Promise<ShellResult>((resolve, reject) => {
       const child = spawn(command, {

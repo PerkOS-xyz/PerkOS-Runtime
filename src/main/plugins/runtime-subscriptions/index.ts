@@ -259,7 +259,7 @@ class SubscriptionRuntime implements BotRuntime {
    * so every one runs in the home the person chose.
    */
   private lines(binary: string, args: readonly string[], options: Parameters<typeof cliLines>[2]): ReturnType<typeof cliLines> {
-    return cliLines(binary, args, { ...options, env: { ...this.env(), ...options.env } })
+    return cliLines(binary, args, { ...options, env: { ...this.env(), ...options.env }, keep: this.vendor.signInEnv(process.env) })
   }
 
   /** The buttons that move the agents to a sign-in of their own and back, for a vendor whose program can. */

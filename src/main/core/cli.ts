@@ -173,11 +173,13 @@ export async function runCli(binary: string, args: readonly string[], timeoutMs 
  * The process stops when `signal` aborts. Throws after the last line when it exits with an error.
  * @param binary - path to the CLI.
  * @param args - its arguments.
- * @param options - working folder, abort signal, and text to send on stdin.
+ * @param options - working folder, abort signal, and text to send on stdin. `env` is what the caller gives this
+ * run itself, such as the key of a local server made for the turn: it is added as it is. `keep` names the secrets
+ * of the app's environment this program may still have: its own sign-in. Every other one is kept from it.
  * @returns parsed lines; lines that are not JSON come back as strings.
  */
-export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string; env?: NodeJS.ProcessEnv }): AsyncGenerator<unknown> {
-  const isolated = agentEnvironment(envFor(binary, options.cwd))
+export async function* cliLines(binary: string, args: readonly string[], options: { cwd: string; signal: AbortSignal; input?: string; env?: NodeJS.ProcessEnv; keep?: readonly string[] }): AsyncGenerator<unknown> {
+  const isolated = agentEnvironment(envFor(binary, options.cwd), options.keep)
   try {
     const invocation = commandFor(binary, args)
     const child = spawn(invocation.command, invocation.args, { cwd: options.cwd, env: { ...isolated.env, ...options.env, GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR }, stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], signal: options.signal })
