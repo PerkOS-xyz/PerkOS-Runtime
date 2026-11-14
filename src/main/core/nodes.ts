@@ -195,7 +195,9 @@ export class Nodes extends Service {
     })
     // A link made by the account lasts while the other computer is in the account and this one is signed in.
     ctx.on('account/list-wanted', want => { if (this.linked().some(each => each.account !== undefined)) want() })
-    ctx.on('account/listed', listed => { void this.accountListed(listed) })
+    ctx.on('account/listed', (listed, asked) => {
+      this.accountListed(listed, asked).catch((error: unknown) => this.ctx.get('log')?.write('warn', 'node.check-failed', { data: { reason: reasonOf(error) } }))
+    })
     ctx.on('account/changed', account => { if (account === undefined) this.accountGone() })
     this.file = join(config.dataDir, 'nodes.json')
     this.dir = join(config.dataDir, 'nodes')
@@ -534,11 +536,17 @@ export class Nodes extends Service {
    * list is closed; one that is in it is good from now, and resumes if it was paused; and one the list has not
    * confirmed for too long is paused.
    * @param listed - the ids of the account's computers; undefined when they could not be read.
+   * @param asked - when the reading was asked for.
    */
-  private async accountListed(listed: readonly string[] | undefined): Promise<void> {
+  private async accountListed(listed: readonly string[] | undefined, asked: number): Promise<void> {
     const now = Date.now()
-    for (const node of this.linked()) {
-      if (node.account === undefined) continue
+    for (const before of this.linked()) {
+      // As the link is now: an earlier turn of this loop waited for the keychain, and the link may have been
+      // unlinked or made again meanwhile.
+      const node = this.linked().find(each => each.id === before.id)
+      if (node?.account === undefined) continue
+      // Made or confirmed after this reading was asked for: an older answer says nothing about it.
+      if (node.account.checkedAt > asked) continue
       if (listed === undefined) {
         if (this.unchecked(node, now) && !this.paused.has(node.id)) this.pause(node)
         continue

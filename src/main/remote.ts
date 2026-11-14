@@ -184,7 +184,7 @@ export class RemoteAccess {
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
-      ctx.on('account/listed', listed => this.accountListed(listed)),
+      ctx.on('account/listed', (listed, asked) => this.accountListed(listed, asked)),
       ctx.on('account/changed', account => {
         if (account !== undefined) return
         for (const device of this.devices()) if (device.account !== undefined) this.close(device, 'signed-out')
@@ -195,21 +195,41 @@ export class RemoteAccess {
   /**
    * The account's computers were read. A computer let in by the account that is not in the list any more is
    * put out, as Unpair does; one that is in it is good from now.
-   * @param listed - the ids of the account's computers; undefined when they could not be read, and then nothing changes.
+   * @param listed - the ids of the account's computers; undefined when they could not be read: then nothing is
+   *   put out, and a computer the list has not confirmed for too long is cut off until it does.
+   * @param asked - when the reading was asked for: a computer let in or confirmed after that is not judged by it.
    */
-  private accountListed(listed: readonly string[] | undefined): void {
-    if (listed === undefined) return
+  private accountListed(listed: readonly string[] | undefined, asked: number): void {
     const now = Date.now()
     for (const device of this.devices()) {
       const account = device.account
-      if (account === undefined) continue
-      if (!listed.includes(account.deviceId)) this.close(device, 'taken-out')
+      if (account === undefined || account.checkedAt > asked) continue
+      if (listed === undefined) {
+        // Its token is refused from now (see `unconfirmed`); a connection it already has open is ended too.
+        if (this.unconfirmed(device)) this.cutOff(device.id)
+      } else if (!listed.includes(account.deviceId)) this.close(device, 'taken-out')
       else writeJson(this.devicesFile, this.devices().map(each => (each.id === device.id ? { ...each, account: { ...account, checkedAt: now } } : each)))
+    }
+  }
+
+  /**
+   * True for a computer let in by the account that the account's list has not confirmed for too long: nobody can
+   * say it is still in the account. It is written down still, and served again when the list has it.
+   */
+  private unconfirmed(device: Device): boolean {
+    return device.account !== undefined && Date.now() - device.account.checkedAt > UNCHECKED_MS
+  }
+
+  /** End a device's open connections at once, without waiting for it to agree: it may be a computer that will not. */
+  private cutOff(deviceId: string): void {
+    for (const client of this.sockets.clients) {
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
     }
   }
 
   /** Put out a computer that was let in by the account, and say why. */
   private close(device: Device, why: LinkClosed): void {
+    this.cutOff(device.id)
     this.revoke(device.id)
     this.ctx.get('log')?.write('info', 'node.closed', { data: { ...(device.nodeId === undefined ? {} : { peerNodeId: device.nodeId }), why } })
     this.ctx.emit('nodes/closed', device.name, why)
@@ -474,13 +494,17 @@ export class RemoteAccess {
   private deviceOf(token: string | null | undefined): Device | undefined {
     if (token === null || token === undefined || token === '') return undefined
     const wanted = Buffer.from(hash(token))
-    const found = this.devices().find(device => {
+    return this.devices().find(device => {
       const stored = Buffer.from(device.tokenHash)
       return stored.length === wanted.length && timingSafeEqual(stored, wanted)
     })
-    // A computer let in by the account is not served once the account's list has not confirmed it for too long:
-    // nobody can say it is still in the account. It is served again when the list has it.
-    return found?.account !== undefined && Date.now() - found.account.checkedAt > UNCHECKED_MS ? undefined : found
+  }
+
+  /** The device a request names with its token, whether or not it is served right now. */
+  private named(request: IncomingMessage): Device | undefined {
+    if (!nearby(request.socket.remoteAddress)) return undefined
+    const header = request.headers.authorization
+    return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)
   }
 
   /**
@@ -489,9 +513,9 @@ export class RemoteAccess {
    * @returns the device, or undefined when the request names none.
    */
   private authorize(request: IncomingMessage): string | undefined {
-    if (!nearby(request.socket.remoteAddress)) return undefined
-    const header = request.headers.authorization
-    return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)?.id
+    const device = this.named(request)
+    // A computer the account has not confirmed for too long is known and not served.
+    return device === undefined || this.unconfirmed(device) ? undefined : device.id
   }
 
   /** @returns a ticket that opens one connection for this device, soon. */
@@ -529,7 +553,7 @@ export class RemoteAccess {
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
@@ -604,15 +628,19 @@ export class RemoteAccess {
     }
     const url = new URL(request.url ?? '/', 'http://local')
     // Lets a device tell an unpaired token from a computer it cannot reach.
+    // A computer that is known and not served for now (see `unconfirmed`) is answered 403, not 401: unpaired is
+    // for good, and it would stop trying; this one keeps trying and is back by itself when the account's list has it.
     if (url.pathname === '/auth') {
-      response.writeHead(this.authorize(request) === undefined ? 401 : 204, { 'cache-control': 'no-store' }).end()
+      const device = this.named(request)
+      response.writeHead(device === undefined ? 401 : this.unconfirmed(device) ? 403 : 204, { 'cache-control': 'no-store' }).end()
       return
     }
     if (request.method === 'POST' && url.pathname === '/ticket') {
-      const deviceId = this.authorize(request)
+      const device = this.named(request)
       const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
-      if (deviceId === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
-      else response.writeHead(200, headers).end(JSON.stringify(this.ticket(deviceId)))
+      if (device === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
+      else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
+      else response.writeHead(200, headers).end(JSON.stringify(this.ticket(device.id)))
       return
     }
     if (request.method === 'POST' && url.pathname === '/pair') {
