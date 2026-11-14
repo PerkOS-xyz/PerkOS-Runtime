@@ -754,7 +754,7 @@ describe('what the console prints when it starts', () => {
         '',
         MENU,
         '  sign-in  show a QR code to sign in to PerkOS Cloud with your phone (optional)',
-        '  status   your subscriptions: Claude Code, Codex, Grok',
+        '  status   PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
         '  connect  let agents here use a subscription, for example: connect codex',
         '  help     every command',
       ],
@@ -780,7 +780,7 @@ describe('what the console prints when it starts', () => {
           'Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).',
           '',
           MENU,
-          '  status    your subscriptions: Claude Code, Codex, Grok',
+          '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
           '  connect   let agents here use a subscription, for example: connect codex',
           '  sign-out  sign this computer out of PerkOS Cloud',
           '  help      every command',
@@ -919,43 +919,44 @@ describe('what the console prints when it starts', () => {
   /** The lines of a text that run: without the empty ones and the comments. */
   const running = (text: string): string[] => text.split('\n').filter(line => line.trim() !== '' && !/^\s*(\/\/|\/\*\*|\*)/.test(line))
 
-  it('at the start, the entry file prints once what startLines returns, lines to the output and a problem to the error output, and hands it the pairing, the port, the data folder, who is signed in as read from this computer, whether input is a terminal and whether the output has colours (read from its text: running it starts the server)', () => {
-    // Everything that runs from the server's start to the watch on a session that ends by itself.
-    const [, start = ''] = /\nawait remote\.start\(\)\n([\s\S]*?)\nlet signingOut = false\n/.exec(entry()) ?? []
-    expect(running(start)).toEqual([
-      'const screen = (): Screen => screenOf(process.stdout)',
-      'const print = (said: Printed): void => {',
+  it('where lines are typed, the entry file prints once what startLines returns, lines to the output and a problem to the error output, and hands it the pairing, the port, the data folder, who is signed in as read from this computer, whether input is a terminal and whether the output has colours (read from its text: running it starts the server)', () => {
+    const lines = running(entry())
+    expect(lines).toContain('const screen = (): Screen => screenOf(process.stdout)')
+    const print = lines.indexOf('const print = (said: Printed): void => {')
+    expect(lines.slice(print + 1, print + 4)).toEqual([
       '  for (const line of said.problem) console.error(line)',
       '  for (const line of said.lines) console.log(line)',
       '}',
-      'print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))',
     ])
+    expect(lines).toContain('  print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))')
     expect(entry().match(/startLines\(/g)).toHaveLength(1)
   })
 
-  it('for an empty line, the entry file prints what enterLines returns for a new pairing, the port and the data folder, before anything else is done with the line (read from its text)', () => {
+  it('for an empty typed line, the entry file prints what enterLines returns for a new pairing, the port and the data folder, before anything else is done with the line (read from its text)', () => {
     const lines = running(entry())
-    const typed = lines.indexOf("createInterface({ input: process.stdin }).on('line', line => {")
+    const typed = lines.indexOf("  createInterface({ input: process.stdin }).on('line', line => {")
     expect(lines.slice(typed + 1, typed + 3)).toEqual([
-      '  const command = parseCommand(line)',
-      "  if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))",
+      '    const command = parseCommand(line)',
+      "    if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))",
     ])
     expect(entry().match(/enterLines\(/g)).toHaveLength(1)
     // The start and the empty line are the two prints there are.
     expect(entry().match(/\bprint\(/g)).toHaveLength(2)
   })
 
-  it('the entry file asks the account for no status, runs a command only for a typed line, and holds no sentence that the start or an empty line can print (read from its text)', () => {
+  it('the entry file asks the account for no status, runs a command itself only for a typed line, and holds no sentence that the start, an empty line or the menu can print (read from its text)', () => {
     expect(entry()).not.toMatch(/\.status\(/)
     expect(entry()).not.toMatch(/accountAtStart|signInWithCode/)
-    // The one place a command is run is the line the person typed: nothing signs in by itself.
+    // The one place this file runs a command is the line the person typed. Where the arrow keys choose,
+    // keyboard.ts runs it, for a key: nothing signs in by itself.
     expect(entry().match(/runCommand\(/g)).toHaveLength(1)
-    expect(running(entry())).toContain('  runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {')
-    // A piece of each sentence: of the pairing block, the port's problem, who is signed in, and the menu. The
-    // pointer to help ends as the menu's help row does, so the last piece stands for both.
+    expect(running(entry())).toContain('    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {')
+    // A piece of each sentence: of the pairing block, the port's problem, who is signed in, and the menus. The
+    // pointer to help ends as the menu's help row does, so that piece stands for both.
     const pieces = [
       'PerkOS Runtime is running', 'no network found', 'Pairing code', 'Data: ', 'could not open port', 'Signed in to PerkOS Cloud',
       'Commands (type one', 'show a QR code', 'sign this computer in', 'your subscriptions:', 'let agents here', 'sign this computer out', 'every command',
+      'Use the arrow keys', 'Waiting for your phone', 'Is that your wallet', 'Connect which',
     ]
     for (const piece of pieces) expect(entry(), piece).not.toContain(piece)
     // The list leaves no sentence out: every line the two functions return, an address aside, holds one of the pieces.
@@ -967,7 +968,7 @@ describe('what the console prints when it starts', () => {
     for (const line of said) if (line !== '' && !line.startsWith('  http')) expect(pieces.some(piece => line.includes(piece)), line).toBe(true)
   })
 
-  it('the entry file calls the console seven times: for three sentences of its own, a problem and the lines print is handed, a command\'s lines and its error; its code names the console nowhere else but where it imports console.ts, the output only to ask what it can show, and the error output never (read from its text)', () => {
+  it('the entry file calls the console seven times, each named here, and writes to the output itself in one place, the menu\'s writer (read from its text)', () => {
     // The file's code: its text without the comments, which speak of the console too.
     const code = entry().replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     // Each call that prints, in the file's order: where it prints and what. A print added anywhere in the file is one more.
@@ -977,14 +978,35 @@ describe('what the console prints when it starts', () => {
       'log: `  Open this link on any device: ${url}`',
       'error: line',
       'log: line',
-      "log: 'This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.'",
+      'log: ENDED',
       'log: text',
       'error: error instanceof Error ? error.message : String(error)',
     ])
-    // The code names the console in those seven places and once more, where it imports console.ts: no print is
-    // written in a way the list above does not read. It names the output once, to ask what it can show, and the
-    // error output never: nothing is written to either directly.
-    expect(code.match(/\bconsole\b/g)).toHaveLength(prints.length + 1)
-    expect(code.match(/\bprocess\.std(?:out|err)\b/g)).toEqual(['process.stdout'])
+    // Besides those seven and the import of console.ts, the code names the console only to send what anything
+    // else in the process prints through the menu's writer.
+    expect(code.match(/^\s*console\.(log|info|warn|error) = routed$/gm)).toHaveLength(4)
+    expect(code.match(/\bconsole\b/g)).toHaveLength(prints.length + 1 + 4)
+    // It writes to the output in one place, the board's writer, and to the error output in one, a crash.
+    expect(code.match(/process\.stdout\.write\(/g)).toHaveLength(1)
+    expect(code.match(/process\.stderr\.write\(/g)).toHaveLength(1)
+  })
+
+  it('the entry file lets the arrow keys choose only where input and output are terminals, the window says its size and keys can be read one by one, and puts the terminal back on every way out (read from its text)', () => {
+    const lines = running(entry())
+    expect(lines).toContain('const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && screen().columns > 0 && rawMode(true)')
+    // Everything about keys is under that one condition; the rest of the file reads lines as before.
+    expect(entry().match(/\bif \(keys\) \{/g)).toHaveLength(1)
+    expect(entry().match(/setRawMode\(/g)).toHaveLength(1)
+    const restore = lines.indexOf('  const restore = (): void => {')
+    expect(lines.slice(restore + 1, restore + 4)).toEqual(['    menu.close()', '    rawMode(false)', '  }'])
+    // On the way out by itself, and when the process dies of an error nobody caught.
+    expect(lines).toContain("  process.once('exit', restore)")
+    const crashed = lines.indexOf('  const crashed = (error: unknown): void => {')
+    expect(lines[crashed + 1]).toBe('    restore()')
+    expect(lines).toContain("  process.on('uncaughtException', crashed)")
+    expect(lines).toContain("  process.on('unhandledRejection', crashed)")
+    // Ctrl+C is a key there, and reaches the stop the signals reach.
+    expect(lines).toContain('    stop: () => void stop(),')
+    expect(lines).toContain("  process.stdin.on('keypress', (text: string | undefined, key: Parameters<typeof keyOf>[1]) => menu.key(keyOf(text, key)))")
   })
 })

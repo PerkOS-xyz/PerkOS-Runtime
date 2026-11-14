@@ -4,8 +4,9 @@
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
  * press Enter for a new code. Where someone can type it also prints a short
- * menu of commands. It starts no sign-in by itself: signing in to PerkOS
- * Cloud is optional and is one of the commands. Typed commands (`help`,
+ * menu of commands, and where input and output are terminals the arrow keys
+ * choose among them (`keyboard.ts`). It starts no sign-in by itself: signing
+ * in to PerkOS Cloud is optional and is one of the commands. Typed commands (`help`,
  * `status`, `connect`, `disconnect`, `test`) manage the subscriptions, and
  * `account`, `sign-in`, `yes`, `no`, `cancel` and `sign-out` the person's
  * PerkOS account, see `console.ts`.
@@ -25,13 +26,17 @@
  * PERKOS_KNOWLEDGE_DIR (default the data folder's `knowledge`).
  */
 import { acquireInstanceLock } from '../main/instance-lock'
-import { createInterface } from 'node:readline'
+import { createInterface, emitKeypressEvents } from 'node:readline'
 import { homedir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
+import { format } from 'node:util'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
+import { board } from './board'
 import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
+import { keyboard } from './keyboard'
+import { keyOf } from './menu'
 import { type Screen, screenOf } from './qr'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
@@ -69,27 +74,86 @@ const print = (said: Printed): void => {
   for (const line of said.lines) console.log(line)
 }
 
-// The start, whole, in one print. Who is signed in is read from this computer and PerkOS is asked nothing, so
-// no line arrives later, among what the person is typing. Keys reach the program where its input is a terminal:
-// with output sent through tee the person still types, and under a service nobody can.
-print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))
+/** Turns reading keys one by one on or off. False where the terminal cannot: the console then reads lines. */
+const rawMode = (on: boolean): boolean => {
+  try {
+    process.stdin.setRawMode(on)
+    return true
+  } catch {
+    return false
+  }
+}
 
-// A session that ends by itself (ended from somewhere else, or run out) is said when it happens. Signing out
-// from this console says so itself.
+// The arrow keys choose only where a person can see a menu and press them: input and output are terminals, the
+// window says its size, and keys can be read one by one. Everywhere else the console reads lines, as before.
+const keys = process.stdin.isTTY === true && process.stdout.isTTY === true && screen().columns > 0 && rawMode(true)
+
+/** Said when a session ends by itself (ended from somewhere else, or run out). Signing out from here says so itself. */
+const ENDED = 'This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.'
 let signingOut = false
-ctx.on('account/changed', account => {
-  if (account === undefined && !signingOut) console.log('This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.')
-})
 
-// An empty line prints a new code; anything else is a command, run by the person at this computer.
-createInterface({ input: process.stdin }).on('line', line => {
-  const command = parseCommand(line)
-  if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))
-  signingOut = command.name === 'sign-out'
-  runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error))
-  }).finally(() => { if (command.name === 'sign-out') signingOut = false })
-})
+if (keys) {
+  // What a key does, what is printed and where is decided in `keyboard.ts`, which the tests run. Here the
+  // process is connected to it: the keys, the window, the core's events, and the ways out.
+  const menu = keyboard({
+    board: board(text => { process.stdout.write(text) }, screen),
+    screen,
+    pair: () => remote.pair(),
+    served: { port, dataDir },
+    runtimes: ctx.runtimes,
+    account: ctx.account,
+    stop: () => void stop(),
+    ran: (command, when) => { if (command.name === 'sign-out') signingOut = when === 'began' },
+  })
+  // The terminal is put back on every way out: a terminal left reading keys one by one shows nothing typed.
+  const restore = (): void => {
+    menu.close()
+    rawMode(false)
+  }
+  process.once('exit', restore)
+  const crashed = (error: unknown): void => {
+    restore()
+    process.stderr.write(`${error instanceof Error ? error.stack ?? error.message : String(error)}\n`)
+    process.exit(1)
+  }
+  process.on('uncaughtException', crashed)
+  process.on('unhandledRejection', crashed)
+  // Whatever else in this process prints goes through the menu's writer, so it cannot print into the rows.
+  const routed = (...said: unknown[]): void => menu.say(format(...said).split('\n'))
+  console.log = routed
+  console.info = routed
+  console.warn = routed
+  console.error = routed
+  ctx.on('account/changed', account => {
+    if (account === undefined && !signingOut) menu.say([ENDED])
+    menu.accountChanged()
+  })
+  ctx.on('account/waiting', waiting => { if (!waiting) menu.stage('none') })
+  process.stdout.on('resize', () => menu.resized())
+  emitKeypressEvents(process.stdin)
+  process.stdin.on('keypress', (text: string | undefined, key: Parameters<typeof keyOf>[1]) => menu.key(keyOf(text, key)))
+  process.stdin.resume()
+  menu.open()
+} else {
+  // The start, whole, in one print. Who is signed in is read from this computer and PerkOS is asked nothing, so
+  // no line arrives later, among what the person is typing. Keys reach the program where its input is a
+  // terminal: with output sent through tee the person still types, and under a service nobody can.
+  print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))
+
+  ctx.on('account/changed', account => {
+    if (account === undefined && !signingOut) console.log(ENDED)
+  })
+
+  // An empty line prints a new code; anything else is a command, run by the person at this computer.
+  createInterface({ input: process.stdin }).on('line', line => {
+    const command = parseCommand(line)
+    if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))
+    signingOut = command.name === 'sign-out'
+    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error))
+    }).finally(() => { if (command.name === 'sign-out') signingOut = false })
+  })
+}
 
 const stop = async (): Promise<void> => {
   // A sign-in that waits is given up first, and given a moment to end at the service what it held.
