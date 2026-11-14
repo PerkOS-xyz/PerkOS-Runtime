@@ -3,11 +3,20 @@
  * person reaches from their other devices (a Mac mini at home, a Linux box).
  * It serves the same app to any browser on this network or the person's
  * Tailscale network, and prints a one-time code to pair the first device;
- * press Enter for a new code. Where nobody is signed in to PerkOS and a person
- * is at the terminal, it also shows a QR code to sign in. Typed commands (`help`, `status`, `connect`,
- * `disconnect`, `test`) manage the subscriptions, and `account`, `sign-in`,
- * `yes`, `no`, `cancel` and `sign-out` the person's PerkOS account, see
- * `console.ts`.
+ * press Enter for a new code. Where someone can type it also prints a short
+ * menu of commands. It starts no sign-in by itself: signing in to PerkOS
+ * Cloud is optional and is one of the commands. Typed commands (`help`,
+ * `status`, `connect`, `disconnect`, `test`) manage the subscriptions, and
+ * `account`, `sign-in`, `yes`, `no`, `cancel` and `sign-out` the person's
+ * PerkOS account, see `console.ts`.
+ *
+ * What the start and an empty line print is decided in `console.ts`, which
+ * the tests run. For those this file only reads the process's streams, the
+ * data folder, the port and what the core gives, and prints what comes back.
+ * Three sentences are worded here: that the app already runs for this data
+ * folder, a link to open on another device, and that a session ended by
+ * itself. No test runs this file, so the tests read its text: what it hands
+ * over at the start and for an empty line, and each call that prints.
  *
  *   npm run build && npm run serve
  *
@@ -22,7 +31,7 @@ import { join, resolve } from 'node:path'
 import { startCore } from '../main/core/app'
 import { fileBox } from '../main/core/file-box'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
-import { accountAtStart, endSignIn, parseCommand, runCommand } from './console'
+import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
 import { type Screen, screenOf } from './qr'
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
@@ -47,21 +56,24 @@ const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: perso
 const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
 await remote.start()
 
-const showCode = (): void => {
-  const status = remote.pair()
-  if (status.problem !== undefined) {
-    console.error(`PerkOS Runtime could not open port ${port}: ${status.problem}`)
-    return
-  }
-  console.log('')
-  console.log('PerkOS Runtime is running. Open it on your phone or another computer:')
-  for (const url of status.urls) console.log(`  ${url}`)
-  if (status.urls.length === 0) console.log(`  (no network found; http://127.0.0.1:${port} works on this computer)`)
-  console.log(`Pairing code: ${status.pairing?.code ?? ''}  (works once, for 10 minutes; press Enter for a new one)`)
-  console.log(`Data: ${dataDir}`)
-  console.log('Type help to manage subscriptions (Claude Code, Codex, Grok) from here.')
+/**
+ * What the terminal can show right now. Asked each time a QR code is about to be drawn, and once at the start
+ * to word the menu's sign-in row: a window can be resized, and output sent to a file or a service's log is no
+ * terminal at all.
+ */
+const screen = (): Screen => screenOf(process.stdout)
+
+/** Prints what the console returns: its lines to the output, a problem to the error output. */
+const print = (said: Printed): void => {
+  for (const line of said.problem) console.error(line)
+  for (const line of said.lines) console.log(line)
 }
-showCode()
+
+// The start, whole, in one print. Who is signed in is read from this computer and PerkOS is asked nothing, so
+// no line arrives later, among what the person is typing. Keys reach the program where its input is a terminal:
+// with output sent through tee the person still types, and under a service nobody can.
+print(startLines(remote.pair(), { port, dataDir, account: ctx.account.get(), typed: process.stdin.isTTY === true, picture: screen().colors > 0 }))
+
 // A session that ends by itself (ended from somewhere else, or run out) is said when it happens. Signing out
 // from this console says so itself.
 let signingOut = false
@@ -69,20 +81,10 @@ ctx.on('account/changed', account => {
   if (account === undefined && !signingOut) console.log('This computer was signed out of PerkOS: its session ended. Type sign-in to sign in again.')
 })
 
-/**
- * What the terminal can show right now. Asked each time a QR code is about to be drawn: a window can be
- * resized, and output sent to a file or a service's log is no terminal at all.
- */
-const screen = (): Screen => screenOf(process.stdout)
-
-// Who is signed in to PerkOS here, once, so the person knows without asking. Where nobody is and a person is at
-// this terminal, the QR code to sign in is shown at once: the account is optional, and cancel skips it.
-void accountAtStart(ctx.account, line => console.log(line), screen, process.stdin.isTTY === true && process.stdout.isTTY === true).catch(() => undefined)
-
 // An empty line prints a new code; anything else is a command, run by the person at this computer.
 createInterface({ input: process.stdin }).on('line', line => {
   const command = parseCommand(line)
-  if (command.name === 'code') return showCode()
+  if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))
   signingOut = command.name === 'sign-out'
   runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error))
