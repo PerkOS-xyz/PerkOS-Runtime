@@ -107,9 +107,11 @@ export class NodeLink {
    * @param method - such as `chats.send`.
    * @param args - its arguments.
    * @param asking - who is behind the call here. The other computer keeps the call under what they could do at it.
+   * Saying nothing is taken there as a computer asking, with all a computer may do: so it is never left out by
+   * oversight, only passed as undefined on purpose, for a message that waited since before computers said who asks.
    * @returns what it returned; rejects with its error, or when the link is down.
    */
-  async call<T>(method: string, args: unknown[] = [], asking?: Asking): Promise<T> {
+  async call<T>(method: string, args: unknown[], asking: Asking | undefined): Promise<T> {
     const socket = this.socket
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) throw new Error('Not connected.')
     return new Promise<T>((resolve, reject) => {

@@ -277,7 +277,8 @@ export class Nodes extends Service {
         linkedAt: node.linkedAt,
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
-        queued: this.outbox(node.id),
+        // Who wrote each one stays here: the list goes to every device and computer that may look.
+        queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
       }
     })
   }
@@ -489,6 +490,7 @@ export class Nodes extends Service {
         if (link === undefined || !link.open) return
         if (item.state !== 'waiting' || busy.has(item.botId)) continue
         try {
+          // One that waited since before computers said who asks has nobody named, and goes as before.
           await link.call('chats.send', [item.botId, item.text, item.id], item.asking)
           this.writeOutbox(nodeId, this.outbox(nodeId).filter(each => each.id !== item.id))
         } catch (error) {

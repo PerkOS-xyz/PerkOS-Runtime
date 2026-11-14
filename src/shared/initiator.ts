@@ -37,6 +37,18 @@ export const BY_ITSELF: Asking = { for: { kind: 'sparky' } }
 export const ASKING_NAME = 80
 
 /**
+ * A device name or an agent id as a statement carries it: one line of at most `ASKING_NAME` characters. The
+ * computer that makes the statement cleans the name with this, so that the one that reads it never refuses a
+ * call for the name a person gave their phone.
+ * @param name - the name as it is kept here.
+ * @returns the name without line breaks or other control characters, cut to length; empty when nothing is left.
+ */
+export function sayable(name: string): string {
+  // eslint-disable-next-line no-control-regex
+  return name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, ASKING_NAME).trim()
+}
+
+/**
  * Read a statement that arrived with a call. Every field is checked: it came from another computer.
  * @param value - what arrived.
  * @returns the statement, or undefined when it is not one.
@@ -46,7 +58,8 @@ export function askingOf(value: unknown): Asking | undefined {
   const { for: behind, scope } = value as { for?: unknown; scope?: unknown }
   if (typeof behind !== 'object' || behind === null || Array.isArray(behind)) return undefined
   const { kind, device, agentId } = behind as { kind?: unknown; device?: unknown; agentId?: unknown }
-  const name = (text: unknown): text is string => typeof text === 'string' && text !== '' && text.length <= ASKING_NAME
+  // A name is one line: it is written in the journal as it is, after the computer and the kind.
+  const name = (text: unknown): text is string => typeof text === 'string' && text !== '' && text === sayable(text)
   if (kind === 'person') {
     if (device === undefined) return scope === undefined ? { for: { kind } } : undefined
     // A device always says what it may do: one that does not is not taken for one that may act.
@@ -63,7 +76,8 @@ export function askingOf(value: unknown): Asking | undefined {
  * One word for the journal, easy to filter by its start.
  * @param by - who set the step going.
  * @returns `person`, `person:<device>`, `agent:<agent id>`, `reviewer` or `sparky`; for a linked computer
- * `computer:<node id>`, followed by `/` and who was behind it there when that is known.
+ * `computer:<node id>`, followed by `/` and who was behind it there when that is known. A device's name is the
+ * person's own words and comes last: whatever follows `person:` is the name, a `/` in it included.
  */
 export function initiatorText(by: Initiator): string {
   if (by.kind === 'person') return by.device === undefined ? 'person' : `person:${by.device}`

@@ -17,7 +17,7 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
 import { NOT_SAID, RemoteAccess } from '../src/main/remote'
-import { ASKING_NAME, AT_THE_WINDOW, type Asking, askingOf, BY_ITSELF, initiatorText } from '../src/shared/initiator'
+import { ASKING_NAME, AT_THE_WINDOW, type Asking, askingOf, BY_ITSELF, initiatorText, sayable } from '../src/shared/initiator'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
@@ -47,9 +47,28 @@ describe('what a computer says of who asks', () => {
       { for: { kind: 'agent' } },
       { for: { kind: 'agent', agentId: '' } },
       { for: { kind: 'agent', agentId: 'x'.repeat(ASKING_NAME + 1) } },
+      // A name is one line, with no space around it: it is written in the journal as it is.
+      { for: { kind: 'person', device: 'Phone\nsparky' }, scope: 'act' },
+      { for: { kind: 'person', device: ' Phone' }, scope: 'act' },
+      { for: { kind: 'person', device: `Phone${String.fromCharCode(0x2028)}` }, scope: 'act' },
+      { for: { kind: 'agent', agentId: 'builder\t1' } },
     ]
     for (const value of not) expect(askingOf(value), JSON.stringify(value)).toBeUndefined()
     expect(askingOf({ for: { kind: 'person', device: 'x'.repeat(ASKING_NAME) }, scope: 'view' })).toBeDefined()
+    // A slash is a person's to use in a name: it is kept, and the name is the last thing the journal writes.
+    expect(askingOf({ for: { kind: 'person', device: "Julio's iPhone/iPad" }, scope: 'act' })).toBeDefined()
+  })
+
+  it('makes a name one line before saying it, so the computer that reads it never refuses a call for a name', () => {
+    expect(sayable('Kitchen tablet')).toBe('Kitchen tablet')
+    expect(sayable(' Kitchen\r\ntablet\t')).toBe('Kitchen tablet')
+    expect(sayable(`Kitchen${String.fromCharCode(0x2028)}tablet${String.fromCharCode(0x85)}`)).toBe('Kitchen tablet')
+    expect(sayable('x'.repeat(200))).toHaveLength(ASKING_NAME)
+    expect(sayable(`${'x'.repeat(ASKING_NAME - 1)} tail`)).toBe('x'.repeat(ASKING_NAME - 1))
+    expect(sayable('\n \t')).toBe('')
+    for (const name of ['Kitchen tablet', ' Kitchen\ntablet ', 'x'.repeat(200), "Julio's iPhone/iPad"]) {
+      expect(askingOf({ for: { kind: 'person', device: sayable(name) }, scope: 'act' }), name).toBeDefined()
+    }
   })
 
   it('writes a linked computer in the journal with who was behind it there, when that is known', () => {
@@ -167,6 +186,8 @@ describe('the computer that is asked', () => {
       await expect(call(handlers, 'nodes.call', 'third', 'bots.list', [])).rejects.toThrow(NO_CHAINS)
       await expect(call(handlers, 'nodes.send', 'third', 'agent', 'hello')).rejects.toThrow(NO_CHAINS)
       await expect(call(handlers, 'nodes.cancel', 'third', 'message')).rejects.toThrow(NO_CHAINS)
+      // Nor has this computer sync with every computer linked to it on a linked computer's word.
+      await expect(call(handlers, 'knowledge.sync.now')).rejects.toThrow(asking === PHONE ? 'Only linked computers sync knowledge.' : NO_CHAINS)
     }
     // Not even a look, for the ones that may only look.
     for (const asking of [LOOKING, AGENT]) await expect(call(asked(asking), 'nodes.call', 'third', 'bots.list', [])).rejects.toThrow(NO_CHAINS)
@@ -282,10 +303,15 @@ describe('over the link itself', () => {
     let last = 0
     const ask = async (as: unknown, method: string, ...args: unknown[]): Promise<Answer> => {
       const id = ++last
-      const answer = new Promise<Answer>(resolve => socket.on('message', raw => {
-        const message = JSON.parse(String(raw)) as Answer & { id?: number }
-        if (message.id === id) resolve(message)
-      }))
+      const answer = new Promise<Answer>(resolve => {
+        const heard = (raw: unknown): void => {
+          const message = JSON.parse(String(raw)) as Answer & { id?: number }
+          if (message.id !== id) return
+          socket.off('message', heard)
+          resolve(message)
+        }
+        socket.on('message', heard)
+      })
       socket.send(JSON.stringify({ id, method, args, ...(as === undefined ? {} : { as }) }))
       return answer
     }
@@ -310,7 +336,38 @@ describe('over the link itself', () => {
     expect((await laptop.ask(PHONE, 'bots.create', draft)).error).toBe(NOT_FROM_A_DEVICE)
     expect((await laptop.ask(AGENT, 'bots.create', draft)).error).toBe(NOT_FOR_AN_AGENT)
     expect(ctx.bots.list().map(bot => bot.name)).not.toContain('Cook')
+
+    // The same device, named the same, first acting, then only looking, then acting again: each call is held to
+    // what that call says, not to what the device could do the first time it was named.
+    const SAME = (scope: 'view' | 'act'): Asking => ({ for: { kind: 'person', device: 'Kitchen tablet' }, scope })
+    expect((await laptop.ask(SAME('act'), 'orgs.create', 'Morning Bakery')).error).toBeUndefined()
+    expect((await laptop.ask(SAME('view'), 'orgs.create', 'Night Kitchen')).error).toBe(VIEW_ONLY)
+    expect((await laptop.ask(SAME('act'), 'orgs.create', 'Evening Bistro')).error).toBeUndefined()
+    expect(names()).toEqual(expect.arrayContaining(['Morning Bakery', 'Evening Bistro']))
+    expect(names()).not.toContain('Night Kitchen')
     laptop.socket.terminate()
+  })
+
+  it('takes a forwarded merge decision over the link only with the window\'s word', async () => {
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    for (const as of [undefined, BY_ITSELF, PHONE]) {
+      expect((await laptop.ask(as, 'tasks.windowMergeDecision', 'task', 'request', true)).error, JSON.stringify(as)).toBe(WINDOW_DECIDES)
+    }
+    // The window's goes on to the task itself, which this test does not have: another answer, and not that one.
+    const answer = await laptop.ask(AT_THE_WINDOW, 'tasks.windowMergeDecision', 'task', 'request', true)
+    expect(answer.error).toBeDefined()
+    expect(answer.error).not.toBe(WINDOW_DECIDES)
+    laptop.socket.terminate()
+  })
+
+  it('takes text that is JSON and no message for no call, from a phone and from a linked computer', async () => {
+    for (const body of [{ name: 'Phone' }, { name: 'Laptop', node: { id: 'laptop-node' } }]) {
+      const client = await connect(body)
+      for (const text of ['null', '7', 'true', '"call"', '[]', '[{"id":1,"method":"orgs.list"}]', 'not json']) client.socket.send(text)
+      // It is still there, and answers the next call.
+      expect((await client.ask(undefined, 'orgs.list')).error, JSON.stringify(body)).toBeUndefined()
+      client.socket.terminate()
+    }
   })
 
   it('answers nothing for a statement it cannot read, and does not take it for none', async () => {
