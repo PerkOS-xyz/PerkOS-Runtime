@@ -1,21 +1,36 @@
 import { useEffect, useState } from 'react'
-import type { Profile } from '../../../shared/contract'
+import { ArrowUp } from 'lucide-react'
+import type { BuiltinView, Profile } from '../../../shared/contract'
+import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
-import sparkyHead from '../avatars/sparky-head.webp'
+import { AgentOrb } from '../avatars/AgentOrb'
+import { facts } from '../settings/BuiltinModels'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
 /**
- * The first thing asked the first time the app opens: what to call the person, and what to call this computer.
- * Both start as the system has them, so going on without typing keeps those. Asked once; later they are changed
+ * The first things asked the first time the app opens, by Sparky and where Home will find him: what to call the
+ * person, then what to call this computer. One question at a time. The person's name starts as the system has it,
+ * and the computer arrives with its name, to keep with one press or to change. Asked once; later both are changed
  * in Settings, under Profile.
+ *
+ * These are the app's own words in Sparky's voice, not answers of a model: he shows no thinking here.
  */
-export function NamesStep({ profile, onDone }: { profile: Profile; onDone: (profile: Profile) => void }) {
+export function NamesStep({ profile, computer, onDone }: {
+  profile: Profile
+  /** What the app read of this computer, shown under its name. Left out until it is read. */
+  computer?: BuiltinView['computer']
+  onDone: (profile: Profile) => void
+}) {
+  const [asking, setAsking] = useState<'you' | 'computer'>('you')
   const [name, setName] = useState(profile.name)
+  /** The name as it was saved, for the greeting of the second question. */
+  const [greeted, setGreeted] = useState(profile.name)
   // What this computer is called now, and what the person typed over it.
   const [called, setCalled] = useState<string | undefined>()
-  const [computer, setComputer] = useState('')
+  const [computerName, setComputerName] = useState('')
   const [typed, setTyped] = useState(false)
+  const [renaming, setRenaming] = useState(false)
   const [error, setError] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
 
@@ -25,52 +40,109 @@ export function NamesStep({ profile, onDone }: { profile: Profile; onDone: (prof
       if (!live) return
       setCalled(self.name)
       // What the person already typed is theirs.
-      setComputer(current => (current === '' ? self.name : current))
+      setComputerName(current => (current === '' ? self.name : current))
     }, () => { if (live) setCalled('') })
     return () => { live = false }
   }, [])
 
-  const go = async (): Promise<void> => {
+  /** The name is kept as soon as it is said, so closing the app here does not lose it. The question still counts as open. */
+  const sayName = async (): Promise<void> => {
+    setError(undefined)
+    setBusy(true)
+    try {
+      const saved = await window.perkos.profile.update({ name })
+      setGreeted(saved.name)
+      setName(saved.name)
+      setAsking('computer')
+    } catch (failure) {
+      setError(reason(failure))
+    }
+    setBusy(false)
+  }
+
+  /** Go on with the computer as it is called, or as the person renamed it. Only then are both questions answered. */
+  const sayComputer = async (rename: boolean): Promise<void> => {
     setError(undefined)
     setBusy(true)
     try {
       // The computer first: when its name is refused, nothing is marked as asked and the person can change it.
-      if (typed && cleanComputerName(computer) !== called) {
+      if (rename && typed && cleanComputerName(computerName) !== called) {
         // What it is called from now on: if the next step fails and the person changes their mind, that is what changes.
-        const renamed = await window.perkos.nodes.rename(computer)
+        const renamed = await window.perkos.nodes.rename(computerName)
         setCalled(renamed.name)
-        setComputer(renamed.name)
+        setComputerName(renamed.name)
       }
-      onDone(await window.perkos.profile.update({ name, introduced: true }))
+      onDone(await window.perkos.profile.update({ introduced: true }))
     } catch (failure) {
       setError(reason(failure))
-      setBusy(false)
     }
+    setBusy(false)
   }
 
+  const known = computer === undefined ? undefined : facts(computer)
+  const sparky = (
+    <span className="home-sparky-face">
+      <AgentOrb name="Sparky" role="assistant" avatar={SPARKY_AVATAR} size={124} />
+    </span>
+  )
+
   return (
-    <main className="wizard">
-      <form className="wz-card names-step" onSubmit={event => { event.preventDefault(); void go() }}>
-        <img className="wz-sparky" src={sparkyHead} alt="" width={84} height={84} />
-        <span className="hero-kicker">Welcome</span>
-        <h2>What should we call you?</h2>
-        <p className="lead">Your name is how the app greets you, and this computer&apos;s name tells your computers apart when you link more than one. You can change both later in Settings, under Profile.</p>
-        <div className="names-fields">
-          <div className="field">
-            <label htmlFor="names-you">Your name</label>
-            <input id="names-you" value={name} maxLength={60} autoFocus autoComplete="off" onChange={event => setName(event.target.value)} />
-          </div>
-          <div className="field">
-            <label htmlFor="names-computer">This computer</label>
-            <input id="names-computer" value={computer} maxLength={COMPUTER_NAME_MOST} autoComplete="off" placeholder={called ?? ''} onChange={event => { setComputer(event.target.value); setTyped(true) }} />
-            <span className="field-hint">Linked computers and paired phones see this name.</span>
-          </div>
-        </div>
-        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        <div className="wz-actions">
-          <button type="submit" className="pill" disabled={busy || name.trim() === ''}>Continue <span aria-hidden="true">→</span></button>
-        </div>
-      </form>
+    <main className="stage home asks" data-alone="true">
+      <section className="home-sparky" aria-label="Sparky asks">
+        {asking === 'you'
+          ? (
+            <>
+              <header className="home-sparky-head">
+                {sparky}
+                <div>
+                  <h1>Hi, I&apos;m Sparky.</h1>
+                  <span className="asks-more">I run your team on this computer.</span>
+                  <p>What should I call you?</p>
+                </div>
+              </header>
+              <form className="composer" onSubmit={event => { event.preventDefault(); if (!busy && name.trim() !== '') void sayName() }}>
+                <div className="composer-box">
+                  <input id="names-you" aria-label="Your name" value={name} maxLength={60} autoFocus autoComplete="off" placeholder="Your name" onChange={event => setName(event.target.value)} />
+                  <button type="submit" className="primary send-go" aria-label="Continue" title="Continue (Enter)" disabled={busy || name.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>
+                </div>
+              </form>
+              {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+              <p className="asks-hint">The app greets you with it. Change it any time in Settings, under Profile.</p>
+            </>
+          )
+          : (
+            <>
+              <header className="home-sparky-head">
+                {sparky}
+                <div>
+                  <h1>Good to meet you, {greeted}.</h1>
+                  {called !== undefined && called !== '' && <span className="asks-more">This computer is called <strong>{called}</strong>.</span>}
+                  <p>{renaming ? 'What should I call it?' : 'Keep that name?'}</p>
+                </div>
+              </header>
+              {known !== undefined && <p className="asks-facts">{known.chip} · {known.memory} of memory</p>}
+              {renaming
+                ? (
+                  <form className="composer" onSubmit={event => { event.preventDefault(); if (!busy) void sayComputer(true) }}>
+                    <div className="composer-box">
+                      <input id="names-computer" aria-label="This computer's name" value={computerName} maxLength={COMPUTER_NAME_MOST} autoFocus autoComplete="off" placeholder={called ?? ''} onChange={event => { setComputerName(event.target.value); setTyped(true) }} />
+                      <button type="submit" className="primary send-go" aria-label="Continue" title="Continue (Enter)" disabled={busy}><ArrowUp size={18} aria-hidden="true" /></button>
+                    </div>
+                    {/* Changed their mind, or the name was refused: the way on without renaming stays one press away. */}
+                    <button type="button" className="link-button asks-keep" disabled={busy} onClick={() => void sayComputer(false)}>Keep it as it is</button>
+                  </form>
+                )
+                : (
+                  <div className="asks-actions">
+                    <button type="button" className="pill" autoFocus disabled={busy} onClick={() => void sayComputer(false)}>Keep it</button>
+                    <button type="button" className="ghost" disabled={busy} onClick={() => { setError(undefined); setRenaming(true) }}>Rename</button>
+                  </div>
+                )}
+              {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+              <p className="asks-hint">Linked computers and paired phones see this name. Change it any time in Settings, under Profile.</p>
+            </>
+          )}
+      </section>
     </main>
   )
 }
