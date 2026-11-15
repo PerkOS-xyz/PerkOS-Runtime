@@ -34,6 +34,7 @@ import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
 import { RailProjects } from './work/RailProjects'
+import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
 import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
 import { type JoinedProject, shortNodeName } from '../../shared/projects-across-nodes'
@@ -403,7 +404,9 @@ export function App() {
   /** Open a project chat on a linked node. */
   const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => {
     const joined = allProjects.find(item => item.projectId === projectIdRemote)
-    if (joined !== undefined) selectProjectBusiness(projectIdRemote, joined.orgId)
+    // Only a project that also lives here has a business on this computer to switch to. One that lives only on a
+    // linked computer carries that computer's own business, which this one does not have: the open business stays.
+    if (joined !== undefined && projects.some(each => each.id === projectIdRemote)) selectProjectBusiness(projectIdRemote, joined.orgId)
     setRemoteChat({ nodeId, projectId: projectIdRemote, ...(botId === undefined ? {} : { botId }) })
     setView('remote-project-chat')
   }
@@ -523,6 +526,7 @@ export function App() {
       tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
+      projectsWaiting={allProjects.filter(item => item.waiting).length}
       projects={(
         <RailProjects
           projects={allProjects}
@@ -532,8 +536,8 @@ export function App() {
           onBoard={item => {
             // A project that only lives on a linked computer has no board here: open its chat there instead.
             if (projects.some(each => each.id === item.projectId)) return openProject(item.projectId, item.orgId)
-            const there = item.nodes.find(chip => chip.nodeId !== undefined)
-            if (there?.nodeId !== undefined) openRemoteThread(there.nodeId, item.projectId, undefined)
+            const there = computerToOpen(item)
+            if (there !== undefined) openRemoteThread(there, item.projectId, undefined)
           }}
           nodes={nodes}
           onOpenLocal={openLocalThread}
@@ -667,7 +671,24 @@ export function App() {
         : view === 'agents'
         ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(live).map(turn => turn.botId))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
         : view === 'projects'
-        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={startProject} />
+        ? (
+          <ProjectsView
+            projects={orgProjects}
+            progress={summary?.projects}
+            org={activeOrg}
+            bots={bots}
+            elsewhere={projectsElsewhere(allProjects)}
+            onOpen={id => openProject(id, activeOrgId)}
+            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, working: item.working }]))}
+            waitingElsewhere={allProjects.filter(item => item.waiting && item.orgId !== activeOrgId && projects.some(each => each.id === item.projectId)).map(item => ({ projectId: item.projectId, orgId: item.orgId, name: item.name, business: orgs.find(org => org.id === item.orgId)?.name ?? 'another business' }))}
+            onOpenIn={openProject}
+            onOpenElsewhere={item => {
+              const there = computerToOpen(item)
+              if (there !== undefined) openRemoteThread(there, item.projectId, undefined)
+            }}
+            onNew={startProject}
+          />
+        )
         : view === 'project' && project !== undefined
         ? (
           <ProjectBoard

@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, FolderOpen, MonitorSmartphone } from 'lucide-react'
+import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
@@ -36,9 +36,9 @@ function Chip({ chip }: { chip: NodeChip }) {
 }
 
 /**
- * The rail's "Projects across nodes" list: one row per project id, joining
- * this computer's overview and every linked one. Rows open the board; the
- * separate chevron reveals threads from every node, newest first.
+ * The open project in the sidebar: its board and chat, its conversations on
+ * every computer it lives on, newest first, and where its agents work on each.
+ * With no project open the sidebar lists none: they are on the Projects page.
  */
 export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
   openProjectId?: string
@@ -60,13 +60,11 @@ export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRe
   useEffect(() => {
     folderInfo().then(setHere, () => undefined)
   }, [])
+  if (openProjectId === undefined) return null
   const listed = railProjects(projects, openProjectId)
-  if (listed.length === 0 && openProjectId === undefined) return null
   return (
-    <div className="rail-group rail-projects-group" aria-label="Projects across your computers">
-      {openProjectId === undefined
-        ? <div className="rail-group-label"><span title="Projects">Projects</span><span className="rail-projects-count">{listed.length}</span></div>
-        : <button type="button" className="rail-tab" onClick={onAllProjects} aria-label="All projects" title="All projects"><ArrowLeft aria-hidden="true" /><span>All projects</span></button>}
+    <div className="rail-group rail-projects-group" aria-label="The open project">
+      <button type="button" className="rail-tab" onClick={onAllProjects} aria-label="All projects" title="All projects"><ArrowLeft aria-hidden="true" /><span>All projects</span></button>
       <ul className="rail-projects">
         {listed.map(project => (
           <Row
@@ -100,8 +98,8 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const open = focused || expanded
+  // Only the open project is listed, and it always shows what is in it.
+  const open = focused
   const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
@@ -133,9 +131,6 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
   return (
     <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
       <div className="rail-project-row">
-        <button type="button" className="rail-project-expand" title={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-label={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-expanded={open} onClick={() => setExpanded(!expanded)}>
-          <ChevronRight className="rail-project-twist" aria-hidden="true" />
-        </button>
         <button
           type="button"
           className="rail-project-head"
@@ -148,9 +143,12 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
           <span className="project-mark" aria-hidden="true" />
           <FolderOpen className="rail-project-icon" aria-hidden="true" />
           <span className="rail-project-name" title={label}>{label}</span>
-          <span className="rail-project-chips">
-            {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
-          </span>
+          {/* Which computers it lives on, when there is more than this one: alone, the chip only repeated the computer's name. */}
+          {project.nodes.some(chip => chip.nodeId !== undefined) && (
+            <span className="rail-project-chips">
+              {project.nodes.map(chip => <Chip key={chip.nodeId ?? 'local'} chip={chip} />)}
+            </span>
+          )}
         </button>
       </div>
 
