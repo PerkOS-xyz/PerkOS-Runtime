@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { actionBrief, actionLabel, readAction, withoutAction } from '../src/shared/sparky-actions'
+import { actionBrief, actionLabel, readAction, withoutAction, withoutActions } from '../src/shared/sparky-actions'
 
 const projects = [{ projectId: 'p1', orgId: 'o1', name: 'Cafe site' }, { projectId: 'p2', orgId: 'o1', name: 'Launch day' }, { projectId: 'p3', orgId: 'o2', name: 'Launch day' }]
 const desks = [{ id: 'development', version: 1, tier: 'public' as const, name: 'Development', description: 'Build software in a repository.', seats: 3 }]
@@ -19,13 +19,35 @@ describe('what Sparky proposes from Home', () => {
 
   it('keeps an answer\'s own last line that only looks like a proposal', () => {
     // Sparky answers in plain words. A last line that starts with the word is advice, not a proposal: it stays.
-    for (const line of ['Action: start with the login page, then the checkout.', 'action: open the Cafe site board and approve the two tasks.', 'Action: open-source the SDK before the launch.', 'Action: open Cafe site']) {
+    for (const line of ['Action: start with the login page, then the checkout.', 'action: open the Cafe site board and approve the two tasks.', 'Action: open-source the SDK before the launch.', 'Action: open Payroll']) {
       expect(read(`Here is my advice.\n${line}`), line).toEqual({ text: `Here is my advice.\n${line}` })
       expect(withoutAction(`Here is my advice.\n${line}`), line).toBe(`Here is my advice.\n${line}`)
     }
     // While it arrives, too: only the capitals he is told to write are held back.
     expect(withoutAction('Here is my advice.\nAction: st')).toBe('Here is my advice.\nAction: st')
     expect(withoutAction('Here is my advice.\nAct')).toBe('Here is my advice.\nAct')
+  })
+
+  it('takes a proposal a small model wrote without the capitals, when it names something real', () => {
+    expect(read('Opening it.\nAction: open Cafe site')).toEqual({ text: 'Opening it.', action: { kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' } })
+    expect(read('Good.\naction: start development | Site | Fast').action).toMatchObject({ kind: 'start', deskId: 'development', name: 'Site' })
+  })
+
+  it('hides the same lines whole as it hid while they arrived', () => {
+    // What is held back while an answer streams must not appear when it ends, and the other way round.
+    const turned = String.fromCodePoint(0x2028)
+    for (const line of ['ACTION: none', 'ACTION: approve the two tasks waiting for review.', 'ACTION: opening it now', 'ACTION:', 'ACTION', 'ACTIO', 'ACT', 'ACTION: op', 'ACTION: st', `ACTION: open Pay${turned}roll`, 'ACTION: open Payroll\r', 'Action: none', 'Actually, wait.', 'AC', 'It is done.']) {
+      const answer = `Here it is.\n${line}`
+      expect(readAction(answer, [], []).text, line).toBe(withoutAction(answer))
+    }
+    expect(withoutAction('Here it is.\nACTION: none')).toBe('Here it is.')
+    expect(withoutAction('Here it is.\nActually, wait.')).toBe('Here it is.\nActually, wait.')
+  })
+
+  it('leaves the words of anyone who is not Sparky as they are', () => {
+    const history = [{ role: 'user', content: 'ACTION: open Cafe site' }, { role: 'assistant', content: 'Done.\nACTION: open Cafe site' }]
+    expect(withoutActions(true, history)).toEqual([{ role: 'user', content: 'ACTION: open Cafe site' }, { role: 'assistant', content: 'Done.' }])
+    expect(withoutActions(false, history)).toBe(history)
   })
 
   it('drops what cannot be seen from a proposed name and goal', () => {
@@ -50,7 +72,8 @@ describe('what Sparky proposes from Home', () => {
     for (const line of ['ACTION: open Payroll', 'ACTION: open Launch day', 'ACTION: start Trading | Fund | Get rich', 'ACTION: open', 'ACTION: start']) {
       expect(read(`Sure.\n${line}`), line).toEqual({ text: 'Sure.' })
     }
-    expect(read('Sure.\nACTION: delete Cafe site')).toEqual({ text: 'Sure.\nACTION: delete Cafe site' })
+    // In capitals the line is his, whatever it says: a verb he was never given is not shown either.
+    expect(read('Sure.\nACTION: delete Cafe site')).toEqual({ text: 'Sure.' })
     // Only the last line counts: one quoted in the middle of an answer is text.
     expect(read('You could say:\nACTION: open Cafe site\nbut I would wait.')).toEqual({ text: 'You could say:\nACTION: open Cafe site\nbut I would wait.' })
     expect(read('No proposal here.')).toEqual({ text: 'No proposal here.' })

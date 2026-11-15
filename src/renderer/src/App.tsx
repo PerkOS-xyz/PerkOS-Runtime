@@ -7,7 +7,8 @@ import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
-import { withoutAction } from '../../shared/sparky-actions'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
@@ -760,8 +761,9 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   }
 
   // Sparky ends an answer with a line that proposes an action. Only Home turns it into a button: here it is not shown.
-  const proposes = sparkyOf([bot]) !== undefined
-  const shown = useMemo(() => (proposes ? history.map(message => (message.role === 'assistant' ? { ...message, content: withoutAction(message.content) } : message)) : history), [proposes, history])
+  // By his face, as the core does when it tells him to write them: an agent that is only called Sparky keeps its words.
+  const proposes = bot.avatar === SPARKY_AVATAR
+  const shown = useMemo(() => [...withoutActions(proposes, history)], [proposes, history])
   const arriving = proposes && live !== undefined ? { ...live, text: withoutAction(live.text) } : live
   return (
     <main className="stage">

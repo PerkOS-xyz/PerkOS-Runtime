@@ -124,7 +124,10 @@ it('offers nothing from an answer that was cut short, and no desk on a paired ph
   // A desk asks for a folder on the computer and makes agents: it starts there. Opening a project works anywhere.
   await talk(said('Let us set it up.\nACTION: start Development | Table booking | Guests can book a table online.'), undefined, { onDevice: true })
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
+  // He said a button would follow: the page says where the desk can start.
+  expect(container.querySelector('.home-start-note').textContent).toBe('A desk starts in PerkOS Runtime on the computer itself.')
   await talk(said('Here.\nACTION: open Cafe site'), undefined, { onDevice: true })
+  expect(container.querySelector('.home-start-note')).toBeNull()
   expect(buttons()[0]).toBe('Open Cafe site')
 })
 

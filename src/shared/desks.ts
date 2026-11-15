@@ -98,6 +98,8 @@ function text(value: unknown, where: string, most: number, options: { empty?: bo
   if (clean === '' && options.empty !== true) return fail(where, 'cannot be empty.')
   if (clean.length > most) return fail(where, `is longer than ${most} characters.`)
   if (options.lines !== true && /[\r\n]/.test(clean)) return fail(where, 'must be one line.')
+  // Words after a long blank stretch sit below what a box shows: as hidden as a character that cannot be seen.
+  if (/(\r?\n[ \t]*){4,}/.test(clean) || /[^\S\r\n]{40,}/.test(clean)) return fail(where, 'holds a long blank stretch that pushes text out of sight.')
   return clean
 }
 

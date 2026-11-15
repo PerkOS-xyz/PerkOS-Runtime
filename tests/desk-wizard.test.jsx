@@ -294,6 +294,34 @@ describe('the wizard in the window', () => {
     await type('select[aria-label="Who sits as Reviewer"]', 'new')
     await click('Next')
     expect(container.querySelector('#desk-power-project-review').value).toBe('person')
+    // The other way too: having chosen the reviewer agent themselves, they get it back when the seat is filled again.
+    await type('#desk-power-project-review', 'reviewer')
+    await click('Back')
+    await type('select[aria-label="Who sits as Reviewer"]', 'empty')
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    await click('Next')
+    expect(container.querySelector('#desk-power-project-review').value).toBe('reviewer')
+  })
+
+  it('keeps the focus in the dialog from step to step, and brings it back when it falls out', async () => {
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]} runtimes={runtimes} seed={{ name: 'Cafe site', goal: 'A goal.' }} onCreated={() => {}} onClose={() => {}} />) })
+    await act(async () => {})
+    await click('Choose folder')
+    await act(async () => {})
+    const dialog = container.querySelector('[role="dialog"]')
+    for (const label of ['Next', 'Next', 'Next', 'Next']) {
+      button(label).focus()
+      await click(label)
+      // The button that held the focus is gone with its step: the focus is not left on the page behind.
+      expect(dialog.contains(document.activeElement), label).toBe(true)
+    }
+    // And if it does fall out, Tab does not walk the page behind: it comes back in.
+    document.body.tabIndex = -1; document.body.focus()
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    await act(async () => { window.dispatchEvent(tab) })
+    expect(tab.defaultPrevented).toBe(true)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    document.body.removeAttribute('tabindex')
   })
 
   it('says so when a seated agent is no longer there, instead of showing someone else', async () => {

@@ -16,9 +16,12 @@ export type SparkyAction =
 /** A project as Home knows it. */
 export interface KnownProject { projectId: string; orgId: string; name: string }
 
-/** The words that open a proposal line, exactly as Sparky is told to write them: an answer's own "Action: ..." is not one. */
+/** The word that opens a proposal line, as Sparky is told to write it. */
 const OPENS = 'ACTION:'
-const LINE = /^ACTION:\s*(open|start)\b[ \t]*(.*)$/
+/** A last line that is Sparky's own, whole or half written: it starts with the word in capitals, or is the start of it. */
+const isProposalLine = (line: string): boolean => line.startsWith(OPENS) || (line.length >= 3 && OPENS.startsWith(line))
+/** A proposal as a model may write it: small models miss the capitals, so the case is free here and what it names decides. */
+const LINE = /^action:\s*(open|start)\b[ \t]*([\s\S]*)$/i
 /** A name as it is compared and shown: one line, nothing unseen, no quotes around it and no full stop after it. */
 const tidy = (value: string | undefined, most: number): string | undefined => {
   const clean = withoutUnseen(value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'\u201c\u201d]+|["'\u201c\u201d.]+$/g, '').trim()
@@ -47,27 +50,39 @@ export function readAction(text: string, projects: readonly KnownProject[], desk
   const lines = text.split('\n')
   let last = lines.length - 1
   while (last >= 0 && lines[last]!.trim() === '') last--
-  // The verb may come in any case; the opening word may not.
-  const line = last < 0 ? '' : lines[last]!.trim()
-  const match = line.startsWith(OPENS) ? LINE.exec(OPENS + line.slice(OPENS.length).replace(/^(\s*)(open|start)\b/i, (_all, gap: string, verb: string) => gap + verb.toLowerCase())) : null
-  if (match === null) return { text }
+  if (last < 0) return { text }
+  const line = lines[last]!.trim()
   const shown = lines.slice(0, last).join('\n').trimEnd()
+  const action = proposed(line, projects, desks)
+  if (action !== undefined) return { text: shown, action }
+  // In capitals the line is his, whatever it says, and is never shown. In any other case it is an answer's own
+  // last line unless it names something this computer has: "Action: start with the login page" stays.
+  return isProposalLine(line) ? { text: shown } : { text }
+}
+
+/** @returns what a last line proposes, when it names a project or a desk this computer really has. */
+function proposed(line: string, projects: readonly KnownProject[], desks: readonly DeskCard[]): SparkyAction | undefined {
+  const match = LINE.exec(line)
+  if (match === null) return undefined
   const rest = match[2] ?? ''
-  if (match[1] === 'open') {
+  if (match[1]!.toLowerCase() === 'open') {
     const name = tidy(rest, 200)
     const found = name === undefined ? [] : projects.filter(project => same(project.name, name))
     // Two projects of the same name, in two businesses: Sparky cannot say which, so it proposes neither.
-    return found.length === 1 ? { text: shown, action: { kind: 'open', projectId: found[0]!.projectId, orgId: found[0]!.orgId, name: found[0]!.name } } : { text: shown }
+    return found.length === 1 ? { kind: 'open', projectId: found[0]!.projectId, orgId: found[0]!.orgId, name: found[0]!.name } : undefined
   }
   const [deskName, name, ...goal] = rest.split('|')
   const desk = desks.find(each => same(each.name, tidy(deskName, 60) ?? '') || same(each.id, tidy(deskName, 60) ?? ''))
-  if (desk === undefined) return { text: shown }
+  if (desk === undefined) return undefined
   const projectName = tidy(name, 120)
   const projectGoal = tidy(goal.join('|'), 1000)
-  return { text: shown, action: { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) } }
+  return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) }
 }
 
-/** @returns an answer as the person sees it while it is still arriving: without a proposal line, whole or half written. */
+/**
+ * @returns an answer without a proposal line, whole or half written: as the person sees it while it is still arriving, and
+ *   where no button is made from it. It hides exactly what `readAction` hides for a line that names nothing.
+ */
 export function withoutAction(text: string): string {
   const lines = text.split('\n')
   let last = lines.length - 1
@@ -75,10 +90,19 @@ export function withoutAction(text: string): string {
   if (last < 0) return text
   const line = lines[last]!.trim()
   // Half written: "ACT", "ACTION", "ACTION: st" all stay out of sight until the answer is whole. Only in capitals, as he is told to write it.
-  return line.startsWith(OPENS) || (line.length >= 3 && OPENS.startsWith(line)) ? lines.slice(0, last).join('\n').trimEnd() : text
+  return isProposalLine(line) ? lines.slice(0, last).join('\n').trimEnd() : text
 }
 
 /** @returns the words on the button for a proposal. */
 export function actionLabel(action: SparkyAction): string {
   return action.kind === 'open' ? `Open ${action.name}` : action.name === undefined ? `Start a ${action.deskName} desk` : `Start ${action.name} on a ${action.deskName} desk`
 }
+
+/**
+ * Sparky's answers as a chat shows them where no button is made: without their proposal lines.
+ * @param proposes - whether the agent is Sparky, who is told to write such lines. Anyone else's words are left as they are.
+ */
+export function withoutActions<T extends { role: string; content: string }>(proposes: boolean, history: readonly T[]): readonly T[] {
+  return proposes ? history.map(message => (message.role === 'assistant' ? { ...message, content: withoutAction(message.content) } : message)) : history
+}
+

@@ -66,6 +66,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   const onDevice = useOnDevice()
   const read = live === undefined && lastMessage?.role === 'assistant' && lastMessage.partial !== true ? readAction(lastMessage.content, known, desks).action : undefined
   const proposal = read?.kind === 'start' && onDevice ? undefined : read
+  // He said a button would follow: where a desk cannot start, the page says where it can.
+  const elsewhere = read?.kind === 'start' && onDevice
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
   // Alone until the person says or opens something. An answer on its way always shows.
@@ -153,6 +155,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
     <div className="home-starts">
       {/* What Sparky proposed: it happens only when the person presses it. */}
       {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
+      {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
       <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>

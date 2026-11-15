@@ -10,6 +10,9 @@ import { useOnDevice } from '../remote/device'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
+/** Where Tab can stop inside a dialog, in order. */
+const stopsOf = (box: HTMLElement): HTMLElement[] => [...box.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter(each => !each.hasAttribute('disabled'))
+
 /**
  * What makes a dialog one: it takes the focus when it opens, Escape closes it, and Tab stays inside it.
  * @returns what to put on the dialog's own element.
@@ -21,7 +24,16 @@ function useModal(onClose: () => void): { ref: (element: HTMLDivElement | null) 
   useEffect(() => {
     // The page behind keeps the focus otherwise, and its keys keep working under the dialog.
     if (box.current !== null && !box.current.contains(document.activeElement)) box.current.focus()
-    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') close.current() }
+    const onKey = (event: KeyboardEvent): void => {
+      // A key that belongs to writing a character, such as choosing one from a list, is not for the dialog.
+      if (event.isComposing) return
+      if (event.key === 'Escape') return close.current()
+      // The focus can fall out of the dialog, for example when the button that held it goes: Tab brings it back in.
+      if (event.key !== 'Tab' || box.current === null || box.current.contains(document.activeElement)) return
+      event.preventDefault()
+      const stops = stopsOf(box.current)
+      ;(event.shiftKey ? stops.at(-1) : stops[0] ?? box.current)?.focus()
+    }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
@@ -30,7 +42,7 @@ function useModal(onClose: () => void): { ref: (element: HTMLDivElement | null) 
     tabIndex: -1,
     onKeyDown: event => {
       if (event.key !== 'Tab' || box.current === null) return
-      const stops = [...box.current.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter(each => !each.hasAttribute('disabled'))
+      const stops = stopsOf(box.current)
       const first = stops[0]
       const last = stops.at(-1)
       if (first === undefined || last === undefined) return event.preventDefault()
@@ -113,7 +125,7 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   // Escape does not throw away a project that is being made.
   const modal = useModal(() => { if (!busy) onClose() })
   // Who reviews follows the reviewer's seat only until the person chooses it themselves.
-  const reviewChosen = useRef(false)
+  const reviewChosen = useRef<WizardState['power']['review'] | undefined>(undefined)
   // The last screen is there to be read: its button takes a press only a moment after it appears, so the second
   // press of a hurried double press on Next never makes the project.
   const [armed, setArmed] = useState(false)
@@ -131,6 +143,11 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   }, [deskId])
 
   const last = desk === undefined ? 0 : desk.steps.length
+  // A step's button goes when the step does, and the focus with it: each step starts with the focus back in the dialog.
+  useEffect(() => {
+    const box = document.querySelector<HTMLElement>('.desk-wizard')
+    if (box !== null && !box.contains(document.activeElement)) box.focus()
+  }, [step])
   useEffect(() => {
     setArmed(false)
     if (desk === undefined || step !== last) return
@@ -166,10 +183,10 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
     const next = { ...current, seats: { ...current.seats, [id]: choice }, power }
     if (reviewerSeated(desk, next) === reviewerSeated(desk, current)) return next
     // Nobody in the reviewer's seat means the person reviews. Someone in it means the agent does, unless the person already chose.
-    return !reviewerSeated(desk, next) ? { ...next, power: { ...power, review: 'person' } } : reviewChosen.current ? next : { ...next, power: { ...power, review: 'reviewer' } }
+    return { ...next, power: { ...power, review: reviewerSeated(desk, next) ? reviewChosen.current ?? 'reviewer' : 'person' } }
   })
   const setPower = (patch: Partial<WizardState['power']>): void => {
-    if (patch.review !== undefined) reviewChosen.current = true
+    if (patch.review !== undefined) reviewChosen.current = patch.review
     setState(current => (current === undefined ? current : { ...current, power: { ...current.power, ...patch } }))
   }
 

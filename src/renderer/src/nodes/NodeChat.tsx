@@ -2,6 +2,8 @@ import { agentModel } from '../../../shared/model'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CloudOff, FolderOpen, MonitorSmartphone, X } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, FolderInfo, LiveTurnView, NodeView, QueuedMessage, RuntimeStatus } from '../../../shared/contract'
+import { SPARKY_AVATAR } from '../../../shared/avatars'
+import { withoutAction, withoutActions } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { AnswerText, Conversation, type LiveTurn } from '../chat/Conversation'
 import { FolderPathField } from '../chat/FolderPath'
@@ -143,8 +145,8 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
 
       <Conversation
         speaker={bot}
-        history={history}
-        live={live}
+        history={[...withoutActions(bot.avatar === SPARKY_AVATAR, history)]}
+        live={bot.avatar === SPARKY_AVATAR && live !== undefined ? { ...live, text: withoutAction(live.text) } : live}
         notice={notice}
         placeholder={online ? `Message ${bot.name} on ${node.name}` : `Write to ${bot.name}; it goes when ${node.name} is back`}
         onAnswer={async (approvalId, allow) => {
