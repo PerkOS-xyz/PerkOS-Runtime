@@ -216,6 +216,8 @@ class SubscriptionRuntime implements BotRuntime {
     private readonly connected: Connected,
     /** The folder that holds a home of its own for each subscription that has one. */
     private readonly homes: string,
+    /** What this computer is called, as the person named it. */
+    private readonly here: () => string = computerName,
   ) {
     this.id = vendor.id
     this.worksInFolders = vendor.agent !== undefined
@@ -561,8 +563,8 @@ class SubscriptionRuntime implements BotRuntime {
     }
     const at = new Date(this.limited.until).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
     return this.limited.said
-      ? `${this.vendor.label} on ${computerName()} reached its plan's usage limit. Agents on it rest until ${at} and go on by themselves then.`
-      : `${this.vendor.label} on ${computerName()} reached its plan's usage limit and did not say until when. Agents on it rest and try again at ${at}.`
+      ? `${this.vendor.label} on ${this.here()} reached its plan's usage limit. Agents on it rest until ${at} and go on by themselves then.`
+      : `${this.vendor.label} on ${this.here()} reached its plan's usage limit and did not say until when. Agents on it rest and try again at ${at}.`
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
@@ -622,7 +624,7 @@ class SubscriptionRuntime implements BotRuntime {
           this.lapsed = true
           this.onChange()
         }
-        throw new Error(`${this.vendor.label} on ${computerName()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
+        throw new Error(`${this.vendor.label} on ${this.here()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
       }
       // The plan's usage limit was reached: the agents rest with the reason in sight, and go on when it is over.
       const limit = usageLimit(message)
@@ -753,7 +755,7 @@ export function apply(ctx: Context, config: Config): void {
   for (const vendor of vendors) {
     const runtime = new SubscriptionRuntime(vendor, workspace, () => {
       void ctx.runtimes.refresh()
-    }, config.openUrl, connected, join(config.dataDir, 'accounts'))
+    }, config.openUrl, connected, join(config.dataDir, 'accounts'), () => ctx.get('nodes')?.self().name ?? computerName())
     ctx.effect(() => ctx.runtimes.add(runtime))
     ctx.effect(() => () => runtime.stop())
   }

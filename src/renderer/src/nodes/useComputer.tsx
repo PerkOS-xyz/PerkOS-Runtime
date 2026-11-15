@@ -11,6 +11,8 @@ export function useComputer() {
     void window.perkos.nodes.self().then(setComputer).catch(() => undefined)
     return window.perkos.onEvent(event => {
       if (event.type === 'computer') setComputer(current => ({ ...(current.name === undefined ? {} : { name: current.name }), ...event.computer }))
+      // The person gave this computer another name.
+      if (event.type === 'computer-name') setComputer(current => ({ ...current, name: event.name }))
     })
   }, [])
   return computer

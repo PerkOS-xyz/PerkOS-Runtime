@@ -1,8 +1,10 @@
 import { SpeechSetting } from './SpeechSetting'
-import { ComputerUpdateSetting } from '../nodes/useComputer'
+import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { Activity, ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
+import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
@@ -96,6 +98,53 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
   )
 }
 
+/**
+ * What this computer is called. Linked computers, paired phones and the PerkOS account see it, so it is changed at
+ * the computer itself: a paired phone or browser only reads it.
+ */
+function ComputerNameForm() {
+  const onDevice = useOnDevice()
+  // What the computer is called now. It follows a rename made anywhere, also while this page is open on a phone.
+  const called = useComputer().name
+  // What the person typed over it, until it is saved.
+  const [typed, setTyped] = useState<string | undefined>()
+  const [error, setError] = useState<string | undefined>()
+  const [saved, setSaved] = useState(false)
+  const name = typed ?? called ?? ''
+  const save = (): void => {
+    setError(undefined)
+    setSaved(false)
+    window.perkos.nodes.rename(name).then(
+      () => { setTyped(undefined); setSaved(true) },
+      (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)),
+    )
+  }
+  return (
+    <>
+      <div className="conn-section-head profile-setup">
+        <h3 id="computer-name-title">This computer</h3>
+        <p>Its name tells your computers apart. Linked computers and paired phones see it, and your PerkOS account takes it the next time you sign in.</p>
+      </div>
+      {onDevice
+        ? <p className="hint">{called ?? ''}</p>
+        : (
+          <form className="profile-form" aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
+            <div className="field">
+              <label htmlFor="computer-name">This computer&apos;s name</label>
+              <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off" onChange={event => { setTyped(event.target.value); setSaved(false) }} />
+              <span className="field-hint">Leave it empty to use the name the system gives this computer.</span>
+            </div>
+            {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+            <div className="profile-actions">
+              <button type="submit" className="primary" disabled={called === undefined || typed === undefined || cleanComputerName(typed) === cleanComputerName(called)}>Save</button>
+              {saved && <span className="hint" role="status">Saved.</span>}
+            </div>
+          </form>
+        )}
+    </>
+  )
+}
+
 function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onProfile: (profile: Profile) => void; onRunSetup: () => void }) {
   const [name, setName] = useState(profile.name)
   const [error, setError] = useState<string | undefined>()
@@ -128,6 +177,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
           {saved && <span className="hint" role="status">Saved.</span>}
         </div>
       </form>
+      <ComputerNameForm />
       <AccountSection />
       <div className="conn-section-head profile-setup">
         <h3>Setup</h3>

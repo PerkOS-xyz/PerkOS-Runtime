@@ -21,6 +21,7 @@ import type { NotPeer, Peer } from './core/account'
 import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
+import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
 
 declare module '@deepseek-ai/cordis' {
@@ -64,7 +65,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
   switch (event.type) {
     case 'tasks': case 'plan': case 'coordination': return `${event.type}:${event.projectId}`
     case 'bots': case 'runtimes': case 'connections': case 'orgs': case 'projects': case 'work': case 'checks':
-    case 'brakes': case 'remote': case 'computer': case 'nodes': return event.type
+    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': return event.type
     case 'oplog': return `oplog:${event.scope}`
     case 'knowledge': return `knowledge:${event.scopeId}`
     case 'node/event': {
@@ -221,6 +222,15 @@ export class RemoteAccess {
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
+      // The computers that linked themselves to this one, for whoever must not take one of their names.
+      ctx.on('nodes/names-wanted', add => { for (const device of this.devices()) if (device.nodeId !== undefined) add(device.name) }),
+      // A linked computer was given another name: its row here follows.
+      ctx.on('nodes/named', (nodeId, name) => {
+        const called = cleanComputerName(name)
+        if (called === '' || !this.devices().some(device => device.nodeId === nodeId && device.name !== called)) return
+        writeJson(this.devicesFile, this.devices().map(device => (device.nodeId === nodeId ? { ...device, name: called } : device)))
+        this.changed()
+      }),
       ctx.on('account/listed', (listed, asked) => this.accountListed(listed, asked)),
       ctx.on('account/changed', account => {
         if (account !== undefined) return

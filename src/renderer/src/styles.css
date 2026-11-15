@@ -601,6 +601,11 @@ button { cursor: pointer; }
 
 .wz-actions { display: flex; flex-direction: column; align-items: center; gap: 10px; }
 
+/* The first-run question: two fields in the welcome's own card. */
+.names-step .names-fields { width: min(420px, 100%); margin: 0 0 8px; text-align: left; }
+.names-step .field input { font-size: 15px; }
+.names-step .field-hint { margin-top: 2px; }
+
 @media (prefers-reduced-motion: reduce) {
   .hero-copy > *, .wz-card { animation: none; opacity: 1; }
   .hero-glow, .hero-team { animation: none; }

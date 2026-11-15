@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
+import { OnDevice } from '../src/renderer/src/remote/device'
 
 vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: () => null }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
@@ -15,6 +16,7 @@ vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: () => null }))
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
+vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: () => null }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
@@ -31,6 +33,8 @@ const joined = vi.hoisted(() => ({ overrides: {} }))
 
 let root
 let container
+/** What the core says of the person: older cores say nothing about having been asked. */
+let profileSays = { name: 'Person' }
 let listeners
 let setActive
 async function start(saved, unknown = false, overrides = {}) {
@@ -49,7 +53,7 @@ async function start(saved, unknown = false, overrides = {}) {
   window.perkos = {
     bots: { list: resolved([]) },
     runtimes: { list: resolved([{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]), refresh: resolved([]) },
-    connections: { list: resolved([]) }, profile: { get: resolved({ name: 'Person' }) },
+    connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved([{ id: 'p', orgId: 'perkos', name: 'Runtime' }]), chat: { history: resolved([]) } },
     tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
@@ -64,7 +68,34 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
+  profileSays = { name: 'Person', introduced: false }
+  await start()
+  // The welcome is over and a model is ready: the question comes first, and the app waits behind it.
+  expect(container.querySelector('[data-names]')).not.toBeNull()
+  expect(container.querySelector('.app')).toBeNull()
+  await act(async () => { container.querySelector('[data-names]').click() })
+  expect(container.querySelector('[data-names]')).toBeNull()
+  expect(container.querySelector('.app')).not.toBeNull()
+
+  // The same page on a paired phone or browser: it does not sit at the computer, so it goes straight in.
+  act(() => root.unmount())
+  root = createRoot(container)
+  await act(async () => { root.render(<OnDevice.Provider value><App /></OnDevice.Provider>) })
+  await act(async () => { vi.advanceTimersByTime(10001) })
+  expect(container.querySelector('[data-names]')).toBeNull()
+  expect(container.querySelector('.app')).not.toBeNull()
+})
+it('does not ask a computer that was already asked, or one whose core says nothing about it', async () => {
+  for (const profile of [{ name: 'Person', introduced: true }, { name: 'Person' }]) {
+    profileSays = profile
+    await start()
+    expect(container.querySelector('[data-names]')).toBeNull()
+    expect(container.querySelector('.app')).not.toBeNull()
+    act(() => root.unmount()); root = undefined
+  }
+})
 it('opens a sidebar project in its business and renders its board', async () => {
   await start()
   const button = container.querySelector('.rail-project-head')

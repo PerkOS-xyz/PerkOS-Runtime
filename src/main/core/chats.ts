@@ -168,7 +168,7 @@ export class Chats extends Service {
       const shared = typeof entry === 'object' && entry !== null && (entry as Record<string, unknown>)['shared'] === true
       const message: ChatMessage = {
         role: 'assistant',
-        content: `Stopped before the answer finished: PerkOS Runtime closed on ${computerName()}. Send your message again to continue.`,
+        content: `Stopped before the answer finished: PerkOS Runtime closed on ${this.ctx.get('nodes')?.self().name ?? computerName()}. Send your message again to continue.`,
         at: Date.now(),
         partial: true,
         ...(shared && typeof botId === 'string' ? { botId } : {}),
