@@ -215,6 +215,24 @@ it('send back reruns the author and counts rounds', async () => {
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
 })
 
+it('tells the builder what the task is done when', async () => {
+  const ctx = await machine(); const { task: t, author, project } = task(ctx)
+  const prompt = (acceptance?: string): string => workPrompt({ project, business: 'Cafe', task: { ...t, ...(acceptance === undefined ? {} : { acceptance }) }, agent: author })
+  const { acceptance: _, ...bare } = t
+  const without = workPrompt({ project, business: 'Cafe', task: bare, agent: author })
+  // The same line the reviewer and Sparky read, right after what to do.
+  const told = prompt('Every drink on the menu has a price.')
+  expect(told).toContain('Done when: Every drink on the menu has a price.')
+  expect(told.indexOf('Done when:')).toBeGreaterThan(told.indexOf('Your task:'))
+  expect(told.indexOf('Done when:')).toBeLessThan(told.indexOf('Do the task now.'))
+  // A task with nothing written there reads as it always did.
+  expect(without).not.toContain('Done when')
+  expect(prompt('')).toBe(without)
+  expect(prompt('   ')).toBe(without)
+  // In a folder too.
+  expect(workPrompt({ project, business: 'Cafe', task: { ...t, acceptance: 'The tests pass.' }, agent: author, folder: '/work' })).toContain('Done when: The tests pass.')
+})
+
 it('tells the builder who sent its work back', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = (by?: 'person' | 'reviewer' | 'sparky'): string => workPrompt({ project, business: 'Cafe', task: { ...t, feedback: 'Add the prices.', ...(by === undefined ? {} : { feedbackBy: by }) }, agent: author })
