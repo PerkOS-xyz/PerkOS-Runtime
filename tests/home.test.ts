@@ -86,6 +86,50 @@ describe('home', () => {
     await ctx.fiber.dispose()
   })
 
+  it('tells Sparky about the app itself: what always applies, and the part the question is about', async () => {
+    requests = []
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    ctx.effect(() => ctx.runtimes.add(echo))
+    const sparky = sparkyOf(ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is missing.')
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'echo', model: '', instructions: '' })
+    const told = (index: number): string => requests[index]?.bot.instructions ?? ''
+
+    ctx.chats.send(sparky.id, 'How do I link my other Mac?')
+    await until(() => ctx.chats.history(sparky.id).length === 2)
+    expect(told(0)).toContain('You are inside PerkOS Runtime')
+    expect(told(0)).toContain('About More computers, and phones:')
+    expect(told(0)).toContain('press Link a node')
+    expect(told(0)).not.toContain('About Knowledge:')
+    // He is still told where every business stands.
+    expect(told(0)).toContain('You are on Home')
+
+    // A question that leans on the one before it brings the same part.
+    ctx.chats.send(sparky.id, 'And how do I undo it?')
+    await until(() => ctx.chats.history(sparky.id).length === 4)
+    expect(told(1)).toContain('About More computers, and phones:')
+
+    // Nothing about the app is asked, now or just before: only what always applies.
+    ctx.chats.send(sparky.id, 'Thanks!')
+    await until(() => ctx.chats.history(sparky.id).length === 6)
+    expect(told(2)).toContain('You are inside PerkOS Runtime')
+    expect(told(2)).not.toContain('About More computers, and phones:')
+
+    // The handbook is Sparky's: another agent asked the same is told nothing of it.
+    ctx.chats.send(scout.id, 'How do I link my other Mac?')
+    await until(() => ctx.chats.history(scout.id).length === 2)
+    expect(told(3)).toBe('')
+    await ctx.fiber.dispose()
+  })
+
   it('keeps conversations and finished work in the graph, and tells Sparky where every business stands', async () => {
     requests = []
     const ctx = new Context()

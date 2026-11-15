@@ -11,6 +11,7 @@
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
+import { handbookBrief } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 import type {} from './coordinator'
@@ -38,6 +39,21 @@ export class Home extends Service {
   constructor(ctx: Context) {
     super(ctx, 'home')
     ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
+    // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
+    ctx.effect(() => ctx.chats.brief((bot, asked) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot.id, asked) : '')))
+  }
+
+  /**
+   * What Sparky is given about the app for one question: the handbook's first block and the sections the
+   * question touches. A question that only makes sense after the one before it brings that one's sections.
+   * @param chatId - Sparky's own chat.
+   * @param asked - what the person just wrote.
+   */
+  aboutTheApp(chatId: string, asked: string): string {
+    const said = this.ctx.chats.history(chatId).filter(message => message.role === 'user').map(message => message.content.trim())
+    // The chat already holds the message being answered: the one before it is the earlier one.
+    const before = said.at(-1) === asked.trim() ? said.at(-2) : said.at(-1)
+    return handbookBrief(asked, before ?? '')
   }
 
   /**

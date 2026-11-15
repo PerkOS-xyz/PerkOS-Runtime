@@ -101,7 +101,7 @@ export class Chats extends Service {
   private readonly runningFile: string
   private readonly githubEpochs = new Map<string, number>()
   private readonly running = new Map<string, AbortController>()
-  private readonly briefs = new Set<(bot: Bot) => string>()
+  private readonly briefs = new Set<(bot: Bot, asked: string) => string>()
   /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
   private readonly pendingApprovals = new Map<string, (allow: boolean, why?: string) => void>()
   /** Who could answer an approval: each says whether someone it knows of can, right now. */
@@ -315,25 +315,26 @@ export class Chats extends Service {
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
   send(botId: string, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
-    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId) }, text, messageId)
+    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId, text) }, text, messageId)
   }
 
   /**
    * Add context to every turn of agents' own chats, such as what Sparky knows
    * about the person's businesses.
-   * @param provider - context for an agent, empty for none.
+   * @param provider - context for an agent, empty for none. It is given what the person just wrote, for
+   *   context that depends on the question.
    * @returns a disposer that removes it.
    */
-  brief(provider: (bot: Bot) => string): () => void {
+  brief(provider: (bot: Bot, asked: string) => string): () => void {
     this.briefs.add(provider)
     return () => {
       this.briefs.delete(provider)
     }
   }
 
-  private ownBrief(botId: string): string {
+  private ownBrief(botId: string, asked: string): string {
     const bot = this.ctx.bots.get(botId)
-    return bot === undefined ? '' : [...this.briefs].map(provider => provider(bot)).filter(part => part !== '').join('\n\n')
+    return bot === undefined ? '' : [...this.briefs].map(provider => provider(bot, asked)).filter(part => part !== '').join('\n\n')
   }
 
   /**
