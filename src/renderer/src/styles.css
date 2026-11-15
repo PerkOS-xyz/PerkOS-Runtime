@@ -2138,7 +2138,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-folder { grid-template-columns: 10px minmax(0, 1fr) auto; }
 .rail-folder-path[data-none='true'] { white-space: nowrap; }
 .user-row { grid-template-columns: 34px minmax(0, 1fr) auto; }
-.rail-toggle, .rail-backdrop, .rail-project-icon { display: none; }
+.rail-toggle, .rail-minimize, .rail-backdrop, .rail-project-icon { display: none; }
+/* The mark and the button that folds the sidebar share its first row. Narrower windows lay them out themselves. */
+.rail-head { display: contents; }
 
 /* Between a phone and a wide window the sidebar is a rail of icons; phones keep their bar at the bottom. */
 @media (720px < width < 1100px) {
@@ -2425,3 +2427,26 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 /* Send and stop are marks, not words: an arrow up sends, a square stops. */
 .send-go, .send-stop { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; }
 .send-stop svg { fill: currentColor; }
+
+/* A wide window can fold its sidebar into the rail of icons a narrower one has, and open it again. The folded
+   rules below are the icon rail's own, said once more for this width. */
+@media (width >= 1100px) {
+  .rail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+  .rail-minimize { display: grid; place-items: center; flex: none; width: 30px; height: 30px; margin-top: -3px; padding: 0; border-color: transparent; color: var(--text-faint); }
+  .rail-minimize:hover { color: var(--text); border-color: var(--line-strong); }
+  .app[data-rail-minimized='true'] { grid-template-columns: 60px minmax(0, 1fr); }
+  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; }
+  .app[data-rail-minimized='true'] .rail-head { flex-direction: column; align-items: center; gap: 0; }
+  .app[data-rail-minimized='true'] .rail-minimize { width: 100%; height: 34px; margin: 0 0 18px; border-color: var(--line); }
+  .app[data-rail-minimized='true'] .rail-tabs, .app[data-rail-minimized='true'] .rail-tabs-home { margin: 0 0 16px; padding: 0; border: 0; }
+  .app[data-rail-minimized='true'] .user-pop { left: 0; right: auto; min-width: 220px; }
+  .app[data-rail-minimized='true'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 29px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-minimized='true'] .rail .wordmark img { flex: none; max-width: none; }
+  .app[data-rail-minimized='true'] .rail .wordmark span { display: none; }
+  .app[data-rail-minimized='true'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
+  .app[data-rail-minimized='true'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
+  .app[data-rail-minimized='true'] .rail-project:not(:has([aria-current='page'])) { display: none; }
+  .app[data-rail-minimized='true'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
+  .app[data-rail-minimized='true'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
+  .app[data-rail-minimized='true'] .user-row { display: flex; justify-content: center; padding: 8px 0; }
+}

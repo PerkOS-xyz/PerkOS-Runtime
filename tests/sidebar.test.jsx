@@ -71,7 +71,7 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.app').dataset.railExpanded).toBe('false')
     expect(host.querySelector('.frame > main').textContent).toBe('Board')
     // The PerkOS mark is the first thing in the sidebar, so it sits at the top left; the rail of icons keeps it.
-    expect(host.querySelector('.rail').firstElementChild.className).toBe('wordmark')
+    expect(host.querySelector('.rail').firstElementChild.firstElementChild.className).toBe('wordmark')
     expect(readFileSync('src/renderer/src/styles.css', 'utf8')).not.toMatch(/data-rail-expanded='false'\] \.rail :is\(\.wordmark/)
     await act(async () => host.querySelector('.rail-toggle').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(true)
@@ -82,5 +82,23 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('true')
     await act(async () => host.querySelector('.rail-backdrop').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(false)
+    // A wide window folds the sidebar into the rail of icons and opens it again; where it cannot, there is no button.
+    expect(host.querySelector('.rail-minimize')).toBeNull()
+    const onRailMinimized = vi.fn()
+    await act(async () => root.render(<AppShell {...props} railExpanded={false} onRailMinimized={onRailMinimized}><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railMinimized).toBeUndefined()
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-label')).toBe('Minimize the sidebar')
+    await act(async () => host.querySelector('.rail-minimize').click())
+    expect(onRailMinimized).toHaveBeenLastCalledWith(true)
+    await act(async () => root.render(<AppShell {...props} railExpanded={false} railMinimized onRailMinimized={onRailMinimized}><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railMinimized).toBe('true')
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-label')).toBe('Show the sidebar')
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-expanded')).toBe('false')
+    await act(async () => host.querySelector('.rail-minimize').click())
+    expect(onRailMinimized).toHaveBeenLastCalledWith(false)
+    // Folded, it is the same rail of icons, with the mark still at its top.
+    expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \{ grid-template-columns: 60px minmax\(0, 1fr\); \}/)
+    expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \.rail \.wordmark \{ display: flex;/)
+    expect(css).not.toMatch(/data-rail-minimized='true'\] \.rail :is\(\.wordmark/)
   } finally { await act(async () => root.unmount()) }
 })
