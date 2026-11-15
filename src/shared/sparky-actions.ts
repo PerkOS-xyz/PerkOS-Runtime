@@ -27,6 +27,8 @@ const tidy = (value: string | undefined, most: number): string | undefined => {
   const clean = withoutUnseen(value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'\u201c\u201d]+|["'\u201c\u201d.]+$/g, '').trim()
   return clean === '' ? undefined : clean.slice(0, most)
 }
+/** A blank left as the form showed it, such as "<name>" or "[goal]": nothing was agreed on, so nothing is proposed. */
+const unfilled = (value: string | undefined): boolean => value !== undefined && /^(<[^<>]*>|\[[^[\]]*\])$/.test(value)
 /** Two names are the same when they read the same: a project called "Acme Inc." is the one proposed as Acme Inc. */
 const same = (a: string, b: string): boolean => (tidy(a, 400) ?? '').toLowerCase() === (tidy(b, 400) ?? '').toLowerCase()
 
@@ -76,6 +78,8 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
   if (desk === undefined) return undefined
   const projectName = tidy(name, 120)
   const projectGoal = tidy(goal.join('|'), 1000)
+  // A small model may repeat the form it was shown instead of filling it in: that proposes no project.
+  if (unfilled(projectName) || unfilled(projectGoal)) return undefined
   return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) }
 }
 

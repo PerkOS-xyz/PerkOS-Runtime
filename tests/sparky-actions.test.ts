@@ -67,6 +67,16 @@ describe('what Sparky proposes from Home', () => {
     expect(read('ACTION: start Development | Site | Fast | and small').action).toMatchObject({ name: 'Site', goal: 'Fast | and small' })
   })
 
+  it('proposes nothing from the form repeated with its blanks, and never shows the line', () => {
+    // As a small model answered "What can you do?": the form it was shown, not a project anyone agreed on.
+    for (const line of ['ACTION: start Development | <name> | <goal>', 'ACTION: start Development | <Project Name> | <Goal>', 'ACTION: start Development | [name] | [the goal in one sentence]', 'ACTION: start Development | Table booking | <the goal in one sentence>', 'ACTION: open <the project\'s name>']) {
+      expect(read(`I can help you start one.\n${line}`), line).toEqual({ text: 'I can help you start one.' })
+    }
+    // Angle brackets inside a real name or goal are the person's own words.
+    expect(read('ACTION: start Development | Shop | Show a <video> on the first page').action).toMatchObject({ name: 'Shop', goal: 'Show a <video> on the first page' })
+    expect(read('ACTION: start Development | <3 Cafe | Sell coffee').action).toMatchObject({ name: '<3 Cafe' })
+  })
+
   it('proposes nothing for what this computer does not have, and never shows the line', () => {
     // A project that does not exist, one of two with the same name, a desk that is not here, a verb it does not know.
     for (const line of ['ACTION: open Payroll', 'ACTION: open Launch day', 'ACTION: start Trading | Fund | Get rich', 'ACTION: open', 'ACTION: start']) {
