@@ -27,7 +27,7 @@ import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
-import { type ChatRow, chatGroups, findChat, localKey } from '../../shared/chat-list'
+import { type ChatRow, chatGroups, findChat, isLocalKey, localKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
@@ -375,10 +375,22 @@ export function App() {
     }
   }, [screen])
 
-  /** Open an agent's chat, switching to its business first when it works for another one. */
+  /**
+   * Open an agent's chat. One that works for another business opens in that business: the window moves there at
+   * once, without waiting for the core's answer, so the agent is never taken for a stranger meanwhile. One whose
+   * business this computer does not have opens in Chat, which lists the agents of every business.
+   */
   const openChat = (botId: string, orgId?: string): void => {
-    if (orgId !== undefined && orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId)
     setSelectedId(botId)
+    if (orgId !== undefined && orgId !== activeOrgId) {
+      if (!orgs.some(item => item.id === orgId)) {
+        setChatKey(localKey(botId))
+        setView('chats')
+        return
+      }
+      setActiveOrgId(orgId)
+      void window.perkos.orgs.setActive(orgId).catch(() => undefined)
+    }
     setView('chat')
   }
   /** Local ownership wins over a stale or remote overview, even if the business is unknown. */
@@ -475,8 +487,10 @@ export function App() {
   }
   useEffect(() => {
     if (view !== 'chats') return
-    // Nobody picked yet, or the one picked is gone: the first of the list, which is Sparky.
-    const row = chatRow ?? chatList[0]?.rows[0]
+    // Nobody picked yet, or the one picked on this computer is gone: the first of the list, which is Sparky.
+    // An agent of a linked computer stays picked while its row is missing: that computer may only have failed to
+    // answer, and its conversation shows again when it does.
+    const row = chatRow ?? (chatKey === undefined || isLocalKey(chatKey) ? chatList[0]?.rows[0] : undefined)
     if (row !== undefined && (row.key !== chatKey || (row.nodeId === undefined && selectedId !== row.bot.id))) pickChat(row)
   }, [view, chatRow?.key, chatList, selectedId])
   /** An agent's own conversation on this computer. */
@@ -778,7 +792,9 @@ export function App() {
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>
             {chatRow === undefined
-              ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent yet</h2><p>Create an agent in Agents to talk to it here.</p></div></div></main>
+              ? chatKey !== undefined && !isLocalKey(chatKey)
+                ? <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not in reach</h2><p>Its computer did not answer, was unlinked, or the agent was removed there. Pick another agent, or wait for the computer to answer.</p></div></div></main>
+                : <main className="stage"><div className="transcript"><div className="empty"><h2>No agent yet</h2><p>Create an agent in Agents to talk to it here.</p></div></div></main>
               : chatRow.nodeId === undefined
               ? stageOf(chatRow.bot)
               : (() => {

@@ -1251,8 +1251,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-group-label span:last-child { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rail-group .rail-tabs { margin-top: 0; margin-bottom: 2px; padding-bottom: 0; border-bottom: 0; }
 .rail-tabs-home { margin: -10px 0 16px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
-/* Chat, under the open business's sections and not one of them. */
-.rail-tabs-after { margin: 0 0 18px; padding-bottom: 0; border-bottom: 0; }
+/* Chat, under the open business's sections and not one of them: a little air sets it apart from them. */
+.rail-tabs-after { margin: 8px 0 18px; padding-bottom: 0; border-bottom: 0; }
 .rail-fill { flex: 1; min-height: 12px; }
 
 /* ── rail: the open project ──────────────────────────────────────── */

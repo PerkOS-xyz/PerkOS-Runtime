@@ -34,6 +34,8 @@ export interface ChatGroup {
 
 /** The key of an agent on this computer. */
 export const localKey = (botId: string): string => `here:${botId}`
+/** @returns whether the key is of an agent on this computer. */
+export const isLocalKey = (key: string): boolean => key.startsWith('here:')
 /** The key of an agent on a linked computer. */
 export const nodeKey = (nodeId: string, botId: string): string => `node:${nodeId}:${botId}`
 
