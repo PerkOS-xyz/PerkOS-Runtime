@@ -627,6 +627,11 @@ export function App() {
             summary={summary}
             bots={bots}
             orgs={orgs}
+            runtimes={runtimes}
+            onModel={(runtime, model) => {
+              if (sparky === undefined) return
+              window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
+            }}
             history={sparky !== undefined && selectedId === sparky.id ? history : []}
             live={sparky === undefined ? undefined : live[sparky.id]}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}

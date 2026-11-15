@@ -29,7 +29,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -116,7 +116,7 @@ it('says what went wrong in the talk while Sparky is alone, where the talk is ou
 it('offers nothing from an answer that was cut short, and no desk on a paired phone or browser', async () => {
   // Stopped inside its last line: "Cafe" is another project than the one he was naming.
   const more = { ...summary, projects: [...summary.projects, { ...summary.projects[0], projectId: 'p2', name: 'Cafe' }] }
-  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={more} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={[{ role: 'user', content: 'Open it', at: 1 }, { role: 'assistant', content: 'Opening it.\nACTION: open Cafe', partial: true, at: 2 }]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
+  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={more} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[{ role: 'user', content: 'Open it', at: 1 }, { role: 'assistant', content: 'Opening it.\nACTION: open Cafe', partial: true, at: 2 }]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
   await act(async () => { container.querySelector('.home-start[data-opens]').click() })
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
 
