@@ -23,7 +23,8 @@ vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
-vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: () => null }))
+// The Projects page, as the app hands it its business and the projects that live only on other computers.
+vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
 vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null }))
 vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: () => null }))
 vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: [], teams: {} }) }))
@@ -138,6 +139,27 @@ it('opens a conversation of the open project from its section in the sidebar', a
   // Already in its business: nothing is switched, and the board stays.
   expect(setActive).not.toHaveBeenCalled()
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+})
+it('opens a project that lives only on another computer without leaving the open business', async () => {
+  // It carries that computer's own business, which this one does not have.
+  await start(undefined, false, { projectId: 'r', orgId: 'remote-org', nodes: [{ nodeId: 'studio', name: 'Studio', short: 'Studio', orgId: 'remote-org', state: 'idle', offline: false }] })
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true })) })
+  const page = () => container.querySelector('[data-projects-page]')
+  expect(page().dataset.org).toBe('default')
+  await act(async () => { container.querySelector('[data-elsewhere="r"]').click() })
+  expect(setActive).not.toHaveBeenCalled()
+  // Back on all projects: still the same business, with its projects.
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true })) })
+  expect(page().dataset.org).toBe('default')
+})
+it('opens the board again from the open project\'s own row in the sidebar', async () => {
+  await start()
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
+  setActive.mockClear()
+  await act(async () => { container.querySelector('.rail-project-head').click() })
+  expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+  // The row has no control that does nothing: it is always open.
+  expect(container.querySelector('.rail-project-expand')).toBeNull()
 })
 it('leaves the previous board after a business switch', async () => {
   await start({ id: 'p', orgId: 'perkos' })

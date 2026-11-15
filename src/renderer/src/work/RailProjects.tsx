@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, FolderOpen, MonitorSmartphone } from 'lucide-react'
+import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
@@ -98,8 +98,8 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const open = focused || expanded
+  // Only the open project is listed, and it always shows what is in it.
+  const open = focused
   const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
@@ -131,9 +131,6 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
   return (
     <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
       <div className="rail-project-row">
-        <button type="button" className="rail-project-expand" title={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-label={`${open ? 'Collapse' : 'Expand'} ${project.name}`} aria-expanded={open} onClick={() => setExpanded(!expanded)}>
-          <ChevronRight className="rail-project-twist" aria-hidden="true" />
-        </button>
         <button
           type="button"
           className="rail-project-head"

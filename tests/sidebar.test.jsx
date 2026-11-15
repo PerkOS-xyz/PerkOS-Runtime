@@ -86,6 +86,13 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('true')
     await act(async () => host.querySelector('.rail-backdrop').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(false)
+    // A project waits for the person: Projects carries the one sign of it, from anywhere in the app.
+    expect(host.querySelector('.rail-waiting')).toBeNull()
+    await act(async () => root.render(<AppShell {...props} railExpanded={false} projectsWaiting={2}><main>Board</main></AppShell>))
+    const tabs = [...host.querySelectorAll('.rail-tab')]
+    expect(tabs.find(each => each.textContent.includes('Projects')).querySelector('.rail-waiting').getAttribute('aria-label')).toBe('2 projects wait for you')
+    expect(tabs.filter(each => each.querySelector('.rail-waiting'))).toHaveLength(1)
+    await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
     // A wide window folds the sidebar into the rail of icons and opens it again; where it cannot, there is no button.
     expect(host.querySelector('.rail-minimize')).toBeNull()
     const onRailMinimized = vi.fn()
