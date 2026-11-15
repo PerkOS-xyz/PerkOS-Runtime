@@ -7,17 +7,16 @@ const CHECKS = ['No account needed', 'Keys stay encrypted on this computer', 'Th
 /**
  * The first screen, also shown while the app checks for a model: Sparky and
  * the team, as in PerkOS Runtime, with a loading line. When the line is full
- * it moves on by itself if a model can answer, or offers the setup.
+ * the app moves on by itself: to Home, or the first time to Sparky's questions.
  */
-export function Welcome({ phase, duration, running, checks, onStart }: {
-  phase: 'checking' | 'ready' | 'setup'
+export function Welcome({ phase, duration, running, checks }: {
+  phase: 'checking' | 'ready'
   /** How long the loading line takes to fill, in milliseconds. */
   duration: number
   /** The line fills only once the window is on screen. */
   running: boolean
   /** The startup checks, shown while the line fills. */
   checks: StartupCheck[]
-  onStart: () => void
 }) {
   return (
     <main className="hero">
@@ -32,21 +31,12 @@ export function Welcome({ phase, duration, running, checks, onStart }: {
           Your agents live on this computer. They need a model to think with: one that runs right here, or a free one online. I&apos;ll help you pick.
         </p>
         <div className="hero-cta">
-          {phase === 'setup'
-            ? (
-              <>
-                <button type="button" className="pill" autoFocus onClick={onStart}>Get started <span aria-hidden="true">→</span></button>
-                <p className="hero-status">No model yet. It takes a minute, and you can start for free.</p>
-              </>
-            )
-            : (
-              <div className="hero-status" role="status">
-                <div className="hero-loading" aria-hidden="true" data-running={running} style={{ ['--loading-ms' as string]: `${duration}ms` }}><i /></div>
-                <span className="hero-loading-label">{phase === 'ready' ? 'Your team is ready.' : 'Checking this computer for models and agents…'}</span>
-              </div>
-            )}
+          <div className="hero-status" role="status">
+            <div className="hero-loading" aria-hidden="true" data-running={running} style={{ ['--loading-ms' as string]: `${duration}ms` }}><i /></div>
+            <span className="hero-loading-label">{phase === 'ready' ? 'Your team is ready.' : 'Checking this computer for models and agents…'}</span>
+          </div>
         </div>
-        {phase !== 'setup' && checks.length > 0 && (
+        {checks.length > 0 && (
           <ul className="startup-checks" aria-label="Startup checks">
             {checks.map(check => (
               <li key={check.id} data-state={check.state}>
@@ -62,7 +52,7 @@ export function Welcome({ phase, duration, running, checks, onStart }: {
             ))}
           </ul>
         )}
-        {(phase === 'setup' || checks.length === 0) && (
+        {checks.length === 0 && (
         <ul className="hero-checks">
           {CHECKS.map(check => (
             <li key={check}>

@@ -11,6 +11,7 @@ import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
 import type { BotRuntime } from './runtime'
@@ -77,10 +78,6 @@ const HISTORY_WINDOW = 40
 
 /** Runtimes on this computer that can stand in for each other. */
 const LOCAL_RUNTIMES = ['builtin', 'ollama']
-
-function usable(status: RuntimeStatus): boolean {
-  return status.state === 'ready' || (status.state !== 'unavailable' && status.models.length > 0)
-}
 
 function isMessage(value: unknown): value is ChatMessage {
   if (typeof value !== 'object' || value === null) return false
@@ -618,7 +615,7 @@ export class Chats extends Service {
   async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
-    if (own !== undefined && ownStatus !== undefined && usable(ownStatus)) {
+    if (own !== undefined && ownStatus !== undefined && answers(ownStatus)) {
       return { runtime: own, status: ownStatus, model: bot.model !== '' && own.oneModel !== true ? bot.model : ownStatus.defaultModel }
     }
     if (LOCAL_RUNTIMES.includes(bot.runtime)) {

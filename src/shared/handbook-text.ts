@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 1
+export const HANDBOOK_VERSION = 2
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -59,6 +59,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 - On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review.
 - In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
+- While nothing can answer for you, Home says so under the greeting: what you wait for or how far a model's download is, and, at the computer, the button Choose how I think.
 - The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model of about 104 MB. After that, speech becomes text on this computer and the audio stays on it. It understands English and Spanish.
 - On Home, the button beside the microphone starts a live conversation: you listen, answer out loud with the computer's own voice, and listen again. A speaker button mutes your voice.
 - Dictation and the live conversation work in the app's window on the computer itself.
@@ -129,7 +130,7 @@ Topics: model, local, download, ollama, claude, codex, grok, chatgpt, openai, an
 - On this computer: the built-in model runs with no other app, no account and no key. It needs a computer with at least 8 GB of memory. Nothing downloads, switches or deletes unless the person presses a button. A download also switches: when it ends the new model is in use, and the one before keeps answering until then. Check this computer looks at the computer again and changes nothing. Ollama is optional, and an agent on Ollama only talks.
 - Your subscriptions: Claude Code with a Claude plan, Codex with a ChatGPT plan, Grok with SuperGrok or X Premium. Each needs that company's own program installed and signed in on this computer. Then the person presses Connect Claude Code, Connect Codex or Connect Grok on its card, which lets their agents use it. After that an agent uses it once it is chosen under Runs on, in New agent or Edit, and Sparky with the switch in his box on Home. The app never reads or keeps that sign-in.
 - Free online: Kilo Gateway needs no key. Groq, Cerebras, Google AI Studio, Mistral and OpenRouter each need a key from the provider. Two cards carry a privacy note. Kilo: "Kilo may use messages sent to its free models for training." Google: "On the free tier Google may use your messages to improve its products."
-- Run setup again, in the menu at the bottom left, reopens the screen that chooses the model Sparky thinks with.
+- Run setup again, in the menu at the bottom left, opens your suggestion for the model you think with. Show other ways, there, lists every way, and Use for Sparky on one that is ready moves you to it.
 - In this version a key from OpenAI, Anthropic or xAI has no place in the app: keys go only on the cards under Free online. What works is to sign Claude Code or Codex in with that account in that company's own program, and then connect it under Your subscriptions.
 
 ### 8. Privacy

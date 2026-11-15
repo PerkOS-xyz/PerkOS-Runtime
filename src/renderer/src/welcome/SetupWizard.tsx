@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Bot, ConnectionView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
-import { hasModel, runtimeForSparky } from '../../../shared/setup'
+import { answers, hasModel, runtimeForSparky } from '../../../shared/setup'
 import { RuntimeActionButton } from '../settings/RuntimeActionButton'
 import sparkyHead from '../avatars/sparky-head.webp'
 
@@ -14,12 +14,14 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
  * computer or a free one online. Sparky moves to the first model that can
  * answer, so the person never has to wire it by hand.
  */
-export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConnections }: {
+export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConnections, onBack }: {
   runtimes: RuntimeStatus[]
   connections: ConnectionView[]
   sparky: Bot | undefined
   onDone: () => void
   onOpenConnections: () => void
+  /** Back to Sparky's one recommendation. Left out where this list is all there is. */
+  onBack?: () => void
 }) {
   const [error, setError] = useState<string | undefined>()
   const [connecting, setConnecting] = useState(false)
@@ -59,7 +61,8 @@ export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConne
         <ul className="options">
           {runtimes.filter(runtime => runtime.subscription !== true || runtime.state !== 'unavailable').map(runtime => {
             const free = runtime.id === 'free'
-            const inUse = runtime.state === 'ready' && sparky?.runtime === runtime.id
+            // One that is busy and still has a model answers too: the same rule the app answers by.
+            const inUse = answers(runtime) && sparky?.runtime === runtime.id
             return (
               <li key={runtime.id} className="option" data-state={runtime.state} data-in-use={inUse}>
                 <div className="option-head">
@@ -79,7 +82,7 @@ export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConne
                   </>
                 )}
                 <div className="option-actions">
-                  {runtime.state === 'ready' && !inUse && sparky !== undefined && <button type="button" className="ghost" onClick={() => use(runtime.id)}>Use for Sparky</button>}
+                  {answers(runtime) && !inUse && sparky !== undefined && <button type="button" className="ghost" onClick={() => use(runtime.id)}>Use for Sparky</button>}
                   {runtime.state !== 'ready' && !free && runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => act(runtime, action)} />)}
                   {free && runtime.state !== 'ready' && keyless !== undefined && (
                     <button type="button" className="primary" disabled={connecting} onClick={connectKeyless}>{connecting ? 'Connecting…' : `Connect ${keyless.label}`}</button>
@@ -94,6 +97,7 @@ export function SetupWizard({ runtimes, connections, sparky, onDone, onOpenConne
         <div className="wz-actions">
           <button type="button" className="pill" disabled={!ready} onClick={onDone}>Continue <span aria-hidden="true">→</span></button>
           {!ready && <button type="button" className="link-button" onClick={onDone}>Skip for now</button>}
+          {onBack !== undefined && <button type="button" className="link-button" onClick={onBack}>Back to what Sparky suggests</button>}
         </div>
       </section>
     </main>

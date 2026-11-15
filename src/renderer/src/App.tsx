@@ -6,7 +6,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { hasModel, sparkyOf } from '../../shared/setup'
+import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
@@ -20,6 +20,7 @@ import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
 import { AppShell, TABS } from './AppShell'
 import { Embers } from './welcome/Embers'
+import { ModelStep } from './welcome/ModelStep'
 import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
 import { TopBar } from './nav/TopBar'
@@ -101,8 +102,11 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
   const [profile, setProfile] = useState<Profile>({ name: 'You', introduced: true })
-  // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
+  // The app opens on the welcome and then on Home. The first time on a computer, Sparky first asks the names and
+  // says how he will think; the setup opens again when the person asks for it.
   const [screen, setScreen] = useState<'welcome' | 'names' | 'setup' | 'app'>('welcome')
+  /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
+  const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams } = useNodes()
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
@@ -277,9 +281,9 @@ export function App() {
   const unnamed = loaded && profile.introduced === false && !onDevice
   useEffect(() => {
     if (screen !== 'welcome' || !loaded || !welcomed) return
-    if (unnamed) setScreen('names')
-    else if (configured) setScreen('app')
-  }, [screen, loaded, welcomed, configured, unnamed])
+    // With no model yet the app still opens: Home says what Sparky lacks, and the setup is one press from there.
+    setScreen(unnamed ? 'names' : 'app')
+  }, [screen, loaded, welcomed, unnamed])
 
   useEffect(() => {
     setNotice(undefined)
@@ -355,6 +359,10 @@ export function App() {
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
+  // Sparky cannot answer yet: Home says so, with what he waits for or how far a download is, and the way to choose
+  // how he thinks, which is offered at the computer only.
+  const lacks = sparky === undefined ? undefined : lacking(sparky, runtimes)
+  const lacksModel = lacks === undefined ? undefined : { ...lacks, ...(onDevice ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
   useEffect(() => {
     if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
   }, [view, sparky?.id])
@@ -564,14 +572,32 @@ export function App() {
       <div className="first-run">
         <Embers />
         {screen === 'welcome'
-          ? <Welcome phase={!loaded || !welcomed ? 'checking' : configured ? 'ready' : 'setup'} duration={WELCOME_MS} running={showing} checks={checks} onStart={() => setScreen(unnamed ? 'names' : 'setup')} />
+          ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} />
           : screen === 'names'
-          ? <NamesStep profile={profile} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setScreen(configured ? 'app' : 'setup') }} />
-          : (
+          ? <NamesStep profile={profile} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setEveryWay(false); setScreen('setup') }} />
+          : everyWay
+          ? (
             <SetupWizard
               runtimes={runtimes}
               connections={connections}
               sparky={sparkyOf(bots)}
+              onBack={() => setEveryWay(false)}
+              onDone={() => {
+                setSelectedId(sparkyOf(bots)?.id ?? selectedId)
+                setScreen('app')
+              }}
+              onOpenConnections={() => {
+                openSettings('models')
+                setScreen('app')
+              }}
+            />
+          )
+          : (
+            <ModelStep
+              runtimes={runtimes}
+              connections={connections}
+              sparky={sparkyOf(bots)}
+              onOthers={() => setEveryWay(true)}
               onDone={() => {
                 setSelectedId(sparkyOf(bots)?.id ?? selectedId)
                 setScreen('app')
@@ -611,7 +637,7 @@ export function App() {
           onAdopt={adoptOnNode}
         />
       )}
-      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => setScreen('setup')} />}
+      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />}
       overlays={<>
         {businessDialog !== undefined && (
           <BusinessDialog
@@ -719,6 +745,7 @@ export function App() {
             bots={bots}
             orgs={orgs}
             runtimes={runtimes}
+            {...(lacksModel === undefined ? {} : { lacksModel })}
             onModel={(runtime, model) => {
               if (sparky === undefined) return
               window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
@@ -811,7 +838,7 @@ export function App() {
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>

@@ -36,7 +36,7 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -44,6 +44,12 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
   orgs: Org[]
   /** What this computer can think with, for the switch in Sparky's box. */
   runtimes: RuntimeStatus[]
+  /**
+   * Set while nothing can answer for Sparky: the subscription he waits for, when his is only busy; or how far the
+   * model for this computer is, when one is downloading; and the way to choose how he thinks. The way is left out
+   * on a paired phone or browser, where it is not chosen.
+   */
+  lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
   history: ChatMessage[]
   live: LiveTurn | undefined
   notice: string | undefined
@@ -196,6 +202,15 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
             <p>What should we work on?</p>
           </div>
         </header>
+        {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
+        {sparky !== undefined && lacksModel !== undefined && (
+          <p className="home-model" role="status">
+            {lacksModel.getting !== undefined
+              // The number is not read out at every step: the sentence is said once.
+              ? <>Getting my model ready<span aria-hidden="true">{lacksModel.getting.percent === undefined ? '' : `: ${lacksModel.getting.percent}%`}</span>. I will answer as soon as it is here.</>
+              : <>{lacksModel.waiting !== undefined ? `I am waiting for ${lacksModel.waiting}.` : 'I have no model to think with yet.'} {lacksModel.onChoose === undefined ? 'How I think is chosen at the computer itself.' : <button type="button" className="link-button" onClick={lacksModel.onChoose}>Choose how I think</button>}</>}
+          </p>
+        )}
         {sparky === undefined
           ? <p className="home-empty">Sparky waits here for you. Add an agent named Sparky to talk on Home.</p>
           : (

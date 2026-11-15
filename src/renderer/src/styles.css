@@ -2447,6 +2447,25 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .asks .asks-keep { display: block; margin: 12px auto 0; font-size: 13px; }
 .asks .asks-hint { margin: 0; text-align: center; font-size: 12.5px; line-height: 1.5; color: var(--text-faint); }
 .asks .home-sparky > .error-line { text-align: center; }
+/* How he will think: what each way will and will not do, and the two ways side by side. */
+.asks .asks-wills { list-style: none; margin: -6px 0 18px; padding: 0; text-align: center; font-size: 13.5px; line-height: 1.7; color: var(--text-muted); }
+.asks .asks-wills b, .asks .asks-will b { color: var(--text); font-weight: 650; }
+.asks .home-sparky > .asks-ways { width: min(760px, 100%); }
+.asks .asks-ways { list-style: none; margin: 0 0 18px; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; animation: rise 460ms ease 90ms both; }
+.asks .asks-ways:has(> :only-child) { grid-template-columns: minmax(0, 420px); justify-content: center; }
+.asks .asks-way { display: flex; flex-direction: column; gap: 6px; padding: 16px 18px; border: 1px solid var(--line-strong); border-radius: 16px; background: var(--bg-raised); text-align: left; }
+.asks .asks-way[data-recommended='true'] { border-color: rgba(255, 178, 122, 0.5); box-shadow: 0 0 30px -12px rgba(236, 27, 105, 0.5); }
+.asks .asks-way strong { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+.asks .asks-way p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--text-muted); }
+.asks .asks-way .primary { align-self: flex-start; margin-top: auto; }
+.asks .asks-way .asks-will + .primary, .asks .asks-way p + .primary { margin-top: 10px; }
+.asks .asks-actions .link-button { font-size: 13px; }
+@media (prefers-reduced-motion: reduce) { .asks .asks-ways { animation: none; } }
+
+/* On Home, while nothing can answer for Sparky. */
+.home-model { margin: 0 0 12px; padding: 0 24px; font-size: 13.5px; line-height: 1.5; color: var(--text-muted); }
+.home[data-alone='true'] .home-model { padding: 0; text-align: center; }
+.home-model .link-button { font-size: 13.5px; }
 @media (prefers-reduced-motion: reduce) { .asks .asks-actions { animation: none; } }
 
 /* A live conversation: he listens, answers out loud and listens again. */
