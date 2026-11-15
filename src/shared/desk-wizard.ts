@@ -80,7 +80,10 @@ export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly 
     if (value !== undefined && value !== '') state.values[question.id] = value
   }
   for (const seat of desk.seats) {
-    const [existing] = seatCandidates(seat, bots, orgId, state)
+    // A seat that may stay empty is offered only to the business's own agents: an agent of no business is nobody's
+    // to hand out, so it waits in the list until the person picks it.
+    const able = seatCandidates(seat, bots, orgId, state)
+    const existing = able.find(bot => bot.orgId === orgId) ?? (seat.optional === true ? undefined : able[0])
     state.seats[seat.id] = existing !== undefined
       ? { kind: 'agent', agentId: existing.id }
       : seat.optional === true ? { kind: 'empty' } : newAgent(seat, runtimes)
@@ -130,7 +133,7 @@ export function stepProblem(desk: Desk, stepIndex: number, state: WizardState, b
   if (step === undefined) return undefined
   for (const question of step.questions) {
     if (question.kind === 'folder' && (question.required === true) && state.look === undefined) return 'Choose the folder first.'
-    if ((question.kind === 'text' || question.kind === 'long-text') && (question.required === true || question.fills === 'project.name') && (state.values[question.id] ?? '').trim() === '') return `${question.label} needs an answer.`
+    if ((question.kind === 'text' || question.kind === 'long-text') && (question.required === true || question.fills === 'project.name') && (state.values[question.id] ?? '').trim() === '') return `Still to answer: ${question.label}`
     if (question.kind === 'seat') {
       const seat = desk.seats.find(each => each.id === question.seat)
       const choice = state.seats[question.seat]

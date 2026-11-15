@@ -24,7 +24,10 @@ describe('what the wizard starts with', () => {
 
     const team = [sparky, bot('ada'), bot('rev', { role: ' Reviewer ', runtime: 'claude-code' }), bot('other', { orgId: 'o2' }), bot('free', { orgId: undefined })]
     const seated = startState(desk, team, runtimes, 'o1', { name: 'Cafe site', goal: 'Guests can book a table.' })
-    expect(seated.seats).toEqual({ builder: { kind: 'agent', agentId: 'ada' }, reviewer: { kind: 'agent', agentId: 'rev' }, 'second-builder': { kind: 'agent', agentId: 'free' } })
+    // An agent of no business is offered, never seated for the person: the seat that may stay empty does.
+    expect(seated.seats).toEqual({ builder: { kind: 'agent', agentId: 'ada' }, reviewer: { kind: 'agent', agentId: 'rev' }, 'second-builder': { kind: 'empty' } })
+    // The seat that must be filled takes it when the business has nobody of its own.
+    expect(startState(desk, [sparky, bot('free', { orgId: undefined })], runtimes, 'o1').seats['builder']).toEqual({ kind: 'agent', agentId: 'free' })
     // A reviewer is seated, so a reviewer agent reviews; and what was talked through is already answered.
     expect(seated.power.review).toBe('reviewer')
     expect(seated.values).toEqual({ name: 'Cafe site', goal: 'Guests can book a table.' })
@@ -34,8 +37,9 @@ describe('what the wizard starts with', () => {
     const team = [sparky, bot('ada'), bot('rev', { role: 'reviewer', runtime: 'claude-code' }), bot('rev-codex', { role: 'reviewer', runtime: 'codex' }), bot('other', { orgId: 'o2' }), bot('free', { orgId: undefined })]
     const state = startState(desk, team, runtimes, 'o1')
     const names = (seat) => seatCandidates(desk.seats.find(each => each.id === seat), team, 'o1', state).map(each => each.id)
-    // Never Sparky, never an agent of another business; an agent of no business works anywhere.
-    expect(names('builder')).toEqual(['ada'])
+    // Never Sparky, never an agent of another business; an agent of no business works anywhere, and
+    // sits in no seat until the person picks it, so every seat it could take offers it.
+    expect(names('builder')).toEqual(['ada', 'free'])
     expect(names('second-builder')).toEqual(['free'])
     // The reviewer's seat: the role reviewer, on something that can review. Codex cannot.
     expect(names('reviewer')).toEqual(['rev'])
@@ -69,7 +73,7 @@ describe('what stops a step, and what is sent', () => {
   it('names what is missing, one step at a time', () => {
     const start = startState(desk, [sparky], runtimes, 'o1')
     expect(stepProblem(desk, 0, start, [sparky], 'o1')).toBe('Choose the folder first.')
-    expect(stepProblem(desk, 1, withLook(desk, start, look, false), [sparky], 'o1')).toBe('What should be true in this repository when the project is done? needs an answer.')
+    expect(stepProblem(desk, 1, withLook(desk, start, look, false), [sparky], 'o1')).toBe('Still to answer: What should be true in this repository when the project is done?')
     const state = ready()
     expect(firstProblem(desk, state, [sparky], 'o1')).toBeUndefined()
     const seat = (choice) => ({ ...state, seats: { ...state.seats, builder: choice } })

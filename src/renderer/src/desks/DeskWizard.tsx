@@ -39,7 +39,7 @@ export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: stri
               <button type="button" className="desk-card" onClick={() => onPick(desk.id)}>
                 <span className="desk-card-head"><b>{desk.name}</b><small>{TIER[desk.tier]}</small></span>
                 <span className="desk-card-text">{desk.description}</span>
-                <span className="desk-card-foot">A team of up to {desk.seats} with Sparky</span>
+                <span className="desk-card-foot">Starts with {desk.seats === 1 ? '1 seat' : `${desk.seats} seats`} and Sparky</span>
               </button>
             </li>
           ))}
