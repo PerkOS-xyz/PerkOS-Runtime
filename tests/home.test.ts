@@ -86,6 +86,75 @@ describe('home', () => {
     await ctx.fiber.dispose()
   })
 
+  it('tells Sparky about the app itself: what always applies, and the part the question is about', async () => {
+    requests = []
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    ctx.effect(() => ctx.runtimes.add(echo))
+    const sparky = sparkyOf(ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is missing.')
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'echo', model: '', instructions: '' })
+    const told = (index: number): string => requests[index]?.bot.instructions ?? ''
+
+    ctx.chats.send(sparky.id, 'How do I link my other Mac?')
+    await until(() => ctx.chats.history(sparky.id).length === 2)
+    expect(told(0)).toContain('You are inside PerkOS Runtime')
+    expect(told(0)).toContain('About More computers, and phones:')
+    expect(told(0)).toContain('press Link a node')
+    expect(told(0)).not.toContain('About Knowledge:')
+    // He is still told where every business stands.
+    expect(told(0)).toContain('You are on Home')
+
+    // A question that leans on the one before it brings the same part.
+    ctx.chats.send(sparky.id, 'And how do I undo it?')
+    await until(() => ctx.chats.history(sparky.id).length === 4)
+    expect(told(1)).toContain('About More computers, and phones:')
+
+    // A word of thanks is still part of that talk: the part stays for a few messages.
+    ctx.chats.send(sparky.id, 'Thanks!')
+    await until(() => ctx.chats.history(sparky.id).length === 6)
+    expect(told(2)).toContain('You are inside PerkOS Runtime')
+    expect(told(2)).toContain('About More computers, and phones:')
+
+    // A question that touches two parts brings both. A model run by Ollama is given the closest one only,
+    // because Ollama refuses a turn that may not fit a small window.
+    const parts = (text: string): number => (text.match(/^About .+:$/gm) ?? []).length
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 8)
+    expect(parts(told(3))).toBe(2)
+    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'ollama', status: async () => ({ ...(await echo.status()), id: 'ollama' }) }))
+    ctx.bots.update(sparky.id, { runtime: 'ollama' })
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 10)
+    expect(parts(told(4))).toBe(1)
+    expect(told(4)).toContain('You are inside PerkOS Runtime')
+    // The same when the built-in model is his and Ollama answers in its place. With a model that has room, the
+    // whole handbook comes, before where every business stands.
+    ctx.bots.update(sparky.id, { runtime: 'builtin' })
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 12)
+    expect(parts(told(5))).toBe(1)
+    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'codex', status: async () => ({ ...(await echo.status()), id: 'codex' }) }))
+    ctx.bots.update(sparky.id, { runtime: 'codex' })
+    ctx.chats.send(sparky.id, 'Thanks!')
+    await until(() => ctx.chats.history(sparky.id).length === 14)
+    expect(parts(told(6))).toBe(11)
+    expect(told(6).indexOf('You are inside PerkOS Runtime')).toBeLessThan(told(6).indexOf('You are on Home'))
+
+    // The handbook is Sparky's: another agent asked the same is told nothing of it.
+    ctx.chats.send(scout.id, 'How do I link my other Mac?')
+    await until(() => ctx.chats.history(scout.id).length === 2)
+    expect(told(7)).toBe('')
+    await ctx.fiber.dispose()
+  })
+
   it('keeps conversations and finished work in the graph, and tells Sparky where every business stands', async () => {
     requests = []
     const ctx = new Context()

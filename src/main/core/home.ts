@@ -11,6 +11,7 @@
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
+import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 import type {} from './coordinator'
@@ -37,7 +38,25 @@ export class Home extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'home')
+    // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
+    // It goes first: where it is the whole handbook it never changes, and a model server keeps what it already read.
+    ctx.effect(() => ctx.chats.brief((bot, asked, runs) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked, runs) : '')))
     ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
+  }
+
+  /**
+   * What Sparky is given about the app for one question: the whole handbook where what answers has room for it,
+   * else its first block and the sections the question touches. A question that only makes sense after an
+   * earlier one brings that one's sections.
+   * @param sparky - Sparky, whose own chat it is.
+   * @param asked - what the person just wrote.
+   * @param runs - the runtime that answers this turn: the built-in model gives way to Ollama when it is not ready.
+   */
+  aboutTheApp(sparky: Bot, asked: string, runs: string = sparky.runtime): string {
+    const said = this.ctx.chats.history(sparky.id).filter(message => message.role === 'user').map(message => message.content.trim())
+    // The chat already holds the message being answered: what came before it is what the talk was about.
+    if (said.at(-1) === asked.trim()) said.pop()
+    return handbookFor(runs, asked, said.reverse().slice(0, 3), { platform: process.platform, arch: process.arch })
   }
 
   /**
