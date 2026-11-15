@@ -24,9 +24,17 @@ export interface LinkEvents {
   reset(): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
+  /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
+  refused?(reason: string): void
 }
 
 export interface LinkOptions {
+  /**
+   * Sign a proof that this computer holds its key, for one request. A computer let in by the account is asked for
+   * one each time it opens a connection; one let in with a code is not, and what is sent is not read.
+   * @returns the value of the `DPoP` header, or undefined when this computer has no key.
+   */
+  prove?: (request: { method: string; url: string }) => Promise<string | undefined>
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
@@ -153,15 +161,19 @@ export class NodeLink {
    *   computer no longer knows this one; undefined when it did not answer.
    */
   private async admission(): Promise<{ ticket: string } | { token: string } | 'unpaired' | undefined> {
-    const answer = await fetch(new URL('/ticket', this.url), {
+    const page = new URL('/ticket', this.url)
+    const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
+    const answer = await fetch(page, {
       method: 'POST',
-      headers: { authorization: `Bearer ${this.token}` },
+      headers: { authorization: `Bearer ${this.token}`, ...(proof === undefined ? {} : { dpop: proof }) },
       signal: AbortSignal.timeout(15_000),
     }).catch(() => undefined)
     if (answer === undefined) return undefined
     if (answer.status === 401) return 'unpaired'
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
-    const body = await answer.json().catch(() => ({})) as { ticket?: unknown }
+    const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
+    // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
+    if (answer.status === 403 && body.proof === true && typeof body.error === 'string') this.on.refused?.(body.error)
     return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
   }
 
