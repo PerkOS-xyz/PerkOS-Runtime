@@ -20,7 +20,7 @@ vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, lacksModel }) => <><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, lacksModel }) => <><button type="button" data-home-agent onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
@@ -315,6 +315,18 @@ it('puts the picked agent back when Chat is left and opened again', async () => 
   expect(shown().textContent).toBe('mia says')
   expect(chatRows()[2].getAttribute('aria-current')).toBe('true')
 })
+it('opens the form for a new agent from Home, and that agent\'s chat once it is saved', async () => {
+  await start()
+  expect(container.querySelector('[data-save-agent]')).toBeNull()
+  await act(async () => { container.querySelector('[data-home-agent]').click() })
+  expect(container.querySelector('[data-save-agent]')).not.toBeNull()
+  await act(async () => { container.querySelector('[data-save-agent]').click() })
+  await act(async () => {})
+  expect(container.querySelector('[data-save-agent]')).toBeNull()
+  // Home gave way to the new agent's own chat.
+  expect(container.querySelector('[data-home-agent]')).toBeNull()
+})
+
 it('opens an agent of another business from Home on that agent, before the core has answered', async () => {
   team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
   // The core refuses the switch here and sends no news of it: the window still opens Mia in her business.

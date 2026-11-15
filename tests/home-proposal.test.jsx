@@ -31,7 +31,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -196,4 +196,36 @@ it('says when Sparky has no model yet: how far it is, or the way to give him one
   await home([], undefined, { onDevice: true, lacksModel: {} })
   expect(container.querySelector('.home-model').textContent).toBe('I have no model to think with yet. How I think is chosen at the computer itself.')
   expect(container.querySelector('.home-model button')).toBeNull()
+})
+
+it('offers the first day its own starts until there is a project', async () => {
+  const empty = { ...summary, projects: [] }
+  const question = () => container.querySelector('.home-sparky-head p').textContent
+  const project = vi.fn(); const agent = vi.fn()
+  await home([], undefined, { summary: empty, onNewProject: project, onNewAgent: agent })
+  expect(question()).toBe('What should we work on first?')
+  // "What needs me today?" has nothing to say before any work exists: an agent can be made instead.
+  expect(buttons()).toEqual(['Start a project', 'Add an agent', 'What can you do?', 'Map and notes'])
+  expect(container.querySelector('.home-start[data-primary="true"]').textContent).toBe('Start a project')
+  await act(async () => { container.querySelectorAll('.home-start')[0].click() })
+  expect(project).toHaveBeenCalledOnce()
+  await act(async () => { container.querySelectorAll('.home-start')[1].click() })
+  expect(agent).toHaveBeenCalledOnce()
+  expect(sent).not.toHaveBeenCalled()
+  await act(async () => { container.querySelectorAll('.home-start')[2].click() })
+  expect(sent).toHaveBeenCalledExactlyOnceWith('What can you and the team do for me?')
+
+  // Agents are made at a computer: a paired phone or browser is offered the other two.
+  act(() => root.unmount()); root = createRoot(container)
+  await home([], undefined, { summary: empty, onDevice: true })
+  expect(buttons().slice(0, 2)).toEqual(['Start a project', 'What can you do?'])
+  expect(buttons()).not.toContain('Add an agent')
+
+  // While what there is to pick up is still on its way, and from the first project on, Home is its usual self.
+  for (const known of [undefined, summary]) {
+    act(() => root.unmount()); root = createRoot(container)
+    await home([], undefined, { summary: known })
+    expect(question()).toBe('What should we work on?')
+    expect(buttons().slice(0, 3)).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
+  }
 })

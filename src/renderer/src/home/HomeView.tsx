@@ -1,5 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban } from 'lucide-react'
+import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
@@ -36,7 +36,7 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -62,6 +62,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
   onModel?: (runtime: string, model: string) => void
   onSend: (text: string) => void
   onNewProject: () => void
+  /** Open the form for a new agent, offered while there is no project yet. */
+  onNewAgent: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
   onStartDesk: (deskId: string, seed: { name?: string; goal?: string }) => void
 }) {
@@ -106,6 +108,9 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
   const projects = summary?.projects.slice(0, PICK) ?? []
   const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
   const anything = review.length > 0 || projects.length > 0 || chats.length > 0
+  // The first day lasts until there is a project: nothing needs the person yet, so the starts are the ones that
+  // make sense before any work exists. While the summary is on its way, Home shows its usual self.
+  const firstDay = summary !== undefined && summary.projects.length === 0
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
   const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
@@ -179,8 +184,11 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
       {/* What Sparky proposed: it happens only when the person presses it. */}
       {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
       {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
-      <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
-      <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
+      <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />{firstDay ? 'Start a project' : 'Start a new project'}</button>
+      {/* Agents are made at a computer: a paired phone or browser is not offered one. */}
+      {firstDay
+        ? !onDevice && <button type="button" className="home-start" onClick={onNewAgent}><UserPlus aria-hidden="true" />Add an agent</button>
+        : <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>}
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
       {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
       {/* The knowledge side opens beside him; he stays alone until the person says something. */}
@@ -199,7 +207,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
           )}
           <div>
             <h1>{greeting}, {profile.name}.</h1>
-            <p>What should we work on?</p>
+            <p>{firstDay ? 'What should we work on first?' : 'What should we work on?'}</p>
           </div>
         </header>
         {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
