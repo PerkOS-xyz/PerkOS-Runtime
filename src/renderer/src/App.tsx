@@ -27,7 +27,7 @@ import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
-import { type ChatRow, chatGroups, findChat, isLocalKey, localKey } from '../../shared/chat-list'
+import { type ChatRow, chatGroups, findChat, isLocalKey, localKey, nodeKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
@@ -488,11 +488,13 @@ export function App() {
   useEffect(() => {
     if (view !== 'chats') return
     // Nobody picked yet, or the one picked on this computer is gone: the first of the list, which is Sparky.
-    // An agent of a linked computer stays picked while its row is missing: that computer may only have failed to
-    // answer, and its conversation shows again when it does.
-    const row = chatRow ?? (chatKey === undefined || isLocalKey(chatKey) ? chatList[0]?.rows[0] : undefined)
+    // An agent of a linked computer stays picked while its row is missing and the computer is still linked: it
+    // may only have failed to list its agents, and the conversation shows again when it lists them. Once the
+    // computer is unlinked the pick goes back to the first of the list.
+    const waits = chatKey !== undefined && nodes.some(node => chatKey.startsWith(nodeKey(node.id, '')))
+    const row = chatRow ?? (waits ? undefined : chatList[0]?.rows[0])
     if (row !== undefined && (row.key !== chatKey || (row.nodeId === undefined && selectedId !== row.bot.id))) pickChat(row)
-  }, [view, chatRow?.key, chatList, selectedId])
+  }, [view, chatRow?.key, chatList, selectedId, nodes])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
     <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
@@ -793,7 +795,7 @@ export function App() {
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>
             {chatRow === undefined
               ? chatKey !== undefined && !isLocalKey(chatKey)
-                ? <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not in reach</h2><p>Its computer did not answer, was unlinked, or the agent was removed there. Pick another agent, or wait for the computer to answer.</p></div></div></main>
+                ? <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not in reach</h2><p>Its computer did not list it: the computer may not have answered, or the agent was removed there. Pick another agent. This one comes back when that computer lists it again.</p></div></div></main>
                 : <main className="stage"><div className="transcript"><div className="empty"><h2>No agent yet</h2><p>Create an agent in Agents to talk to it here.</p></div></div></main>
               : chatRow.nodeId === undefined
               ? stageOf(chatRow.bot)

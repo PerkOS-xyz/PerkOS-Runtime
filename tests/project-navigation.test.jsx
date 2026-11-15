@@ -266,7 +266,7 @@ it('puts the picked agent back when Chat is left and opened again', async () => 
 })
 it('opens an agent of another business from Home on that agent, before the core has answered', async () => {
   team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
-  // The core never answers the switch here: the window still opens Mia in her business.
+  // The core refuses the switch here and sends no news of it: the window still opens Mia in her business.
   await start(undefined, true)
   await act(async () => { container.querySelector('[data-home-chat="mia"]').click() })
   await act(async () => {})
@@ -281,11 +281,12 @@ it('opens an agent whose business this computer does not have in Chat, without s
   await act(async () => { container.querySelector('[data-home-chat="lost"]').click() })
   await act(async () => {})
   expect(setActive).not.toHaveBeenCalled()
+  expect(container.querySelector('.rail-group').getAttribute('aria-label')).toBe('My business')
   expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Chat')
   expect(shown().dataset.conversation).toBe('lost')
   expect(chatRows().find(row => row.getAttribute('aria-current') === 'true').textContent).toContain('Orphan')
 })
-it('keeps an agent of a linked computer picked while that computer does not answer, and shows it again when it does', async () => {
+it('keeps an agent of a linked computer picked while that computer does not list it, shows it again when it does, and lets go once it is unlinked', async () => {
   const zed = agent('zed', 'Zed')
   linked.nodes = [{ id: 'studio', name: 'Studio', state: 'online' }]
   linked.teams = { studio: { bots: [zed], runtimes: [] } }
@@ -309,6 +310,14 @@ it('keeps an agent of a linked computer picked while that computer does not answ
   await act(async () => {})
   expect(container.querySelector('.chats-pane [data-node-chat]').dataset.nodeChat).toBe('zed')
   expect(row().getAttribute('aria-current')).toBe('true')
+  // The computer is unlinked: nothing is left to wait for, and the first of the list shows.
+  linked.nodes = []
+  linked.teams = {}
+  await act(async () => { listeners.forEach(fn => fn({ type: 'bots', bots: [...team] })) })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane h2')).toBeNull()
+  expect(shown().dataset.conversation).toBe('sparky')
+  expect(chatRows()[0].getAttribute('aria-current')).toBe('true')
 })
 it('shows Chat under the sections of the open business, outside its group', async () => {
   await openChat()
