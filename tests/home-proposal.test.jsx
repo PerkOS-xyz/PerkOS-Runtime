@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeView } from '../src/renderer/src/home/HomeView'
 import { OnDevice } from '../src/renderer/src/remote/device'
@@ -47,6 +48,9 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   expect(alone()).toBe('true')
   expect(container.querySelector('[data-history]').textContent).toBe('')
   expect(container.querySelector('.home-map')).toBeNull()
+  // The knowledge side is there from the start, folded at the edge with the button that opens it.
+  expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
+  expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
   // What there is to pick up stays one press away.
   expect(container.querySelector('.home-pick').textContent).toContain('Cafe site')
@@ -67,13 +71,40 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   expect(window.localStorage.getItem('perkos.home.knowledge')).toBe('0')
 })
 
+it('arrives with the knowledge side as the person left it, and keeps a narrow window to one column', async () => {
+  window.localStorage.setItem('perkos.home.knowledge', '1')
+  await home(said('Hello.'))
+  // Left open: it is open beside Sparky, who is still alone, and nothing offers to open it again.
+  expect(alone()).toBe('true')
+  expect(container.querySelector('main').dataset.knowledge).toBe('open')
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  expect(container.querySelector('.home-map-rail')).toBeNull()
+  expect(buttons()).not.toContain('Map and notes')
+  // A window too narrow for a second column hides the knowledge side: the first view must not keep half the window for it.
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const narrow = css.slice(css.lastIndexOf('@media (max-width: 720px) {', css.indexOf(".home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 0; }")))
+  expect(narrow).toContain(".stage.home[data-knowledge='closed'], .stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr); }")
+  expect(css.indexOf(narrow)).toBeGreaterThan(css.indexOf(".stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }"))
+})
+
 it('opens on a press, and whenever an answer is on its way', async () => {
   await home([])
   // Nothing was said before: there is no conversation to offer.
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Map and notes'])
+  // The knowledge side opens beside Sparky, by its own button or by name, and he stays alone; it folds again from its corner.
+  await act(async () => { container.querySelector('.home-map-rail button').click() })
+  expect(alone()).toBe('true')
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  expect(container.querySelector('.home-map-rail')).toBeNull()
+  expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
+  await act(async () => { container.querySelector('.home-map-fold').click() })
+  expect(container.querySelector('.home-map')).toBeNull()
   await act(async () => { container.querySelector('.home-start[data-opens="map"]').click() })
+  expect(alone()).toBe('true')
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  // The first word opens the talk, and the knowledge side stays as the person left it.
+  await act(async () => { container.querySelector('[data-say]').click() })
   expect(alone()).toBe('false')
-  // Asked for by name, the map is there.
   expect(container.querySelector('.home-map')).not.toBeNull()
 
   act(() => root.unmount()); root = createRoot(container)
