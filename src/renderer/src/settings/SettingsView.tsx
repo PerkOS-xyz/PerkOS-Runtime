@@ -164,7 +164,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
     <section className="settings-section" aria-labelledby="profile-title">
       <div className="conn-section-head">
         <h3 id="profile-title">You</h3>
-        <p>Your name only shows in this app.</p>
+        <p>Your name shows in this app, and Sparky is told it so that he can call you by it.</p>
       </div>
       <form className="profile-form" onSubmit={event => { event.preventDefault(); save() }}>
         <div className="field">
