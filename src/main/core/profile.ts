@@ -22,8 +22,8 @@ declare module '@deepseek-ai/cordis' {
 
 export interface ProfileConfig {
   dataDir: string
-  /** The name to start with, such as the computer account's name. */
-  defaultName: string
+  /** The name to start with, such as the computer account's name. As a function it is asked only when no name is kept. */
+  defaultName: string | (() => string)
 }
 
 /** Files a data folder holds once the app has run in it. */
@@ -42,7 +42,8 @@ export class ProfileService extends Service {
     // Decided once, the first time this version starts, and kept: a folder that already holds this computer's
     // identity or its agents was in use before, and a new one was not. This service starts before those are written.
     const introduced = typeof asked === 'boolean' ? asked : IN_USE.some(file => existsSync(join(config.dataDir, file)))
-    this.current = { name: typeof name === 'string' && name.trim() !== '' ? name : config.defaultName.trim() || 'You', introduced }
+    const start = (): string => (typeof config.defaultName === 'function' ? config.defaultName() : config.defaultName).trim()
+    this.current = { name: typeof name === 'string' && name.trim() !== '' ? name : start() || 'You', introduced }
     if (typeof asked !== 'boolean') writeJson(this.file, { ...(typeof name === 'string' && name.trim() !== '' ? { name } : {}), introduced })
   }
 

@@ -8,6 +8,14 @@ describe('the name the app proposes for the person', () => {
     expect(proposedName('Ana\tLopez', 'x')).toBe('Ana')
   })
 
+  it('leaves out the mark after the first word, and cuts by whole characters', () => {
+    expect(proposedName('Lopez, Ana', 'x')).toBe('Lopez')
+    expect(proposedName('Dr. Ana Lopez', 'x')).toBe('Dr')
+    const faces = String.fromCodePoint(0x1f600).repeat(70)
+    expect([...proposedName(faces, 'x')]).toHaveLength(60)
+    expect(proposedName(faces, 'x').endsWith(String.fromCodePoint(0x1f600))).toBe(true)
+  })
+
   it('is the account\'s short name where the system gives no full name', () => {
     expect(proposedName('', 'ana')).toBe('Ana')
     expect(proposedName('   \n', 'osx')).toBe('Osx')

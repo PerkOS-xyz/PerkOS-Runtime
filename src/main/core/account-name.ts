@@ -17,8 +17,10 @@ const capitalized = (name: string): string => name.charAt(0).toUpperCase() + nam
  * @returns the name to propose: the first word of the full name, or else the short name, starting with a capital.
  */
 export function proposedName(full: string, short: string): string {
-  const first = withoutUnseen(full).trim().split(/\s+/)[0] ?? ''
-  return capitalized((first === '' ? withoutUnseen(short).trim() : first).slice(0, MOST))
+  // "Lopez, Ana" and "Dr. Ana Lopez" still give a word to start from, without the mark after it.
+  const first = (withoutUnseen(full).trim().split(/\s+/)[0] ?? '').replace(/[,.;:]+$/, '')
+  // Cut by whole characters, so a name in any script stays readable.
+  return capitalized([...(first === '' ? withoutUnseen(short).trim() : first)].slice(0, MOST).join(''))
 }
 
 /** @returns the account's full name where the system has a quick way to say it; empty anywhere else. */

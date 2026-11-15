@@ -80,6 +80,9 @@ export function NamesStep({ profile, computer, onDone }: {
   }
 
   const known = computer === undefined ? undefined : facts(computer)
+  // Until the app says what this computer is called, or when it cannot: there is no name to keep, so he asks for one.
+  const unknown = called === undefined || called === ''
+  const field = renaming || unknown
   const sparky = (
     <span className="home-sparky-face">
       <AgentOrb name="Sparky" role="assistant" avatar={SPARKY_AVATAR} size={124} />
@@ -114,18 +117,18 @@ export function NamesStep({ profile, computer, onDone }: {
             <>
               <header className="home-sparky-head">
                 {sparky}
-                <div>
+                <div id="asks-computer">
                   <h1>Good to meet you, {greeted}.</h1>
-                  {called !== undefined && called !== '' && <span className="asks-more">This computer is called <strong>{called}</strong>.</span>}
-                  <p>{renaming ? 'What should I call it?' : 'Keep that name?'}</p>
+                  {!unknown && <span className="asks-more">This computer is called <strong>{called}</strong>.</span>}
+                  <p>{unknown ? 'What should I call this computer?' : renaming ? 'What should I call it?' : 'Keep that name?'}</p>
                 </div>
               </header>
               {known !== undefined && <p className="asks-facts">{known.chip} · {known.memory} of memory</p>}
-              {renaming
+              {field
                 ? (
                   <form className="composer" onSubmit={event => { event.preventDefault(); if (!busy) void sayComputer(true) }}>
                     <div className="composer-box">
-                      <input id="names-computer" aria-label="This computer's name" value={computerName} maxLength={COMPUTER_NAME_MOST} autoFocus autoComplete="off" placeholder={called ?? ''} onChange={event => { setComputerName(event.target.value); setTyped(true) }} />
+                      <input id="names-computer" aria-label="This computer's name" value={computerName} maxLength={COMPUTER_NAME_MOST} autoFocus autoComplete="off" placeholder={called ?? ''} onChange={event => { setComputerName(event.target.value); setTyped(true); setRenaming(true) }} />
                       <button type="submit" className="primary send-go" aria-label="Continue" title="Continue (Enter)" disabled={busy}><ArrowUp size={18} aria-hidden="true" /></button>
                     </div>
                     {/* Changed their mind, or the name was refused: the way on without renaming stays one press away. */}
@@ -134,7 +137,8 @@ export function NamesStep({ profile, computer, onDone }: {
                 )
                 : (
                   <div className="asks-actions">
-                    <button type="button" className="pill" autoFocus disabled={busy} onClick={() => void sayComputer(false)}>Keep it</button>
+                    {/* Enter held down on the name must not answer this question too. */}
+                    <button type="button" className="pill" autoFocus aria-describedby="asks-computer" disabled={busy} onKeyDown={event => { if (event.repeat) event.preventDefault() }} onClick={() => void sayComputer(false)}>Keep it</button>
                     <button type="button" className="ghost" disabled={busy} onClick={() => { setError(undefined); setRenaming(true) }}>Rename</button>
                   </div>
                 )}

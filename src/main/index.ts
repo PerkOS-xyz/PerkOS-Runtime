@@ -55,7 +55,7 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
+  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
   void remote.start()

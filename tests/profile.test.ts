@@ -16,13 +16,27 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function profile(defaultName: string): Promise<Context> {
+async function profile(defaultName: string | (() => string)): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(ProfileService, { dataDir, defaultName })
   return ctx
 }
 
 describe('profile', () => {
+  it('asks the computer account for a name only when none is kept', async () => {
+    let asked = 0
+    const account = (): string => { asked++; return 'Alex' }
+    const first = await profile(account)
+    expect(first.profile.get().name).toBe('Alex')
+    expect(asked).toBe(1)
+    first.profile.update({ name: 'Jamie' })
+    await first.fiber.dispose()
+    const again = await profile(account)
+    expect(again.profile.get().name).toBe('Jamie')
+    expect(asked).toBe(1)
+    await again.fiber.dispose()
+  })
+
   it('starts as the computer account, keeps the name the person sets, and refuses an empty one', async () => {
     const ctx = await profile('Alex')
     expect(ctx.profile.get()).toEqual({ name: 'Alex', introduced: false })

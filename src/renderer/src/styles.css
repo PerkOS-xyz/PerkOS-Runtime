@@ -2436,7 +2436,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 /* The first run's questions: Sparky asks them on the stage Home opens on, one at a time. */
 .first-run .stage.home.asks { min-height: 100%; }
-.asks .home-sparky { background: none; }
 .asks .asks-more { display: block; margin-top: 8px; font-size: 16px; font-weight: 500; line-height: 1.4; color: var(--text-muted); }
 .asks .asks-more strong { color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
 .asks .home-sparky-head p { margin-top: 10px; }

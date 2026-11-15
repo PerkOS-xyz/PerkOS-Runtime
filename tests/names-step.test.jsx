@@ -144,19 +144,51 @@ it('goes on with the field as it came when nothing was typed in it', async () =>
   expect(done).toHaveBeenCalledOnce()
 })
 
-it('names the computer as typed even before the app has said what it is called', async () => {
-  // The computer's name has not arrived yet: Sparky does not name it, and what the person types still counts.
-  window.perkos.nodes.self = () => new Promise(() => {})
+it('asks for the computer\'s name when the app has not said what it is called', async () => {
+  // The computer's name has not arrived yet: there is no name to keep, so he asks for one, and what is typed counts.
+  let arrive
+  window.perkos.nodes.self = () => new Promise(resolve => { arrive = resolve })
   const done = vi.fn()
   await ask(done)
   await submit()
   expect(said()).not.toContain('This computer is called')
-  expect(container.querySelector('.asks-facts')).toBeNull()
-  await press('Rename')
+  expect(said()).not.toContain('Keep that name?')
+  expect(said()).toContain('What should I call this computer?')
   await type('#names-computer', 'Studio')
+  // The name arrives after the person started typing: the field and what they typed stay.
+  await act(async () => { arrive({ id: 'n1', name: 'Ana MacBook' }) })
+  expect(container.querySelector('#names-computer').value).toBe('Studio')
   await submit()
   expect(rename).toHaveBeenCalledExactlyOnceWith('Studio')
   expect(done).toHaveBeenCalledOnce()
+})
+
+it('offers the name to keep as soon as it arrives, when nothing was typed', async () => {
+  let arrive
+  window.perkos.nodes.self = () => new Promise(resolve => { arrive = resolve })
+  await ask(vi.fn())
+  await submit()
+  expect(container.querySelector('#names-computer')).not.toBeNull()
+  await act(async () => { arrive({ id: 'n1', name: 'Ana MacBook' }) })
+  expect(container.querySelector('#names-computer')).toBeNull()
+  expect(said()).toContain('This computer is called Ana MacBook.')
+  expect(said()).toContain('Keep that name?')
+})
+
+it('still lets the person go on when the computer\'s name cannot be read', async () => {
+  window.perkos.nodes.self = () => Promise.reject(new Error('This computer could not be read.'))
+  const done = vi.fn()
+  await ask(done)
+  await submit()
+  expect(said()).toContain('What should I call this computer?')
+  expect(said()).not.toContain('Keep that name?')
+  // Going on without a name renames nothing; a typed one is sent.
+  await press('Keep it as it is')
+  expect(rename).not.toHaveBeenCalled()
+  expect(done).toHaveBeenCalledOnce()
+  await type('#names-computer', 'Studio')
+  await submit()
+  expect(rename).toHaveBeenCalledExactlyOnceWith('Studio')
 })
 
 const settings = async (onDevice = false) => {
