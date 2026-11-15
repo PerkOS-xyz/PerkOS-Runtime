@@ -1,5 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
+import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
@@ -19,6 +19,9 @@ function ago(at: number): string {
   const hours = Math.round(minutes / 60)
   return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`
 }
+
+/** Where the window keeps whether Home's knowledge side is open. */
+const KNOWLEDGE_OPEN = 'perkos.home.knowledge'
 
 /** How many items each "pick up" list shows on Home. */
 const PICK = 3
@@ -76,6 +79,12 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
   const elsewhere = read?.kind === 'start' && onDevice
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
+  // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
+  const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
+  const showKnowledge = (open: boolean): void => {
+    setKnowledge(open)
+    try { window.localStorage.setItem(KNOWLEDGE_OPEN, open ? '1' : '0') } catch { /* The choice then lasts for this visit. */ }
+  }
   // Alone until the person says or opens something. An answer on its way always shows.
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
@@ -168,12 +177,12 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
       {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
-      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => setTalking(true)}><Network aria-hidden="true" />Map and notes</button>}
+      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => { setTalking(true); showKnowledge(true) }}><Network aria-hidden="true" />Map and notes</button>}
     </div>
   )
 
   return (
-    <main className="stage home" data-alone={alone}>
+    <main className="stage home" data-alone={alone} data-knowledge={alone ? undefined : knowledge ? 'open' : 'closed'}>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
@@ -212,8 +221,17 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
         {alone && pickUp}
       </section>
 
-      {!alone && (
+      {!alone && !knowledge && (
+        <aside className="home-map-rail" aria-label="What this computer knows">
+          <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
+            <PanelRightOpen size={18} aria-hidden="true" />
+            <span>Knowledge</span>
+          </button>
+        </aside>
+      )}
+      {!alone && knowledge && (
       <section className="home-map" data-side={side} aria-label="What this computer knows">
+        <button type="button" className="ghost home-map-fold" aria-expanded="true" aria-label="Minimize the knowledge graph and notes" title="Minimize" onClick={() => showKnowledge(false)}><PanelRightClose size={18} aria-hidden="true" /></button>
         <div className="home-map-tabs" role="group" aria-label="Show">
           <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
           <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
