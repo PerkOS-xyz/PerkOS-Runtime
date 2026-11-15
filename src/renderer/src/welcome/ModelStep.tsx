@@ -59,11 +59,10 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
 
   const advice: ModelAdvice = modelAdvice(runtimes, online, sparky)
 
-  // The moment a model can answer and Sparky's cannot, Sparky takes the new one. And while a model for this
-  // computer is on its way, that is the one he will think with: he says he is getting it, so it is made true.
-  const move = sparky === undefined || onDevice
-    ? undefined
-    : runtimeForSparky(sparky, runtimes) ?? (advice.kind === 'getting' && !isLocal(sparky.runtime) ? 'builtin' : undefined)
+  // The moment a model can answer and Sparky's cannot, Sparky takes the new one.
+  const move = sparky === undefined || onDevice ? undefined : runtimeForSparky(sparky, runtimes)
+  // A model on its way is his only when he thinks with one on this computer. Else it is offered, not taken.
+  const mine = sparky === undefined || isLocal(sparky.runtime)
   useEffect(() => {
     if (sparky === undefined || move === undefined) return
     window.perkos.bots.update(sparky.id, { runtime: move, model: '' }).catch((failure: unknown) => setError(reason(failure)))
@@ -175,14 +174,15 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
             <header className="home-sparky-head">
               {sparkyFace}
               <div>
-                <h1>I am getting my model.</h1>
+                <h1>{mine ? 'I am getting my model.' : 'A model is on its way to this computer.'}</h1>
                 {/* The number is not read out at every step: the sentence is said once. */}
-                <span className="asks-more" role="status">{advice.label}<span aria-hidden="true">{advice.percent === undefined ? '' : `: ${advice.percent}%`}</span>. I will answer as soon as it is here.</span>
-                <p>You can go on meanwhile.</p>
+                <span className="asks-more" role="status">{advice.label}<span aria-hidden="true">{advice.percent === undefined ? '' : `: ${advice.percent}%`}</span>.{mine ? ' I will answer as soon as it is here.' : ''}</span>
+                <p>{mine ? 'You can go on meanwhile.' : 'Shall I think with it when it is here?'}</p>
               </div>
             </header>
             <div className="asks-actions">
-              <button type="button" className="pill" autoFocus onClick={onDone}>Continue</button>
+              {!mine && sparky !== undefined && <button type="button" className="pill" autoFocus disabled={busy} onClick={() => run(() => window.perkos.bots.update(sparky.id, { runtime: 'builtin', model: '' }))}>Think with it</button>}
+              <button type="button" className={mine ? 'pill' : 'ghost'} autoFocus={mine} onClick={onDone}>Continue</button>
               {others}
             </div>
           </>
@@ -230,7 +230,7 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
                   <p>{advice.local.here === true ? `${advice.local.label} is on this computer already, and needs one more download to run.` : `${advice.local.label}, a ${gb(advice.local.sizeGb)} download.`}</p>
                   {advice.local.stopped !== undefined && (
                     <p className="asks-will">
-                      <b>{advice.local.stopped.kept ? 'It stopped before the end' : 'It could not start'}{advice.local.stopped.why === undefined ? '.' : ':'}</b>
+                      <b>{advice.local.stopped.kept ? 'It stopped before the end' : advice.local.stopped.why === undefined ? 'It did not start' : 'It could not start'}{advice.local.stopped.why === undefined ? '.' : ':'}</b>
                       {advice.local.stopped.why === undefined ? '' : ` ${ended(advice.local.stopped.why)}`}
                       {advice.local.stopped.kept ? ' It goes on from where it was.' : ''}
                     </p>

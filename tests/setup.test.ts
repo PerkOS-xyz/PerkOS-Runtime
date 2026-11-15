@@ -57,7 +57,11 @@ describe('what Sparky recommends about the model he thinks with', () => {
     const coming = builtin(32, [model('small', 2.7, { haveGb: 1.15, download: { state: 'running', percent: 97 } })])
     expect(modelAdvice([coming, subscription('claude-code')], true)).toEqual({ kind: 'getting', label: 'small', percent: 42 })
     expect(modelAdvice([builtin(32, [model('small', 2.7, { download: { state: 'running' } })])], true)).toEqual({ kind: 'getting', label: 'small', percent: 0 })
-    expect(modelAdvice([builtin(32, [model('small', 2.7, { haveGb: 2.7, download: { state: 'running' } })])], true)).toMatchObject({ percent: 99 })
+    expect(modelAdvice([builtin(32, [model('small', 2.7, { haveGb: 2.69, download: { state: 'running' } })])], true)).toMatchObject({ percent: 99 })
+    // The model's file is here whole and what downloads is what runs it: no share of the model is given.
+    expect(modelAdvice([builtin(32, [model('small', 2.7, { haveGb: 2.7, onDisk: true, download: { state: 'running', percent: 30 } })])], true)).toEqual({ kind: 'getting', label: 'small' })
+    // Nor one that is not a number.
+    expect(modelAdvice([builtin(32, [model('small', 0, { download: { state: 'running' } })])], true)).toEqual({ kind: 'getting', label: 'small' })
     // One that stopped is not on its way.
     expect(modelAdvice([builtin(32, [model('small', 2.7, { download: { state: 'paused' } })])], true).kind).toBe('choose')
   })
@@ -135,6 +139,10 @@ describe('what Sparky recommends about the model he thinks with', () => {
     const onBuiltin = agent('Sparky', 'builtin', 'sparky')
     expect(modelAdvice([busyWithOne, status('free', 'ready')], true, onBuiltin)).toMatchObject({ kind: 'ready', runtime: { id: 'builtin' } })
     expect(runtimeForSparky(onBuiltin, [busyWithOne, status('free', 'ready')])).toBeUndefined()
+    // Where he moves is what the advice calls ready: one that is busy and still has a model counts for both.
+    const signedOut = agent('Sparky', 'claude-code', 'sparky')
+    expect(modelAdvice([busyWithOne, status('claude-code', 'needs-setup')], true, signedOut)).toMatchObject({ kind: 'ready', runtime: { id: 'builtin' } })
+    expect(runtimeForSparky(signedOut, [busyWithOne, status('claude-code', 'needs-setup')])).toBe('builtin')
   })
 
   it('says what Home shows while nothing answers for him', () => {
@@ -149,6 +157,8 @@ describe('what Sparky recommends about the model he thinks with', () => {
     expect(lacking(agent('Sparky', 'free', 'sparky'), [coming, status('free', 'needs-setup')])).toEqual({})
     // His subscription is busy: its own sentence says when it is back.
     const resting: RuntimeStatus = { ...subscription('claude-code', { connected: true }, 'busy'), detail: 'Claude Code reached its limit. It is back at 3:40 PM.' }
-    expect(lacking(agent('Sparky', 'claude-code', 'sparky'), [coming, resting])).toEqual({ waiting: 'Claude Code reached its limit. It is back at 3:40 PM.' })
+    expect(lacking(agent('Sparky', 'claude-code', 'sparky'), [coming, resting])).toEqual({ waiting: 'Claude Code' })
+    // Another runtime answers, and he is not on it: he still lacks one until he is moved.
+    expect(lacking(agent('Sparky', 'claude-code', 'sparky'), [status('claude-code', 'needs-setup'), status('free', 'ready')])).toEqual({})
   })
 })

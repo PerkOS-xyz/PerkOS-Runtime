@@ -45,9 +45,9 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
   /** What this computer can think with, for the switch in Sparky's box. */
   runtimes: RuntimeStatus[]
   /**
-   * Set while nothing can answer for Sparky: what he waits for, in the runtime's own words; or how far the model
-   * for this computer is, when one is downloading; and the way to choose how he thinks. The way is left out on a
-   * paired phone or browser, where it is not chosen, and while he only waits.
+   * Set while nothing can answer for Sparky: the subscription he waits for, when his is only busy; or how far the
+   * model for this computer is, when one is downloading; and the way to choose how he thinks. The way is left out
+   * on a paired phone or browser, where it is not chosen.
    */
   lacksModel?: { waiting?: string; getting?: { label: string; percent?: number }; onChoose?: () => void }
   history: ChatMessage[]
@@ -205,12 +205,10 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
         {/* He cannot answer yet: said where he is asked, with how far his model is or the way to give him one. */}
         {sparky !== undefined && lacksModel !== undefined && (
           <p className="home-model" role="status">
-            {lacksModel.waiting !== undefined
-              ? lacksModel.waiting
-              : lacksModel.getting !== undefined
+            {lacksModel.getting !== undefined
               // The number is not read out at every step: the sentence is said once.
               ? <>Getting my model ready<span aria-hidden="true">{lacksModel.getting.percent === undefined ? '' : `: ${lacksModel.getting.percent}%`}</span>. I will answer as soon as it is here.</>
-              : <>I have no model to think with yet. {lacksModel.onChoose === undefined ? 'It is chosen at the computer itself.' : <button type="button" className="link-button" onClick={lacksModel.onChoose}>Choose how I think</button>}</>}
+              : <>{lacksModel.waiting !== undefined ? `I am waiting for ${lacksModel.waiting}.` : 'I have no model to think with yet.'} {lacksModel.onChoose === undefined ? 'How I think is chosen at the computer itself.' : <button type="button" className="link-button" onClick={lacksModel.onChoose}>Choose how I think</button>}</>}
           </p>
         )}
         {sparky === undefined

@@ -359,12 +359,10 @@ export function App() {
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
-  // Sparky cannot answer yet: Home says so, with what he waits for, how far a download is, or the way to choose a
-  // model. A subscription that is only busy comes back by itself, so no other way is pressed on the person there.
+  // Sparky cannot answer yet: Home says so, with what he waits for or how far a download is, and the way to choose
+  // how he thinks, which is offered at the computer only.
   const lacks = sparky === undefined ? undefined : lacking(sparky, runtimes)
-  const lacksModel = lacks === undefined
-    ? undefined
-    : { ...lacks, ...(onDevice || lacks.waiting !== undefined ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
+  const lacksModel = lacks === undefined ? undefined : { ...lacks, ...(onDevice ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
   useEffect(() => {
     if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
   }, [view, sparky?.id])

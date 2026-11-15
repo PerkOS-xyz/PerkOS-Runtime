@@ -139,6 +139,9 @@ it('says when an earlier download stopped, and goes on from there', async () => 
   // Paused, with no reason to give.
   await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.2, download: { state: 'paused' } })]), free])
   expect(container.querySelector('.asks-way').textContent).toContain('It stopped before the end. It goes on from where it was.')
+  // Stopped before its first piece, with no reason: it did not start.
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'paused' } })]), free])
+  expect(container.querySelector('.asks-way').textContent).toContain('It did not start.')
   // Nothing of it was kept: it does not say it goes on from anywhere.
   await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'failed', failure: 'The file did not match and was deleted. Try again.' } })]), free])
   expect(container.querySelector('.asks-way').textContent).toContain('It could not start: The file did not match and was deleted. Try again.')
@@ -270,9 +273,16 @@ it('waits for a subscription that is only busy, and puts nothing in its place', 
   expect(done).toHaveBeenCalledOnce()
 })
 
-it('makes the model on its way the one Sparky thinks with, since he says he is getting it', async () => {
-  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.16, download: { state: 'running' } })]), free], { sparky: { ...sparky, runtime: 'free' } })
-  expect(said()).toContain('I am getting my model.')
+it('offers a model on its way to a Sparky who thinks with something else, and takes it only on a press', async () => {
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.16, download: { state: 'running' } })]), free], { sparky: { ...sparky, runtime: 'claude-code' } })
+  // It is not his until the person says so: nothing is promised and nothing moves him.
+  expect(said()).toContain('A model is on its way to this computer.')
+  expect(said()).toContain('Shall I think with it when it is here?')
+  expect(said()).not.toContain('I will answer as soon as it is here.')
+  expect(update).not.toHaveBeenCalled()
+  await press('Think with it')
   expect(update).toHaveBeenCalledExactlyOnceWith('sparky', { runtime: 'builtin', model: '' })
+  await press('Continue')
+  expect(done).toHaveBeenCalledOnce()
 })
 

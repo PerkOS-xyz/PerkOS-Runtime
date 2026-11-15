@@ -59,7 +59,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 - On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review.
 - In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
-- While nothing can answer for you, Home says so under the greeting: what you wait for, how far a model's download is, or the button Choose how I think.
+- While nothing can answer for you, Home says so under the greeting: what you wait for or how far a model's download is, and, at the computer, the button Choose how I think.
 - The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model of about 104 MB. After that, speech becomes text on this computer and the audio stays on it. It understands English and Spanish.
 - On Home, the button beside the microphone starts a live conversation: you listen, answer out loud with the computer's own voice, and listen again. A speaker button mutes your voice.
 - Dictation and the live conversation work in the app's window on the computer itself.

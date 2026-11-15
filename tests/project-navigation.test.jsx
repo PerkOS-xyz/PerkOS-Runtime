@@ -145,6 +145,15 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   await act(async () => { root.render(<OnDevice.Provider value><App /></OnDevice.Provider>) })
   await act(async () => { vi.advanceTimersByTime(10001) })
   expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('a model, chosen elsewhere')
+
+  // His subscription is only busy: Home names what he waits for, with the way to choose another still there.
+  act(() => root.unmount())
+  team = [{ ...sparky, runtime: 'claude-code' }]
+  thinksWith = [local(), { id: 'claude-code', label: 'Claude Code', state: 'busy', subscription: true, models: [], actions: [], detail: 'Back at 3:40 PM.' }]
+  root = undefined
+  await start()
+  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('waiting: Claude Code (with a button)')
+  team = [sparky]
 })
 it('lists no project in the sidebar until one is open, then shows that one with the way back', async () => {
   await start()

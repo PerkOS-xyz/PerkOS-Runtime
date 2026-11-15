@@ -47,7 +47,8 @@ export function runtimeForSparky(sparky: Bot, runtimes: readonly RuntimeStatus[]
     const index = SPARKY_PREFERENCE.indexOf(id)
     return index < 0 ? SPARKY_PREFERENCE.length : index
   }
-  return runtimes.filter(runtime => runtime.state === 'ready').sort((a, b) => rank(a.id) - rank(b.id))[0]?.id
+  // Where he moves is what the advice calls ready: the same rule, so the two never disagree.
+  return runtimes.filter(answers).sort((a, b) => rank(a.id) - rank(b.id))[0]?.id
 }
 
 /** The runtimes that answer for one another on this computer: when one cannot, the other does. */
@@ -134,7 +135,11 @@ export function modelAdvice(runtimes: readonly RuntimeStatus[], online: boolean,
   const builtin = runtimes.find(runtime => runtime.builtin !== undefined)
   const coming = builtin?.builtin?.models.find(model => model.download?.state === 'running')
   // How much of the model's own file is here: the runtime's percent is of whichever file it is fetching, the engine first.
-  if (coming !== undefined) return { kind: 'getting', label: coming.label, percent: Math.max(0, Math.min(99, Math.floor((coming.haveGb / coming.sizeGb) * 100))) }
+  if (coming !== undefined) {
+    // No share is given when the model's file is here already and what downloads is what runs it.
+    const share = coming.onDisk ? Number.NaN : Math.floor((coming.haveGb / coming.sizeGb) * 100)
+    return { kind: 'getting', label: coming.label, ...(Number.isFinite(share) ? { percent: Math.max(0, Math.min(99, share)) } : {}) }
+  }
 
   // Signed in already: connecting is one press, and nothing is downloaded.
   const signedIn = SUBSCRIPTIONS
@@ -173,13 +178,13 @@ export function modelAdvice(runtimes: readonly RuntimeStatus[], online: boolean,
 
 /**
  * What Home says while nothing answers for Sparky, or undefined when a message to him would be answered.
- * @returns `waiting` with the runtime's own sentence when his subscription is busy; `getting` while a model for
- *   this computer downloads and he thinks with one on this computer; else nothing more than that he lacks one.
+ * @returns `waiting` with the name of his subscription when it is busy; `getting` while a model for this computer
+ *   downloads and he thinks with one on this computer; else nothing more than that he lacks one.
  */
 export function lacking(sparky: Bot, runtimes: readonly RuntimeStatus[]): { waiting?: string; getting?: { label: string; percent?: number } } | undefined {
   if (runtimes.length === 0 || canAnswer(sparky, runtimes)) return undefined
   const advice = modelAdvice(runtimes, true, sparky)
-  if (advice.kind === 'waiting') return advice.runtime.detail === '' ? {} : { waiting: advice.runtime.detail }
+  if (advice.kind === 'waiting') return { waiting: advice.runtime.label }
   // Only a model for this computer makes him answer by itself, and only when that is what he thinks with.
   if (advice.kind === 'getting' && isLocal(sparky.runtime)) return { getting: { label: advice.label, ...(advice.percent === undefined ? {} : { percent: advice.percent }) } }
   return {}
