@@ -19,7 +19,8 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
-import { cleanComputerName, sameComputer } from '../../shared/computer-name'
+import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
+import type {} from './roster'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { signedBy } from './node-key'
@@ -250,8 +251,9 @@ export class Nodes extends Service {
   rename(value: string): { id: string; name: string } & ComputerVersion {
     const given = cleanComputerName(value)
     const name = given === '' ? systemName() : given
-    // Keeping the name it has is never refused; taking another is, when a computer linked with this one answers to it.
-    if (name !== this.identity.name) {
+    // Keeping the name it has is never refused, and neither is going back to the system's own: that is the name it
+    // had before anyone chose one. Taking another is refused when a computer this one works with answers to it.
+    if (given !== '' && name !== this.identity.name) {
       const other = this.others().find(each => sameComputer(each, name))
       if (other !== undefined) throw new Error(`A computer linked with this one is already called ${other}. Choose another name.`)
     }
@@ -265,11 +267,14 @@ export class Nodes extends Service {
     return this.self()
   }
 
-  /** The names of the computers linked with this one: the ones it dialed, and the ones that dialed it. */
+  /**
+   * The names of the computers this one works with: the ones it dialed, the ones that dialed it, and the ones it
+   * reaches through them, which plans name too.
+   */
   private others(): string[] {
     const names = this.linked().map(node => node.name)
     this.ctx.emit('nodes/names-wanted', name => { names.push(name) })
-    return names
+    return [...names, ...namesInReach(this.ctx.get('roster')?.list() ?? [], this.identity.id, this.reachable())]
   }
 
   /** Tell a computer this one is linked to what this one is called. One on an older version does not know the call: it keeps the name it had. */

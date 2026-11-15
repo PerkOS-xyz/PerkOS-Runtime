@@ -11,7 +11,11 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
 import { nodeAddress, Nodes } from '../src/main/core/nodes'
-import { cleanComputerName, sameComputer } from '../src/shared/computer-name'
+import { cleanComputerName, namesInReach, sameComputer } from '../src/shared/computer-name'
+
+// What the system calls this computer: a test can make it a name the app would not keep as it is.
+const system = vi.hoisted(() => ({ name: 'Test Mac' }))
+vi.mock('../src/main/core/computer', () => ({ computerName: () => system.name }))
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -82,6 +86,7 @@ async function linkTo(laptop: Computer, home: Computer): Promise<string> {
 
 afterEach(async () => {
   vi.restoreAllMocks()
+  system.name = 'Test Mac'
   for (const machine of running.splice(0)) {
     await machine.remote?.dispose()
     await machine.ctx.fiber.dispose()
@@ -97,6 +102,27 @@ describe('two names for one computer', () => {
     expect(sameComputer("Julio's Studio", "Ana's Studio")).toBe(true)
     expect(sameComputer('Studio', 'Studio 2')).toBe(false)
     expect(sameComputer('', 'Studio')).toBe(false)
+  })
+})
+
+describe('the computers this one works with through others', () => {
+  const roster = [
+    { nodeId: 'laptop', name: 'Laptop', reachable: ['home'] },
+    { nodeId: 'home', name: 'Home', reachable: ['laptop', 'mini'] },
+    { nodeId: 'mini', name: 'Mini', reachable: ['home', 'shed'] },
+    { nodeId: 'shed', name: 'Shed', reachable: ['mini'] },
+    // Switched off or gone for good: its own old record still names Home, and nobody online lists it.
+    { nodeId: 'old', name: 'Old tower', reachable: ['home'] },
+    { nodeId: 'elsewhere', name: 'Elsewhere' },
+  ]
+  it('are every computer reachable through the ones that are online, and never one that is gone', () => {
+    // Two laptops linked to the same desktop see each other in the plans: they must not share a name.
+    expect(namesInReach(roster, 'laptop', ['home'])).toEqual(['Home', 'Mini', 'Shed'])
+    expect(namesInReach(roster, 'home', ['laptop', 'mini'])).toEqual(['Laptop', 'Mini', 'Shed'])
+    // Nothing reached now: nobody.
+    expect(namesInReach(roster, 'laptop', [])).toEqual([])
+    // A computer the roster does not know stops the walk there.
+    expect(namesInReach(roster, 'laptop', ['unknown'])).toEqual([])
   })
 })
 
@@ -133,7 +159,7 @@ describe('linked computers', () => {
 
   it('keeps the name the person gives this computer, and takes the system\'s own again when it is cleared', async () => {
     const first = await computer()
-    const system = first.ctx.nodes.self().name
+    const named = first.ctx.nodes.self().name
     const heard: string[] = []
     first.ctx.on('nodes/renamed', name => { heard.push(name) })
     // One line of what can be seen, at most 60 characters, with no middle dot.
@@ -150,12 +176,36 @@ describe('linked computers', () => {
     await first.ctx.fiber.dispose()
     const again = await computer({ dataDir: first.dataDir })
     expect(again.ctx.nodes.self()).toMatchObject({ id, name: 'Workshop' })
-    // The system's own name is held to the same rule as a given one: other computers and agents read it too.
-    expect(system).toBe(cleanComputerName(system))
-    expect(system).not.toBe('')
     // Cleared: the system's own name, and nothing kept.
-    expect(again.ctx.nodes.rename('   ').name).toBe(system)
+    expect(again.ctx.nodes.rename('   ').name).toBe(named)
     expect(JSON.parse(readFileSync(join(again.dataDir, 'node.json'), 'utf8'))).toEqual({ id })
+  })
+
+  it('holds the system\'s own name to the same rule as a given one', async () => {
+    // Other computers and agents read it too: one line of what can be seen, at most 60 characters, no middle dot.
+    system.name = `  Ana\u2019s  Mac${String.fromCodePoint(0x200b)} \u00b7 ${'x'.repeat(80)} `
+    const first = await computer()
+    expect(first.ctx.nodes.self().name).toBe(`Ana\u2019s Mac - ${'x'.repeat(60 - 12)}`)
+    expect(first.ctx.nodes.self().name).toHaveLength(60)
+    // A system that gives no usable name still leaves the computer with one.
+    system.name = String.fromCodePoint(0x200b)
+    const second = await computer()
+    expect(second.ctx.nodes.self().name).toBe('This computer')
+  })
+
+  it('never refuses a computer the name it has, or the system\'s own, even when another one shares it', async () => {
+    // Two of the same model come with the same name from the system, and are linked as they are.
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    await linkTo(laptop, home)
+    expect(laptop.ctx.nodes.list()[0]?.name).toBe('Test Mac')
+    // Saving the name it has again is not taking a name.
+    expect(laptop.ctx.nodes.rename('Test Mac').name).toBe('Test Mac')
+    expect(home.ctx.nodes.rename('Test Mac').name).toBe('Test Mac')
+    // Named, then cleared: the system's own name comes back, as the field says it will.
+    expect(laptop.ctx.nodes.rename('Office').name).toBe('Office')
+    expect(laptop.ctx.nodes.rename('').name).toBe('Test Mac')
+    expect(JSON.parse(readFileSync(join(laptop.dataDir, 'node.json'), 'utf8'))).toEqual({ id: laptop.ctx.nodes.self().id })
   })
 
   it('tells a linked computer a new name in both directions, and refuses a name that computer has', async () => {

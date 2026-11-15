@@ -28,3 +28,29 @@ export function sameComputer(a: string, b: string): boolean {
   return forms(b).some(each => mine.includes(each))
 }
 
+/**
+ * The computers this one works with through others, without a link of its own to them: two laptops linked to the
+ * same desktop see each other in the plans, and must not share a name either.
+ * @param roster - every computer as it last announced itself, with the computers it reaches now.
+ * @param selfId - this computer.
+ * @param reached - the computers this one reaches now.
+ * @returns the names of every other computer reachable from here through computers that are online. A computer
+ *   that is switched off is on nobody's list, so one that is gone for good never holds a name.
+ */
+export function namesInReach(roster: ReadonlyArray<{ nodeId: string; name: string; reachable?: readonly string[] | undefined }>, selfId: string, reached: Iterable<string>): string[] {
+  const known = new Map(roster.map(node => [node.nodeId, node]))
+  const seen = new Set<string>([selfId])
+  const waiting = [...reached]
+  const names: string[] = []
+  while (waiting.length > 0) {
+    const id = waiting.shift()!
+    if (seen.has(id)) continue
+    seen.add(id)
+    const node = known.get(id)
+    if (node === undefined) continue
+    names.push(node.name)
+    waiting.push(...(node.reachable ?? []))
+  }
+  return names
+}
+

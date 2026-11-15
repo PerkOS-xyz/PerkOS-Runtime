@@ -75,13 +75,25 @@ it('names the computer first, and stays on the question when that name is refuse
   await submit()
   expect(rename).toHaveBeenLastCalledWith('Workshop')
   expect(container.querySelector('.error-line').textContent).toBe('The profile could not be saved.')
-  await type('#names-computer', 'Travel laptop')
+  // Back to the very name it had when the question opened: that is a change now, and it is sent.
+  await type('#names-computer', 'Ana MacBook')
   await submit()
-  expect(rename).toHaveBeenLastCalledWith('Travel laptop')
+  expect(rename).toHaveBeenLastCalledWith('Ana MacBook')
   expect(rename).toHaveBeenCalledTimes(4)
   // An empty name for the person cannot go on.
   await type('#names-you', '   ')
   expect(container.querySelector('button[type="submit"]').disabled).toBe(true)
+})
+
+it('names the computer as typed even before the app has said what it is called', async () => {
+  // The computer's name has not arrived yet: what the person types still counts.
+  window.perkos.nodes.self = () => new Promise(() => {})
+  const done = vi.fn()
+  await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} />) })
+  await type('#names-computer', 'Studio')
+  await submit()
+  expect(rename).toHaveBeenCalledExactlyOnceWith('Studio')
+  expect(done).toHaveBeenCalledOnce()
 })
 
 const settings = async (onDevice = false) => {
