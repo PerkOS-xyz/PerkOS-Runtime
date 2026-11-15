@@ -105,6 +105,11 @@ export function App() {
   // The app opens on the welcome and then on Home. The first time on a computer, Sparky first asks the names and
   // says how he will think; the setup opens again when the person asks for it.
   const [screen, setScreen] = useState<'welcome' | 'names' | 'setup' | 'app'>('welcome')
+  // The first run: the names were asked in this visit, so how Sparky thinks is its third question and leads back
+  // to the second. Opened later from the app, that question stands alone.
+  const [firstRun, setFirstRun] = useState(false)
+  const [namesStart, setNamesStart] = useState<'you' | 'computer'>('you')
+  useEffect(() => { if (screen === 'app') { setFirstRun(false); setNamesStart('you') } }, [screen])
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams } = useNodes()
@@ -578,7 +583,7 @@ export function App() {
         {screen === 'welcome'
           ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} />
           : screen === 'names'
-          ? <NamesStep profile={profile} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setEveryWay(false); setScreen('setup') }} />
+          ? <NamesStep profile={profile} start={namesStart} {...(thisComputer === undefined ? {} : { computer: thisComputer })} onDone={next => { setProfile(next); setEveryWay(false); setFirstRun(true); setScreen('setup') }} />
           : everyWay
           ? (
             <SetupWizard
@@ -601,6 +606,7 @@ export function App() {
               runtimes={runtimes}
               connections={connections}
               sparky={sparkyOf(bots)}
+              {...(firstRun ? { onBack: () => { setNamesStart('computer'); setScreen('names') } } : {})}
               onOthers={() => setEveryWay(true)}
               onDone={() => {
                 setSelectedId(sparkyOf(bots)?.id ?? selectedId)

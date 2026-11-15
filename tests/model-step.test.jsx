@@ -34,7 +34,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos; vi.restoreAllMocks() })
 
 const show = async (runtimes, more = {}) => {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><ModelStep runtimes={runtimes} connections={[kilo]} sparky={more.sparky === null ? undefined : more.sparky ?? sparky} onDone={done} onOthers={others} onOpenConnections={settings} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><ModelStep runtimes={runtimes} connections={[kilo]} sparky={more.sparky === null ? undefined : more.sparky ?? sparky} onDone={done} onOthers={others} onOpenConnections={settings} {...(more.onBack === undefined ? {} : { onBack: more.onBack })} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 const button = label => [...container.querySelectorAll('button')].find(each => each.textContent.trim() === label)
@@ -170,6 +170,28 @@ it('stays, with the reason, when a way cannot start', async () => {
   expect(others).toHaveBeenCalledOnce()
   await press('Skip for now')
   expect(done).toHaveBeenCalledOnce()
+})
+
+it('is the third question of the first run, with the way back, and stands alone when opened later', async () => {
+  const back = vi.fn()
+  // In the first run: the line under the mark says it is the last of three, and Back leads to the question before.
+  await show([builtin(96), free], { onBack: back })
+  const line = container.querySelector('[role="progressbar"]')
+  expect([line.getAttribute('aria-label'), [...line.children].map(each => each.dataset.state).join(' ')]).toEqual(['Setup, step 3 of 3', 'done done open'])
+  expect([...container.querySelectorAll('.asks-nav button')].map(each => each.textContent)).toEqual(['Back', 'Skip for now'])
+  await press('Back')
+  expect(back).toHaveBeenCalledOnce()
+  expect(done).not.toHaveBeenCalled()
+  // With a model ready there is nothing to skip, and the way back stays.
+  await show([base('builtin', 'ready', { label: 'Built-in model', models: ['m'], defaultModel: 'm' })], { onBack: back })
+  expect([...container.querySelectorAll('.asks-nav button')].map(each => each.textContent)).toEqual(['Back'])
+
+  // Opened later from the app: no line, no way back, and the way out it always had.
+  await show([builtin(96), free])
+  expect(container.querySelector('[role="progressbar"]')).toBeNull()
+  expect([...container.querySelectorAll('.asks-nav button')].map(each => each.textContent)).toEqual(['Skip for now'])
+  await show([base('builtin', 'ready', { label: 'Built-in model', models: ['m'], defaultModel: 'm' })])
+  expect(container.querySelector('.asks-nav')).toBeNull()
 })
 
 it('offers to connect a subscription that is signed in, and says what that will and will not do', async () => {
