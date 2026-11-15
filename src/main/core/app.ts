@@ -9,6 +9,7 @@ import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
+import { Desks } from '../plugins/desks'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
@@ -108,6 +109,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
+  await ctx.plugin(Desks)
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

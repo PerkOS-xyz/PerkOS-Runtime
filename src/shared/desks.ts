@@ -239,3 +239,149 @@ export function deskCard(desk: Desk): DeskCard {
 export function newerDesk(have: Desk, offered: Desk): Desk {
   return offered.id === have.id && offered.version > have.version ? offered : have
 }
+
+/** What the app found in the folder the person chose, as it is now. Each task reads the repository again from its own copy. */
+export interface DeskLook {
+  /** The folder's full path on this computer. */
+  folder: string
+  /** Its last name, proposed as the project's name when the repository has none. */
+  name: string
+  /** False when the folder is not a git repository. */
+  repo: boolean
+  /** `owner/repo` when its origin is on GitHub. */
+  github?: string
+  /** The branch checked out now. */
+  branch?: string
+  /** Files changed and not committed. */
+  changed: number
+  /** The repository's own setup command, run once per task. */
+  setup?: DeskCommand
+  /** The repository's own checks, run after each task. */
+  checks: DeskCommand[]
+}
+
+/** A command the repository asks for. In Ask first only plain installs, builds and tests run on their own. */
+export interface DeskCommand {
+  label: string
+  command: string
+  /** It runs when the project is in Ask first; otherwise it needs Full access. */
+  runsInAskFirst: boolean
+}
+
+/** Who sits in a seat: an agent that already exists, or a new one. A seat left out stays empty. */
+export type SeatAnswer =
+  | { agentId: string }
+  | { create: { name: string; runtime: string; model?: string; instructions?: string; dailyTokens?: number } }
+
+/** What the person chose for what the team may do. One left out keeps the value a project made by hand has. */
+export interface PowerAnswers {
+  'project.access'?: 'ask' | 'full'
+  'project.allow'?: string[]
+  'project.review'?: 'person' | 'reviewer'
+  /** The seat whose agent merges approved work; `null` for the person, on GitHub. */
+  'project.merger'?: { seat: string } | null
+  'project.mergeAfterApproval'?: boolean
+  'project.selfRepair'?: boolean
+  'project.autoRun'?: boolean
+}
+
+export interface DeskAnswers {
+  /** Written answers and the folder, by question id. */
+  values: Record<string, string>
+  /** Who sits where, by seat id. */
+  seats: Record<string, SeatAnswer>
+  power: PowerAnswers
+}
+
+/** Who sits in a seat of a project, as every computer on it reads it. */
+export interface ProjectSeat {
+  seat: string
+  role: string
+  agentId: string
+  agentName: string
+  /** The computer the agent lives on. */
+  nodeId: string
+}
+
+const POWER_CHECKS: { [K in PowerTarget]: (value: unknown, desk: Desk) => PowerAnswers[K] | undefined } = {
+  'project.access': value => (value === 'ask' || value === 'full' ? value : undefined),
+  'project.allow': value => (Array.isArray(value) && value.length <= 20 && value.every(each => typeof each === 'string' && each.trim() !== '' && each.length <= 120) ? value.map(each => (each as string).trim()) : undefined),
+  'project.review': value => (value === 'person' || value === 'reviewer' ? value : undefined),
+  'project.merger': (value, desk) => (value === null ? null : isRecord(value) && typeof value['seat'] === 'string' && desk.seats.some(seat => seat.id === value['seat']) ? { seat: value['seat'] } : undefined),
+  'project.mergeAfterApproval': value => (typeof value === 'boolean' ? value : undefined),
+  'project.selfRepair': value => (typeof value === 'boolean' ? value : undefined),
+  'project.autoRun': value => (typeof value === 'boolean' ? value : undefined),
+}
+
+/**
+ * Check what the person answered against the desk that asked. Nothing is taken that the desk did not ask for:
+ * an answer for a question it does not have, or for a setting it does not ask about, is refused.
+ * @returns the answers, tidied.
+ * @throws {DeskError} with a sentence naming the question.
+ */
+export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
+  if (!isRecord(value)) return fail('The answers', 'are missing.')
+  const questions = desk.steps.flatMap(step => step.questions)
+  const given = isRecord(value['values']) ? value['values'] : {}
+  const values: Record<string, string> = {}
+  for (const [key, answer] of Object.entries(given)) {
+    const question = questions.find(each => each.id === key)
+    if (question === undefined || question.kind === 'power' || question.kind === 'detected' || question.kind === 'seat') return fail(key, 'this desk has no written question by that name.')
+    if (typeof answer !== 'string') return fail(question.label, 'must be text.')
+    const most = question.kind === 'folder' ? 1024 : question.fills === 'project.name' ? LIMITS.projectName : LIMITS.projectGoal
+    if (answer.trim().length > most) return fail(question.label, `is longer than ${most} characters.`)
+    if (answer.trim() !== '') values[key] = answer.trim()
+  }
+  for (const question of questions) {
+    if ((question.kind === 'text' || question.kind === 'long-text' || question.kind === 'folder') && (question.required === true || question.fills === 'project.name') && values[question.id] === undefined) return fail(question.label, 'needs an answer.')
+  }
+
+  const sat = isRecord(value['seats']) ? value['seats'] : {}
+  const seats: Record<string, SeatAnswer> = {}
+  for (const [key, answer] of Object.entries(sat)) {
+    const seat = desk.seats.find(each => each.id === key)
+    if (seat === undefined) return fail(key, 'this desk has no seat by that name.')
+    if (!isRecord(answer)) return fail(seat.name, 'needs an agent or a new one.')
+    if (typeof answer['agentId'] === 'string' && answer['agentId'] !== '' && answer['create'] === undefined) { seats[key] = { agentId: answer['agentId'] }; continue }
+    const create = answer['create']
+    if (!isRecord(create) || answer['agentId'] !== undefined) return fail(seat.name, 'takes an agent that exists or a new one, not both.')
+    const name = text(create['name'], `${seat.name}: the agent's name`, LIMITS.name)
+    if (name.toLowerCase() === 'sparky') return fail(seat.name, 'cannot be given to a new agent called Sparky, who already coordinates every project.')
+    const runtime = text(create['runtime'], `${seat.name}: what the agent runs on`, 60)
+    const tokens = create['dailyTokens']
+    if (tokens !== undefined && (typeof tokens !== 'number' || !Number.isInteger(tokens) || tokens < 0)) return fail(seat.name, 'has a daily limit that is not a whole number.')
+    seats[key] = {
+      create: {
+        name,
+        runtime,
+        ...(typeof create['model'] === 'string' && create['model'].trim() !== '' ? { model: create['model'].trim().slice(0, 200) } : {}),
+        ...(typeof create['instructions'] === 'string' && create['instructions'].trim() !== '' ? { instructions: create['instructions'].trim().slice(0, LIMITS.instructions) } : {}),
+        ...(typeof tokens === 'number' && tokens > 0 ? { dailyTokens: tokens } : {}),
+      },
+    }
+  }
+  const empty = desk.seats.find(seat => seat.optional !== true && seats[seat.id] === undefined)
+  if (empty !== undefined) return fail(empty.name, 'needs an agent.')
+  const used = Object.values(seats).flatMap(seat => ('agentId' in seat ? [seat.agentId] : []))
+  if (new Set(used).size !== used.length) return fail('The team', 'has the same agent in two seats.')
+
+  const chosen = isRecord(value['power']) ? value['power'] : {}
+  const asked = new Set(questions.flatMap(question => (question.kind === 'power' ? [question.asks] : [])))
+  const power: PowerAnswers = {}
+  for (const [key, answer] of Object.entries(chosen)) {
+    const target = POWER_TARGETS.find(each => each === key)
+    if (target === undefined || !asked.has(target)) return fail(key, 'this desk does not ask about that.')
+    const checked = POWER_CHECKS[target](answer, desk)
+    if (checked === undefined) return fail(key, 'has an answer the app does not offer.')
+    Object.assign(power, { [target]: checked })
+  }
+  const merger = power['project.merger']
+  if (merger !== undefined && merger !== null && seats[merger.seat] === undefined) return fail('Who merges', 'names a seat with nobody in it.')
+  return { values, seats, power }
+}
+
+/** @returns the answer to the question that fills a target, if the person gave one. */
+export function answerFor(desk: Desk, answers: DeskAnswers, target: TextTarget | 'project.folder'): string | undefined {
+  const question = desk.steps.flatMap(step => step.questions).find(each => (each.kind === 'text' || each.kind === 'long-text' || each.kind === 'folder') && each.fills === target)
+  return question === undefined ? undefined : answers.values[question.id]
+}

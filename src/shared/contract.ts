@@ -84,6 +84,10 @@ export interface Project {
   selfRepair?: boolean
   /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
   reviewLimit?: number
+  /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
+  desk?: import('./desks').DeskOrigin
+  /** Who sits in each seat of its desk; shared by every computer on the project. */
+  team?: import('./desks').ProjectSeat[]
   createdAt: number
   updatedAt: number
 }
@@ -1071,6 +1075,17 @@ export interface PerkosApi {
     rename(id: string, name: string): Promise<Org>
     /** Switch to another business; its agents and projects show. */
     setActive(id: string): Promise<void>
+  }
+  /** Desks: the templates a project starts from. Each is a file of data; the core reads it and applies the answers. */
+  desks: {
+    list(): Promise<import('./desks').DeskCard[]>
+    get(id: string): Promise<import('./desks').Desk>
+    /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
+    pickFolder(): Promise<import('./desks').DeskLook | undefined>
+    /** Say what is in a folder typed by its path; nothing is changed. */
+    look(path: string): Promise<import('./desks').DeskLook>
+    /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
+    create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
     list(): Promise<Project[]>

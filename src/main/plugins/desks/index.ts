@@ -1,0 +1,162 @@
+/**
+ * The `desks` plugin: the templates a project starts from. A desk is a file of data (see `src/shared/desks.ts`);
+ * this plugin holds the ones shipped with the app, says what is in a folder the person chose, and makes a project
+ * from a desk and the person's answers.
+ *
+ * Everything that can refuse is checked before anything is made, and what was made is taken back if a later
+ * step fails, so a desk never leaves half a team behind. A desk decides nothing here: what the team may do comes
+ * only from the person's answers, and an answer the person did not give keeps the value a project made by hand has.
+ */
+import { basename } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Bot, Project } from '../../../shared/contract'
+import { type Desk, type DeskAnswers, type DeskCard, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard, readDesk } from '../../../shared/desks'
+import { shortNodeName } from '../../../shared/projects-across-nodes'
+import { checkFolderPath } from '../../core/folder-path'
+import { gitStatus } from '../../core/git'
+import { isSafeCheck, readChecks } from '../../core/proof'
+import { isSafeSetup, readSetup } from '../../core/worktree-setup'
+import type {} from '../../core/bots'
+import type {} from '../../core/nodes'
+import type {} from '../../core/orgs'
+import type {} from '../../core/projects'
+import type {} from '../../core/runtimes'
+import development from './builtin/development.json'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    desks: Desks
+  }
+}
+
+/** The desks shipped with the app, read through the same check as any other desk file. */
+const BUILT_IN: readonly unknown[] = [development]
+
+/** What a person is told when an answer is theirs to give at the computer itself. */
+export const AT_THE_COMPUTER = 'Who merges, merging after approval and what happens to stuck work are chosen in PerkOS Runtime on the computer itself.'
+
+export class Desks extends Service {
+  static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
+
+  private readonly desks: Desk[]
+
+  constructor(ctx: Context) {
+    super(ctx, 'desks')
+    // A built-in desk this app cannot read is a mistake in the app: it is left out and said in the journal, never half shown.
+    this.desks = BUILT_IN.flatMap(file => {
+      try {
+        return [readDesk(file)]
+      } catch (error) {
+        ctx.get('log')?.write('error', 'desks.unreadable', { data: { why: error instanceof Error ? error.message : String(error) } })
+        return []
+      }
+    })
+  }
+
+  /** @returns every desk this computer has, as a list shows them. */
+  list(): DeskCard[] {
+    return this.desks.map(deskCard)
+  }
+
+  /** @returns one desk, whole. */
+  get(id: string): Desk {
+    const desk = this.desks.find(each => each.id === id)
+    if (desk === undefined) throw new Error('This computer does not have that desk.')
+    return desk
+  }
+
+  /**
+   * Say what is in a folder, as it is now. Nothing is changed and nothing in it is run.
+   * @param typed - the folder's path; a leading `~` stands for the home folder.
+   */
+  async look(typed: string): Promise<DeskLook> {
+    const folder = checkFolderPath(typed)
+    const status = await gitStatus(folder)
+    // A file the repository got wrong is said when a task runs; here it only means nothing was found.
+    const [setup, checks] = await Promise.all([readSetup(folder).catch(() => undefined), readChecks(folder).catch(() => [])])
+    return {
+      folder,
+      name: basename(folder),
+      repo: status.repo,
+      ...(status.github === undefined ? {} : { github: status.github }),
+      ...(status.branch === undefined ? {} : { branch: status.branch }),
+      changed: status.files.length,
+      ...(setup === undefined ? {} : { setup: { label: 'Setup', command: setup, runsInAskFirst: isSafeSetup(setup) } }),
+      checks: checks.map(check => ({ label: check.label, command: check.command, runsInAskFirst: isSafeCheck(check.command) })),
+    }
+  }
+
+  /**
+   * Make a project from a desk and the person's answers.
+   * @param input.atTheWindow - the person is at this computer's own window: only there are who merges, merging
+   *   after approval and stuck work theirs to choose.
+   * @returns the project, and the agents made for its seats.
+   * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
+   */
+  async create(input: { deskId: string; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
+    const desk = this.get(input.deskId)
+    let answers: DeskAnswers
+    try {
+      answers = checkAnswers(desk, input.answers)
+    } catch (error) {
+      throw error instanceof DeskError ? new Error(error.message) : error
+    }
+    if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
+    const power = answers.power
+    if (!input.atTheWindow && (power['project.merger'] !== undefined && power['project.merger'] !== null || power['project.mergeAfterApproval'] === true || power['project.selfRepair'] === false)) throw new Error(AT_THE_COMPUTER)
+
+    // Everything that can refuse, before anything is made.
+    const typed = answerFor(desk, answers, 'project.folder')
+    const folder = typed === undefined ? undefined : checkFolderPath(typed)
+    for (const seat of desk.seats) {
+      const answer = answers.seats[seat.id]
+      if (answer === undefined) continue
+      if ('agentId' in answer) {
+        const bot = this.ctx.bots.list().find(each => each.id === answer.agentId)
+        if (bot === undefined) throw new Error(`${seat.name}: that agent no longer exists.`)
+        // An agent of no business works anywhere; one of another business does not work here.
+        if (bot.orgId !== undefined && bot.orgId !== input.orgId) throw new Error(`${bot.name} works for another business.`)
+      } else if (this.ctx.runtimes.get(answer.create.runtime) === undefined) {
+        throw new Error(`${seat.name}: this computer has nothing called "${answer.create.runtime}" for an agent to run on.`)
+      }
+    }
+
+    const self = this.ctx.nodes.self()
+    const made: Bot[] = []
+    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal: answerFor(desk, answers, 'project.goal') ?? '' })
+    try {
+      if (folder !== undefined) this.ctx.projects.setFolder(project.id, folder)
+      const team: ProjectSeat[] = []
+      for (const seat of desk.seats) {
+        const answer = answers.seats[seat.id]
+        if (answer === undefined) continue
+        let bot: Bot | undefined
+        if ('agentId' in answer) bot = this.ctx.bots.list().find(each => each.id === answer.agentId)
+        else {
+          bot = this.ctx.bots.create({ name: answer.create.name, role: seat.role, orgId: input.orgId, runtime: answer.create.runtime, model: answer.create.model ?? '', instructions: answer.create.instructions ?? '', ...(answer.create.dailyTokens === undefined ? {} : { dailyTokens: answer.create.dailyTokens }) })
+          made.push(bot)
+        }
+        if (bot !== undefined) team.push({ seat: seat.id, role: seat.role, agentId: bot.id, agentName: bot.name, nodeId: self.id })
+      }
+      if (power['project.access'] === 'full') this.ctx.projects.setAccess(project.id, 'full')
+      if (power['project.allow'] !== undefined && power['project.allow'].length > 0) this.ctx.projects.setAllowed(project.id, power['project.allow'])
+      if (power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
+      const merger = power['project.merger']
+      if (merger !== undefined && merger !== null) {
+        const seat = team.find(each => each.seat === merger.seat)
+        if (seat !== undefined) this.ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: seat.agentId, name: `${seat.agentName} on ${shortNodeName(self.name)}` })
+      }
+      if (power['project.mergeAfterApproval'] === true) this.ctx.projects.setMergeAfterApproval(project.id, true)
+      if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
+      this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name }, team)
+      // Last: a board that runs on its own starts as soon as it has work.
+      if (power['project.autoRun'] === true) this.ctx.projects.setAutoRun(project.id, true)
+    } catch (error) {
+      // Nothing is left half made: the project and the agents made for it go.
+      for (const bot of made) this.ctx.bots.remove(bot.id)
+      this.ctx.projects.remove(project.id)
+      throw error
+    }
+    return { project: this.ctx.projects.project(project.id) ?? project, agents: made }
+  }
+}

@@ -173,7 +173,35 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }) }
+    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+  }
+
+  /** The desk a project came from and who sits in its seats, as the shared log holds them. */
+  private desk(id: string): Pick<Project, 'desk' | 'team'> {
+    const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
+    const desk = saved?.['desk']
+    const origin = typeof desk === 'object' && desk !== null && typeof (desk as Record<string, unknown>)['id'] === 'string' && typeof (desk as Record<string, unknown>)['version'] === 'number' && typeof (desk as Record<string, unknown>)['name'] === 'string'
+      ? { id: (desk as { id: string }).id, version: (desk as { version: number }).version, name: (desk as { name: string }).name }
+      : undefined
+    const team = Array.isArray(saved?.['team'])
+      ? saved['team'].flatMap((seat): import('../../shared/desks').ProjectSeat[] => {
+        const each = seat as Record<string, unknown> | null
+        return typeof each === 'object' && each !== null && ['seat', 'role', 'agentId', 'agentName', 'nodeId'].every(key => typeof each[key] === 'string')
+          ? [{ seat: each['seat'] as string, role: each['role'] as string, agentId: each['agentId'] as string, agentName: each['agentName'] as string, nodeId: each['nodeId'] as string }]
+          : []
+      })
+      : undefined
+    return { ...(origin === undefined ? {} : { desk: origin }), ...(team === undefined || team.length === 0 ? {} : { team }) }
+  }
+
+  /**
+   * Record the desk a project was made from and who sits in its seats.
+   * @returns the updated project.
+   */
+  setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
+    if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    return this.project(id)!
   }
 
   private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeAfterApproval'> {
