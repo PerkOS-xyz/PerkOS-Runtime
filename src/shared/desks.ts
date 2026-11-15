@@ -11,6 +11,7 @@
  * - nothing in a desk is hidden from the person: a seat's instructions are shown before anything is made, and
  *   text that cannot be seen is refused.
  */
+import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format this app reads. A desk made for a newer one is refused with a sentence, never half read. */
 export const DESK_FORMAT = 1
@@ -83,11 +84,6 @@ const ID = /^[a-z][a-z0-9-]{0,39}$/
 const LIMITS = { name: 60, description: 300, title: 60, label: 160, help: 300, role: 40, instructions: 8000, projectName: 120, projectGoal: 1000 } as const
 const MOST = { seats: 8, steps: 6, questions: 10 } as const
 
-/** Characters a person cannot see: zero width, direction marks and the like. Built from numbers so this file holds none. */
-const UNSEEN = new RegExp(`[${[[0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2069], [0xfeff, 0xfeff]].map(([from, to]) => `\\u{${from!.toString(16)}}-\\u{${to!.toString(16)}}`).join('')}]`, 'u')
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
-
 /** Thrown with a sentence the person can read, naming the place in the file. */
 export class DeskError extends Error {}
 
@@ -97,7 +93,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 function text(value: unknown, where: string, most: number, options: { empty?: boolean; lines?: boolean } = {}): string {
   if (typeof value !== 'string') return fail(where, 'must be text.')
   // Before trimming: a mark at either end is as unseen as one in the middle.
-  if (UNSEEN.test(value) || CONTROL.test(value)) return fail(where, 'holds characters that cannot be seen.')
+  if (hasUnseen(value)) return fail(where, 'holds characters that cannot be seen.')
   const clean = value.trim()
   if (clean === '' && options.empty !== true) return fail(where, 'cannot be empty.')
   if (clean.length > most) return fail(where, `is longer than ${most} characters.`)
@@ -116,7 +112,9 @@ function whole(value: unknown, where: string): number {
 }
 
 function oneOf<T extends string>(value: unknown, known: readonly T[], where: string, what: string): T {
-  if (typeof value !== 'string' || !known.includes(value as T)) return fail(where, `${what} "${String(value).slice(0, 40)}" is not one this app knows.`)
+  // Only text is quoted back: anything else in a file may not even turn into text.
+  if (typeof value !== 'string') return fail(where, `${what} must be text.`)
+  if (!known.includes(value as T)) return fail(where, `${what} "${value.slice(0, 40)}" is not one this app knows.`)
   return value as T
 }
 
@@ -329,8 +327,10 @@ export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
     if (question === undefined || question.kind === 'power' || question.kind === 'detected' || question.kind === 'seat') return fail(key, 'this desk has no written question by that name.')
     if (typeof answer !== 'string') return fail(question.label, 'must be text.')
     const most = question.kind === 'folder' ? 1024 : question.fills === 'project.name' ? LIMITS.projectName : LIMITS.projectGoal
-    if (answer.trim().length > most) return fail(question.label, `is longer than ${most} characters.`)
-    if (answer.trim() !== '') values[key] = answer.trim()
+    // What a person cannot see is dropped from what they wrote, and a one-line answer is one line. A folder's path is taken as it is.
+    const written = question.kind === 'folder' ? answer.trim() : question.kind === 'long-text' ? withoutUnseen(answer).trim() : withoutUnseen(answer).replace(/\s+/g, ' ').trim()
+    if (written.length > most) return fail(question.label, `is longer than ${most} characters.`)
+    if (written !== '') values[key] = written
   }
   for (const question of questions) {
     if ((question.kind === 'text' || question.kind === 'long-text' || question.kind === 'folder') && (question.required === true || question.fills === 'project.name') && values[question.id] === undefined) return fail(question.label, 'needs an answer.')
@@ -349,13 +349,15 @@ export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
     if (name.toLowerCase() === 'sparky') return fail(seat.name, 'cannot be given to a new agent called Sparky, who already coordinates every project.')
     const runtime = text(create['runtime'], `${seat.name}: what the agent runs on`, 60)
     const tokens = create['dailyTokens']
+    const model = typeof create['model'] === 'string' ? withoutUnseen(create['model']).replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+    const instructions = typeof create['instructions'] === 'string' ? withoutUnseen(create['instructions']).trim().slice(0, LIMITS.instructions) : ''
     if (tokens !== undefined && (typeof tokens !== 'number' || !Number.isInteger(tokens) || tokens < 0)) return fail(seat.name, 'has a daily limit that is not a whole number.')
     seats[key] = {
       create: {
         name,
         runtime,
-        ...(typeof create['model'] === 'string' && create['model'].trim() !== '' ? { model: create['model'].trim().slice(0, 200) } : {}),
-        ...(typeof create['instructions'] === 'string' && create['instructions'].trim() !== '' ? { instructions: create['instructions'].trim().slice(0, LIMITS.instructions) } : {}),
+        ...(model !== '' ? { model } : {}),
+        ...(instructions !== '' ? { instructions } : {}),
         ...(typeof tokens === 'number' && tokens > 0 ? { dailyTokens: tokens } : {}),
       },
     }

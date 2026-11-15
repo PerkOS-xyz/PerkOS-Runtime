@@ -7,6 +7,7 @@
  * really has, by their names: a line that names anything else proposes nothing.
  */
 import type { DeskCard } from './desks'
+import { withoutUnseen } from './unseen'
 
 export type SparkyAction =
   | { kind: 'open'; projectId: string; orgId: string; name: string }
@@ -15,12 +16,16 @@ export type SparkyAction =
 /** A project as Home knows it. */
 export interface KnownProject { projectId: string; orgId: string; name: string }
 
-const LINE = /^ACTION:\s*(open|start)\b[ \t]*(.*)$/i
-const same = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
+/** The words that open a proposal line, exactly as Sparky is told to write them: an answer's own "Action: ..." is not one. */
+const OPENS = 'ACTION:'
+const LINE = /^ACTION:\s*(open|start)\b[ \t]*(.*)$/
+/** A name as it is compared and shown: one line, nothing unseen, no quotes around it and no full stop after it. */
 const tidy = (value: string | undefined, most: number): string | undefined => {
-  const clean = (value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'“”]+|["'“”.]+$/g, '').trim()
+  const clean = withoutUnseen(value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'\u201c\u201d]+|["'\u201c\u201d.]+$/g, '').trim()
   return clean === '' ? undefined : clean.slice(0, most)
 }
+/** Two names are the same when they read the same: a project called "Acme Inc." is the one proposed as Acme Inc. */
+const same = (a: string, b: string): boolean => (tidy(a, 400) ?? '').toLowerCase() === (tidy(b, 400) ?? '').toLowerCase()
 
 /** What Sparky is told about proposing, with the desks this computer has. */
 export function actionBrief(desks: readonly DeskCard[]): string {
@@ -42,11 +47,13 @@ export function readAction(text: string, projects: readonly KnownProject[], desk
   const lines = text.split('\n')
   let last = lines.length - 1
   while (last >= 0 && lines[last]!.trim() === '') last--
-  const match = last < 0 ? null : LINE.exec(lines[last]!.trim())
+  // The verb may come in any case; the opening word may not.
+  const line = last < 0 ? '' : lines[last]!.trim()
+  const match = line.startsWith(OPENS) ? LINE.exec(OPENS + line.slice(OPENS.length).replace(/^(\s*)(open|start)\b/i, (_all, gap: string, verb: string) => gap + verb.toLowerCase())) : null
   if (match === null) return { text }
   const shown = lines.slice(0, last).join('\n').trimEnd()
   const rest = match[2] ?? ''
-  if (match[1]!.toLowerCase() === 'open') {
+  if (match[1] === 'open') {
     const name = tidy(rest, 200)
     const found = name === undefined ? [] : projects.filter(project => same(project.name, name))
     // Two projects of the same name, in two businesses: Sparky cannot say which, so it proposes neither.
@@ -67,9 +74,8 @@ export function withoutAction(text: string): string {
   while (last >= 0 && lines[last]!.trim() === '') last--
   if (last < 0) return text
   const line = lines[last]!.trim()
-  // Half written: "ACT", "ACTION", "ACTION: st" all stay out of sight until the answer is whole.
-  const upper = line.toUpperCase()
-  return upper.startsWith('ACTION:') || (line.length >= 3 && 'ACTION:'.startsWith(upper)) ? lines.slice(0, last).join('\n').trimEnd() : text
+  // Half written: "ACT", "ACTION", "ACTION: st" all stay out of sight until the answer is whole. Only in capitals, as he is told to write it.
+  return line.startsWith(OPENS) || (line.length >= 3 && OPENS.startsWith(line)) ? lines.slice(0, last).join('\n').trimEnd() : text
 }
 
 /** @returns the words on the button for a proposal. */

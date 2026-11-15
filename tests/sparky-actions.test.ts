@@ -9,7 +9,30 @@ describe('what Sparky proposes from Home', () => {
   it('opens a project this computer has, by its name', () => {
     expect(read('It is two tasks from done.\n\nACTION: open Cafe site')).toEqual({ text: 'It is two tasks from done.', action: { kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' } })
     // As a model writes it: other case, quotes, a full stop, blank lines after.
-    expect(read('Here it is.\naction:  OPEN  "cafe SITE".\n\n').action).toEqual({ kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' })
+    expect(read('Here it is.\nACTION:  OPEN  "cafe SITE".\n\n').action).toEqual({ kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' })
+    // A project is found by how its name reads: a full stop, quotes or a doubled space in the real name do not hide it.
+    const odd = [{ projectId: 'a', orgId: 'o1', name: 'Acme Inc.' }, { projectId: 'b', orgId: 'o1', name: 'My  App' }, { projectId: 'c', orgId: 'o1', name: '"Quoted"' }]
+    expect(readAction('ACTION: open Acme Inc.', odd, desks).action).toMatchObject({ projectId: 'a', name: 'Acme Inc.' })
+    expect(readAction('ACTION: open My App', odd, desks).action).toMatchObject({ projectId: 'b' })
+    expect(readAction('ACTION: open Quoted', odd, desks).action).toMatchObject({ projectId: 'c' })
+  })
+
+  it('keeps an answer\'s own last line that only looks like a proposal', () => {
+    // Sparky answers in plain words. A last line that starts with the word is advice, not a proposal: it stays.
+    for (const line of ['Action: start with the login page, then the checkout.', 'action: open the Cafe site board and approve the two tasks.', 'Action: open-source the SDK before the launch.', 'Action: open Cafe site']) {
+      expect(read(`Here is my advice.\n${line}`), line).toEqual({ text: `Here is my advice.\n${line}` })
+      expect(withoutAction(`Here is my advice.\n${line}`), line).toBe(`Here is my advice.\n${line}`)
+    }
+    // While it arrives, too: only the capitals he is told to write are held back.
+    expect(withoutAction('Here is my advice.\nAction: st')).toBe('Here is my advice.\nAction: st')
+    expect(withoutAction('Here is my advice.\nAct')).toBe('Here is my advice.\nAct')
+  })
+
+  it('drops what cannot be seen from a proposed name and goal', () => {
+    const unseen = String.fromCodePoint(0x200b)
+    const turned = String.fromCodePoint(0x202e)
+    expect(read(`ACTION: start Development | Cafe${unseen} site | ${turned}Guests can book.${unseen}`).action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development', name: 'Cafe site', goal: 'Guests can book' })
+    expect(read(`ACTION: open Cafe${unseen} site`).action).toMatchObject({ projectId: 'p1' })
   })
 
   it('starts a project from a desk, with the name and the goal that were talked through', () => {
