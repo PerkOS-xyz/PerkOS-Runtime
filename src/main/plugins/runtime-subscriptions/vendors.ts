@@ -780,4 +780,4 @@ export function reviewArgs(vendor: Vendor, input: ChatInput): { args: string[]; 
   if (vendor.id !== 'claude-code' && vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)
   return vendor.chat(input)
 }
-export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)
+export { supportsReview } from '../../../shared/review'
