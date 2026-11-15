@@ -1,10 +1,12 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
-import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile } from '../../../shared/contract'
+import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban } from 'lucide-react'
+import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
+import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
@@ -17,6 +19,9 @@ function ago(at: number): string {
   const hours = Math.round(minutes / 60)
   return hours < 24 ? `${hours} h` : `${Math.round(hours / 24)} d`
 }
+
+/** Where the window keeps whether Home's knowledge side is open. */
+const KNOWLEDGE_OPEN = 'perkos.home.knowledge'
 
 /** How many items each "pick up" list shows on Home. */
 const PICK = 3
@@ -31,12 +36,14 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
   bots: Bot[]
   orgs: Org[]
+  /** What this computer can think with, for the switch in Sparky's box. */
+  runtimes: RuntimeStatus[]
   history: ChatMessage[]
   live: LiveTurn | undefined
   notice: string | undefined
@@ -45,6 +52,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
+  /** Switch what Sparky thinks with. Left out where it cannot be changed. */
+  onModel?: (runtime: string, model: string) => void
   onSend: (text: string) => void
   onNewProject: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
@@ -70,11 +79,19 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   const elsewhere = read?.kind === 'start' && onDevice
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
+  // The knowledge side starts folded away, so the talk has the window; the person's choice is kept between visits.
+  const [knowledge, setKnowledge] = useState(() => { try { return window.localStorage.getItem(KNOWLEDGE_OPEN) === '1' } catch { return false } })
+  const showKnowledge = (open: boolean): void => {
+    setKnowledge(open)
+    try { window.localStorage.setItem(KNOWLEDGE_OPEN, open ? '1' : '0') } catch { /* The choice then lasts for this visit. */ }
+  }
   // Alone until the person says or opens something. An answer on its way always shows.
   const [talking, setTalking] = useState(false)
   useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
   const alone = sparky !== undefined && !talking && live === undefined
   const say = (text: string): void => { setTalking(true); onSend(text) }
+  // Where a live conversation stands, so his face shows that he listens or speaks.
+  const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
@@ -160,16 +177,16 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
       {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
-      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => setTalking(true)}><Network aria-hidden="true" />Map and notes</button>}
+      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => { setTalking(true); showKnowledge(true) }}><Network aria-hidden="true" />Map and notes</button>}
     </div>
   )
 
   return (
-    <main className="stage home" data-alone={alone}>
+    <main className="stage home" data-alone={alone} data-knowledge={alone ? undefined : knowledge ? 'open' : 'closed'}>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
-            <span className="home-sparky-face" data-live={live !== undefined}>
+            <span className="home-sparky-face" data-live={live !== undefined} data-talk={talkPhase}>
               <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 124 : 72} thinking={live !== undefined} />
             </span>
           )}
@@ -190,6 +207,9 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
+              liveTalk
+              onTalk={setTalkPhase}
+              foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               onSend={say}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}
@@ -201,8 +221,17 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
         {alone && pickUp}
       </section>
 
-      {!alone && (
+      {!alone && !knowledge && (
+        <aside className="home-map-rail" aria-label="What this computer knows">
+          <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
+            <PanelRightOpen size={18} aria-hidden="true" />
+            <span>Knowledge</span>
+          </button>
+        </aside>
+      )}
+      {!alone && knowledge && (
       <section className="home-map" data-side={side} aria-label="What this computer knows">
+        <button type="button" className="ghost home-map-fold" aria-expanded="true" aria-label="Minimize the knowledge graph and notes" title="Minimize" onClick={() => showKnowledge(false)}><PanelRightClose size={18} aria-hidden="true" /></button>
         <div className="home-map-tabs" role="group" aria-label="Show">
           <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
           <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>

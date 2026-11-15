@@ -23,13 +23,14 @@ let sent
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   opened = vi.fn(); started = vi.fn(); sent = vi.fn()
+  window.localStorage.clear()
   window.perkos = { desks: { list: async () => [{ id: 'development', version: 1, tier: 'public', name: 'Development', description: 'Build software.', seats: 3 }] }, knowledge: { scopes: async () => [] }, onEvent: () => () => {} }
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -53,8 +54,17 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   await act(async () => { container.querySelector('[data-say]').click() })
   expect(sent).toHaveBeenCalledExactlyOnceWith('Hello')
   expect(alone()).toBe('false')
-  expect(container.querySelector('.home-map')).not.toBeNull()
   expect(container.querySelector('[data-history]').textContent).toContain('It is two tasks from done.')
+  // The knowledge side starts folded away, so the talk has the window; one press opens it, another folds it, and the choice is kept.
+  expect(container.querySelector('.home-map')).toBeNull()
+  expect(container.querySelector('main').dataset.knowledge).toBe('closed')
+  await act(async () => { container.querySelector('.home-map-rail button').click() })
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  expect(container.querySelector('main').dataset.knowledge).toBe('open')
+  expect(window.localStorage.getItem('perkos.home.knowledge')).toBe('1')
+  await act(async () => { container.querySelector('.home-map-fold').click() })
+  expect(container.querySelector('.home-map')).toBeNull()
+  expect(window.localStorage.getItem('perkos.home.knowledge')).toBe('0')
 })
 
 it('opens on a press, and whenever an answer is on its way', async () => {
@@ -63,6 +73,8 @@ it('opens on a press, and whenever an answer is on its way', async () => {
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Map and notes'])
   await act(async () => { container.querySelector('.home-start[data-opens="map"]').click() })
   expect(alone()).toBe('false')
+  // Asked for by name, the map is there.
+  expect(container.querySelector('.home-map')).not.toBeNull()
 
   act(() => root.unmount()); root = createRoot(container)
   await home([], { chatId: 'sparky', turnId: 't', source: 'fake', text: 'On it.', tools: [], approvals: [] })
@@ -116,7 +128,7 @@ it('says what went wrong in the talk while Sparky is alone, where the talk is ou
 it('offers nothing from an answer that was cut short, and no desk on a paired phone or browser', async () => {
   // Stopped inside its last line: "Cafe" is another project than the one he was naming.
   const more = { ...summary, projects: [...summary.projects, { ...summary.projects[0], projectId: 'p2', name: 'Cafe' }] }
-  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={more} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={[{ role: 'user', content: 'Open it', at: 1 }, { role: 'assistant', content: 'Opening it.\nACTION: open Cafe', partial: true, at: 2 }]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
+  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={more} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={[{ role: 'user', content: 'Open it', at: 1 }, { role: 'assistant', content: 'Opening it.\nACTION: open Cafe', partial: true, at: 2 }]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
   await act(async () => { container.querySelector('.home-start[data-opens]').click() })
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
 

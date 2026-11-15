@@ -70,6 +70,13 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
     expect(host.querySelector('.app').dataset.railExpanded).toBe('false')
     expect(host.querySelector('.frame > main').textContent).toBe('Board')
+    // The PerkOS mark is the first thing in the sidebar, so it sits at the top left; the rail of icons keeps it.
+    expect(host.querySelector('.rail').firstElementChild.firstElementChild.className).toBe('wordmark')
+    // The logo alone, with no word beside it; the window's own title says PerkOS Runtime.
+    expect(host.querySelector('.wordmark').textContent).toBe('')
+    expect(host.querySelector('.wordmark img').alt).toBe('PerkOS')
+    expect(readFileSync('src/main/index.ts', 'utf8')).toContain("title: 'PerkOS Runtime'")
+    expect(readFileSync('src/renderer/src/styles.css', 'utf8')).not.toMatch(/data-rail-expanded='false'\] \.rail :is\(\.wordmark/)
     await act(async () => host.querySelector('.rail-toggle').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(true)
     await act(async () => host.querySelector('.wordmark').click())
@@ -79,5 +86,31 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('true')
     await act(async () => host.querySelector('.rail-backdrop').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(false)
+    // A wide window folds the sidebar into the rail of icons and opens it again; where it cannot, there is no button.
+    expect(host.querySelector('.rail-minimize')).toBeNull()
+    const onRailMinimized = vi.fn()
+    await act(async () => root.render(<AppShell {...props} railExpanded={false} onRailMinimized={onRailMinimized}><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railMinimized).toBeUndefined()
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-label')).toBe('Minimize the sidebar')
+    await act(async () => host.querySelector('.rail-minimize').click())
+    expect(onRailMinimized).toHaveBeenLastCalledWith(true)
+    await act(async () => root.render(<AppShell {...props} railExpanded={false} railMinimized onRailMinimized={onRailMinimized}><main>Board</main></AppShell>))
+    expect(host.querySelector('.app').dataset.railMinimized).toBe('true')
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-label')).toBe('Show the sidebar')
+    expect(host.querySelector('.rail-minimize').getAttribute('aria-expanded')).toBe('false')
+    await act(async () => host.querySelector('.rail-minimize').click())
+    expect(onRailMinimized).toHaveBeenLastCalledWith(false)
+    // Folded, it is the same rail of icons, with the mark still at its top.
+    expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \{ grid-template-columns: 60px minmax\(0, 1fr\); \}/)
+    expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \.rail \.wordmark \{ display: flex;/)
+    expect(css).not.toMatch(/data-rail-minimized='true'\] \.rail :is\(\.wordmark/)
+    // Folded, the build shows as the short commit, the user menu opens over what lies beside the rail, and the rail
+    // itself stays under a dialog's backdrop.
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-version-short { display: block; }")
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-version-full { display: none; }")
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-pop { z-index: 11; }")
+    expect(css).not.toMatch(/data-rail-minimized='true'\] > \.rail \{[^}]*z-index/)
+    // On Home the notes keep their own buttons clear of the corner the fold button takes.
+    expect(css).toContain('.home-map .kn { padding-top: 52px; }')
   } finally { await act(async () => root.unmount()) }
 })
