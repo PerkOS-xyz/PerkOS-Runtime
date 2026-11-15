@@ -47,6 +47,9 @@ it('meets the person with Sparky alone, and opens the talk with the first word',
   expect(alone()).toBe('true')
   expect(container.querySelector('[data-history]').textContent).toBe('')
   expect(container.querySelector('.home-map')).toBeNull()
+  // The knowledge side is there from the start, folded at the edge with the button that opens it.
+  expect(container.querySelector('.home-map-rail button').getAttribute('aria-label')).toBe('Show the knowledge graph and notes')
+  expect(container.querySelector('main').dataset.knowledge).toBe('closed')
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Our conversation', 'Map and notes'])
   // What there is to pick up stays one press away.
   expect(container.querySelector('.home-pick').textContent).toContain('Cafe site')
@@ -71,9 +74,20 @@ it('opens on a press, and whenever an answer is on its way', async () => {
   await home([])
   // Nothing was said before: there is no conversation to offer.
   expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?', 'Map and notes'])
+  // The knowledge side opens beside Sparky, by its own button or by name, and he stays alone; it folds again from its corner.
+  await act(async () => { container.querySelector('.home-map-rail button').click() })
+  expect(alone()).toBe('true')
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  expect(container.querySelector('.home-map-rail')).toBeNull()
+  expect(buttons()).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
+  await act(async () => { container.querySelector('.home-map-fold').click() })
+  expect(container.querySelector('.home-map')).toBeNull()
   await act(async () => { container.querySelector('.home-start[data-opens="map"]').click() })
+  expect(alone()).toBe('true')
+  expect(container.querySelector('.home-map')).not.toBeNull()
+  // The first word opens the talk, and the knowledge side stays as the person left it.
+  await act(async () => { container.querySelector('[data-say]').click() })
   expect(alone()).toBe('false')
-  // Asked for by name, the map is there.
   expect(container.querySelector('.home-map')).not.toBeNull()
 
   act(() => root.unmount()); root = createRoot(container)
