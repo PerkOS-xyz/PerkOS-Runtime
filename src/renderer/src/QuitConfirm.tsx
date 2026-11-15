@@ -5,6 +5,8 @@ declare global {
     runtimeLifecycle?: {
       onQuit: (listener: (count: number | null) => void) => () => void
       answer: (accepted: boolean) => void
+      /** A menu of the app asked for a place in the window: `settings` or `help`. */
+      onGo?: (listener: (place: string) => void) => () => void
     }
   }
 }

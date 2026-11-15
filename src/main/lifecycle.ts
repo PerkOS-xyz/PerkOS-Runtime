@@ -1,4 +1,4 @@
-import { app, type BrowserWindow, ipcMain, Menu, nativeImage, Tray } from 'electron'
+import { app, type BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions, nativeImage, Tray } from 'electron'
 
 /** Window visibility never owns the core's lifetime. Only an accepted quit does. */
 export function keepRunning(window: BrowserWindow, options: {
@@ -6,6 +6,8 @@ export function keepRunning(window: BrowserWindow, options: {
   count: () => number
   subscribe: (update: () => void) => () => void
   dispose: () => Promise<void>
+  /** More entries for the icon's menu, between Open and Quit. */
+  places?: MenuItemConstructorOptions[]
 }): void {
   let quitting = false
   let asking = false
@@ -22,6 +24,7 @@ export function keepRunning(window: BrowserWindow, options: {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label, enabled: false },
       { label: 'Open', click: open },
+      ...(options.places ?? []),
       { type: 'separator' },
       { label: 'Quit', click: () => app.quit() },
     ]))

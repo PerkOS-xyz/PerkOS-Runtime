@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld('runtimeLifecycle', {
     return () => ipcRenderer.removeListener('perkos:quit-request', handler)
   },
   answer: (accepted: boolean) => ipcRenderer.send('perkos:quit-answer', accepted),
+  /** A menu of the app asked for a place in the window. */
+  onGo: (listener: (place: string) => void) => {
+    const handler = (_event: IpcRendererEvent, place: string): void => listener(place)
+    ipcRenderer.on('perkos:go', handler)
+    return () => ipcRenderer.removeListener('perkos:go', handler)
+  },
 })
 
 // Speech deliberately has no remote transport.

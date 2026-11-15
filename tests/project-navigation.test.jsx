@@ -11,7 +11,7 @@ vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null })
 vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ speaker, history }) => <div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div> }))
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
-vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: () => null }))
+vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ tab }) => <i data-settings={tab} /> }))
 vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: () => null }))
@@ -318,6 +318,45 @@ it('keeps an agent of a linked computer picked while that computer does not list
   expect(container.querySelector('.chats-pane h2')).toBeNull()
   expect(shown().dataset.conversation).toBe('sparky')
   expect(chatRows()[0].getAttribute('aria-current')).toBe('true')
+})
+it('goes to Settings and to Sparky on Home when a menu of the app asks, and not during the first run', async () => {
+  let go
+  window.runtimeLifecycle = { onQuit: () => () => {}, answer: () => {}, onGo: listener => { go = listener; return () => {} } }
+  const current = () => container.querySelector('.rail-tab[aria-current="page"]')?.textContent ?? ''
+  try {
+    await start()
+    expect(current()).toContain('Home')
+    await act(async () => { go('settings') })
+    // Settings shows, on its first tab, and it is no section of the sidebar.
+    expect(container.querySelector('[data-settings="models"]')).not.toBeNull()
+    expect(current()).toBe('')
+    await act(async () => { go('help') })
+    expect(container.querySelector('[data-settings]')).toBeNull()
+    expect(current()).toContain('Home')
+    await act(async () => { go('elsewhere') })
+    expect(current()).toContain('Home')
+
+    // Asked for while the welcome is still up, as right after the app starts: it opens once the app shows.
+    act(() => root.unmount())
+    root = createRoot(container)
+    await act(async () => { root.render(<App />) })
+    await act(async () => { go('settings') })
+    expect(container.querySelector('[data-settings]')).toBeNull()
+    await act(async () => { vi.advanceTimersByTime(10001) })
+    expect(container.querySelector('[data-settings="models"]')).not.toBeNull()
+
+    // The first run has no Settings to show yet: a menu asked for is left alone, and the app opens on Home after it.
+    act(() => root.unmount()); root = undefined
+    profileSays = { name: 'Person', introduced: false }
+    await start()
+    await act(async () => { go('settings') })
+    expect(container.querySelector('[data-names]')).not.toBeNull()
+    await act(async () => { container.querySelector('[data-names]').click() })
+    expect(container.querySelector('[data-settings]')).toBeNull()
+    expect(current()).toContain('Home')
+  } finally {
+    delete window.runtimeLifecycle
+  }
 })
 it('shows Chat under the sections of the open business, outside its group', async () => {
   await openChat()
