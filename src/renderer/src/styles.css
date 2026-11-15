@@ -95,7 +95,7 @@ button { cursor: pointer; }
   -webkit-app-region: drag;
 }
 
-.wordmark img { height: 24px; width: auto; display: block; }
+.wordmark img { height: 36px; width: auto; display: block; }
 
 .wordmark span { font-family: var(--font-mono); font-size: 11px; color: var(--ember-soft); letter-spacing: 0.08em; text-transform: uppercase; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--off); }
@@ -2165,7 +2165,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app .user-name, .app .user-chevron { display: block; }
   .app .rail .rail-projects-group { display: flex; }
   /* The rail of icons keeps the PerkOS mark at its top: the image is cut to the mark, without the name. */
-  .app[data-rail-expanded='false'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 29px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-expanded='false'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 43px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
   .app[data-rail-expanded='false'] .rail .wordmark img { flex: none; max-width: none; }
   .app[data-rail-expanded='false'] .rail .wordmark span { display: none; }
   .app[data-rail-expanded='false'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
@@ -2440,7 +2440,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app[data-rail-minimized='true'] .rail-minimize { width: 100%; height: 34px; margin: 0 0 18px; border-color: var(--line); }
   .app[data-rail-minimized='true'] .rail-tabs, .app[data-rail-minimized='true'] .rail-tabs-home { margin: 0 0 16px; padding: 0; border: 0; }
   .app[data-rail-minimized='true'] .user-pop { left: 0; right: auto; min-width: 220px; }
-  .app[data-rail-minimized='true'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 29px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-minimized='true'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 43px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
   .app[data-rail-minimized='true'] .rail .wordmark img { flex: none; max-width: none; }
   .app[data-rail-minimized='true'] .rail .wordmark span { display: none; }
   .app[data-rail-minimized='true'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }

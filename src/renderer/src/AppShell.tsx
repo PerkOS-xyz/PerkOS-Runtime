@@ -53,7 +53,7 @@ export function AppShell({ railExpanded, onRailExpanded, railMinimized = false, 
       <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
         {/* The PerkOS mark is always the first thing at the top left, and always goes Home. */}
         <div className="rail-head">
-          <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
+          <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /></button>
           <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => onRailExpanded(!railExpanded)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
           {/* A wide window folds the sidebar into the same rail of icons, and back. */}
           {onRailMinimized !== undefined && <button type="button" className="rail-minimize ghost" title={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-label={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-expanded={!railMinimized} aria-controls="app-sidebar" onClick={() => onRailMinimized(!railMinimized)}>{railMinimized ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>}

@@ -72,6 +72,10 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.frame > main').textContent).toBe('Board')
     // The PerkOS mark is the first thing in the sidebar, so it sits at the top left; the rail of icons keeps it.
     expect(host.querySelector('.rail').firstElementChild.firstElementChild.className).toBe('wordmark')
+    // The logo alone, with no word beside it; the window's own title says PerkOS Runtime.
+    expect(host.querySelector('.wordmark').textContent).toBe('')
+    expect(host.querySelector('.wordmark img').alt).toBe('PerkOS')
+    expect(readFileSync('src/main/index.ts', 'utf8')).toContain("title: 'PerkOS Runtime'")
     expect(readFileSync('src/renderer/src/styles.css', 'utf8')).not.toMatch(/data-rail-expanded='false'\] \.rail :is\(\.wordmark/)
     await act(async () => host.querySelector('.rail-toggle').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(true)
