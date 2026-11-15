@@ -36,10 +36,12 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, projectsElsewhere, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
+  /** The person has projects on a linked computer, which the summary of this one does not hold. */
+  projectsElsewhere?: boolean
   bots: Bot[]
   orgs: Org[]
   /** What this computer can think with, for the switch in Sparky's box. */
@@ -108,9 +110,11 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
   const projects = summary?.projects.slice(0, PICK) ?? []
   const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
   const anything = review.length > 0 || projects.length > 0 || chats.length > 0
-  // The first day lasts until there is a project: nothing needs the person yet, so the starts are the ones that
-  // make sense before any work exists. While the summary is on its way, Home shows its usual self.
-  const firstDay = summary !== undefined && summary.projects.length === 0
+  // The first day lasts while there is no project, here or on a linked computer: nothing needs the person yet, so
+  // the starts are the ones that make sense before any work exists. While the summary is on its way the question
+  // is the usual one, and the start that differs keeps its place without showing: nothing moves or turns into
+  // another button under the pointer when the summary arrives.
+  const firstDay = summary !== undefined && summary.projects.length === 0 && projectsElsewhere !== true
   const nodes = summary?.graph.nodes ?? []
   const count = (test: (node: GraphNode) => boolean): number => nodes.filter(test).length
   const plural = (value: number, one: string, many = `${one}s`): string => `${value} ${value === 1 ? one : many}`
@@ -186,7 +190,9 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, lacks
       {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
       <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />{firstDay ? 'Start a project' : 'Start a new project'}</button>
       {/* Agents are made at a computer: a paired phone or browser is not offered one. */}
-      {firstDay
+      {summary === undefined
+        ? <button type="button" className="home-start" disabled aria-hidden="true" style={{ visibility: 'hidden' }}>What needs me today?</button>
+        : firstDay
         ? !onDevice && <button type="button" className="home-start" onClick={onNewAgent}><UserPlus aria-hidden="true" />Add an agent</button>
         : <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>}
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>

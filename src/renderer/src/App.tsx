@@ -742,6 +742,7 @@ export function App() {
             profile={profile}
             sparky={sparky}
             summary={summary}
+            projectsElsewhere={projectsElsewhere(allProjects).length > 0}
             bots={bots}
             orgs={orgs}
             runtimes={runtimes}
