@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
@@ -119,6 +119,10 @@ describe('home', () => {
     await until(() => ctx.chats.history(sparky.id).length === 4)
     expect(told(1)).toContain('called Maria.')
     expect(told(1)).not.toContain('called Ana')
+    // With a computer linked, he is told that its projects count on Home and are not in his list.
+    expect(told(1)).not.toContain('Other computers are linked')
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'studio', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+    expect(ctx.home.sparkyBrief('echo')).toContain('Other computers are linked to this one. Their projects are not in the list above')
     // It is Sparky's alone: another agent is told nothing about the person.
     ctx.chats.send(scout.id, 'hello')
     await until(() => ctx.chats.history(scout.id).length === 2)

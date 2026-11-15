@@ -94,6 +94,8 @@ export class Home extends Service {
       ...(about === '' ? [] : [about]),
       'You are on Home, where the person starts the day. You coordinate every business they run on this computer:',
       businesses.join('\n'),
+      // Home counts the projects of linked computers when it picks its buttons, and he does not see them here.
+      ...((this.ctx.get('nodes')?.list().length ?? 0) === 0 ? [] : ['Other computers are linked to this one. Their projects are not in the list above, and Home counts them: when one of them has a project, Home shows its usual buttons.']),
       review.length === 0 ? 'Nothing is waiting for the person\'s review.' : `Waiting for the person's review:\n${review.join('\n')}`,
       'Help them pick up a project (where it stands and what is next), start a new one (help them name it and set a goal), or just answer their questions. Answer in plain text, without Markdown.',
       // What Sparky may propose: the person presses the button, and a new project still goes through its desk's questions.
