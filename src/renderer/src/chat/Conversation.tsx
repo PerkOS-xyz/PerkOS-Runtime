@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
-import { AudioLines, Volume2, VolumeX } from 'lucide-react'
+import { ArrowUp, AudioLines, Square, Volume2, VolumeX } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
 import { DictationControl } from './DictationButton'
@@ -286,8 +286,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
             </button>
           )}
           {live !== undefined
-            ? <button type="button" className="ghost" onClick={onStop}>Stop</button>
-            : <button type="button" className="primary" onClick={send} disabled={draft.trim() === ''}>Send</button>}
+            ? <button type="button" className="ghost send-stop" aria-label="Stop" title="Stop the answer" onClick={onStop}><Square size={14} aria-hidden="true" /></button>
+            : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={draft.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>}
           {foot !== undefined && <div className="composer-foot">{foot}</div>}
         </div>
       </div>

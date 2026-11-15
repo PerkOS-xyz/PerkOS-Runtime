@@ -176,7 +176,9 @@ it('lets the person write while it is on, and offers nothing where the computer 
     Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(box, 'Typed instead')
     box.dispatchEvent(new Event('input', { bubbles: true }))
   })
-  await press([...container.querySelectorAll('button')].find(each => each.textContent === 'Send'))
+  // Send is an arrow, named for those who cannot see it.
+  expect(button('Send').textContent).toBe('')
+  await press(button('Send'))
   expect(sent).toHaveBeenCalledExactlyOnceWith('Typed instead')
   expect(mic.cancel).toHaveBeenCalled()
   expect(line()).toBe('Sparky is answering.')
