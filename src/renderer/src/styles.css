@@ -2450,3 +2450,19 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app[data-rail-minimized='true'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
   .app[data-rail-minimized='true'] .user-row { display: flex; justify-content: center; padding: 8px 0; }
 }
+
+/* Home's knowledge side folds into a slim strip at the right, and starts that way: the talk has the window. */
+.stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr) 46px; }
+.home[data-knowledge='closed'] .home-sparky { align-items: center; }
+.home[data-knowledge='closed'] .home-sparky > * { width: min(900px, 100%); }
+.home-map-rail { display: flex; flex-direction: column; align-items: center; padding: 14px 0; min-height: 0; border-left: 1px solid var(--line); }
+.home-map-rail button { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 8px 6px; border-color: transparent; color: var(--text-faint); }
+.home-map-rail button:hover { color: var(--text); border-color: var(--line-strong); }
+.home-map-rail span { writing-mode: vertical-rl; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; }
+.home-map-fold { position: absolute; top: 12px; right: 12px; z-index: 4; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-color: transparent; color: var(--text-faint); }
+.home-map-fold:hover { color: var(--text); border-color: var(--line-strong); }
+.home-map .home-legend { top: 52px; }
+@media (max-width: 720px) {
+  .stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr); }
+  .home-map-rail { display: none; }
+}
