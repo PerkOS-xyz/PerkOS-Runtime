@@ -102,8 +102,8 @@ interface Device {
 /** How far the clock of a computer that proves its key may be from this one's. */
 const PROOF_SKEW_MS = 120_000
 
-/** How many proofs are remembered so that none is taken twice. */
-const MAX_PROOFS = 2000
+/** How many proofs of one computer are remembered so that none is taken twice. */
+const MAX_PROOFS = 500
 
 /**
  * What a computer let in by the account is told when it asks for a connection without proving it holds its key.
@@ -443,6 +443,7 @@ export class RemoteAccess {
   revoke(deviceId: string): RemoteStatus {
     writeJson(this.devicesFile, this.devices().filter(device => device.id !== deviceId))
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
+    this.proofs.delete(deviceId)
     for (const client of this.sockets.clients) {
       if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.close(4401, 'Unpaired')
     }
@@ -574,22 +575,29 @@ export class RemoteAccess {
     })
   }
 
-  /** The proofs taken in the last minutes, by their id, with when each may be forgotten. */
-  private readonly proofs = new Map<string, number>()
+  /**
+   * The proofs taken in the last minutes, for each computer that proves its key: each by its id, with when it may
+   * be forgotten. Kept apart for each computer, so that one of them cannot fill the room of the others.
+   */
+  private readonly proofs = new Map<string, Map<string, number>>()
 
   /**
-   * Whether a request carries a proof that the computer holding this key made it: signed with the key, for this
-   * way of asking and this page, just now, and not seen before.
+   * Whether a request carries a proof that the computer holding this key made it, for this computer: signed with
+   * the key, naming this computer, for this way of asking and this page, just now, and not seen before.
    * @param request - the request.
-   * @param key - the key the device showed when it was let in.
+   * @param device - the computer, with the key it showed when it was let in.
    * @param page - the page asked, such as `/ticket`.
    */
-  private proves(request: IncomingMessage, key: PublicJwk, page: string): boolean {
+  private proves(request: IncomingMessage, device: Device & { key: PublicJwk }, page: string): boolean {
     const header = request.headers['dpop']
-    const said = signedBy(typeof header === 'string' ? header : undefined, key, 'dpop+jwt')
+    const said = signedBy(typeof header === 'string' ? header : undefined, device.key, 'dpop+jwt')
     if (said === undefined) return false
-    const { htm, htu, iat, jti } = said
+    const { htm, htu, iat, jti, aud } = said
     if (htm !== request.method || typeof htu !== 'string' || typeof iat !== 'number' || typeof jti !== 'string' || jti === '' || jti.length > 100) return false
+    // Made for this computer and no other: that computer sends a proof to each one it is linked to, and one of
+    // them, or someone listening on the network, must not be able to use it here.
+    const self = this.ctx.get('nodes')?.self().id
+    if (self === undefined || aud !== self) return false
     try {
       if (new URL(htu).pathname !== page) return false
     } catch {
@@ -597,11 +605,14 @@ export class RemoteAccess {
     }
     const now = Date.now()
     if (Math.abs(now - iat * 1000) > PROOF_SKEW_MS) return false
-    for (const [id, until] of this.proofs) if (until <= now) this.proofs.delete(id)
+    const taken = this.proofs.get(device.id) ?? new Map<string, number>()
+    for (const [id, until] of taken) if (until < now) taken.delete(id)
     // Taken once: the same proof sent again is someone else's copy of it. With no room to remember another, none
     // is taken, rather than one that could then be used twice.
-    if (this.proofs.has(jti) || this.proofs.size >= MAX_PROOFS) return false
-    this.proofs.set(jti, now + 2 * PROOF_SKEW_MS)
+    if (taken.has(jti) || taken.size >= MAX_PROOFS) return false
+    // Remembered a little longer than a proof stays in time, so that none is forgotten while it could still be used.
+    taken.set(jti, now + 2 * PROOF_SKEW_MS + 1000)
+    this.proofs.set(device.id, taken)
     return true
   }
 
@@ -610,17 +621,6 @@ export class RemoteAccess {
     if (!nearby(request.socket.remoteAddress)) return undefined
     const header = request.headers.authorization
     return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)
-  }
-
-  /**
-   * Who a request comes from. The token travels in a header, never in the address: addresses end up in a browser's
-   * history and in logs, and this token does not expire.
-   * @returns the device, or undefined when the request names none.
-   */
-  private authorize(request: IncomingMessage): string | undefined {
-    const device = this.named(request)
-    // A computer the account has not confirmed for too long is known and not served.
-    return device === undefined || this.unconfirmed(device) ? undefined : device.id
   }
 
   /** @returns a ticket that opens one connection for this device, soon. */
@@ -763,7 +763,7 @@ export class RemoteAccess {
       else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
       // Not 401, which that computer takes for being unpaired for good: one on a version from before this, or
       // with its clock off, keeps the link and is let in when it can prove its key.
-      else if (device.key !== undefined && !this.proves(request, device.key, '/ticket')) response.writeHead(403, headers).end(JSON.stringify({ error: NEEDS_KEY, proof: true }))
+      else if (device.key !== undefined && !this.proves(request, { ...device, key: device.key }, '/ticket')) response.writeHead(403, headers).end(JSON.stringify({ error: NEEDS_KEY, proof: true }))
       else response.writeHead(200, headers).end(JSON.stringify(this.ticket(device.id)))
       return
     }
@@ -917,7 +917,10 @@ export class RemoteAccess {
         return
       }
       // The computer the account knows it as: its name and node id are the ones it signed in with.
-      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, waiting.peer.jwk))
+      // Its key is kept, and asked for with every connection, when it says in what it signed that it will prove
+      // it each time. A computer on a version from before that says nothing of it, and is let in by its token as
+      // it expects: with the key kept, it would be left with a link that never opens.
+      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, said['proves'] === true ? waiting.peer.jwk : undefined))
       return
     }
 
