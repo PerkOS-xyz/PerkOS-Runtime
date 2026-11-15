@@ -31,7 +31,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} projectsElsewhere={more.projectsElsewhere} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -202,7 +202,7 @@ it('offers the first day its own starts until there is a project', async () => {
   const empty = { ...summary, projects: [] }
   const question = () => container.querySelector('.home-sparky-head p').textContent
   const project = vi.fn(); const agent = vi.fn()
-  await home([], undefined, { summary: empty, onNewProject: project, onNewAgent: agent })
+  await home([], undefined, { summary: empty, firstDay: true, onNewProject: project, onNewAgent: agent })
   expect(question()).toBe('What should we work on first?')
   // "What needs me today?" has nothing to say before any work exists: an agent can be made instead.
   expect(buttons()).toEqual(['Start a project', 'Add an agent', 'What can you do?', 'Map and notes'])
@@ -217,25 +217,22 @@ it('offers the first day its own starts until there is a project', async () => {
 
   // Agents are made at a computer: a paired phone or browser is offered the other two.
   act(() => root.unmount()); root = createRoot(container)
-  await home([], undefined, { summary: empty, onDevice: true })
+  await home([], undefined, { summary: empty, firstDay: true, onDevice: true })
   expect(buttons().slice(0, 2)).toEqual(['Start a project', 'What can you do?'])
   expect(buttons()).not.toContain('Add an agent')
 
-  // From the first project on, here or on a linked computer, Home is its usual self.
-  for (const more of [{ summary }, { summary: empty, projectsElsewhere: true }]) {
+  // The app says which day it is, and Home does not wait for what there is to pick up to show its starts: they
+  // are the same before and after it arrives, so nothing changes under the pointer.
+  for (const firstDay of [true, false]) {
     act(() => root.unmount()); root = createRoot(container)
-    await home([], undefined, more)
-    expect(question()).toBe('What should we work on?')
-    expect(buttons().slice(0, 3)).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
+    await home([], undefined, { summary: undefined, firstDay })
+    const before = [question(), ...buttons()]
+    await home([], undefined, { summary: firstDay ? empty : summary, firstDay })
+    expect([question(), ...buttons()]).toEqual(before)
+    expect(before.slice(0, 3)).toEqual(firstDay ? ['What should we work on first?', 'Start a project', 'Add an agent'] : ['What should we work on?', 'Start a new project', 'What needs me today?'])
   }
-  // While what there is to pick up is still on its way, the start that differs keeps its place without showing
-  // or working: nothing moves, and no button turns into another under the pointer, when it arrives.
+  // A summary with no project of this computer is not a first day by itself: the work may be on a linked computer.
   act(() => root.unmount()); root = createRoot(container)
-  await home([], undefined, { summary: undefined })
-  expect(question()).toBe('What should we work on?')
+  await home([], undefined, { summary: empty })
   expect(buttons().slice(0, 3)).toEqual(['Start a new project', 'What needs me today?', 'What can you do?'])
-  const held = container.querySelectorAll('.home-start')[1]
-  expect([held.style.visibility, held.disabled, held.getAttribute('aria-hidden')]).toEqual(['hidden', true, 'true'])
-  await act(async () => { held.click() })
-  expect(sent).toHaveBeenCalledOnce()
 })

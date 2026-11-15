@@ -20,7 +20,7 @@ vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, projectsElsewhere, lacksModel }) => <><button type="button" data-home-agent data-elsewhere-work={String(projectsElsewhere)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
@@ -42,6 +42,8 @@ let container
 let profileSays = { name: 'Person' }
 /** The agents on this computer. */
 let team = []
+/** The projects on this computer, of every business. */
+let ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]
 /** What this computer can think with. */
 let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 /** How this computer answers when asked for an agent's messages; none by default. */
@@ -66,7 +68,7 @@ async function start(saved, unknown = false, overrides = {}) {
     runtimes: { list: resolved(thinksWith), refresh: resolved([]) },
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
-    projects: { list: resolved([{ id: 'p', orgId: 'perkos', name: 'Runtime' }]), chat: { history: resolved([]) } },
+    projects: { list: resolved(ownProjects), chat: { history: resolved([]) } },
     tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
     chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved({}) },
     folders: { info: resolved({}) },
@@ -79,7 +81,7 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -200,8 +202,6 @@ it('opens a conversation of the open project from its section in the sidebar', a
 it('opens a project that lives only on another computer without leaving the open business', async () => {
   // It carries that computer's own business, which this one does not have.
   await start(undefined, false, { projectId: 'r', orgId: 'remote-org', nodes: [{ nodeId: 'studio', name: 'Studio', short: 'Studio', orgId: 'remote-org', state: 'idle', offline: false }] })
-  // Home is told that there is work on a linked computer: it is not this person's first day.
-  expect(container.querySelector('[data-home-agent]').dataset.elsewhereWork).toBe('true')
   await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true })) })
   const page = () => container.querySelector('[data-projects-page]')
   expect(page().dataset.org).toBe('default')
@@ -317,11 +317,28 @@ it('puts the picked agent back when Chat is left and opened again', async () => 
   expect(shown().textContent).toBe('mia says')
   expect(chatRows()[2].getAttribute('aria-current')).toBe('true')
 })
+it('tells Home it is the first day while there is no project, here or on a linked computer', async () => {
+  const firstDay = () => container.querySelector('[data-home-agent]').dataset.firstDay
+  // A project of any business on this computer: not the first day, whatever business is open.
+  await start()
+  expect(firstDay()).toBe('false')
+  act(() => root.unmount())
+  // No project on this computer, and none on a linked one.
+  ownProjects = []
+  await start()
+  expect(firstDay()).toBe('true')
+  // The first project ends it at once.
+  await act(async () => { listeners.forEach(fn => fn({ type: 'projects', projects: [{ id: 'new', orgId: 'default', name: 'Site' }] })) })
+  expect(firstDay()).toBe('false')
+  act(() => root.unmount())
+  // No project on this computer, but one that lives on a linked computer: the work is there.
+  await start(undefined, false, { projectId: 'r', orgId: 'remote-org', nodes: [{ nodeId: 'studio', name: 'Studio', short: 'Studio', orgId: 'remote-org', state: 'idle', offline: false }] })
+  expect(firstDay()).toBe('false')
+})
+
 it('opens the form for a new agent from Home, and that agent\'s chat once it is saved', async () => {
   await start()
   expect(container.querySelector('[data-save-agent]')).toBeNull()
-  // A project with a board here is not work elsewhere.
-  expect(container.querySelector('[data-home-agent]').dataset.elsewhereWork).toBe('false')
   await act(async () => { container.querySelector('[data-home-agent]').click() })
   expect(container.querySelector('[data-save-agent]')).not.toBeNull()
   await act(async () => { container.querySelector('[data-save-agent]').click() })
