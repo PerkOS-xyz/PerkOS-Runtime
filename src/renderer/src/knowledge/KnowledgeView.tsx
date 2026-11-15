@@ -191,7 +191,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
               <Info aria-hidden="true" />About PerkOS
             </button>
           )}
-          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setAbout(false); setDraft({ title: '', category: filter ?? '', body: '' }) }}>
+          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setAbout(false); setDraft(writing => writing ?? { title: '', category: filter ?? '', body: '' }) }}>
             <Plus aria-hidden="true" />New note
           </button>
         </div>

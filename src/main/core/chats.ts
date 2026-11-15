@@ -43,8 +43,8 @@ export interface ChatThread {
   id: string
   /** The agent who answers first. */
   botId: string
-  /** Context added to a speaker's instructions, read as its answer starts. */
-  brief?: (botId: string) => string
+  /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
+  brief?: (botId: string, runs?: string) => string
   /** Several agents speak here: answers carry their author, and each speaker reads the conversation as a transcript. */
   shared?: boolean
   /** In a shared conversation: who answers after the first speaker, from the person's message and that answer. */
@@ -101,7 +101,7 @@ export class Chats extends Service {
   private readonly runningFile: string
   private readonly githubEpochs = new Map<string, number>()
   private readonly running = new Map<string, AbortController>()
-  private readonly briefs = new Set<(bot: Bot, asked: string) => string>()
+  private readonly briefs = new Set<(bot: Bot, asked: string, runs: string) => string>()
   /** Approvals asked by a runtime's own coding agent (such as Claude Code) that the person has not answered yet. */
   private readonly pendingApprovals = new Map<string, (allow: boolean, why?: string) => void>()
   /** Who could answer an approval: each says whether someone it knows of can, right now. */
@@ -315,26 +315,26 @@ export class Chats extends Service {
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
   send(botId: string, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
-    return this.converse({ id: botId, botId, brief: () => this.ownBrief(botId, text) }, text, messageId)
+    return this.converse({ id: botId, botId, brief: (_speaker, runs) => this.ownBrief(botId, text, runs) }, text, messageId)
   }
 
   /**
    * Add context to every turn of agents' own chats, such as what Sparky knows
    * about the person's businesses.
    * @param provider - context for an agent, empty for none. It is given what the person just wrote, for
-   *   context that depends on the question.
+   *   context that depends on the question, and the runtime that answers this turn.
    * @returns a disposer that removes it.
    */
-  brief(provider: (bot: Bot, asked: string) => string): () => void {
+  brief(provider: (bot: Bot, asked: string, runs: string) => string): () => void {
     this.briefs.add(provider)
     return () => {
       this.briefs.delete(provider)
     }
   }
 
-  private ownBrief(botId: string, asked: string): string {
+  private ownBrief(botId: string, asked: string, runs?: string): string {
     const bot = this.ctx.bots.get(botId)
-    return bot === undefined ? '' : [...this.briefs].map(provider => provider(bot, asked)).filter(part => part !== '').join('\n\n')
+    return bot === undefined ? '' : [...this.briefs].map(provider => provider(bot, asked, runs ?? bot.runtime)).filter(part => part !== '').join('\n\n')
   }
 
   /**
@@ -415,7 +415,7 @@ export class Chats extends Service {
       return ''
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
-      const brief = thread.brief?.(botId) ?? ''
+      const brief = thread.brief?.(botId, runtime.id) ?? ''
       return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
@@ -439,7 +439,7 @@ export class Chats extends Service {
     let failure: string | undefined
     try {
       // The conversation's context goes after the agent's own instructions.
-      const brief = thread.brief?.(botId) ?? ''
+      const brief = thread.brief?.(botId, runtime.id) ?? ''
       const speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
       const history = this.history(chatId)
       const messages = shared

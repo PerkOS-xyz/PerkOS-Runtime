@@ -61,6 +61,10 @@ it('gives way to a new note, keeps a note being written, and is offered with the
   expect(container.querySelector('#kn-body')).toBeNull()
   await act(async () => { button('Back').click() })
   expect(container.querySelector('#kn-body').value).toBe('Ana prefers short updates.')
+  // New note pressed from About does not start over what was being written.
+  await act(async () => { button('About PerkOS').click() })
+  await act(async () => { button('New note').click() })
+  expect(container.querySelector('#kn-body').value).toBe('Ana prefers short updates.')
   // A project's knowledge is that project's: the handbook is about the app.
   await show({ id: 'project:p', kind: 'project', label: 'Launch day' })
   expect(button('About PerkOS')).toBeUndefined()

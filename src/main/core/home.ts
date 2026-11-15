@@ -11,7 +11,7 @@
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
-import { handbookBrief } from '../../shared/handbook'
+import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 import type {} from './coordinator'
@@ -33,33 +33,30 @@ const shorten = (text: string, length = 120): string => {
   return flat.length <= length ? flat : `${flat.slice(0, length - 1)}…`
 }
 
-/**
- * The most of the handbook a model run by Ollama is given: what always applies and the one closest section. Ollama
- * refuses a turn that may not fit its model's window, and some of its models have a small one.
- */
-const SMALL_WINDOW_ROOM = 4500
-
 export class Home extends Service {
   static readonly inject = ['orgs', 'bots', 'chats', 'projects', 'runtimes']
 
   constructor(ctx: Context) {
     super(ctx, 'home')
-    ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
     // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
-    ctx.effect(() => ctx.chats.brief((bot, asked) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked) : '')))
+    // It goes first: where it is the whole handbook it never changes, and a model server keeps what it already read.
+    ctx.effect(() => ctx.chats.brief((bot, asked, runs) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked, runs) : '')))
+    ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
   }
 
   /**
-   * What Sparky is given about the app for one question: the handbook's first block and the sections the
-   * question touches. A question that only makes sense after the one before it brings that one's sections.
+   * What Sparky is given about the app for one question: the whole handbook where what answers has room for it,
+   * else its first block and the sections the question touches. A question that only makes sense after an
+   * earlier one brings that one's sections.
    * @param sparky - Sparky, whose own chat it is.
    * @param asked - what the person just wrote.
+   * @param runs - the runtime that answers this turn: the built-in model gives way to Ollama when it is not ready.
    */
-  aboutTheApp(sparky: Bot, asked: string): string {
+  aboutTheApp(sparky: Bot, asked: string, runs: string = sparky.runtime): string {
     const said = this.ctx.chats.history(sparky.id).filter(message => message.role === 'user').map(message => message.content.trim())
     // The chat already holds the message being answered: what came before it is what the talk was about.
     if (said.at(-1) === asked.trim()) said.pop()
-    return handbookBrief(asked, said.reverse().slice(0, 3), sparky.runtime === 'ollama' ? SMALL_WINDOW_ROOM : Infinity)
+    return handbookFor(runs, asked, said.reverse().slice(0, 3), { platform: process.platform, arch: process.arch })
   }
 
   /**

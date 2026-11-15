@@ -135,11 +135,23 @@ describe('home', () => {
     await until(() => ctx.chats.history(sparky.id).length === 10)
     expect(parts(told(4))).toBe(1)
     expect(told(4)).toContain('You are inside PerkOS Runtime')
+    // The same when the built-in model is his and Ollama answers in its place. With a model that has room, the
+    // whole handbook comes, before where every business stands.
+    ctx.bots.update(sparky.id, { runtime: 'builtin' })
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 12)
+    expect(parts(told(5))).toBe(1)
+    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'codex', status: async () => ({ ...(await echo.status()), id: 'codex' }) }))
+    ctx.bots.update(sparky.id, { runtime: 'codex' })
+    ctx.chats.send(sparky.id, 'Thanks!')
+    await until(() => ctx.chats.history(sparky.id).length === 14)
+    expect(parts(told(6))).toBe(11)
+    expect(told(6).indexOf('You are inside PerkOS Runtime')).toBeLessThan(told(6).indexOf('You are on Home'))
 
     // The handbook is Sparky's: another agent asked the same is told nothing of it.
     ctx.chats.send(scout.id, 'How do I link my other Mac?')
     await until(() => ctx.chats.history(scout.id).length === 2)
-    expect(told(5)).toBe('')
+    expect(told(7)).toBe('')
     await ctx.fiber.dispose()
   })
 
