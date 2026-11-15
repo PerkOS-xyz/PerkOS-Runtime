@@ -117,16 +117,29 @@ describe('home', () => {
     await until(() => ctx.chats.history(sparky.id).length === 4)
     expect(told(1)).toContain('About More computers, and phones:')
 
-    // Nothing about the app is asked, now or just before: only what always applies.
+    // A word of thanks is still part of that talk: the part stays for a few messages.
     ctx.chats.send(sparky.id, 'Thanks!')
     await until(() => ctx.chats.history(sparky.id).length === 6)
     expect(told(2)).toContain('You are inside PerkOS Runtime')
-    expect(told(2)).not.toContain('About More computers, and phones:')
+    expect(told(2)).toContain('About More computers, and phones:')
+
+    // A question that touches two parts brings both. A model run by Ollama is given the closest one only,
+    // because Ollama refuses a turn that may not fit a small window.
+    const parts = (text: string): number => (text.match(/^About .+:$/gm) ?? []).length
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 8)
+    expect(parts(told(3))).toBe(2)
+    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'ollama', status: async () => ({ ...(await echo.status()), id: 'ollama' }) }))
+    ctx.bots.update(sparky.id, { runtime: 'ollama' })
+    ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
+    await until(() => ctx.chats.history(sparky.id).length === 10)
+    expect(parts(told(4))).toBe(1)
+    expect(told(4)).toContain('You are inside PerkOS Runtime')
 
     // The handbook is Sparky's: another agent asked the same is told nothing of it.
     ctx.chats.send(scout.id, 'How do I link my other Mac?')
     await until(() => ctx.chats.history(scout.id).length === 2)
-    expect(told(3)).toBe('')
+    expect(told(5)).toBe('')
     await ctx.fiber.dispose()
   })
 

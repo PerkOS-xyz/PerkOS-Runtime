@@ -37,17 +37,30 @@ it('shows what Sparky is told about the app, as it is, with nothing to change', 
   // It is not a note: nothing edits it, deletes it or saves it.
   expect(button('Edit')).toBeUndefined()
   expect(button('Delete')).toBeUndefined()
-  await act(async () => { button('All notes').click() })
+  await act(async () => { button('Back').click() })
   expect(container.querySelector('.kn-about')).toBeNull()
   expect(write).not.toHaveBeenCalled()
+  // The button opens it and closes it.
+  await act(async () => { button('About PerkOS').click() })
+  expect(button('About PerkOS').getAttribute('aria-pressed')).toBe('true')
+  await act(async () => { button('About PerkOS').click() })
+  expect(container.querySelector('.kn-about')).toBeNull()
 })
 
-it('gives way to a new note, and is offered with the Global knowledge only', async () => {
+it('gives way to a new note, keeps a note being written, and is offered with the Global knowledge only', async () => {
   await show({ id: 'global', kind: 'global', label: 'Global' })
   await act(async () => { button('About PerkOS').click() })
   await act(async () => { button('New note').click() })
   expect(container.querySelector('.kn-about')).toBeNull()
   expect(container.querySelector('#kn-body')).not.toBeNull()
+  // Opened while a note is being written: the note is there again on the way back, as it was typed.
+  const body = container.querySelector('#kn-body')
+  await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(body, 'Ana prefers short updates.'); body.dispatchEvent(new Event('input', { bubbles: true })) })
+  await act(async () => { button('About PerkOS').click() })
+  expect(container.querySelector('.kn-about')).not.toBeNull()
+  expect(container.querySelector('#kn-body')).toBeNull()
+  await act(async () => { button('Back').click() })
+  expect(container.querySelector('#kn-body').value).toBe('Ana prefers short updates.')
   // A project's knowledge is that project's: the handbook is about the app.
   await show({ id: 'project:p', kind: 'project', label: 'Launch day' })
   expect(button('About PerkOS')).toBeUndefined()

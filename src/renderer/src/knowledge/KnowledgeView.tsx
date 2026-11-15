@@ -187,7 +187,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
           </button>
           {/* The handbook is about the app, the same for every business: it sits with the Global knowledge. */}
           {scope.kind === 'global' && (
-            <button type="button" className="ghost icon-label" aria-pressed={about} onClick={() => { setDraft(undefined); setOpen(undefined); setAbout(true) }} title="What Sparky is told about this app">
+            <button type="button" className="ghost icon-label" aria-pressed={about} onClick={() => setAbout(shown => !shown)} title="What Sparky is told about this app">
               <Info aria-hidden="true" />About PerkOS
             </button>
           )}
@@ -198,7 +198,18 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
       </header>
       {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
 
-      {draft !== undefined
+      {/* About PerkOS shows over whatever is open and gives it back: a note being written is not thrown away. */}
+      {about
+        ? (
+          <article className="kn-note kn-about">
+            <button type="button" className="kn-back" onClick={() => setAbout(false)}><ArrowLeft aria-hidden="true" />Back</button>
+            <span className="kn-note-category"><i aria-hidden="true" />Comes with the app</span>
+            <h3>About PerkOS</h3>
+            <p className="kn-note-meta">What Sparky is told about this app, so he can answer your questions about it. Read only · version {HANDBOOK_VERSION}</p>
+            <div className="kn-note-body"><AnswerText text={handbookForReading()} /></div>
+          </article>
+        )
+        : draft !== undefined
         ? (
           <form className="kn-editor" onSubmit={event => { event.preventDefault(); save() }}>
             <div className="kn-editor-row">
@@ -221,16 +232,6 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
               <button type="button" className="ghost" onClick={() => setDraft(undefined)}>Cancel</button>
             </div>
           </form>
-        )
-        : about
-        ? (
-          <article className="kn-note kn-about">
-            <button type="button" className="kn-back" onClick={() => setAbout(false)}><ArrowLeft aria-hidden="true" />All notes</button>
-            <span className="kn-note-category"><i aria-hidden="true" />Comes with the app</span>
-            <h3>About PerkOS</h3>
-            <p className="kn-note-meta">What Sparky is told about this app, so he can answer your questions about it. Read only · version {HANDBOOK_VERSION}</p>
-            <div className="kn-note-body"><AnswerText text={handbookForReading()} /></div>
-          </article>
         )
         : open !== undefined
         ? (

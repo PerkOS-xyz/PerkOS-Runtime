@@ -33,6 +33,12 @@ const shorten = (text: string, length = 120): string => {
   return flat.length <= length ? flat : `${flat.slice(0, length - 1)}…`
 }
 
+/**
+ * The most of the handbook a model run by Ollama is given: what always applies and the one closest section. Ollama
+ * refuses a turn that may not fit its model's window, and some of its models have a small one.
+ */
+const SMALL_WINDOW_ROOM = 4500
+
 export class Home extends Service {
   static readonly inject = ['orgs', 'bots', 'chats', 'projects', 'runtimes']
 
@@ -40,20 +46,20 @@ export class Home extends Service {
     super(ctx, 'home')
     ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
     // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
-    ctx.effect(() => ctx.chats.brief((bot, asked) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot.id, asked) : '')))
+    ctx.effect(() => ctx.chats.brief((bot, asked) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked) : '')))
   }
 
   /**
    * What Sparky is given about the app for one question: the handbook's first block and the sections the
    * question touches. A question that only makes sense after the one before it brings that one's sections.
-   * @param chatId - Sparky's own chat.
+   * @param sparky - Sparky, whose own chat it is.
    * @param asked - what the person just wrote.
    */
-  aboutTheApp(chatId: string, asked: string): string {
-    const said = this.ctx.chats.history(chatId).filter(message => message.role === 'user').map(message => message.content.trim())
-    // The chat already holds the message being answered: the one before it is the earlier one.
-    const before = said.at(-1) === asked.trim() ? said.at(-2) : said.at(-1)
-    return handbookBrief(asked, before ?? '')
+  aboutTheApp(sparky: Bot, asked: string): string {
+    const said = this.ctx.chats.history(sparky.id).filter(message => message.role === 'user').map(message => message.content.trim())
+    // The chat already holds the message being answered: what came before it is what the talk was about.
+    if (said.at(-1) === asked.trim()) said.pop()
+    return handbookBrief(asked, said.reverse().slice(0, 3), sparky.runtime === 'ollama' ? SMALL_WINDOW_ROOM : Infinity)
   }
 
   /**
