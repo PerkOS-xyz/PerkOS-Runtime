@@ -1,7 +1,7 @@
 /**
  * The `profile` service: who uses this app, kept in `<dataDir>/profile.json`.
- * There is no account; the name only labels the person in the window, and it
- * starts as the computer account's name.
+ * There is no account; the name labels the person in the window and is what
+ * Sparky calls them, and it starts as the computer account's name.
  *
  * It also remembers whether the person was asked, the first time the app opened, what to call themselves and
  * this computer. A data folder that was already in use before that question existed counts as asked: its owner
@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Profile } from '../../shared/contract'
+import { NO_NAME } from '../../shared/sparky-knows'
 import { field } from './json'
 import { readJson, writeJson } from './store'
 
@@ -43,7 +44,7 @@ export class ProfileService extends Service {
     // identity or its agents was in use before, and a new one was not. This service starts before those are written.
     const introduced = typeof asked === 'boolean' ? asked : IN_USE.some(file => existsSync(join(config.dataDir, file)))
     const start = (): string => (typeof config.defaultName === 'function' ? config.defaultName() : config.defaultName).trim()
-    this.current = { name: typeof name === 'string' && name.trim() !== '' ? name : start() || 'You', introduced }
+    this.current = { name: typeof name === 'string' && name.trim() !== '' ? name : start() || NO_NAME, introduced }
     if (typeof asked !== 'boolean') writeJson(this.file, { ...(typeof name === 'string' && name.trim() !== '' ? { name } : {}), introduced })
   }
 
