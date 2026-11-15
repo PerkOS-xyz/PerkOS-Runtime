@@ -280,6 +280,43 @@ describe('remote access', () => {
     back.socket.close()
   })
 
+  it('never tells a paired device the code that pairs the next one, live or when it catches up', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
+      const messages: Array<Record<string, unknown>> = []
+      socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
+      await new Promise(resolve => socket.once('open', resolve))
+      return { socket, messages }
+    }
+    const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+    const remotes = (messages: Array<Record<string, unknown>>): Array<Record<string, unknown>> => messages.flatMap(message => { const event = message['event'] as { type?: string; remote?: Record<string, unknown> } | undefined; return event?.type === 'remote' && event.remote !== undefined ? [event.remote] : [] })
+
+    const first = await open()
+    await settle()
+    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
+    // The person opens a code at the computer, for another device.
+    const code = remote.pair().pairing?.code ?? ''
+    expect(code).toMatch(/^\d{6}$/)
+    await settle()
+    // The device hears that something changed, and who is paired; the code is the computer's alone.
+    expect(remotes(first.messages).length).toBeGreaterThanOrEqual(1)
+    for (const status of remotes(first.messages)) expect(status).not.toHaveProperty('pairing')
+    expect(JSON.stringify(first.messages)).not.toContain(code)
+    expect(remotes(first.messages).at(-1)?.['devices']).toHaveLength(1)
+    // The window still has it: it is the only place the code is read.
+    expect(remote.status().pairing?.code).toBe(code)
+    first.socket.close()
+    await settle()
+
+    const back = await open(start, boot)
+    await settle()
+    for (const status of remotes(back.messages)) expect(status).not.toHaveProperty('pairing')
+    expect(JSON.stringify(back.messages)).not.toContain(code)
+    back.socket.close()
+  })
+
   it('keeps one snapshot of each thing for a device catching up, and every part of what only adds', async () => {
     expect(snapshotKey({ type: 'tasks', projectId: 'p', tasks: [] })).toBe('tasks:p')
     expect(snapshotKey({ type: 'node/event', nodeId: 'n', event: { type: 'tasks', projectId: 'p', tasks: [] } })).toBe('node:n:tasks:p')
