@@ -29,6 +29,8 @@ const tidy = (value: string | undefined, most: number): string | undefined => {
 }
 /** The marks a model may leave around a value: the form's brackets, others like them, and Markdown's. */
 const MARKS = /^[<>[\]{}()`*_\\\s]+|[<>[\]{}()`*_\\\s]+$/g
+/** A value that opens with a mark and closes with one, a full stop or the like after it allowed. */
+const WRAPPED = /^[<[{(`*_\\][\s\S]*[>\]})`*_][\s.,:;!?]*$/
 /** Every word the form uses for its blanks, and the small words a model puts between them. */
 const FORM_WORD = /^(the|your|a|an|of|for|in|one|here|new|short|project('s)?|desk('s)?|name|goal|title|sentence)$/i
 /** The form's blanks word for word, as a model repeats them without their brackets: "the project's name". */
@@ -42,14 +44,23 @@ const FORM_PHRASE = /^((the|your)\s+)?((project|desk)('s)?\s+(name|title)|goal\s
 const unfilled = (value: string | undefined): boolean => {
   if (value === undefined) return false
   const inside = value.replace(MARKS, '')
+  // Inside marks means a mark on each side: one at a single edge, like the ")" of ":)", wraps nothing.
+  const wrapped = WRAPPED.test(value)
   const core = inside.replace(/[\u2018\u2019]/g, "'").replace(/[_-]+/g, ' ').replace(/[\s.,:;!?]+$/, '').trim()
-  if (inside === value) return FORM_PHRASE.test(core)
+  if (!wrapped) return FORM_PHRASE.test(core)
   return core === '' || core.split(/\s+/).every(word => FORM_WORD.test(word))
 }
-/** A value the model filled in but left inside the form's brackets or Markdown's marks, without them: "<Bakery site>" is Bakery site. */
+/** One layer of what a model may keep around a value it filled in: the form's brackets, escaped or not, or Markdown's marks. */
+const LAYER = /^(?:\\?<([^<>]*?)\\?>|\[([^[\]]*)\]|`([^`]*)`|\*{1,3}([^*]*)\*{1,3}|_{1,2}([^_]*)_{1,2})$/
+/** A value without the layers around it: "<Bakery site>" and "**`Bakery site`**" are Bakery site. */
 const unwrapped = (value: string | undefined, most: number): string | undefined => {
-  const inner = value === undefined ? null : /^(?:<([^<>]*)>|\[([^[\]]*)\]|`([^`]*)`|\*\*([^*]*)\*\*|\*([^*]*)\*)$/.exec(value)
-  return inner === null ? value : tidy(inner.slice(1).find(part => part !== undefined), most)
+  let now = value
+  // Every layer taken off shortens it, so this ends.
+  for (;;) {
+    const inner = now === undefined ? null : LAYER.exec(now)
+    if (inner === null) return now
+    now = tidy(inner.slice(1).find(part => part !== undefined), most)
+  }
 }
 /**
  * The form he was shown, repeated with a blank left in it, in any letter case: "action: start Development | <name> |

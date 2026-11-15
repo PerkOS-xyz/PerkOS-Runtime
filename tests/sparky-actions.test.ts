@@ -36,7 +36,7 @@ describe('what Sparky proposes from Home', () => {
   it('hides the same lines whole as it hid while they arrived', () => {
     // What is held back while an answer streams must not appear when it ends, and the other way round.
     const turned = String.fromCodePoint(0x2028)
-    for (const line of ['action: open <the project\'s name>', 'Action: start <the desk\'s name> | <name> | <goal>', 'Action: start Development | <name> | <goal>', 'Action: open the goal.', 'ACTION: none', 'ACTION: approve the two tasks waiting for review.', 'ACTION: opening it now', 'ACTION:', 'ACTION', 'ACTIO', 'ACT', 'ACTION: op', 'ACTION: st', `ACTION: open Pay${turned}roll`, 'ACTION: open Payroll\r', 'Action: none', 'Actually, wait.', 'AC', 'It is done.']) {
+    for (const line of ['Action: start a new project :)', 'Action: open *', 'Action: open *the', 'Action: start Development | <', 'action: open <the project\'s name>', 'Action: start <the desk\'s name> | <name> | <goal>', 'Action: start Development | <name> | <goal>', 'Action: open the goal.', 'ACTION: none', 'ACTION: approve the two tasks waiting for review.', 'ACTION: opening it now', 'ACTION:', 'ACTION', 'ACTIO', 'ACT', 'ACTION: op', 'ACTION: st', `ACTION: open Pay${turned}roll`, 'ACTION: open Payroll\r', 'Action: none', 'Actually, wait.', 'AC', 'It is done.']) {
       const answer = `Here it is.\n${line}`
       expect(readAction(answer, [], []).text, line).toBe(withoutAction(answer))
     }
@@ -110,6 +110,13 @@ describe('what Sparky proposes from Home', () => {
     expect(read('ACTION: start <Development> | <Bakery site> | <Take orders online>').action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development', name: 'Bakery site', goal: 'Take orders online' })
     expect(read('ACTION: start [development] | Site | Fast').action).toMatchObject({ deskId: 'development', name: 'Site' })
     for (const line of ['ACTION: open <Cafe site>', 'ACTION: open [Cafe site]', 'ACTION: open `Cafe site`', 'ACTION: open **Cafe site**', 'action: open <cafe site>.']) expect(read(`Opening it.\n${line}`), line).toEqual({ text: 'Opening it.', action: { kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' } })
+    // However many layers the model kept around what it filled in, and whichever marks.
+    for (const line of ['ACTION: open **<Cafe site>**', 'ACTION: open `<Cafe site>`', 'ACTION: open _Cafe site_', 'ACTION: open __Cafe site__', 'ACTION: open \\<Cafe site\\>', 'ACTION: open ***Cafe site***']) expect(read(`Opening it.\n${line}`).action, line).toMatchObject({ kind: 'open', projectId: 'p1' })
+    expect(read('ACTION: start Development | `<Bakery site>` | `<Take orders online>`').action).toMatchObject({ name: 'Bakery site', goal: 'Take orders online' })
+    expect(read('ACTION: start **<Development>** | _Bakery site_ | Sell bread').action).toMatchObject({ deskId: 'development', name: 'Bakery site', goal: 'Sell bread' })
+    // A mark at one edge wraps nothing: the goal is the person's own words, emoticon and all.
+    expect(read('ACTION: start Development | Shop | A short name for your project :)').action).toMatchObject({ name: 'Shop', goal: 'A short name for your project :)' })
+    expect(read('ACTION: start Development | The New One* | Sell shoes').action).toMatchObject({ name: 'The New One*' })
     // A project may really be called by a word of the form: it opens, and it can be started and be a goal.
     const plain = [{ projectId: 'g', orgId: 'o1', name: 'Goal' }, { projectId: 'n', orgId: 'o1', name: '<name>' }]
     expect(readAction('Opening it.\nACTION: open Goal', plain, desks)).toEqual({ text: 'Opening it.', action: { kind: 'open', projectId: 'g', orgId: 'o1', name: 'Goal' } })
@@ -122,7 +129,7 @@ describe('what Sparky proposes from Home', () => {
     expect(read('ACTION: start Development | <3 Cafe | Sell coffee').action).toMatchObject({ name: '<3 Cafe' })
     expect(read('ACTION: start Development | Goal tracker | Track the goal of every week').action).toMatchObject({ name: 'Goal tracker', goal: 'Track the goal of every week' })
     // Advice that only looks like the form stays in the answer, as before.
-    for (const line of ['Action: start with the name of the project, then the goal.', 'Action: open the goal.', 'Action: start a goal', 'Action: open a title', 'Action: start name']) expect(read(`Do this.\n${line}`), line).toEqual({ text: `Do this.\n${line}` })
+    for (const line of ['Action: start with the name of the project, then the goal.', 'Action: open the goal.', 'Action: start a goal', 'Action: open a title', 'Action: start name', 'Action: start a new project :)', 'Action: open your project ;)', 'Action: start here -->', 'Action: open the project in a new desk*']) expect(read(`Do this.\n${line}`), line).toEqual({ text: `Do this.\n${line}` })
   })
 
   it('proposes nothing for what this computer does not have, and never shows the line', () => {
