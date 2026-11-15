@@ -52,6 +52,57 @@ const ask = async (done, more = {}) => {
   await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} {...more} />) })
   await act(async () => {})
 }
+/** Which of the three questions of the first run is open, as the line under the mark says it. */
+const step = () => { const line = container.querySelector('[role="progressbar"]'); return [line.getAttribute('aria-label'), [...line.children].map(each => each.dataset.state).join(' ')] }
+
+it('shows how far the first run is, lets the name be skipped, and leads back from the computer to the name', async () => {
+  const done = vi.fn()
+  await ask(done)
+  expect(step()).toEqual(['Setup, step 1 of 3', 'open ahead ahead'])
+  expect(container.querySelector('.asks-progress img').alt).toBe('PerkOS')
+  // Skipped: the name stays as the app has it, nothing is saved, and the next question is asked.
+  await type('#names-you', 'Someone else')
+  await press('Skip')
+  expect(update).not.toHaveBeenCalled()
+  expect(step()).toEqual(['Setup, step 2 of 3', 'done open ahead'])
+  expect(said()).toContain('Good to meet you, ana.')
+  expect(said()).toContain('Keep that name?')
+  // Back to the first question, with the name as it stands, and on again with a name this time.
+  await press('Rename')
+  await press('Back')
+  expect(step()).toEqual(['Setup, step 1 of 3', 'open ahead ahead'])
+  expect(container.querySelector('#names-you').value).toBe('ana')
+  expect(container.querySelector('#names-computer')).toBeNull()
+  await type('#names-you', 'Ana')
+  await submit()
+  expect(update).toHaveBeenCalledExactlyOnceWith({ name: 'Ana' })
+  expect(said()).toContain('Good to meet you, Ana.')
+  // The computer's question opens as it first did, not on the field left open before.
+  expect(said()).toContain('Keep that name?')
+  await press('Back')
+  expect(container.querySelector('#names-you').value).toBe('Ana')
+  // Skipping now keeps the name that was saved, not the one the app started with.
+  await type('#names-you', 'Nobody')
+  await press('Skip')
+  expect(update).toHaveBeenCalledOnce()
+  expect(said()).toContain('Good to meet you, Ana.')
+  await press('Keep it')
+  expect(done).toHaveBeenCalledExactlyOnceWith({ name: 'Ana', introduced: true })
+})
+
+it('greets without a name when the app has none to call the person by, and opens on the computer when asked to', async () => {
+  // The account's name could not be read and the person skipped: "You" is not a name to say.
+  await act(async () => { root.render(<NamesStep profile={{ name: 'You', introduced: false }} onDone={() => {}} />) })
+  await act(async () => {})
+  await press('Skip')
+  expect(container.querySelector('.home-sparky-head h1').textContent).toBe('Good to meet you.')
+  // Coming back from the question after it, the computer's question is the one that opens.
+  act(() => root.unmount()); root = createRoot(container)
+  await ask(() => {}, { start: 'computer' })
+  expect(step()).toEqual(['Setup, step 2 of 3', 'done open ahead'])
+  expect(said()).toContain('Good to meet you, ana.')
+  expect(container.querySelector('#names-you')).toBeNull()
+})
 
 it('asks the person\'s name alone, then shows the computer to keep with one press', async () => {
   const done = vi.fn()
