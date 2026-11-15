@@ -36,7 +36,7 @@ describe('what Sparky proposes from Home', () => {
   it('hides the same lines whole as it hid while they arrived', () => {
     // What is held back while an answer streams must not appear when it ends, and the other way round.
     const turned = String.fromCodePoint(0x2028)
-    for (const line of ['ACTION: none', 'ACTION: approve the two tasks waiting for review.', 'ACTION: opening it now', 'ACTION:', 'ACTION', 'ACTIO', 'ACT', 'ACTION: op', 'ACTION: st', `ACTION: open Pay${turned}roll`, 'ACTION: open Payroll\r', 'Action: none', 'Actually, wait.', 'AC', 'It is done.']) {
+    for (const line of ['Action: start a new project :)', 'Action: open *', 'Action: open *the', 'Action: start Development | <', 'action: open <the project\'s name>', 'Action: start <the desk\'s name> | <name> | <goal>', 'Action: start Development | <name> | <goal>', 'Action: open the goal.', 'ACTION: none', 'ACTION: approve the two tasks waiting for review.', 'ACTION: opening it now', 'ACTION:', 'ACTION', 'ACTIO', 'ACT', 'ACTION: op', 'ACTION: st', `ACTION: open Pay${turned}roll`, 'ACTION: open Payroll\r', 'Action: none', 'Actually, wait.', 'AC', 'It is done.']) {
       const answer = `Here it is.\n${line}`
       expect(readAction(answer, [], []).text, line).toBe(withoutAction(answer))
     }
@@ -65,6 +65,71 @@ describe('what Sparky proposes from Home', () => {
     // The desk alone is enough: the wizard asks the rest. A goal may hold the separator.
     expect(read('ACTION: start development').action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development' })
     expect(read('ACTION: start Development | Site | Fast | and small').action).toMatchObject({ name: 'Site', goal: 'Fast | and small' })
+  })
+
+  it('proposes nothing from the form repeated with its blanks, and never shows the line', () => {
+    // As a small model answered "What can you do?": the form it was shown, not a project anyone agreed on.
+    const forms = [
+      'ACTION: start Development | <name> | <goal>',
+      'ACTION: start Development | <Project Name> | <Goal>',
+      'ACTION: start Development | [name] | [the goal in one sentence]',
+      // One blank is enough, whichever it is, and so is the form cut short.
+      'ACTION: start Development | Table booking | <the goal in one sentence>',
+      'ACTION: start Development | <name> | Guests can book a table online',
+      'ACTION: start Development | <the project\'s name>',
+      'ACTION: start Development | <> | <>',
+      // The blanks in other marks, or as bare words.
+      'ACTION: start Development | `<name>` | `<goal>`',
+      'ACTION: start Development | **<name>** | {goal}',
+      'ACTION: start Development | (your project name) | \\<goal\\>',
+      'ACTION: start Development | the project\'s name | the goal in one sentence',
+      'ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+      'ACTION: open <the project\'s name>',
+      // Without the capitals it is still his form: it is not left in the answer as something to type.
+      'Action: start Development | <name> | <goal>',
+      'action: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+      'action: open <the project\'s name>',
+      'Action: start <desk> | <name> | <goal>',
+      'action: open <the project>',
+      'action: open <project>',
+      // The blanks reworded, as models do: other joins, a full stop inside, a curly apostrophe.
+      'ACTION: start Development | <project_name> | Sell bread',
+      'ACTION: start Development | <project-name> | Sell bread',
+      'ACTION: start Development | <name of the project> | Sell bread',
+      'ACTION: start Development | <name here> | Sell bread',
+      'ACTION: start Development | <project> | Sell bread',
+      `ACTION: start Development | <the project${String.fromCharCode(0x2019)}s name> | Sell bread`,
+      'ACTION: start Development | Bakery | <the goal in one sentence.>',
+      'ACTION: start Development | Bakery | <one sentence goal>',
+    ]
+    for (const line of forms) expect(read(`I can help you start one.\n${line}`), line).toEqual({ text: 'I can help you start one.' })
+    // A blank the model filled in and left inside the form's brackets is a real proposal, without the brackets.
+    expect(read('ACTION: start Development | <Bakery site> | <Take orders for a bakery online>.').action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development', name: 'Bakery site', goal: 'Take orders for a bakery online' })
+    expect(read('ACTION: start Development | [Acme] | Sell anvils').action).toMatchObject({ name: 'Acme', goal: 'Sell anvils' })
+    // The same for the desk and for the project to open: the form shows all of them in brackets.
+    expect(read('ACTION: start <Development> | <Bakery site> | <Take orders online>').action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development', name: 'Bakery site', goal: 'Take orders online' })
+    expect(read('ACTION: start [development] | Site | Fast').action).toMatchObject({ deskId: 'development', name: 'Site' })
+    for (const line of ['ACTION: open <Cafe site>', 'ACTION: open [Cafe site]', 'ACTION: open `Cafe site`', 'ACTION: open **Cafe site**', 'action: open <cafe site>.']) expect(read(`Opening it.\n${line}`), line).toEqual({ text: 'Opening it.', action: { kind: 'open', projectId: 'p1', orgId: 'o1', name: 'Cafe site' } })
+    // However many layers the model kept around what it filled in, and whichever marks.
+    for (const line of ['ACTION: open **<Cafe site>**', 'ACTION: open `<Cafe site>`', 'ACTION: open _Cafe site_', 'ACTION: open __Cafe site__', 'ACTION: open \\<Cafe site\\>', 'ACTION: open ***Cafe site***']) expect(read(`Opening it.\n${line}`).action, line).toMatchObject({ kind: 'open', projectId: 'p1' })
+    expect(read('ACTION: start Development | `<Bakery site>` | `<Take orders online>`').action).toMatchObject({ name: 'Bakery site', goal: 'Take orders online' })
+    expect(read('ACTION: start **<Development>** | _Bakery site_ | Sell bread').action).toMatchObject({ deskId: 'development', name: 'Bakery site', goal: 'Sell bread' })
+    // A mark at one edge wraps nothing: the goal is the person's own words, emoticon and all.
+    expect(read('ACTION: start Development | Shop | A short name for your project :)').action).toMatchObject({ name: 'Shop', goal: 'A short name for your project :)' })
+    expect(read('ACTION: start Development | The New One* | Sell shoes').action).toMatchObject({ name: 'The New One*' })
+    // A project may really be called by a word of the form: it opens, and it can be started and be a goal.
+    const plain = [{ projectId: 'g', orgId: 'o1', name: 'Goal' }, { projectId: 'n', orgId: 'o1', name: '<name>' }]
+    expect(readAction('Opening it.\nACTION: open Goal', plain, desks)).toEqual({ text: 'Opening it.', action: { kind: 'open', projectId: 'g', orgId: 'o1', name: 'Goal' } })
+    expect(readAction('ACTION: open <Goal>', plain, desks).action).toMatchObject({ projectId: 'g' })
+    expect(readAction('ACTION: open <name>', plain, desks).action).toMatchObject({ projectId: 'n' })
+    expect(read('ACTION: start Development | Goal | Track football scores').action).toMatchObject({ name: 'Goal', goal: 'Track football scores' })
+    expect(read('ACTION: start Development | The Title | Goal').action).toMatchObject({ name: 'The Title', goal: 'Goal' })
+    // Brackets inside a real name or goal are the person's own words, and so are names that only hold a blank's word.
+    expect(read('ACTION: start Development | Shop | Show a <video> on the first page').action).toMatchObject({ name: 'Shop', goal: 'Show a <video> on the first page' })
+    expect(read('ACTION: start Development | <3 Cafe | Sell coffee').action).toMatchObject({ name: '<3 Cafe' })
+    expect(read('ACTION: start Development | Goal tracker | Track the goal of every week').action).toMatchObject({ name: 'Goal tracker', goal: 'Track the goal of every week' })
+    // Advice that only looks like the form stays in the answer, as before.
+    for (const line of ['Action: start with the name of the project, then the goal.', 'Action: open the goal.', 'Action: start a goal', 'Action: open a title', 'Action: start name', 'Action: start a new project :)', 'Action: open your project ;)', 'Action: start here -->', 'Action: open the project in a new desk*']) expect(read(`Do this.\n${line}`), line).toEqual({ text: `Do this.\n${line}` })
   })
 
   it('proposes nothing for what this computer does not have, and never shows the line', () => {

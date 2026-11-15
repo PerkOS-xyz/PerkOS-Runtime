@@ -55,6 +55,24 @@ it('updates the chip immediately when a linked computer reports a new version', 
   expect(container.querySelector('[aria-label="Mac mini"]').textContent).not.toContain('old failure')
   expect(window.perkos.nodes.list).toHaveBeenCalledTimes(1)
 })
+it('reads a linked computer\'s projects again when it comes online', async () => {
+  await mount()
+  const asked = () => window.perkos.nodes.call.mock.calls.filter(([, method]) => method === 'projects.overview').length
+  const before = asked()
+  expect(before).toBeGreaterThan(0)
+  act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: false } }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  expect(asked()).toBe(before)
+  // It was off when the window read it, or its projects were made since: they are read once it is back.
+  act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: true } }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  expect(asked()).toBe(before + 1)
+  // A computer that links into this one, and is not linked from here, cannot be asked: it is not.
+  act(() => listener({ type: 'node/event', nodeId: 'laptop', event: { type: 'activity/link', online: true } }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  expect(window.perkos.nodes.call.mock.calls.some(([id]) => id === 'laptop')).toBe(false)
+  expect(asked()).toBe(before + 1)
+})
 it('reloads the linked version when its event stream resets after restart', async () => {
   const container = await mount()
   window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '66d3146', updatingTo: undefined, updateError: undefined }])

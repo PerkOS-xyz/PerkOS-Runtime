@@ -13,9 +13,11 @@ import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
 import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
+import { personAndComputer } from '../../shared/sparky-knows'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 import type {} from './coordinator'
 import type {} from './nodes'
+import type {} from './profile'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -41,7 +43,7 @@ export class Home extends Service {
     // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
     // It goes first: where it is the whole handbook it never changes, and a model server keeps what it already read.
     ctx.effect(() => ctx.chats.brief((bot, asked, runs) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked, runs) : '')))
-    ctx.effect(() => ctx.chats.brief(bot => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief() : '')))
+    ctx.effect(() => ctx.chats.brief((bot, _asked, runs) => (bot.avatar === SPARKY_AVATAR ? this.sparkyBrief(runs) : '')))
   }
 
   /**
@@ -60,11 +62,13 @@ export class Home extends Service {
   }
 
   /**
-   * What Sparky knows in its own chat: every business, its agents and projects
-   * with their progress, and the work waiting for the person.
+   * What Sparky knows in its own chat: who he talks to and what this computer has,
+   * every business, its agents and projects with their progress, and the work
+   * waiting for the person.
+   * @param runs - the runtime that answers this turn.
    * @returns instructions added to Sparky's own.
    */
-  sparkyBrief(): string {
+  sparkyBrief(runs?: string): string {
     const bots = this.ctx.bots.list()
     const active = this.ctx.orgs.active()
     const team = (orgId: string): Bot[] => bots.filter(bot => bot.orgId === orgId)
@@ -84,9 +88,14 @@ export class Home extends Service {
         projects.length === 0 ? '  No projects yet.' : `  Projects:\n${lines.join('\n')}`,
       ].join('\n')
     })
+    // Who he talks to and where: it changes rarely, so it goes before what changes with every task.
+    const about = personAndComputer(this.ctx.get('profile')?.get().name ?? '', this.ctx.runtimes.known(), runs)
     return [
+      ...(about === '' ? [] : [about]),
       'You are on Home, where the person starts the day. You coordinate every business they run on this computer:',
       businesses.join('\n'),
+      // Home counts the projects of linked computers when it picks its buttons, and he does not see them here.
+      ...((this.ctx.get('nodes')?.list().length ?? 0) === 0 ? [] : ['Other computers are linked to this one. Their projects are not in the list above, and Home counts them: when one of them has a project, Home shows its usual buttons.']),
       review.length === 0 ? 'Nothing is waiting for the person\'s review.' : `Waiting for the person's review:\n${review.join('\n')}`,
       'Help them pick up a project (where it stands and what is next), start a new one (help them name it and set a goal), or just answer their questions. Answer in plain text, without Markdown.',
       // What Sparky may propose: the person presses the button, and a new project still goes through its desk's questions.

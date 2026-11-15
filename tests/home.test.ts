@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
+import { ProfileService } from '../src/main/core/profile'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { ProjectChat } from '../src/main/core/project-chat'
@@ -83,6 +84,49 @@ describe('home', () => {
       expect(nodes.some(node => node.id === link.source)).toBe(true)
       expect(nodes.some(node => node.id === link.target)).toBe(true)
     }
+    await ctx.fiber.dispose()
+  })
+
+  it('tells Sparky who he talks to and what answers, before where the work stands', async () => {
+    requests = []
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(ProfileService, { dataDir, defaultName: 'Ana' })
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    ctx.effect(() => ctx.runtimes.add(echo))
+    const sparky = sparkyOf(ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is missing.')
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'echo', model: '', instructions: '' })
+    const told = (index: number): string => requests[index]?.bot.instructions ?? ''
+
+    // Before the runtimes were read he is told the name alone: nothing about the computer is made up.
+    expect(ctx.home.sparkyBrief('echo')).toContain('The person you are talking to is called Ana.')
+    expect(ctx.home.sparkyBrief('echo')).not.toContain('What you think with now')
+    await ctx.runtimes.refresh()
+    ctx.chats.send(sparky.id, 'hello')
+    await until(() => ctx.chats.history(sparky.id).length === 2)
+    expect(told(0)).toContain('The person you are talking to is called Ana.\nWhat can answer on it now: Echo.\nWhat you think with now: Echo.')
+    expect(told(0).indexOf('called Ana')).toBeLessThan(told(0).indexOf('You are on Home'))
+    // A new name is what he hears from the next message on.
+    ctx.profile.update({ name: 'Maria' })
+    ctx.chats.send(sparky.id, 'hello again')
+    await until(() => ctx.chats.history(sparky.id).length === 4)
+    expect(told(1)).toContain('called Maria.')
+    expect(told(1)).not.toContain('called Ana')
+    // With a computer linked, he is told that its projects count on Home and are not in his list.
+    expect(told(1)).not.toContain('Other computers are linked')
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'studio', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+    expect(ctx.home.sparkyBrief('echo')).toContain('Other computers are linked to this one. Their projects are not in the list above')
+    // It is Sparky's alone: another agent is told nothing about the person.
+    ctx.chats.send(scout.id, 'hello')
+    await until(() => ctx.chats.history(scout.id).length === 2)
+    expect(told(2)).not.toContain('The person you are talking to')
     await ctx.fiber.dispose()
   })
 

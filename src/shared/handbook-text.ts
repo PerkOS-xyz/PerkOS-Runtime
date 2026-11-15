@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 2
+export const HANDBOOK_VERSION = 3
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -54,9 +54,9 @@ Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, clo
 
 Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, microphone, mic, listen, live conversation, propose
 
-- Home opens with Sparky and a box to write in. Its buttons are Start a new project, What needs me today? and What can you do?
+- Home opens with Sparky and a box to write in. Its buttons are Start a new project, What needs me today? and What can you do? While there is no project, on this computer or on a linked one, they are Start a project, Add an agent and What can you do? Add an agent opens the same form as + New agent on Agents, and a paired phone or browser does not have it.
 - Home lists where the person left off: Waiting for your review, Projects and Conversations. Each time Home opens, the list is under the buttons, and Our conversation brings back the earlier talk. Once the person writes, the list is at the top of the conversation.
-- On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review.
+- On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review. You are also told the person's name, this computer's chip and memory, what can answer on it now, and any subscription that is signed in but not connected yet.
 - In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
 - While nothing can answer for you, Home says so under the greeting: what you wait for or how far a model's download is, and, at the computer, the button Choose how I think.
@@ -69,7 +69,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 
 Topics: project, board, task, card, move, plan, column, backlog, runs on its own, start, nothing starts, waits, project chat, project settings
 
-- Start a new project on Home, or + New project on Projects, opens Start a project, with the desks and Blank project. A blank project asks for a name and a goal. On a paired phone or browser it opens a blank project directly.
+- Start a new project on Home, or + New project on Projects, opens Start a project, with the desks and Blank project. While there is no project yet, Home's button is itself called Start a project. A blank project asks for a name and a goal. On a paired phone or browser it opens a blank project directly.
 - The board has four columns: Backlog, In progress, Review and Done.
 - + Task adds a task: a name, what to do, an agent (a named agent, Sparky picks, or Nobody yet), the tasks it waits for and a priority.
 - Plan with Sparky asks What should Sparky plan? The person writes it, or leaves the box empty to plan from the project's goal, and presses Draft the plan. The plan is a proposal: nothing reaches the board until the person adds it. The box Start each task on its own once what it waits for is done starts ticked. With it ticked, adding the plan also turns on Runs on its own and the tasks start.
@@ -143,6 +143,7 @@ Topics: private, privacy, data, leave, safe, secret, password, keychain, encrypt
   - The built-in model, or a model that Ollama runs on this computer: the messages stay on this computer.
   - A model under Free online: the messages go to that provider, or to another connected provider of that group when the first one is busy or fails.
   - A subscription: the messages go to that company through its own program.
+- What you are told on Home travels with the messages to the model you think with, the person's name and this computer's chip and memory included.
 - In a project on GitHub, approving a task sends its branch to GitHub.
 - Dictation audio stays on this computer.
 - Chats, agents, projects, tasks and keys are not sent to PerkOS. The only PerkOS service the app talks to is the account sign-in.

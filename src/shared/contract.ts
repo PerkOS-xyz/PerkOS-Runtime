@@ -578,7 +578,7 @@ export interface StartupCheck {
   detail: string
 }
 
-/** The person using the app. There is no account; the name only labels them. */
+/** The person using the app. There is no account; the name labels them in the window and is what Sparky calls them. */
 export interface Profile {
   name: string
   /** False until the person has been asked, the first time the app opens, what to call themselves and this computer. */

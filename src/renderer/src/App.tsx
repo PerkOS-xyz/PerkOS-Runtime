@@ -361,6 +361,10 @@ export function App() {
   const sparky = sparkyOf(bots)
   // Sparky cannot answer yet: Home says so, with what he waits for or how far a download is, and the way to choose
   // how he thinks, which is offered at the computer only.
+  // The first day lasts while there is no project, on this computer or on a linked one. The list read at launch says
+  // so before Home shows, so that no start changes under the pointer; Home's summary, which arrives later, only
+  // corrects a list that could not be read.
+  const firstDay = projects.length === 0 && projectsElsewhere(allProjects).length === 0 && (summary === undefined || summary.projects.length === 0)
   const lacks = sparky === undefined ? undefined : lacking(sparky, runtimes)
   const lacksModel = lacks === undefined ? undefined : { ...lacks, ...(onDevice ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
   useEffect(() => {
@@ -742,6 +746,7 @@ export function App() {
             profile={profile}
             sparky={sparky}
             summary={summary}
+            firstDay={firstDay}
             bots={bots}
             orgs={orgs}
             runtimes={runtimes}
@@ -764,6 +769,7 @@ export function App() {
               window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
             onNewProject={startProject}
+            onNewAgent={() => setDialog({})}
             onStartDesk={(deskId, seed) => setStarting({ deskId, seed })}
           />
         )
