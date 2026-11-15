@@ -66,7 +66,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 
 ### 3. Projects and the board
 
-Topics: project, board, task, plan, column, backlog, runs on its own, start, nothing starts, waits, project chat, project settings
+Topics: project, board, task, card, move, plan, column, backlog, runs on its own, start, nothing starts, waits, project chat, project settings
 
 - Start a new project on Home, or + New project on Projects, opens Start a project, with the desks and Blank project. A blank project asks for a name and a goal. On a paired phone or browser it opens a blank project directly.
 - The board has four columns: Backlog, In progress, Review and Done.
@@ -81,7 +81,7 @@ Topics: project, board, task, plan, column, backlog, runs on its own, start, not
 
 ### 4. Reviewing and finishing work
 
-Topics: review, reviewer, approve, approval, send back, pull request, merge, github, branch, repository, git, file, folder, show the changes, pull, access, ask first, full access, done
+Topics: review, reviewer, approve, approval, send back, pull request, merge, github, branch, repository, git, file, folder, show the changes, pull, access, ask first, full access, reject
 
 - When the agent finishes, the task goes to Review. The person opens it and approves it, or presses Send back with a note and the agent does it again.
 - A blank project starts with Review set to Reviewer agent. Then an agent with the role Reviewer, not the one that did the task, approves the work or sends it back, up to three rounds. Outside a repository on GitHub its approval shows on the card as Reviewed by, and the person still approves to move the task to Done. With no such agent the card says Waiting for a reviewer, and the person can still approve. With Review set to Person, only the person reviews.
@@ -123,7 +123,7 @@ Topics: agent, new agent, role, reviewer, limit, token, daily limit, work in a f
 
 ### 7. Models: what agents think with
 
-Topics: model, local, download, ollama, claude, codex, grok, chatgpt, openai, anthropic, subscription, free online, key, connect, setup
+Topics: model, local, download, ollama, claude, codex, grok, chatgpt, openai, anthropic, subscription, free online, key, setup, set up, memory, ram
 
 - Settings, Models lists every way an agent can think, in three groups.
 - On this computer: the built-in model runs with no other app, no account and no key. It needs a computer with at least 8 GB of memory. Nothing downloads, switches or deletes unless the person presses a button. A download also switches: when it ends the new model is in use, and the one before keeps answering until then. Check this computer looks at the computer again and changes nothing. Ollama is optional, and an agent on Ollama only talks.
@@ -134,7 +134,7 @@ Topics: model, local, download, ollama, claude, codex, grok, chatgpt, openai, an
 
 ### 8. Privacy
 
-Topics: private, privacy, data, stored, leave, safe, secret, password, keychain, encrypted
+Topics: private, privacy, data, leave, safe, secret, password, keychain, encrypted
 
 - Everything the app keeps is in one data folder on this computer: agents, chats, projects, tasks, notes, models and settings. Copies of the Global notes, and of the projects two computers share, also go to the person's own linked computers. A computer that links another keeps that one's list of agents and the last messages of each chat it opened there.
 - Keys are encrypted with the system keychain and are never shown again. On a computer that runs the app with no window, they are encrypted with a key file kept in the data folder.
@@ -179,7 +179,7 @@ Topics: knowledge, note, remember, memory, brain, learned, markdown, trash, abou
 
 ### 11. The PerkOS account and PerkOS Cloud
 
-Topics: account, sign in, sign out, log in, login, wallet, cloud, price, cost, pay, paid, free, how much
+Topics: account, sign in, sign out, log in, login, wallet, cloud, price, cost, pay, paid, payment, free, how much is, plan, offer
 
 - The PerkOS account is optional, and the app works the same without it.
 - To sign in: Settings, Profile, then press Sign in to PerkOS under PerkOS account. The browser opens and the person signs in with a wallet: Ethereum, Solana or Stellar.
@@ -187,5 +187,5 @@ Topics: account, sign in, sign out, log in, login, wallet, cloud, price, cost, p
 - Signing in does not send chats, agents, projects or keys to PerkOS, and it unlocks nothing else in this app.
 - PerkOS on the web is at perkos.xyz: teams of AI agents for small businesses. PerkOS Cloud is PerkOS's own service on the web, outside this app.
 - This version does not run PerkOS Cloud agents from this app, does not use PerkOS's own model service and does not sync a board with PerkOS Cloud. Only the optional PerkOS account sign-in and its list of computers reach PerkOS: the agents, chats and boards stay on the person's own computers.
-- This app shows no prices or plans. The place to ask about them is perkos.xyz.
+- This app shows no prices or plans for PerkOS. The place to ask about them is perkos.xyz.
 `

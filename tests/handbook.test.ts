@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { handbookBrief, handbookForReading, parseHandbook, sectionsFor } from '../src/shared/handbook'
+import { handbookBrief, handbookFor, handbookForReading, handbookWhole, parseHandbook, sectionsFor } from '../src/shared/handbook'
 import { HANDBOOK_TEXT, HANDBOOK_VERSION } from '../src/shared/handbook-text'
 
 const handbook = parseHandbook()
@@ -36,7 +36,7 @@ describe('the handbook\'s parts', () => {
   })
 })
 
-/** A question, and the sections that must come for it; nothing after it means none may come. */
+/** A question, and the sections that must come for it, the closest first; nothing after it means none may come. */
 const ASKED: Array<[string, ...string[]]> = [
   // What people ask in their first days.
   ['What can you and the team do for me?', '2'], ['How do I start a project?', '3'], ['Why did nothing start? I made the tasks and the agents do nothing.', '3'],
@@ -44,7 +44,7 @@ const ASKED: Array<[string, ...string[]]> = [
   ['Can I use it on my phone?', '9'], ['How do I stop everything?', '1'], ['What does Review mean?', '4'], ['How do I add another agent?', '6'], ['Is my data private?', '8'],
   ['What does it cost?', '11'], ['What is PerkOS Cloud?', '11'], ['How do I link my other Mac?', '9'], ['Where do I change the model?', '7'], ['Can I talk to you by voice?', '2'],
   ['How do I delete an agent?', '6'], ['What is a desk?', '5'], ['How do I write a note?', '10'], ['How do I sign in?', '11'], ['Where is Settings?', '1'], ['Do I need an account?', '11'],
-  ['How do I merge a pull request?', '4'], ['Can agents remember things?', '10'], ['How do I download a local model?', '7'], ['Is there a keyboard shortcut for Chat?', '1'],
+  ['How do I merge a pull request?', '4'], ['Can agents remember things?', '6', '10'], ['How do I download a local model?', '7'], ['Is there a keyboard shortcut for Chat?', '1'],
   ['What is a business?', '1'], ['How do I give a task to an agent on another computer?', '9'], ['How do I let an agent work on my files?', '6'], ['What is the daily limit?', '6'],
   ['Can you open the Launch day project?', '3'],
   // A common word must not push out the section that answers: "can you help me", "delete", "create".
@@ -57,18 +57,24 @@ const ASKED: Array<[string, ...string[]]> = [
   // What a section says it lacks, and what a price is asked as.
   ['Can I invite OpenClaw?', '6'], ['Can I connect Hermes?', '6'], ['Can I paste my OpenAI key?', '7'], ['Is PerkOS free?', '11'], ['How much is it?', '11'], ['Is there a paid version?', '11'],
   ['Can I use it from my iPhone?', '9'], ['Can I reach it over the internet?', '9'], ['Where is the tray icon menu?', '1'],
+  // A phrase with a word or two inside it, and words that mean two things.
+  ['How do I send a task back to the agent?', '4'], ['How do I send it back?', '4'], ['How do I move a card to Done?', '3'], ['Where is that setting?', '1'],
+  ['How much memory does my computer need?', '7'], ['How much RAM do I need?', '7'], ['How do I connect my phone?', '9'], ['How do I connect my wallet?', '11'],
+  ['How do I connect Claude Code?', '7'], ['What plans do you offer?', '11'], ['Do I have to make a payment?', '11'], ['How do I cancel my subscription?', '7'],
   // In Spanish: Sparky answers in the language he is written in.
+  ['Que es una plantilla?', '5'], ['en que pagina cambio el modelo', '7'], ['como paro todo', '1'], ['como se detiene todo', '1'], ['como inicio sesion', '11'],
   ['como conecto mi telefono', '9'], ['como borro una nota', '10'], ['cuanto cuesta', '11'], ['donde cambio el modelo', '7'], ['mis datos son privados?', '8'],
   ['como vinculo mi otra computadora', '9'], ['como creo un proyecto', '3'],
   // About something else.
   ['hello'], ['Thanks!'], ['What needs me today?'], ['Write a haiku about rain'], ['It did not work'], ['Please write a tagline for my cafe'], ['Summarize this email for me'], [''],
+  ['Write a landing page for my cafe'], ['cuentame que puedes hacer'], ['It is quite slow today'], ['Write a product description for my store'], ['How much should I charge for a logo design?'],
 ]
 
 describe('which sections a question brings', () => {
   it('finds the section that answers, and none for a question about something else', () => {
     const wrong = ASKED.flatMap(([asked, ...must]) => {
       const came = numbers(asked)
-      const right = must.length === 0 ? came.length === 0 : must.every(section => came.includes(section)) && came.length <= 2
+      const right = must.length === 0 ? came.length === 0 : came[0] === must[0] && must.every(section => came.includes(section)) && came.length <= 2
       return right ? [] : [`"${asked}" brought ${came.join(', ') || 'nothing'}, not ${must.join(' and ') || 'nothing'}`]
     })
     expect(wrong).toEqual([])
@@ -118,8 +124,52 @@ describe('what Sparky is given', () => {
     expect(small.startsWith(handbook.always)).toBe(true)
     expect(small.match(/^About /gm)).toEqual(['About '])
     expect(small).toContain(`About ${sectionsFor(handbook, asked)[0]?.title.replace(/^\d+\.\s*/, '')}:`)
+    // Every section fits in that room beside what always applies, so the closest one is never the one left out.
+    for (const section of handbook.sections) expect(handbook.always.length + section.title.length + section.body.length + 12, section.title).toBeLessThanOrEqual(4500)
     // With no room even for what always applies, nothing is given rather than a cut text.
     expect(handbookBrief(asked, [], 500)).toBe('')
+  })
+})
+
+describe('how much of it each kind of model is given', () => {
+  const parts = (text: string): number => (text.match(/^About .+:$/gm) ?? []).length
+  const asked = 'Can I create a note from my phone?'
+  const mac = { platform: 'darwin', arch: 'arm64' }
+  const windows = { platform: 'win32', arch: 'x64' }
+
+  it('gives the whole handbook where there is room, the same text whatever is asked', () => {
+    for (const runs of ['builtin', 'claude-code', 'codex', 'grok']) {
+      const given = handbookFor(runs, asked, [], mac)
+      expect(given, runs).toBe(handbookWhole())
+      expect(handbookFor(runs, 'hello', ['something else'], mac), runs).toBe(given)
+    }
+    const whole = handbookWhole()
+    expect(whole.startsWith(handbook.always)).toBe(true)
+    expect(parts(whole)).toBe(handbook.sections.length)
+    expect(whole).not.toContain('Topics:')
+    // In the book's order, so the text is the same on every turn.
+    expect((whole.match(/^About (.+):$/gm) ?? []).map(line => line.slice(6, -1))).toEqual(handbook.sections.map(section => section.title.replace(/^\d+\.\s*/, '')))
+  })
+
+  it('gives what always applies and the sections asked about where room is short', () => {
+    // Free models online count the words of a minute.
+    expect(handbookFor('free', asked, [], mac)).toBe(handbookBrief(asked))
+    expect(parts(handbookFor('free', asked, [], mac))).toBe(2)
+    // Ollama refuses a turn that may not fit a small window: the closest section only.
+    expect(handbookFor('ollama', asked, [], mac).length).toBeLessThanOrEqual(4500)
+    expect(parts(handbookFor('ollama', asked, [], mac))).toBe(1)
+    // On Windows a program given its instructions on the command line has little room for them.
+    expect(parts(handbookFor('claude-code', asked, [], windows))).toBe(2)
+    expect(parts(handbookFor('grok', asked, [], windows))).toBe(2)
+    expect(handbookFor('codex', asked, [], windows)).toBe(handbookWhole())
+    // The built-in model reads fast on Apple Silicon only: anywhere else the whole of it would be a long wait.
+    expect(parts(handbookFor('builtin', asked, [], windows))).toBe(2)
+    expect(parts(handbookFor('builtin', asked, [], { platform: 'darwin', arch: 'x64' }))).toBe(2)
+    expect(parts(handbookFor('builtin', asked, [], { platform: 'linux', arch: 'arm64' }))).toBe(2)
+    // A runtime this does not know may be small.
+    expect(parts(handbookFor('something-new', asked, [], mac))).toBe(2)
+    // The earlier questions still count there.
+    expect(handbookFor('free', 'and how do I undo it?', ['How do I link my other Mac?'], mac)).toContain('About More computers, and phones:')
   })
 })
 
