@@ -83,8 +83,9 @@ export function withheldFrom(source: NodeJS.ProcessEnv = process.env, keep: read
 }
 
 /**
- * What the app writes once at start: how many variables it keeps from project commands and from the turns of a
- * subscription, and their names. Names only, and never a value.
+ * What the app writes once at start: how many variables it keeps from project commands and from what agents run
+ * (the turns of a subscription, and the programs the built-in engine starts), and their names. Names only, and
+ * never a value.
  * @param source - the app's environment.
  * @returns the sentence and the names, or undefined when there is none.
  */
@@ -95,7 +96,7 @@ export function withheldNote(source: NodeJS.ProcessEnv = process.env): { msg: st
   const shown = names.slice(0, 100)
   const more = names.length > shown.length ? ` The first ${shown.length} are named.` : ''
   return {
-    msg: `Kept from project commands and from the turns of a subscription: ${names.length} variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.${more}`,
+    msg: `Kept from project commands and from what agents run: ${names.length} variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.${more}`,
     names: shown,
   }
 }
