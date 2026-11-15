@@ -38,6 +38,13 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       rename: (id, name) => call('orgs.rename', id, name),
       setActive: id => call('orgs.setActive', id),
     },
+    desks: {
+      list: () => call('desks.list'),
+      get: id => call('desks.get', id),
+      pickFolder: () => call('desks.pickFolder'),
+      look: path => call('desks.look', path),
+      create: input => call('desks.create', input),
+    },
     projects: {
       list: () => call('projects.list'),
       create: draft => call('projects.create', draft),

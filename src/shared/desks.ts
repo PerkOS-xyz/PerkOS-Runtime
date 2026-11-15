@@ -1,0 +1,391 @@
+/**
+ * A desk: the template a person picks when a project starts. It is one JSON file, data and never code. It names
+ * the seats of a team and the questions the person answers, and each answer lands only where this file allows.
+ *
+ * A desk file can come from anywhere (shipped with the app, imported, published by someone else), and what it
+ * says ends up in front of agents that hold tools. So the rules here are the gate:
+ * - an answer fills one target from a closed list this app owns; a desk never names a call, a command or a path;
+ * - a question that gives the team power (reach, commands, review, merging, running on its own) is asked in the
+ *   app's own words with today's value marked: a desk only says which of them it asks, never how, and never an
+ *   answer;
+ * - nothing in a desk is hidden from the person: a seat's instructions are shown before anything is made, and
+ *   text that cannot be seen is refused.
+ */
+import { hasUnseen, withoutUnseen } from './unseen'
+
+/** The format this app reads. A desk made for a newer one is refused with a sentence, never half read. */
+export const DESK_FORMAT = 1
+
+/** Who can reach a desk. The app never switches a feature off by tier: a tier only says where a desk comes from. */
+export const DESK_TIERS = ['public', 'account', 'member'] as const
+export type DeskTier = typeof DESK_TIERS[number]
+
+/** What a written answer may fill. */
+export const TEXT_TARGETS = ['project.name', 'project.goal'] as const
+export type TextTarget = typeof TEXT_TARGETS[number]
+
+/** The settings that give a team power. A desk may ask about them; the words and the answer are never its own. */
+export const POWER_TARGETS = ['project.access', 'project.allow', 'project.review', 'project.merger', 'project.mergeAfterApproval', 'project.selfRepair', 'project.autoRun'] as const
+export type PowerTarget = typeof POWER_TARGETS[number]
+
+/** What the app reads from the chosen folder and shows for the person to confirm. */
+export const DESK_DETECTORS = ['repository', 'checks'] as const
+export type DeskDetector = typeof DESK_DETECTORS[number]
+
+export interface DeskSeat {
+  id: string
+  /** The role its agent carries, such as `builder`. Only `reviewer` changes what the app does. */
+  role: string
+  /** How the seat reads in the wizard, and the name proposed for a new agent. */
+  name: string
+  /** The person may leave it empty. */
+  optional?: boolean
+  /** Proposed for a new agent only, shown whole and editable before it is made. */
+  instructions?: string
+}
+
+export type DeskQuestion =
+  | { id: string; kind: 'text' | 'long-text'; fills: TextTarget; label: string; help?: string; required?: boolean; default?: string; from?: 'repository-name' }
+  | { id: string; kind: 'folder'; fills: 'project.folder'; label: string; help?: string; required?: boolean }
+  | { id: string; kind: 'detected'; shows: DeskDetector }
+  | { id: string; kind: 'seat'; seat: string }
+  | { id: string; kind: 'power'; asks: PowerTarget }
+
+export interface DeskStep {
+  id: string
+  title: string
+  questions: DeskQuestion[]
+}
+
+export interface Desk {
+  id: string
+  /** The format of the file: can this app read it. */
+  format: number
+  /** The desk's own version: which of two copies is newer. */
+  version: number
+  tier: DeskTier
+  name: string
+  description: string
+  seats: DeskSeat[]
+  steps: DeskStep[]
+}
+
+/** How a desk shows in a list, before it is opened. */
+export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'description'> & { seats: number }
+
+/** What a project keeps of the desk it came from: enough to say so, and nothing that changes when the desk does. */
+export interface DeskOrigin {
+  id: string
+  version: number
+  name: string
+}
+
+const ID = /^[a-z][a-z0-9-]{0,39}$/
+const LIMITS = { name: 60, description: 300, title: 60, label: 160, help: 300, role: 40, instructions: 8000, projectName: 120, projectGoal: 1000 } as const
+const MOST = { seats: 8, steps: 6, questions: 10 } as const
+
+/** Thrown with a sentence the person can read, naming the place in the file. */
+export class DeskError extends Error {}
+
+const fail = (where: string, what: string): never => { throw new DeskError(`${where}: ${what}`) }
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+function text(value: unknown, where: string, most: number, options: { empty?: boolean; lines?: boolean } = {}): string {
+  if (typeof value !== 'string') return fail(where, 'must be text.')
+  // Before trimming: a mark at either end is as unseen as one in the middle.
+  if (hasUnseen(value)) return fail(where, 'holds characters that cannot be seen.')
+  const clean = value.trim()
+  if (clean === '' && options.empty !== true) return fail(where, 'cannot be empty.')
+  if (clean.length > most) return fail(where, `is longer than ${most} characters.`)
+  if (options.lines !== true && /[\r\n]/.test(clean)) return fail(where, 'must be one line.')
+  // Words after a long blank stretch sit below what a box shows: as hidden as a character that cannot be seen.
+  if (/(\r?\n[ \t]*){4,}/.test(clean) || /[^\S\r\n]{40,}/.test(clean)) return fail(where, 'holds a long blank stretch that pushes text out of sight.')
+  return clean
+}
+
+function id(value: unknown, where: string): string {
+  if (typeof value !== 'string' || !ID.test(value)) return fail(where, 'must be lower case letters, digits and dashes, starting with a letter, at most 40.')
+  return value
+}
+
+function whole(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 1_000_000) return fail(where, 'must be a whole number, 1 or more.')
+  return value
+}
+
+function oneOf<T extends string>(value: unknown, known: readonly T[], where: string, what: string): T {
+  // Only text is quoted back: anything else in a file may not even turn into text.
+  if (typeof value !== 'string') return fail(where, `${what} must be text.`)
+  if (!known.includes(value as T)) return fail(where, `${what} "${value.slice(0, 40)}" is not one this app knows.`)
+  return value as T
+}
+
+/** A question's own fields and nothing else: a desk cannot slip a field past the rule for its kind. */
+function only(record: Record<string, unknown>, allowed: readonly string[], where: string, why: string): void {
+  const extra = Object.keys(record).find(key => !allowed.includes(key))
+  if (extra !== undefined) fail(`${where}.${extra}`, why)
+}
+
+function readSeat(value: unknown, where: string): DeskSeat {
+  if (!isRecord(value)) return fail(where, 'must be a seat.')
+  const name = text(value['name'], `${where}.name`, LIMITS.name)
+  // Sparky coordinates every project and is found by its name: no seat takes that name.
+  if (name.toLowerCase() === 'sparky') return fail(`${where}.name`, 'cannot be Sparky, who already coordinates every project.')
+  return {
+    id: id(value['id'], `${where}.id`),
+    role: text(value['role'], `${where}.role`, LIMITS.role),
+    name,
+    ...(value['optional'] === undefined ? {} : { optional: value['optional'] === true }),
+    ...(value['instructions'] === undefined ? {} : { instructions: text(value['instructions'], `${where}.instructions`, LIMITS.instructions, { lines: true }) }),
+  }
+}
+
+function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[]): DeskQuestion {
+  if (!isRecord(value)) return fail(where, 'must be a question.')
+  const questionId = id(value['id'], `${where}.id`)
+  const kind = oneOf(value['kind'], ['text', 'long-text', 'folder', 'detected', 'seat', 'power'] as const, `${where}.kind`, 'The kind of question')
+  if (kind === 'power') {
+    // The words and the answer of these are the app's: a desk says only which one it asks.
+    only(value, ['id', 'kind', 'asks'], where, 'a desk cannot word or answer a question about what the team may do. The app asks it in its own words.')
+    return { id: questionId, kind, asks: oneOf(value['asks'], POWER_TARGETS, `${where}.asks`, 'The setting') }
+  }
+  if (kind === 'detected') {
+    only(value, ['id', 'kind', 'shows'], where, 'a question that shows what the app found takes nothing else.')
+    return { id: questionId, kind, shows: oneOf(value['shows'], DESK_DETECTORS, `${where}.shows`, 'What to show') }
+  }
+  if (kind === 'seat') {
+    only(value, ['id', 'kind', 'seat'], where, 'a seat question names its seat and nothing else.')
+    const seat = id(value['seat'], `${where}.seat`)
+    if (!seats.some(each => each.id === seat)) return fail(`${where}.seat`, `there is no seat "${seat}" in this desk.`)
+    return { id: questionId, kind, seat }
+  }
+  const label = text(value['label'], `${where}.label`, LIMITS.label)
+  const shared = {
+    id: questionId,
+    label,
+    ...(value['help'] === undefined ? {} : { help: text(value['help'], `${where}.help`, LIMITS.help) }),
+    ...(value['required'] === undefined ? {} : { required: value['required'] === true }),
+  }
+  if (kind === 'folder') {
+    // A folder is chosen by the person at the computer: a desk never names a path.
+    only(value, ['id', 'kind', 'fills', 'label', 'help', 'required'], where, 'a desk cannot name a folder or say more about a folder question than its words.')
+    if (value['fills'] !== 'project.folder') return fail(`${where}.fills`, 'a folder question fills the project\'s folder.')
+    return { ...shared, kind, fills: 'project.folder' }
+  }
+  only(value, ['id', 'kind', 'fills', 'label', 'help', 'required', 'default', 'from'], where, 'is not something a written question takes.')
+  const fills = oneOf(value['fills'], TEXT_TARGETS, `${where}.fills`, 'What the answer fills')
+  if (value['from'] !== undefined && (value['from'] !== 'repository-name' || fills !== 'project.name')) return fail(`${where}.from`, 'only the project\'s name can be proposed from the repository\'s name.')
+  return {
+    ...shared,
+    kind,
+    fills,
+    ...(value['default'] === undefined ? {} : { default: text(value['default'], `${where}.default`, fills === 'project.name' ? LIMITS.projectName : LIMITS.projectGoal, { lines: fills === 'project.goal' }) }),
+    ...(value['from'] === undefined ? {} : { from: 'repository-name' as const }),
+  }
+}
+
+/**
+ * Read a desk file. Fields this app does not know are left out, so an older app reads a newer desk of the same
+ * format; a kind, a target or a detector it does not know refuses the whole desk, never half of it.
+ * @param value - the parsed JSON.
+ * @returns the desk, holding only what this app understands.
+ * @throws {DeskError} with a sentence naming the place in the file.
+ */
+export function readDesk(value: unknown): Desk {
+  if (!isRecord(value)) return fail('The desk', 'must be a JSON object.')
+  const format = whole(value['format'], 'format')
+  if (format > DESK_FORMAT) return fail('format', `this desk was made for a newer PerkOS Runtime (format ${format}; this one reads ${DESK_FORMAT}).`)
+  if (!Array.isArray(value['seats']) || value['seats'].length === 0 || value['seats'].length > MOST.seats) return fail('seats', `a desk has 1 to ${MOST.seats} seats.`)
+  const seats = value['seats'].map((seat, index) => readSeat(seat, `seats[${index}]`))
+  const twice = seats.find((seat, index) => seats.findIndex(each => each.id === seat.id) !== index)
+  if (twice !== undefined) return fail('seats', `two seats are called "${twice.id}".`)
+  if (!Array.isArray(value['steps']) || value['steps'].length === 0 || value['steps'].length > MOST.steps) return fail('steps', `a desk has 1 to ${MOST.steps} steps.`)
+  const steps = value['steps'].map((step, index): DeskStep => {
+    const where = `steps[${index}]`
+    if (!isRecord(step)) return fail(where, 'must be a step.')
+    const questions: unknown = step['questions']
+    if (!Array.isArray(questions) || questions.length === 0 || questions.length > MOST.questions) return fail(`${where}.questions`, `a step has 1 to ${MOST.questions} questions.`)
+    return { id: id(step['id'], `${where}.id`), title: text(step['title'], `${where}.title`, LIMITS.title), questions: questions.map((question, at) => readQuestion(question, `${where}.questions[${at}]`, seats)) }
+  })
+  const questions = steps.flatMap(step => step.questions)
+  const ids = [...steps.map(step => step.id), ...questions.map(question => question.id)]
+  const repeated = ids.find((each, index) => ids.indexOf(each) !== index)
+  if (repeated !== undefined) return fail('steps', `two steps or questions are called "${repeated}".`)
+  // One answer per target, so the person is never asked the same thing twice with two meanings.
+  const targets = questions.flatMap(question => (question.kind === 'power' ? [question.asks] : question.kind === 'detected' ? [`shows ${question.shows}`] : question.kind === 'seat' ? [`seat ${question.seat}`] : [question.fills]))
+  const doubled = targets.find((each, index) => targets.indexOf(each) !== index)
+  if (doubled !== undefined) return fail('steps', `"${doubled}" is asked twice.`)
+  if (!targets.includes('project.name')) return fail('steps', 'one question must ask the project\'s name.')
+  const unasked = seats.find(seat => !targets.includes(`seat ${seat.id}`))
+  if (unasked !== undefined) return fail('steps', `the seat "${unasked.id}" has no question, so the person would never see it.`)
+  return {
+    id: id(value['id'], 'id'),
+    format,
+    version: whole(value['version'], 'version'),
+    tier: oneOf(value['tier'], DESK_TIERS, 'tier', 'The tier'),
+    name: text(value['name'], 'name', LIMITS.name),
+    description: text(value['description'], 'description', LIMITS.description, { empty: true }),
+    seats,
+    steps,
+  }
+}
+
+/** @returns the desk as a list shows it. */
+export function deskCard(desk: Desk): DeskCard {
+  return { id: desk.id, version: desk.version, tier: desk.tier, name: desk.name, description: desk.description, seats: desk.seats.length }
+}
+
+/** @returns which of two copies of a desk to keep: the newer version, and the first one when they are the same. */
+export function newerDesk(have: Desk, offered: Desk): Desk {
+  return offered.id === have.id && offered.version > have.version ? offered : have
+}
+
+/** What the app found in the folder the person chose, as it is now. Each task reads the repository again from its own copy. */
+export interface DeskLook {
+  /** The folder's full path on this computer. */
+  folder: string
+  /** Its last name, proposed as the project's name when the repository has none. */
+  name: string
+  /** False when the folder is not a git repository. */
+  repo: boolean
+  /** `owner/repo` when its origin is on GitHub. */
+  github?: string
+  /** The branch checked out now. */
+  branch?: string
+  /** Files changed and not committed. */
+  changed: number
+  /** The repository's own setup command, run once per task. */
+  setup?: DeskCommand
+  /** The repository's own checks, run after each task. */
+  checks: DeskCommand[]
+}
+
+/** A command the repository asks for. In Ask first only plain installs, builds and tests run on their own. */
+export interface DeskCommand {
+  label: string
+  command: string
+  /** It runs when the project is in Ask first; otherwise it needs Full access. */
+  runsInAskFirst: boolean
+}
+
+/** Who sits in a seat: an agent that already exists, or a new one. A seat left out stays empty. */
+export type SeatAnswer =
+  | { agentId: string }
+  | { create: { name: string; runtime: string; model?: string; instructions?: string; dailyTokens?: number } }
+
+/** What the person chose for what the team may do. One left out keeps the value a project made by hand has. */
+export interface PowerAnswers {
+  'project.access'?: 'ask' | 'full'
+  'project.allow'?: string[]
+  'project.review'?: 'person' | 'reviewer'
+  /** The seat whose agent merges approved work; `null` for the person, on GitHub. */
+  'project.merger'?: { seat: string } | null
+  'project.mergeAfterApproval'?: boolean
+  'project.selfRepair'?: boolean
+  'project.autoRun'?: boolean
+}
+
+export interface DeskAnswers {
+  /** Written answers and the folder, by question id. */
+  values: Record<string, string>
+  /** Who sits where, by seat id. */
+  seats: Record<string, SeatAnswer>
+  power: PowerAnswers
+}
+
+/** Who sits in a seat of a project, as every computer on it reads it. */
+export interface ProjectSeat {
+  seat: string
+  role: string
+  agentId: string
+  agentName: string
+  /** The computer the agent lives on. */
+  nodeId: string
+}
+
+const POWER_CHECKS: { [K in PowerTarget]: (value: unknown, desk: Desk) => PowerAnswers[K] | undefined } = {
+  'project.access': value => (value === 'ask' || value === 'full' ? value : undefined),
+  'project.allow': value => (Array.isArray(value) && value.length <= 20 && value.every(each => typeof each === 'string' && each.trim() !== '' && each.length <= 120) ? value.map(each => (each as string).trim()) : undefined),
+  'project.review': value => (value === 'person' || value === 'reviewer' ? value : undefined),
+  'project.merger': (value, desk) => (value === null ? null : isRecord(value) && typeof value['seat'] === 'string' && desk.seats.some(seat => seat.id === value['seat']) ? { seat: value['seat'] } : undefined),
+  'project.mergeAfterApproval': value => (typeof value === 'boolean' ? value : undefined),
+  'project.selfRepair': value => (typeof value === 'boolean' ? value : undefined),
+  'project.autoRun': value => (typeof value === 'boolean' ? value : undefined),
+}
+
+/**
+ * Check what the person answered against the desk that asked. Nothing is taken that the desk did not ask for:
+ * an answer for a question it does not have, or for a setting it does not ask about, is refused.
+ * @returns the answers, tidied.
+ * @throws {DeskError} with a sentence naming the question.
+ */
+export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
+  if (!isRecord(value)) return fail('The answers', 'are missing.')
+  const questions = desk.steps.flatMap(step => step.questions)
+  const given = isRecord(value['values']) ? value['values'] : {}
+  const values: Record<string, string> = {}
+  for (const [key, answer] of Object.entries(given)) {
+    const question = questions.find(each => each.id === key)
+    if (question === undefined || question.kind === 'power' || question.kind === 'detected' || question.kind === 'seat') return fail(key, 'this desk has no written question by that name.')
+    if (typeof answer !== 'string') return fail(question.label, 'must be text.')
+    const most = question.kind === 'folder' ? 1024 : question.fills === 'project.name' ? LIMITS.projectName : LIMITS.projectGoal
+    // What a person cannot see is dropped from what they wrote, and a one-line answer is one line. A folder's path is taken as it is.
+    const written = question.kind === 'folder' ? answer.trim() : question.kind === 'long-text' ? withoutUnseen(answer).trim() : withoutUnseen(answer).replace(/\s+/g, ' ').trim()
+    if (written.length > most) return fail(question.label, `is longer than ${most} characters.`)
+    if (written !== '') values[key] = written
+  }
+  for (const question of questions) {
+    if ((question.kind === 'text' || question.kind === 'long-text' || question.kind === 'folder') && (question.required === true || question.fills === 'project.name') && values[question.id] === undefined) return fail(question.label, 'needs an answer.')
+  }
+
+  const sat = isRecord(value['seats']) ? value['seats'] : {}
+  const seats: Record<string, SeatAnswer> = {}
+  for (const [key, answer] of Object.entries(sat)) {
+    const seat = desk.seats.find(each => each.id === key)
+    if (seat === undefined) return fail(key, 'this desk has no seat by that name.')
+    if (!isRecord(answer)) return fail(seat.name, 'needs an agent or a new one.')
+    if (typeof answer['agentId'] === 'string' && answer['agentId'] !== '' && answer['create'] === undefined) { seats[key] = { agentId: answer['agentId'] }; continue }
+    const create = answer['create']
+    if (!isRecord(create) || answer['agentId'] !== undefined) return fail(seat.name, 'takes an agent that exists or a new one, not both.')
+    const name = text(create['name'], `${seat.name}: the agent's name`, LIMITS.name)
+    if (name.toLowerCase() === 'sparky') return fail(seat.name, 'cannot be given to a new agent called Sparky, who already coordinates every project.')
+    const runtime = text(create['runtime'], `${seat.name}: what the agent runs on`, 60)
+    const tokens = create['dailyTokens']
+    const model = typeof create['model'] === 'string' ? withoutUnseen(create['model']).replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+    const instructions = typeof create['instructions'] === 'string' ? withoutUnseen(create['instructions']).trim().slice(0, LIMITS.instructions) : ''
+    if (tokens !== undefined && (typeof tokens !== 'number' || !Number.isInteger(tokens) || tokens < 0)) return fail(seat.name, 'has a daily limit that is not a whole number.')
+    seats[key] = {
+      create: {
+        name,
+        runtime,
+        ...(model !== '' ? { model } : {}),
+        ...(instructions !== '' ? { instructions } : {}),
+        ...(typeof tokens === 'number' && tokens > 0 ? { dailyTokens: tokens } : {}),
+      },
+    }
+  }
+  const empty = desk.seats.find(seat => seat.optional !== true && seats[seat.id] === undefined)
+  if (empty !== undefined) return fail(empty.name, 'needs an agent.')
+  const used = Object.values(seats).flatMap(seat => ('agentId' in seat ? [seat.agentId] : []))
+  if (new Set(used).size !== used.length) return fail('The team', 'has the same agent in two seats.')
+
+  const chosen = isRecord(value['power']) ? value['power'] : {}
+  const asked = new Set(questions.flatMap(question => (question.kind === 'power' ? [question.asks] : [])))
+  const power: PowerAnswers = {}
+  for (const [key, answer] of Object.entries(chosen)) {
+    const target = POWER_TARGETS.find(each => each === key)
+    if (target === undefined || !asked.has(target)) return fail(key, 'this desk does not ask about that.')
+    const checked = POWER_CHECKS[target](answer, desk)
+    if (checked === undefined) return fail(key, 'has an answer the app does not offer.')
+    Object.assign(power, { [target]: checked })
+  }
+  const merger = power['project.merger']
+  if (merger !== undefined && merger !== null && seats[merger.seat] === undefined) return fail('Who merges', 'names a seat with nobody in it.')
+  return { values, seats, power }
+}
+
+/** @returns the answer to the question that fills a target, if the person gave one. */
+export function answerFor(desk: Desk, answers: DeskAnswers, target: TextTarget | 'project.folder'): string | undefined {
+  const question = desk.steps.flatMap(step => step.questions).find(each => (each.kind === 'text' || each.kind === 'long-text' || each.kind === 'folder') && each.fills === target)
+  return question === undefined ? undefined : answers.values[question.id]
+}

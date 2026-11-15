@@ -1,0 +1,361 @@
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { answersOf, firstProblem, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
+import { checkAnswers, readDesk } from '../src/shared/desks'
+import { DeskPicker, DeskWizard } from '../src/renderer/src/desks/DeskWizard'
+
+const desk = readDesk(JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')))
+const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
+const runtimes = [runtime('codex'), runtime('claude-code'), runtime('ollama', { state: 'needs-setup', detail: 'Start Ollama first.' })]
+const bot = (id, more = {}) => ({ id, name: id, role: 'builder', orgId: 'o1', runtime: 'codex', model: '', instructions: '', createdAt: 1, ...more })
+const sparky = bot('sparky', { name: 'Sparky', role: '', avatar: 'sparky', orgId: undefined })
+const look = { folder: '/Users/me/cafe', name: 'cafe', repo: true, github: 'example/cafe-site', branch: 'main', changed: 0, setup: { label: 'Setup', command: 'npm ci', runsInAskFirst: true }, checks: [{ label: 'Tests', command: 'npm test', runsInAskFirst: true }, { label: 'End to end', command: 'npm run e2e && ./deploy.sh', runsInAskFirst: false }] }
+
+describe('what the wizard starts with', () => {
+  it('gives the team no power the person did not choose, and seats who is already here', () => {
+    const empty = startState(desk, [sparky], runtimes, 'o1')
+    expect(empty.power).toEqual({ access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false })
+    // Nobody here yet: the one seat that must be filled proposes a new agent on something that is ready; the others stay empty.
+    expect(empty.seats).toEqual({ builder: { kind: 'new', name: 'Builder', runtime: 'codex', model: '', instructions: '', dailyTokens: 0 }, reviewer: { kind: 'empty' }, 'second-builder': { kind: 'empty' } })
+
+    const team = [sparky, bot('ada'), bot('rev', { role: ' Reviewer ', runtime: 'claude-code' }), bot('other', { orgId: 'o2' }), bot('free', { orgId: undefined })]
+    const seated = startState(desk, team, runtimes, 'o1', { name: 'Cafe site', goal: 'Guests can book a table.' })
+    // An agent of no business is offered, never seated for the person: the seat that may stay empty does.
+    expect(seated.seats).toEqual({ builder: { kind: 'agent', agentId: 'ada' }, reviewer: { kind: 'agent', agentId: 'rev' }, 'second-builder': { kind: 'empty' } })
+    // The seat that must be filled takes it when the business has nobody of its own.
+    expect(startState(desk, [sparky, bot('free', { orgId: undefined })], runtimes, 'o1').seats['builder']).toEqual({ kind: 'agent', agentId: 'free' })
+    // A reviewer is seated, so a reviewer agent reviews; and what was talked through is already answered.
+    expect(seated.power.review).toBe('reviewer')
+    expect(seated.values).toEqual({ name: 'Cafe site', goal: 'Guests can book a table.' })
+  })
+
+  it('offers a seat only to agents that can take it', () => {
+    const team = [sparky, bot('ada'), bot('rev', { role: 'reviewer', runtime: 'claude-code' }), bot('rev-codex', { role: 'reviewer', runtime: 'codex' }), bot('other', { orgId: 'o2' }), bot('free', { orgId: undefined })]
+    const state = startState(desk, team, runtimes, 'o1')
+    const names = (seat) => seatCandidates(desk.seats.find(each => each.id === seat), team, 'o1', state).map(each => each.id)
+    // Never Sparky, never an agent of another business; an agent of no business works anywhere, and
+    // sits in no seat until the person picks it, so every seat it could take offers it.
+    expect(names('builder')).toEqual(['ada', 'free'])
+    expect(names('second-builder')).toEqual(['free'])
+    // The reviewer's seat: the role reviewer, on something that can review. Codex cannot.
+    expect(names('reviewer')).toEqual(['rev'])
+    // A reviewer builds nothing: it is offered no other seat, and nobody else is offered the reviewer's.
+    const open = { ...state, seats: { builder: { kind: 'empty' }, reviewer: { kind: 'empty' }, 'second-builder': { kind: 'empty' } } }
+    expect(seatCandidates(desk.seats[0], team, 'o1', open).map(each => each.id)).toEqual(['ada', 'free'])
+    expect(seatCandidates(desk.seats[1], team, 'o1', open).map(each => each.id)).toEqual(['rev'])
+  })
+
+  it('proposes the name from the repository until the person types their own', () => {
+    const start = startState(desk, [sparky], runtimes, 'o1')
+    expect(withLook(desk, start, look, false).values).toEqual({ folder: '/Users/me/cafe', name: 'cafe-site' })
+    expect(withLook(desk, start, { ...look, github: undefined }, false).values['name']).toBe('cafe')
+    expect(withLook(desk, { ...start, values: { name: 'My own name' } }, look, true).values['name']).toBe('My own name')
+  })
+
+  it('says what a folder means for the work', () => {
+    expect(repositoryLines(look).map(line => line.tone)).toEqual(['ok', 'ok'])
+    expect(repositoryLines({ ...look, repo: false })).toEqual([{ tone: 'warn', text: 'This folder is not a git repository. Agents work straight in the folder, and approved work ends with no pull request.' }])
+    expect(repositoryLines({ ...look, github: undefined })[0]).toEqual({ tone: 'warn', text: 'A git repository with no origin on GitHub. Each task gets its own branch, and no pull request is opened.' })
+    expect(repositoryLines({ ...look, changed: 3 }).at(-1)?.text).toBe('3 files have changes that are not committed. Tasks do not see them.')
+  })
+})
+
+describe('what stops a step, and what is sent', () => {
+  const ready = () => {
+    const state = withLook(desk, startState(desk, [sparky], runtimes, 'o1'), look, false)
+    return { ...state, values: { ...state.values, goal: 'Guests can book a table.' } }
+  }
+
+  it('names what is missing, one step at a time', () => {
+    const start = startState(desk, [sparky], runtimes, 'o1')
+    expect(stepProblem(desk, 0, start, [sparky], 'o1')).toBe('Choose the folder first.')
+    expect(stepProblem(desk, 1, withLook(desk, start, look, false), [sparky], 'o1')).toBe('Still to answer: What should be true in this repository when the project is done?')
+    const state = ready()
+    expect(firstProblem(desk, state, [sparky], 'o1')).toBeUndefined()
+    const seat = (choice) => ({ ...state, seats: { ...state.seats, builder: choice } })
+    expect(stepProblem(desk, 2, seat({ kind: 'empty' }), [sparky], 'o1')).toBe('Builder needs an agent.')
+    expect(stepProblem(desk, 2, seat({ kind: 'new', name: ' ', runtime: 'codex', model: '', instructions: '', dailyTokens: 0 }), [sparky], 'o1')).toBe('Builder: the new agent needs a name.')
+    expect(stepProblem(desk, 2, seat({ kind: 'new', name: 'sparky', runtime: 'codex', model: '', instructions: '', dailyTokens: 0 }), [sparky], 'o1')).toMatch(/Sparky already coordinates every project/)
+    expect(stepProblem(desk, 2, seat({ kind: 'new', name: 'Builder', runtime: '', model: '', instructions: '', dailyTokens: 0 }), [sparky], 'o1')).toBe('Builder: choose what the new agent runs on.')
+    expect(stepProblem(desk, 2, seat({ kind: 'agent', agentId: 'gone' }), [sparky], 'o1')).toBe('Choose who sits as Builder again.')
+    // A reviewer agent cannot be chosen to review while nobody sits in a reviewer's seat.
+    expect(firstProblem(desk, { ...state, power: { ...state.power, review: 'reviewer' } }, [sparky], 'o1')).toEqual({ step: 3, problem: 'Nobody sits in a reviewer\'s seat. Choose You to review, or go back and seat a reviewer.' })
+    expect(stepProblem(desk, 3, { ...state, power: { ...state.power, merger: 'reviewer' } }, [sparky], 'o1')).toBe('The seat chosen to merge has nobody in it.')
+  })
+
+  it('sends only what the person moved, and what the desk asked for', () => {
+    const state = ready()
+    const plain = answersOf(desk, state, true)
+    expect(plain).toEqual({ values: { folder: '/Users/me/cafe', name: 'cafe-site', goal: 'Guests can book a table.' }, seats: { builder: { create: { name: 'Builder', runtime: 'codex' } } }, power: { 'project.review': 'person' } })
+    // The core takes exactly this: the same check it runs before making anything.
+    expect(checkAnswers(desk, plain)).toEqual(plain)
+
+    const moved = { ...state, seats: { ...state.seats, reviewer: { kind: 'new', name: 'Reviewer', runtime: 'claude-code', model: 'm2', instructions: '', dailyTokens: 200000 } }, power: { access: 'ask', allow: 'npm run e2e\n\n  npm run lint  ', review: 'reviewer', merger: 'reviewer', mergeAfterApproval: true, selfRepair: false, autoRun: true } }
+    const sent = answersOf(desk, moved, true)
+    expect(sent.power).toEqual({ 'project.allow': ['npm run e2e', 'npm run lint'], 'project.review': 'reviewer', 'project.autoRun': true, 'project.merger': { seat: 'reviewer' }, 'project.mergeAfterApproval': true, 'project.selfRepair': false })
+    expect(sent.seats['reviewer']).toEqual({ create: { name: 'Reviewer', runtime: 'claude-code', model: 'm2', dailyTokens: 200000 } })
+    expect(checkAnswers(desk, sent)).toEqual(sent)
+    // What is written and sent is cleaned the way a desk file is held: nothing unseen is kept, and a one-line answer is one line.
+    const unseen = String.fromCodePoint(0x200b)
+    const dirty = checkAnswers(desk, { values: { folder: '/tmp/x', name: `Cafe${unseen} site\nsecond line`, goal: `Guests can book.${String.fromCodePoint(0x202e)}\nAnd pay.` }, seats: { builder: { create: { name: 'Builder', runtime: 'codex', model: `fast${unseen}`, instructions: `Do it.${unseen}\nThen say so.` } } }, power: {} })
+    expect(dirty.values).toEqual({ folder: '/tmp/x', name: 'Cafe site second line', goal: 'Guests can book.\nAnd pay.' })
+    expect(dirty.seats.builder).toEqual({ create: { name: 'Builder', runtime: 'codex', model: 'fast', instructions: 'Do it.\nThen say so.' } })
+    // With Full access the list of allowed commands means nothing and is not sent.
+    expect(answersOf(desk, { ...moved, power: { ...moved.power, access: 'full' } }, true).power).toMatchObject({ 'project.access': 'full' })
+    expect(answersOf(desk, { ...moved, power: { ...moved.power, access: 'full' } }, true).power['project.allow']).toBeUndefined()
+    // Away from the computer's own window, who merges, merging after approval and stuck work are not sent at all.
+    expect(answersOf(desk, moved, false).power).toEqual({ 'project.allow': ['npm run e2e', 'npm run lint'], 'project.review': 'reviewer', 'project.autoRun': true })
+  })
+
+  it('says on the last screen what will be made and marks what gives the team more reach', () => {
+    const state = ready()
+    const lines = summary(desk, state, [sparky], runtimes, 'Two-Table Cafe')
+    expect(lines.project.map(line => line.value)).toEqual(['cafe-site, in Two-Table Cafe', 'Guests can book a table.', '/Users/me/cafe on this computer', 'example/cafe-site on GitHub'])
+    expect(lines.team.map(line => line.value)).toEqual(['Builder, a new agent on Codex, with no daily limit', 'Nobody', 'Nobody'])
+    expect(lines.reach.map(line => [line.label, line.value, line.more === true])).toEqual([['Access', 'Ask first', false], ['Review', 'You', false], ['Who merges', 'You, on GitHub', false], ['After you approve', 'Ask me to merge', false], ['Stuck work', 'Sparky moves it', false], ['The board runs on its own', 'No', false]])
+    expect(lines.makes).toBe('Creating makes 1 project and 1 new agent. No task starts: the board is empty until you add work.')
+    // The check with something chained to it is said before the person creates anything.
+    expect(lines.warnings).toEqual(['With Ask first this will not run: npm run e2e && ./deploy.sh'])
+    const more = summary(desk, { ...state, power: { ...state.power, access: 'full', autoRun: true, mergeAfterApproval: true } }, [sparky], runtimes, 'Two-Table Cafe')
+    expect(more.reach.filter(line => line.more === true).map(line => line.label)).toEqual(['Access', 'After you approve', 'The board runs on its own'])
+    expect(more.warnings).toEqual([])
+    expect(summary(desk, withLook(desk, state, { ...look, checks: [] }, true), [sparky], runtimes, 'Cafe').warnings).toContain('No checks were found in this repository. Without one, approved work waits for you to merge it.')
+  })
+})
+
+describe('the wizard in the window', () => {
+  let root
+  let container
+  let create
+  beforeEach(() => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+    create = vi.fn(async input => ({ project: { id: 'p9', orgId: input.orgId, name: 'cafe-site', goal: '', createdAt: 1, updatedAt: 1 }, agents: [] }))
+    window.perkos = {
+      desks: { list: async () => [{ id: 'development', version: 1, tier: 'public', name: 'Development', description: desk.description, seats: 3 }], get: async () => desk, pickFolder: async () => look, look: async () => look, create },
+      folders: { info: async () => ({ picker: true, home: '/Users/me', example: '/Users/me/Projects' }) },
+    }
+    container = document.createElement('div'); document.body.append(container); root = createRoot(container)
+  })
+  afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
+
+  const button = (label) => [...container.querySelectorAll('button')].find(each => each.textContent === label)
+  const click = async (label) => { await act(async () => { button(label).click() }) }
+  /** The last screen takes a press only a moment after it appears. */
+  const read = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 650)) }) }
+  const type = async (selector, value) => {
+    const element = container.querySelector(selector)
+    const setter = Object.getOwnPropertyDescriptor(element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype, 'value').set
+    await act(async () => { setter.call(element, value); element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true })) })
+  }
+
+  it('offers the desks this computer has, and a blank project as before', async () => {
+    const picked = vi.fn(); const blank = vi.fn()
+    await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={blank} onClose={() => {}} />) })
+    await act(async () => {})
+    expect([...container.querySelectorAll('.desk-card b')].map(each => each.textContent)).toEqual(['Development', 'Blank project'])
+    expect(container.querySelector('.desk-card small').textContent).toBe('Included')
+    await act(async () => { container.querySelectorAll('.desk-card')[0].click() })
+    expect(picked).toHaveBeenCalledExactlyOnceWith('development')
+    await act(async () => { container.querySelectorAll('.desk-card')[1].click() })
+    expect(blank).toHaveBeenCalledOnce()
+  })
+
+  it('walks from the folder to the last screen and makes nothing until Create', async () => {
+    const created = vi.fn()
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Two-Table Cafe' }} bots={[sparky]} runtimes={runtimes} onCreated={created} onClose={() => {}} />) })
+    await act(async () => {})
+    expect([...container.querySelectorAll('.desk-steps li')].map(each => each.textContent)).toEqual(['1The code', '2The project', '3The team', '4What the team may do', '5Look it over'])
+    // No folder yet: the step says so and Next waits.
+    expect(button('Next').disabled).toBe(true)
+    expect(container.querySelector('.desk-problem').textContent).toBe('Choose the folder first.')
+    await click('Choose folder')
+    await act(async () => {})
+    expect(container.querySelector('.desk-folder code').textContent).toBe('/Users/me/cafe')
+    expect(container.querySelector('.desk-found').textContent).toContain('A git repository on GitHub: example/cafe-site.')
+    // What the repository asks to run, and which of it needs more than Ask first.
+    expect([...container.querySelectorAll('.desk-commands li')].map(each => each.querySelector('em').textContent)).toEqual(['Runs with Ask first', 'Runs with Ask first', 'Needs Full access'])
+    expect(container.querySelector('.desk-commands').textContent).toContain('Each task reads them again from its own copy')
+    await click('Next')
+
+    // The name comes from the repository; the goal is the person's.
+    expect(container.querySelector('#desk-name').value).toBe('cafe-site')
+    expect(button('Next').disabled).toBe(true)
+    await type('#desk-goal', 'Guests can book a table.')
+    await click('Next')
+
+    // The team: a new builder is proposed; the reviewer's seat is empty and offers only what can review.
+    expect([...container.querySelectorAll('.desk-seat header b')].map(each => each.textContent)).toEqual(['Builder', 'Reviewer', 'Second builder'])
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    expect([...container.querySelectorAll('#seat-runtime-reviewer option')].map(each => each.value)).toEqual(['claude-code', 'ollama'])
+    // Every new agent's instructions are shown, the reviewer's too: nothing a desk tells an agent goes unseen.
+    expect(container.querySelector('#seat-instructions-reviewer').value).toBe('')
+    await click('Next')
+
+    // What the team may do: the app's own words, each at what a new project has. Seating a reviewer moved Review to it.
+    expect([...container.querySelectorAll('.desk-power label')].map(each => each.textContent)).toEqual(['Access', 'Commands agents may run', 'Review', 'Who merges', 'After you approve', 'Stuck work', 'The board runs on its own'])
+    expect(container.querySelector('#desk-power-project-access').value).toBe('ask')
+    expect(container.querySelector('#desk-power-project-review').value).toBe('reviewer')
+    expect(container.querySelector('#desk-power-project-merger').value).toBe('')
+    expect(container.querySelector('#desk-power-project-mergeAfterApproval').value).toBe('ask')
+    expect(container.querySelector('#desk-power-project-selfRepair').value).toBe('sparky')
+    expect(container.querySelector('#desk-power-project-autoRun').value).toBe('no')
+    expect(container.querySelector('.desk-power .hint').textContent).toBe('With Ask first these will not run: npm run e2e && ./deploy.sh')
+    await click('Next')
+
+    // The last screen says it all, and only now is anything made.
+    expect(create).not.toHaveBeenCalled()
+    expect(container.querySelector('.desk-summary').textContent).toContain('cafe-site, in Two-Table Cafe')
+    expect(container.querySelector('.desk-makes').textContent).toBe('Creating makes 1 project and 2 new agents. No task starts: the board is empty until you add work.')
+    // The second press of a hurried double press on Next lands here and makes nothing: the screen is there to be read.
+    expect(button('Create project').disabled).toBe(true)
+    await click('Create project')
+    expect(create).not.toHaveBeenCalled()
+    await read()
+    expect(button('Create project').disabled).toBe(false)
+    await click('Create project')
+    await act(async () => {})
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      deskId: 'development',
+      orgId: 'o1',
+      answers: {
+        values: { folder: '/Users/me/cafe', name: 'cafe-site', goal: 'Guests can book a table.' },
+        seats: { builder: { create: { name: 'Builder', runtime: 'codex' } }, reviewer: { create: { name: 'Reviewer', runtime: 'claude-code' } } },
+        power: { 'project.review': 'reviewer' },
+      },
+    })
+    expect(created).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'p9' }))
+  })
+
+  it('shows the core\'s sentence when it refuses, and stays on the last screen', async () => {
+    create.mockRejectedValueOnce(new Error('That folder does not exist.'))
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky, bot('ada')]} runtimes={runtimes} seed={{ name: 'Cafe site', goal: 'Guests can book a table.' }} onCreated={() => {}} onClose={() => {}} />) })
+    await act(async () => {})
+    await click('Choose folder')
+    await act(async () => {})
+    await click('Next')
+    // What was talked through with Sparky is already answered, and the folder did not replace the name.
+    expect(container.querySelector('#desk-name').value).toBe('Cafe site')
+    expect(container.querySelector('#desk-goal').value).toBe('Guests can book a table.')
+    await click('Next'); await click('Next'); await click('Next')
+    await read()
+    await click('Create project')
+    await act(async () => {})
+    expect(container.querySelector('.error-line').textContent).toBe('That folder does not exist.')
+    expect(button('Create project').disabled).toBe(false)
+  })
+
+  const toTeam = async (props = {}) => {
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]} runtimes={runtimes} seed={{ name: 'Cafe site', goal: 'Guests can book a table.' }} onCreated={() => {}} onClose={() => {}} {...props} />) })
+    await act(async () => {})
+    await click('Choose folder')
+    await act(async () => {})
+    await click('Next'); await click('Next')
+  }
+
+  it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {
+    const told = { ...desk, seats: desk.seats.map(seat => (seat.id === 'reviewer' ? { ...seat, instructions: 'Read the whole diff before you answer.' } : seat)) }
+    window.perkos.desks.get = async () => told
+    await toTeam()
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    expect(container.querySelector('#seat-instructions-reviewer').value).toBe('Read the whole diff before you answer.')
+    await type('#seat-instructions-reviewer', 'Be brief.')
+    await click('Next'); await click('Next')
+    await read()
+    await click('Create project')
+    await act(async () => {})
+    expect(create.mock.calls[0][0].answers.seats.reviewer).toEqual({ create: { name: 'Reviewer', runtime: 'claude-code', instructions: 'Be brief.' } })
+  })
+
+  it('gives the merge back to the person when the seat chosen for it is emptied', async () => {
+    await toTeam()
+    await type('select[aria-label="Who sits as Second builder"]', 'new')
+    await click('Next')
+    await type('#desk-power-project-merger', 'second-builder')
+    await click('Back')
+    await type('select[aria-label="Who sits as Second builder"]', 'empty')
+    await click('Next')
+    // Nothing left chosen that nobody can do: the field says what is true and the step goes on.
+    expect(container.querySelector('#desk-power-project-merger').value).toBe('')
+    expect(button('Next').disabled).toBe(false)
+  })
+
+  it('keeps the person\'s own choice of who reviews when the reviewer\'s seat is filled again', async () => {
+    await toTeam()
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    await click('Next')
+    expect(container.querySelector('#desk-power-project-review').value).toBe('reviewer')
+    await type('#desk-power-project-review', 'person')
+    await click('Back')
+    await type('select[aria-label="Who sits as Reviewer"]', 'empty')
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    await click('Next')
+    expect(container.querySelector('#desk-power-project-review').value).toBe('person')
+    // The other way too: having chosen the reviewer agent themselves, they get it back when the seat is filled again.
+    await type('#desk-power-project-review', 'reviewer')
+    await click('Back')
+    await type('select[aria-label="Who sits as Reviewer"]', 'empty')
+    await type('select[aria-label="Who sits as Reviewer"]', 'new')
+    await click('Next')
+    expect(container.querySelector('#desk-power-project-review').value).toBe('reviewer')
+  })
+
+  it('keeps the focus in the dialog from step to step, and brings it back when it falls out', async () => {
+    await act(async () => { root.render(<DeskWizard deskId="development" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]} runtimes={runtimes} seed={{ name: 'Cafe site', goal: 'A goal.' }} onCreated={() => {}} onClose={() => {}} />) })
+    await act(async () => {})
+    await click('Choose folder')
+    await act(async () => {})
+    const dialog = container.querySelector('[role="dialog"]')
+    for (const label of ['Next', 'Next', 'Next', 'Next']) {
+      button(label).focus()
+      await click(label)
+      // The button that held the focus is gone with its step: the focus is not left on the page behind.
+      expect(dialog.contains(document.activeElement), label).toBe(true)
+    }
+    // And if it does fall out, Tab does not walk the page behind: it comes back in.
+    document.body.tabIndex = -1; document.body.focus()
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    await act(async () => { window.dispatchEvent(tab) })
+    expect(tab.defaultPrevented).toBe(true)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    document.body.removeAttribute('tabindex')
+  })
+
+  it('says so when a seated agent is no longer there, instead of showing someone else', async () => {
+    const props = { deskId: 'development', org: { id: 'o1', name: 'Cafe' }, runtimes, seed: { name: 'Cafe site', goal: 'A goal.' }, onCreated: () => {}, onClose: () => {} }
+    await act(async () => { root.render(<DeskWizard {...props} bots={[sparky, bot('ada')]} />) })
+    await act(async () => {})
+    await click('Choose folder')
+    await act(async () => {})
+    await act(async () => { root.render(<DeskWizard {...props} bots={[sparky]} />) })
+    await click('Next'); await click('Next')
+    const seat = container.querySelector('select[aria-label="Who sits as Builder"]')
+    expect(seat.selectedOptions[0].textContent).toBe('No longer available')
+    expect(button('Next').disabled).toBe(true)
+    // Picking a new agent now changes the field, and the step goes on.
+    await type('select[aria-label="Who sits as Builder"]', 'new')
+    expect(button('Next').disabled).toBe(false)
+  })
+
+  it('takes the focus, closes on Escape and keeps Tab inside', async () => {
+    const closed = vi.fn()
+    const behind = document.createElement('button'); document.body.append(behind); behind.focus()
+    await act(async () => { root.render(<DeskPicker onPick={() => {}} onBlank={() => {}} onClose={closed} />) })
+    await act(async () => {})
+    const dialog = container.querySelector('[role="dialog"]')
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    // From the last stop Tab goes to the first, and back: never to the page behind.
+    const stops = [...dialog.querySelectorAll('button')]
+    stops.at(-1).focus()
+    await act(async () => { stops.at(-1).dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
+    expect(document.activeElement).toBe(stops[0])
+    await act(async () => { stops[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })) })
+    expect(document.activeElement).toBe(stops.at(-1))
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+    expect(closed).toHaveBeenCalledOnce()
+    behind.remove()
+  })
+})

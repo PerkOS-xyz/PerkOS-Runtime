@@ -68,6 +68,8 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
+  // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
+  'desks.create', 'desks.pickFolder', 'desks.look',
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
@@ -103,6 +105,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
+  'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.work', 'tasks.diff', 'proof.image', 'checks.list',
@@ -282,6 +285,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
+    'desks.list': () => ctx.desks.list(),
+    'desks.get': id => ctx.desks.get(text(id, 'desk')),
+    'desks.pickFolder': async () => {
+      const folder = await host.pickFolder(undefined)
+      return folder === undefined ? undefined : ctx.desks.look(folder)
+    },
+    'desks.look': path => ctx.desks.look(text(path, 'folder')),
+    // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
+    'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
     'projects.list': () => ctx.projects.list(),
     'projects.create': value => ctx.projects.create({
       orgId: text(field(value, 'orgId'), 'business'),

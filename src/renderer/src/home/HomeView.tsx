@@ -1,8 +1,11 @@
-import { type CSSProperties, useEffect, useState } from 'react'
+import { type CSSProperties, useEffect, useMemo, useState } from 'react'
 import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile } from '../../../shared/contract'
+import type { DeskCard } from '../../../shared/desks'
+import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
 
@@ -21,13 +24,14 @@ const PICK = 3
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
 /**
- * Home, in two halves. On the left, Sparky waits for the person: to pick up a
- * project or a conversation from any business, to start a new project, or just
- * to answer a question with no project at all. On the right, the knowledge
- * graph of everything on this computer: businesses, agents, projects, tasks,
- * the work the team finished and the conversations the system keeps.
+ * Home. On arriving, Sparky is alone in the middle with the box to write in:
+ * the person says what they want, starts a project, or picks something up.
+ * With the first word the window splits in two halves. On the left, the talk
+ * with Sparky. On the right, the knowledge graph of everything on this
+ * computer: businesses, agents, projects, tasks, the work the team finished
+ * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -43,8 +47,34 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   onPickNode: (node: GraphNode) => void
   onSend: (text: string) => void
   onNewProject: () => void
+  /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
+  onStartDesk: (deskId: string, seed: { name?: string; goal?: string }) => void
 }) {
+  // What Sparky may propose is read against what this computer really has.
+  const [desks, setDesks] = useState<DeskCard[]>([])
+  useEffect(() => {
+    let listening = true
+    window.perkos.desks.list().then(found => { if (listening) setDesks(found) }, () => undefined)
+    return () => { listening = false }
+  }, [])
+  const known = useMemo(() => summary?.projects ?? [], [summary])
+  // Sparky's answers without their proposal line; the last one's proposal becomes a button once the answer is whole.
+  const shown = useMemo(() => history.map(message => (message.role === 'assistant' ? { ...message, content: readAction(message.content, known, desks).text } : message)), [history, known, desks])
+  const lastMessage = history.at(-1)
+  // An answer that was stopped or failed half way may have cut its proposal short: it proposes nothing. And a desk
+  // starts at the computer itself, so a paired phone or browser is offered none.
+  const onDevice = useOnDevice()
+  const read = live === undefined && lastMessage?.role === 'assistant' && lastMessage.partial !== true ? readAction(lastMessage.content, known, desks).action : undefined
+  const proposal = read?.kind === 'start' && onDevice ? undefined : read
+  // He said a button would follow: where a desk cannot start, the page says where it can.
+  const elsewhere = read?.kind === 'start' && onDevice
+  const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
+  // Alone until the person says or opens something. An answer on its way always shows.
+  const [talking, setTalking] = useState(false)
+  useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
+  const alone = sparky !== undefined && !talking && live === undefined
+  const say = (text: string): void => { setTalking(true); onSend(text) }
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
@@ -119,13 +149,28 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
     </section>
   )
 
+  // What the person can start from. A proposal belongs to the talk it came from, so it shows only there.
+  const offered = alone ? undefined : proposal
+  const starts = (
+    <div className="home-starts">
+      {/* What Sparky proposed: it happens only when the person presses it. */}
+      {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
+      {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
+      <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
+      <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
+      <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
+      {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
+      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => setTalking(true)}><Network aria-hidden="true" />Map and notes</button>}
+    </div>
+  )
+
   return (
-    <main className="stage home">
+    <main className="stage home" data-alone={alone}>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
             <span className="home-sparky-face" data-live={live !== undefined}>
-              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={72} thinking={live !== undefined} />
+              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 124 : 72} thinking={live !== undefined} />
             </span>
           )}
           <div>
@@ -138,26 +183,25 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
           : (
             <Conversation
               speaker={sparky}
-              history={history}
-              live={live}
-              notice={notice}
+              history={alone ? [] : shown}
+              live={arriving}
+              notice={alone ? undefined : notice}
               placeholder="Ask Sparky anything, about any project or none"
-              lead={pickUp}
+              lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
-              onSend={onSend}
+              onSend={say}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
-              above={(
-                <div className="home-starts">
-                  <button type="button" className="home-start" data-primary="true" onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
-                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What needs me today?')}>What needs me today?</button>
-                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What can you and the team do for me?')}>What can you do?</button>
-                </div>
-              )}
+              above={alone ? undefined : starts}
             />
           )}
+        {/* The talk is out of sight while he is alone, so what went wrong in it is said here. */}
+        {alone && notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
+        {alone && starts}
+        {alone && pickUp}
       </section>
 
+      {!alone && (
       <section className="home-map" data-side={side} aria-label="What this computer knows">
         <div className="home-map-tabs" role="group" aria-label="Show">
           <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
@@ -197,6 +241,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
             </>
           )}
       </section>
+      )}
     </main>
   )
 }

@@ -18,6 +18,23 @@ export function isSafeSetup(command: string): boolean {
 }
 
 /**
+ * @param folder - a repository's folder.
+ * @returns the setup command its `perkos.json` asks for, if any. Nothing is run.
+ */
+export async function readSetup(folder: string): Promise<string | undefined> {
+  let source: string
+  try {
+    source = await readFile(join(folder, 'perkos.json'), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  const config: unknown = JSON.parse(source)
+  const command = typeof config === 'object' && config !== null && 'setup' in config ? config.setup : undefined
+  return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
+}
+
+/**
  * Run the repository's optional setup once for this worktree. Failed setups can be retried.
  * The command comes from the repository, so `allow` decides whether it may run here.
  * @returns `done` when it ran (now or before), `none` when there is nothing to run, `skipped` when `allow` refused it.

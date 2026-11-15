@@ -1,0 +1,415 @@
+import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { Check, FolderOpen, TriangleAlert } from 'lucide-react'
+import type { Bot, Org, Project, RuntimeStatus } from '../../../shared/contract'
+import { POWER_WORDS, type SeatChoice, type WizardState, answersOf, firstProblem, newAgent, repositoryLines, reviewerSeated, seatCandidates, startState, stepProblem, summary, withLook } from '../../../shared/desk-wizard'
+import type { Desk, DeskCard, DeskLook, DeskQuestion, DeskSeat } from '../../../shared/desks'
+import { supportsReview } from '../../../shared/review'
+import { AgentOrb } from '../avatars/AgentOrb'
+import { chooseFolder } from '../chat/FolderPath'
+import { useOnDevice } from '../remote/device'
+
+const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+/** Where Tab can stop inside a dialog, in order. */
+const stopsOf = (box: HTMLElement): HTMLElement[] => [...box.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter(each => !each.hasAttribute('disabled'))
+
+/**
+ * What makes a dialog one: it takes the focus when it opens, Escape closes it, and Tab stays inside it.
+ * @returns what to put on the dialog's own element.
+ */
+function useModal(onClose: () => void): { ref: (element: HTMLDivElement | null) => void; tabIndex: -1; onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void } {
+  const box = useRef<HTMLDivElement | null>(null)
+  const close = useRef(onClose)
+  close.current = onClose
+  useEffect(() => {
+    // The page behind keeps the focus otherwise, and its keys keep working under the dialog.
+    if (box.current !== null && !box.current.contains(document.activeElement)) box.current.focus()
+    const onKey = (event: KeyboardEvent): void => {
+      // A key that belongs to writing a character, such as choosing one from a list, is not for the dialog.
+      if (event.isComposing) return
+      if (event.key === 'Escape') return close.current()
+      // The focus can fall out of the dialog, for example when the button that held it goes: Tab brings it back in.
+      if (event.key !== 'Tab' || box.current === null || box.current.contains(document.activeElement)) return
+      event.preventDefault()
+      const stops = stopsOf(box.current)
+      ;(event.shiftKey ? stops.at(-1) : stops[0] ?? box.current)?.focus()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  return {
+    ref: element => { box.current = element },
+    tabIndex: -1,
+    onKeyDown: event => {
+      if (event.key !== 'Tab' || box.current === null) return
+      const stops = stopsOf(box.current)
+      const first = stops[0]
+      const last = stops.at(-1)
+      if (first === undefined || last === undefined) return event.preventDefault()
+      const at = document.activeElement
+      if (event.shiftKey && (at === first || at === box.current)) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && at === last) { event.preventDefault(); first.focus() }
+    },
+  }
+}
+
+/** Daily token limits to choose from; zero means none. The same ones the agent dialog offers. */
+const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [50_000, '50K tokens a day'], [200_000, '200K tokens a day'], [500_000, '500K tokens a day'], [1_000_000, '1M tokens a day'], [2_000_000, '2M tokens a day']]
+
+const TIER: Readonly<Record<DeskCard['tier'], string>> = { public: 'Included', account: 'With your PerkOS account', member: 'PerkOS Cloud members' }
+
+/**
+ * Where a project starts: a desk, or a blank project as before. A desk is a template with a team and its own
+ * questions; nothing is made until its last screen.
+ */
+export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void }) {
+  const [desks, setDesks] = useState<DeskCard[] | undefined>()
+  const [error, setError] = useState<string | undefined>()
+  useEffect(() => {
+    let live = true
+    window.perkos.desks.list().then(found => { if (live) setDesks(found) }, (failure: unknown) => { if (live) { setError(reason(failure)); setDesks([]) } })
+    return () => { live = false }
+  }, [])
+  const modal = useModal(onClose)
+  return (
+    <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+      <div className="dialog desk-picker" role="dialog" aria-modal="true" aria-labelledby="desk-picker-title" {...modal}>
+        <h2 id="desk-picker-title">Start a project</h2>
+        <p className="dialog-lead">A desk brings a team and asks what it needs to know. You answer, look it over, and then it is made.</p>
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+        <ul className="desk-cards" aria-busy={desks === undefined}>
+          {desks?.map(desk => (
+            <li key={desk.id}>
+              <button type="button" className="desk-card" onClick={() => onPick(desk.id)}>
+                <span className="desk-card-head"><b>{desk.name}</b><small>{TIER[desk.tier]}</small></span>
+                <span className="desk-card-text">{desk.description}</span>
+                <span className="desk-card-foot">Starts with {desk.seats === 1 ? '1 seat' : `${desk.seats} seats`} and Sparky</span>
+              </button>
+            </li>
+          ))}
+          <li>
+            <button type="button" className="desk-card" data-plain="true" onClick={onBlank}>
+              <span className="desk-card-head"><b>Blank project</b><small>Custom</small></span>
+              <span className="desk-card-text">A name and a goal. You add the folder, the agents and the settings yourself.</span>
+            </button>
+          </li>
+        </ul>
+        <div className="dialog-actions"><button type="button" className="ghost" onClick={onClose}>Cancel</button></div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The wizard of one desk: its steps, then a last screen that says what will be made. Every answer lands only
+ * where the desk's file allows, and the core checks them again before making anything.
+ * @param seed - a name and a goal already talked through with Sparky.
+ */
+export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClose }: {
+  deskId: string
+  org: Org
+  bots: Bot[]
+  runtimes: RuntimeStatus[]
+  seed?: { name?: string; goal?: string } | undefined
+  onCreated: (project: Project) => void
+  onClose: () => void
+}) {
+  const onDevice = useOnDevice()
+  const [desk, setDesk] = useState<Desk | undefined>()
+  const [state, setState] = useState<WizardState | undefined>()
+  const [step, setStep] = useState(0)
+  const [error, setError] = useState<string | undefined>()
+  const [busy, setBusy] = useState(false)
+  const [typing, setTyping] = useState<string | undefined>()
+  const [typedName, setTypedName] = useState(seed?.name !== undefined && seed.name.trim() !== '')
+  // Escape does not throw away a project that is being made.
+  const modal = useModal(() => { if (!busy) onClose() })
+  // Who reviews follows the reviewer's seat only until the person chooses it themselves.
+  const reviewChosen = useRef<WizardState['power']['review'] | undefined>(undefined)
+  // The last screen is there to be read: its button takes a press only a moment after it appears, so the second
+  // press of a hurried double press on Next never makes the project.
+  const [armed, setArmed] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    window.perkos.desks.get(deskId).then(found => {
+      if (!live) return
+      setDesk(found)
+      setState(startState(found, bots, runtimes, org.id, seed))
+    }, (failure: unknown) => { if (live) setError(reason(failure)) })
+    return () => { live = false }
+    // Read once: the answers the person gives must not be replaced when the lists behind them refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deskId])
+
+  const last = desk === undefined ? 0 : desk.steps.length
+  // A step's button goes when the step does, and the focus with it: each step starts with the focus back in the dialog.
+  useEffect(() => {
+    const box = document.querySelector<HTMLElement>('.desk-wizard')
+    if (box !== null && !box.contains(document.activeElement)) box.focus()
+  }, [step])
+  useEffect(() => {
+    setArmed(false)
+    if (desk === undefined || step !== last) return
+    const timer = window.setTimeout(() => setArmed(true), 600)
+    return () => window.clearTimeout(timer)
+  }, [desk, step, last])
+  const problem = desk === undefined || state === undefined || step >= last ? undefined : stepProblem(desk, step, state, bots, org.id)
+  const blocked = desk === undefined || state === undefined ? undefined : firstProblem(desk, state, bots, org.id)
+  const lines = useMemo(() => (desk === undefined || state === undefined ? undefined : summary(desk, state, bots, runtimes, org.name)), [desk, state, bots, runtimes, org.name])
+
+  const took = (look: DeskLook | undefined): void => {
+    if (look === undefined || desk === undefined) return
+    setTyping(undefined)
+    setState(current => (current === undefined ? current : withLook(desk, current, look, typedName)))
+  }
+  const pickFolder = (): void => {
+    setError(undefined)
+    void chooseFolder(async () => { took(await window.perkos.desks.pickFolder()) }, setTyping).catch((failure: unknown) => setError(reason(failure)))
+  }
+  const create = (): void => {
+    if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
+    setBusy(true)
+    setError(undefined)
+    window.perkos.desks.create({ deskId: desk.id, orgId: org.id, answers: answersOf(desk, state, !onDevice) })
+      .then(made => onCreated(made.project), (failure: unknown) => setError(reason(failure)))
+      .finally(() => setBusy(false))
+  }
+  const setValue = (id: string, value: string): void => setState(current => (current === undefined ? current : { ...current, values: { ...current.values, [id]: value } }))
+  const setSeat = (id: string, choice: SeatChoice): void => setState(current => {
+    if (current === undefined || desk === undefined) return current
+    // A seat with nobody in it merges nothing: the choice goes back to the person.
+    const power = current.power.merger === id && choice.kind === 'empty' ? { ...current.power, merger: '' } : current.power
+    const next = { ...current, seats: { ...current.seats, [id]: choice }, power }
+    if (reviewerSeated(desk, next) === reviewerSeated(desk, current)) return next
+    // Nobody in the reviewer's seat means the person reviews. Someone in it means the agent does, unless the person already chose.
+    return { ...next, power: { ...power, review: reviewerSeated(desk, next) ? reviewChosen.current ?? 'reviewer' : 'person' } }
+  })
+  const setPower = (patch: Partial<WizardState['power']>): void => {
+    if (patch.review !== undefined) reviewChosen.current = patch.review
+    setState(current => (current === undefined ? current : { ...current, power: { ...current.power, ...patch } }))
+  }
+
+  const question = (each: DeskQuestion) => {
+    if (desk === undefined || state === undefined) return null
+    if (each.kind === 'folder') {
+      return (
+        <div className="field" key={each.id}>
+          <label>{each.label}</label>
+          {typing !== undefined
+            ? <FolderTyped example={typing} onLook={async path => { took(await window.perkos.desks.look(path)) }} onCancel={() => setTyping(undefined)} />
+            : <div className="desk-folder">
+              <code title={state.look?.folder}>{state.look?.folder ?? 'No folder chosen'}</code>
+              <button type="button" className="ghost" onClick={pickFolder}><FolderOpen size={14} aria-hidden="true" />{state.look === undefined ? 'Choose folder' : 'Change'}</button>
+            </div>}
+          {each.help !== undefined && <span className="field-hint">{each.help}</span>}
+        </div>
+      )
+    }
+    if (each.kind === 'detected') {
+      if (state.look === undefined) return null
+      const look = state.look
+      return each.shows === 'repository'
+        ? <ul className="desk-found" key={each.id} aria-label="What was found in the folder">
+          {repositoryLines(look).map(line => <li key={line.text} data-tone={line.tone}>{line.tone === 'ok' ? <Check size={14} aria-hidden="true" /> : <TriangleAlert size={14} aria-hidden="true" />}{line.text}</li>)}
+        </ul>
+        : <div className="desk-commands" key={each.id}>
+          <span className="desk-commands-title">What the repository asks to run</span>
+          {look.setup === undefined && look.checks.length === 0
+            ? <p className="field-hint">No setup command and no checks were found in this folder.</p>
+            : <ul>
+              {look.setup !== undefined && <li><code>{look.setup.command}</code><small>Setup, once for each task</small><em data-ask={look.setup.runsInAskFirst}>{look.setup.runsInAskFirst ? 'Runs with Ask first' : 'Needs Full access'}</em></li>}
+              {look.checks.map(check => <li key={check.command}><code>{check.command}</code><small>Check, after each task</small><em data-ask={check.runsInAskFirst}>{check.runsInAskFirst ? 'Runs with Ask first' : 'Needs Full access'}</em></li>)}
+            </ul>}
+          <p className="field-hint">Found in this folder as it is now. Each task reads them again from its own copy of the repository.</p>
+        </div>
+    }
+    if (each.kind === 'text' || each.kind === 'long-text') {
+      const value = state.values[each.id] ?? ''
+      const change = (text: string): void => { if (each.fills === 'project.name') setTypedName(true); setValue(each.id, text) }
+      return (
+        <div className="field" key={each.id}>
+          <label htmlFor={`desk-${each.id}`}>{each.label}</label>
+          {each.kind === 'text'
+            ? <input id={`desk-${each.id}`} value={value} maxLength={each.fills === 'project.name' ? 120 : 1000} onChange={event => change(event.target.value)} />
+            : <textarea id={`desk-${each.id}`} value={value} maxLength={1000} onChange={event => change(event.target.value)} />}
+          {each.help !== undefined && <span className="field-hint">{each.help}</span>}
+        </div>
+      )
+    }
+    if (each.kind === 'seat') {
+      const seat = desk.seats.find(item => item.id === each.seat)
+      return seat === undefined ? null : <Seat key={each.id} seat={seat} choice={state.seats[seat.id] ?? { kind: 'empty' }} candidates={seatCandidates(seat, bots, org.id, state)} runtimes={runtimes} onChange={choice => setSeat(seat.id, choice)} />
+    }
+    return each.kind === 'power' ? <Power key={each.id} asks={each.asks} desk={desk} state={state} bots={bots} onDevice={onDevice} onChange={setPower} /> : null
+  }
+
+  return (
+    <div className="scrim" role="presentation">
+      <div className="dialog desk-wizard" role="dialog" aria-modal="true" aria-labelledby="desk-wizard-title" {...modal}>
+        <h2 id="desk-wizard-title">{desk === undefined ? 'Opening the desk' : `${desk.name} desk`}</h2>
+        {desk !== undefined && (
+          <ol className="desk-steps" aria-label="Steps">
+            {[...desk.steps.map(item => item.title), 'Look it over'].map((title, index) => <li key={title} data-state={index === step ? 'now' : index < step ? 'done' : 'next'}><span>{index + 1}</span>{title}</li>)}
+          </ol>
+        )}
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+        {desk !== undefined && state !== undefined && step < last && <div className="desk-step">{desk.steps[step]?.questions.map(question)}</div>}
+        {desk !== undefined && state !== undefined && lines !== undefined && step === last && (
+          <div className="desk-step desk-summary">
+            <SummaryGroup title="The project" lines={lines.project} />
+            <SummaryGroup title="The team" lines={lines.team} />
+            <SummaryGroup title="What the team may do" lines={lines.reach} />
+            {onDevice && <p className="field-hint">Who merges, merging after approval and stuck work are chosen at the computer itself. They stay as a new project has them.</p>}
+            {lines.warnings.length > 0 && <ul className="desk-found" aria-label="Worth knowing">{lines.warnings.map(text => <li key={text} data-tone="warn"><TriangleAlert size={14} aria-hidden="true" />{text}</li>)}</ul>}
+            <p className="desk-makes">{lines.makes}</p>
+            {blocked !== undefined && <p className="error-line" role="alert">{blocked.problem}</p>}
+          </div>
+        )}
+        <div className="dialog-actions">
+          <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+          <span className="dialog-spacer" />
+          {problem !== undefined && <span className="desk-problem" role="status">{problem}</span>}
+          {step > 0 && <button type="button" className="ghost" onClick={() => setStep(step - 1)}>Back</button>}
+          {step < last
+            ? <button key="next" type="button" className="primary" disabled={desk === undefined || problem !== undefined} onClick={() => setStep(step + 1)}>Next</button>
+            : <button key="create" type="button" className="primary" disabled={busy || blocked !== undefined || !armed} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function SummaryGroup({ title, lines }: { title: string; lines: Array<{ label: string; value: string; more?: boolean }> }) {
+  return (
+    <section className="desk-summary-group">
+      <h3>{title}</h3>
+      <dl>{lines.map(line => <div key={line.label} data-more={line.more === true}><dt>{line.label}</dt><dd>{line.value}{line.more === true && <small>Your choice</small>}</dd></div>)}</dl>
+    </section>
+  )
+}
+
+/** A folder typed by its path, where there is no folder picker. The computer that owns the folder checks it. */
+function FolderTyped({ example, onLook, onCancel }: { example: string; onLook: (path: string) => Promise<void>; onCancel: () => void }) {
+  const [path, setPath] = useState('')
+  const [problem, setProblem] = useState<string | undefined>()
+  const [busy, setBusy] = useState(false)
+  const look = (): void => {
+    setBusy(true)
+    setProblem(undefined)
+    onLook(path).catch((failure: unknown) => setProblem(reason(failure))).finally(() => setBusy(false))
+  }
+  return (
+    <div className="desk-folder-typed">
+      <div className="desk-folder">
+        <input type="text" value={path} placeholder={example} aria-label="The folder's full path on the computer" autoFocus onChange={event => setPath(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); look() } }} />
+        <button type="button" className="ghost" disabled={busy || path.trim() === ''} onClick={look}>{busy ? 'Looking…' : 'Use it'}</button>
+        <button type="button" className="ghost" onClick={onCancel}>Cancel</button>
+      </div>
+      {problem !== undefined && <span className="error-line" role="alert">{problem}</span>}
+    </div>
+  )
+}
+
+/** One seat of the team: an agent that is already here, a new one, or nobody when the seat allows it. */
+function Seat({ seat, choice, candidates, runtimes, onChange }: { seat: DeskSeat; choice: SeatChoice; candidates: Bot[]; runtimes: RuntimeStatus[]; onChange: (choice: SeatChoice) => void }) {
+  const reviewer = seat.role.trim().toLowerCase() === 'reviewer'
+  const able = runtimes.filter(runtime => !reviewer || supportsReview(runtime.id))
+  const runtime = choice.kind === 'new' ? runtimes.find(item => item.id === choice.runtime) : undefined
+  const picked = choice.kind === 'agent' ? candidates.find(bot => bot.id === choice.agentId) : undefined
+  const value = choice.kind === 'agent' ? `agent:${choice.agentId}` : choice.kind
+  const pick = (next: string): void => {
+    if (next === 'empty') onChange({ kind: 'empty' })
+    else if (next === 'new') onChange(choice.kind === 'new' ? choice : newAgent(seat, runtimes))
+    else onChange({ kind: 'agent', agentId: next.slice('agent:'.length) })
+  }
+  return (
+    <section className="desk-seat" data-empty={choice.kind === 'empty'}>
+      <header>
+        <AgentOrb name={picked?.name ?? (choice.kind === 'new' ? choice.name : seat.name)} role={picked?.role ?? seat.role} {...(picked?.avatar === undefined ? {} : { avatar: picked.avatar })} size={40} />
+        <div>
+          <b>{seat.name}</b>
+          <small>{reviewer ? 'Reviews finished tasks, with no tools' : 'Does tasks in the project\'s folder'}{seat.optional === true ? ' · optional' : ''}</small>
+        </div>
+        <select aria-label={`Who sits as ${seat.name}`} value={value} onChange={event => pick(event.target.value)}>
+          {/* Seated, and since gone or moved: the field says so instead of showing someone else as if chosen. */}
+          {choice.kind === 'agent' && picked === undefined && <option value={value} disabled>No longer available</option>}
+          {seat.optional === true && <option value="empty">Nobody</option>}
+          {candidates.map(bot => <option key={bot.id} value={`agent:${bot.id}`}>{bot.name}{bot.role === '' ? '' : ` · ${bot.role}`}</option>)}
+          <option value="new">A new agent</option>
+        </select>
+      </header>
+      {choice.kind === 'agent' && picked !== undefined && !reviewer && picked.role.trim().toLowerCase() !== seat.role && <p className="field-hint">{picked.name} keeps its own role and instructions. A seat does not change an agent that is already here.</p>}
+      {reviewer && choice.kind !== 'new' && candidates.length === 0 && <p className="field-hint">No agent here has the role reviewer on something that can review. A new one can be made for this seat.</p>}
+      {choice.kind === 'new' && (
+        <div className="desk-seat-new">
+          <div className="field">
+            <label htmlFor={`seat-name-${seat.id}`}>Name</label>
+            <input id={`seat-name-${seat.id}`} value={choice.name} maxLength={60} onChange={event => onChange({ ...choice, name: event.target.value })} />
+          </div>
+          <div className="field">
+            <label htmlFor={`seat-runtime-${seat.id}`}>Runs on</label>
+            <select id={`seat-runtime-${seat.id}`} value={choice.runtime} onChange={event => onChange({ ...choice, runtime: event.target.value, model: '' })}>
+              {able.length === 0 && <option value="">Nothing here can {reviewer ? 'review' : 'run an agent'} yet</option>}
+              {able.map(item => <option key={item.id} value={item.id}>{item.label} · {item.where}</option>)}
+            </select>
+            {runtime !== undefined && runtime.state !== 'ready' && <span className="hint">{runtime.detail}</span>}
+            {reviewer && <span className="field-hint">A review runs with no commands and no file writes, so only what can promise that is offered.</span>}
+          </div>
+          <div className="field">
+            <label htmlFor={`seat-model-${seat.id}`}>Model</label>
+            <select id={`seat-model-${seat.id}`} value={choice.model} onChange={event => onChange({ ...choice, model: event.target.value })}>
+              <option value="">Default{runtime?.defaultModel ? ` (${runtime.defaultModel})` : ''}</option>
+              {runtime?.models.map(model => <option key={model} value={model}>{model}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor={`seat-limit-${seat.id}`}>Daily limit</label>
+            <select id={`seat-limit-${seat.id}`} value={choice.dailyTokens} onChange={event => onChange({ ...choice, dailyTokens: Number(event.target.value) })}>
+              {DAILY_LIMITS.map(([amount, label]) => <option key={amount} value={amount}>{label}</option>)}
+            </select>
+          </div>
+          {/* Every seat, the reviewer's too: what a new agent is told is always shown whole before it is made. */}
+          <div className="field desk-seat-wide">
+            <label htmlFor={`seat-instructions-${seat.id}`}>Instructions</label>
+            <textarea id={`seat-instructions-${seat.id}`} value={choice.instructions} maxLength={8000} placeholder="How this agent should work. Leave empty for none." onChange={event => onChange({ ...choice, instructions: event.target.value })} />
+            {seat.instructions !== undefined && <span className="field-hint">Proposed by this desk. Change it or clear it: this is everything the new agent is told.</span>}
+          </div>
+          <p className="field-hint desk-seat-wide">The new agent joins the business and can work in its other projects too.</p>
+        </div>
+      )}
+    </section>
+  )
+}
+
+/** A question about what the team may do, in the app's own words, with the value a new project has marked. */
+function Power({ asks, desk, state, bots, onDevice, onChange }: { asks: keyof typeof POWER_WORDS; desk: Desk; state: WizardState; bots: Bot[]; onDevice: boolean; onChange: (patch: Partial<WizardState['power']>) => void }) {
+  const words = POWER_WORDS[asks]
+  const power = state.power
+  const id = `desk-power-${asks.replace('.', '-')}`
+  const skipped = state.look === undefined ? [] : [...(state.look.setup !== undefined && !state.look.setup.runsInAskFirst ? [state.look.setup] : []), ...state.look.checks.filter(check => !check.runsInAskFirst)]
+  const seated = desk.seats.filter(seat => state.seats[seat.id] !== undefined && state.seats[seat.id]?.kind !== 'empty')
+  const nameOf = (seat: DeskSeat): string => { const choice = state.seats[seat.id]; return choice?.kind === 'agent' ? bots.find(bot => bot.id === choice.agentId)?.name ?? seat.name : choice?.kind === 'new' ? choice.name.trim() || seat.name : seat.name }
+  const atComputer = <span className="field-hint">Chosen at the computer itself.</span>
+  if (asks === 'project.allow' && power.access !== 'ask') return null
+  return (
+    <div className="field desk-power">
+      <label htmlFor={id}>{words.label}</label>
+      {asks === 'project.access' && <>
+        <select id={id} value={power.access} onChange={event => onChange({ access: event.target.value === 'full' ? 'full' : 'ask' })}><option value="ask">Ask first</option><option value="full">Full access</option></select>
+        {power.access === 'ask' && skipped.length > 0 && <span className="hint">With Ask first these will not run: {skipped.map(command => command.command).join(', ')}</span>}
+      </>}
+      {asks === 'project.allow' && <textarea id={id} value={power.allow} rows={2} placeholder="npm run e2e" onChange={event => onChange({ allow: event.target.value })} />}
+      {asks === 'project.review' && <>
+        <select id={id} aria-label="Who reviews tasks" value={power.review} onChange={event => onChange({ review: event.target.value === 'reviewer' ? 'reviewer' : 'person' })}><option value="person">You</option><option value="reviewer" disabled={!reviewerSeated(desk, state)}>Reviewer agent</option></select>
+        {!reviewerSeated(desk, state) && <span className="hint">Nobody sits in a reviewer's seat, so finished tasks wait for you.</span>}
+        {power.review === 'reviewer' && <span className="hint">After a reviewer agent approves work in a repository on GitHub, the app opens the pull request and merges it when every check passes.</span>}
+      </>}
+      {asks === 'project.merger' && (onDevice ? atComputer : <select id={id} value={power.merger} onChange={event => onChange({ merger: event.target.value })}><option value="">You, on GitHub</option>{seated.map(seat => <option key={seat.id} value={seat.id}>{nameOf(seat)}</option>)}</select>)}
+      {asks === 'project.mergeAfterApproval' && (onDevice ? atComputer : <select id={id} value={power.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => onChange({ mergeAfterApproval: event.target.value === 'auto' })}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>)}
+      {asks === 'project.selfRepair' && (onDevice ? atComputer : <select id={id} value={power.selfRepair ? 'sparky' : 'ask'} onChange={event => onChange({ selfRepair: event.target.value === 'sparky' })}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>)}
+      {asks === 'project.autoRun' && <select id={id} value={power.autoRun ? 'yes' : 'no'} onChange={event => onChange({ autoRun: event.target.value === 'yes' })}><option value="no">No, I start the work</option><option value="yes">Yes, start ready tasks without me</option></select>}
+      <span className="field-hint">{words.hint}</span>
+    </div>
+  )
+}

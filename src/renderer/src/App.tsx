@@ -2,11 +2,13 @@ import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, sparkyOf } from '../../shared/setup'
+import { SPARKY_AVATAR } from '../../shared/avatars'
+import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
@@ -23,6 +25,7 @@ import { Welcome } from './welcome/Welcome'
 import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
+import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
@@ -56,6 +59,11 @@ export function App() {
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
+  // Going Home from the sidebar lands on its first view, with Sparky alone, even when Home is already open.
+  const [homeVisit, setHomeVisit] = useState(0)
+  // A desk asks for a folder on this computer and makes agents, so it starts at the computer itself; a paired phone or browser starts a blank project.
+  const onDevice = useOnDevice()
+  const startProject = (): void => (onDevice ? setProjectDialog({}) : setStarting({}))
   const [railExpanded, setRailExpanded] = useState(false)
   useEffect(() => {
     const close = (event: KeyboardEvent): void => { if (event.key === 'Escape') setRailExpanded(false) }
@@ -76,6 +84,8 @@ export function App() {
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
+  /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
+  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
   const [profile, setProfile] = useState<Profile>({ name: 'You' })
   // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
@@ -291,6 +301,7 @@ export function App() {
       const tab = TABS.find(item => item.key === event.key)
       if (tab === undefined) return
       event.preventDefault()
+      if (tab.id === 'home') setHomeVisit(visit => visit + 1)
       setView(tab.id)
     }
     window.addEventListener('keydown', onKey)
@@ -494,7 +505,7 @@ export function App() {
   return (
     <AppShell
       railExpanded={railExpanded} onRailExpanded={setRailExpanded}
-      tab={tab} onNavigate={setView} activeOrg={activeOrg}
+      tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projects={(
@@ -522,6 +533,29 @@ export function App() {
             {...(businessDialog.org === undefined ? {} : { name: businessDialog.org.name })}
             onSubmit={name => (businessDialog.org === undefined ? window.perkos.orgs.create(name) : window.perkos.orgs.rename(businessDialog.org.id, name))}
             onClose={() => setBusinessDialog(undefined)}
+          />
+        )}
+
+        {starting !== undefined && starting.deskId === undefined && (
+          <DeskPicker
+            onPick={deskId => setStarting(current => ({ ...current, deskId }))}
+            onBlank={() => { setStarting(undefined); setProjectDialog({}) }}
+            onClose={() => setStarting(undefined)}
+          />
+        )}
+        {starting?.deskId !== undefined && activeOrg !== undefined && (
+          <DeskWizard
+            deskId={starting.deskId}
+            org={activeOrg}
+            bots={bots}
+            runtimes={runtimes}
+            seed={starting.seed}
+            onClose={() => setStarting(undefined)}
+            onCreated={made => {
+              setStarting(undefined)
+              setProjectId(made.id)
+              setView('project')
+            }}
           />
         )}
 
@@ -574,19 +608,20 @@ export function App() {
           onRenameBusiness={org => setBusinessDialog({ org })}
           onProjects={() => setView('projects')}
           onProject={id => openProject(id, activeOrgId)}
-          onNewProject={() => setProjectDialog({})}
+          onNewProject={startProject}
           onAgents={() => setView('agents')}
           onAgent={id => openChat(id)}
           onNewAgent={() => setDialog({})}
           onSparky={() => {
             if (inProject) talkInProject(undefined)
-            else setView('home')
+            else { setHomeVisit(visit => visit + 1); setView('home') }
           }}
         />
 
       {view === 'home'
         ? (
           <HomeView
+            key={homeVisit}
             profile={profile}
             sparky={sparky}
             summary={summary}
@@ -605,13 +640,14 @@ export function App() {
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
               window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
-            onNewProject={() => setProjectDialog({})}
+            onNewProject={startProject}
+            onStartDesk={(deskId, seed) => setStarting({ deskId, seed })}
           />
         )
         : view === 'agents'
         ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(live).map(turn => turn.botId))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
         : view === 'projects'
-        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={() => setProjectDialog({})} />
+        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={startProject} />
         : view === 'project' && project !== undefined
         ? (
           <ProjectBoard
@@ -724,6 +760,11 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
     setTyping(undefined)
   }
 
+  // Sparky ends an answer with a line that proposes an action. Only Home turns it into a button: here it is not shown.
+  // By his face, as the core does when it tells him to write them: an agent that is only called Sparky keeps its words.
+  const proposes = bot.avatar === SPARKY_AVATAR
+  const shown = useMemo(() => [...withoutActions(proposes, history)], [proposes, history])
+  const arriving = proposes && live !== undefined ? { ...live, text: withoutAction(live.text) } : live
   return (
     <main className="stage">
       <header className="stage-head">
@@ -781,8 +822,8 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
 
       <Conversation
         speaker={bot}
-        history={history}
-        live={live}
+        history={shown}
+        live={arriving}
         notice={notice}
         placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
         {...(working && access === 'ask' && !onDevice ? { onAllowAll: async () => changeAccess('full') } : {})}
