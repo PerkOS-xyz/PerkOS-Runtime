@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { House, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
+import { House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
@@ -10,9 +10,13 @@ export const TABS = [
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
   { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
   { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
+  // Shown under Agents, outside the open business's group: every agent to talk to, on this computer and on the linked ones.
+  { id: 'chats', label: 'Chat', Icon: MessagesSquare, key: '5' },
 ] as const
 /** Sections that span every business, above the open business's sections. */
 const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])
+/** Sections that span every business too, shown under the open business's own: Chat lists the agents of all of them. */
+const AFTER_TABS: ReadonlySet<string> = new Set(['chats'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
 
 type ShellProps = {
@@ -62,12 +66,13 @@ export function AppShell({ railExpanded, onRailExpanded, railMinimized = false, 
           {/* A wide window folds the sidebar into the same rail of icons, and back. */}
           {onRailMinimized !== undefined && <button type="button" className="rail-minimize ghost" title={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-label={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-expanded={!railMinimized} aria-controls="app-sidebar" onClick={() => onRailMinimized(!railMinimized)}>{railMinimized ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>}
         </div>
-        {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
+        {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window; Chat, under those, spans every business again. */}
         <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>
           <div className="rail-group-label"><BusinessTile org={activeOrg} size={16} /><span title={activeOrg?.name ?? 'This business'}>{activeOrg?.name ?? 'This business'}</span></div>
-          <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id)).map(railTab)}</div>
+          <div className="rail-tabs">{TABS.filter(item => !GLOBAL_TABS.has(item.id) && !AFTER_TABS.has(item.id)).map(railTab)}</div>
         </div>
+        <div className="rail-tabs rail-tabs-after">{TABS.filter(item => AFTER_TABS.has(item.id)).map(railTab)}</div>
         {projects}
         <div className="rail-fill" />
         {userMenu}

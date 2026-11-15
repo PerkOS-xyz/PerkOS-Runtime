@@ -5,10 +5,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
-vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: () => null }))
+vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: ({ bot, onSaved }) => <button data-save-agent onClick={() => onSaved(bot ?? { id: 'new', name: 'New' })}>save</button> }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: () => null }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ speaker, history }) => <div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div> }))
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: () => null }))
@@ -19,24 +19,30 @@ vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject }) => <>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat }) => <>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
 // The Projects page, as the app hands it its business and the projects that live only on other computers.
 vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
 vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null }))
-vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: () => null }))
-vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: [], teams: {} }) }))
+vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: ({ bot }) => <div data-node-chat={bot.id} /> }))
+vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: linked.nodes, teams: linked.teams }) }))
 vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: () => null }))
 vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: false, ...joined.overrides }], localName: 'Mac' }) }))
 
 const joined = vi.hoisted(() => ({ overrides: {} }))
+/** The linked computers and what each last said of its agents. */
+const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
 
 let root
 let container
 /** What the core says of the person: older cores say nothing about having been asked. */
 let profileSays = { name: 'Person' }
+/** The agents on this computer. */
+let team = []
+/** How this computer answers when asked for an agent's messages; none by default. */
+let historyOf = async () => []
 let listeners
 let setActive
 async function start(saved, unknown = false, overrides = {}) {
@@ -53,13 +59,13 @@ async function start(saved, unknown = false, overrides = {}) {
     listeners.forEach(fn => fn({ type: 'orgs', orgs: [{ id: 'perkos', name: 'PerkOS' }], activeOrgId: id }))
   })
   window.perkos = {
-    bots: { list: resolved([]) },
+    bots: { list: resolved(team) },
     runtimes: { list: resolved([{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]), refresh: resolved([]) },
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved([{ id: 'p', orgId: 'perkos', name: 'Runtime' }]), chat: { history: resolved([]) } },
     tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
-    chats: { live: resolved([]) }, home: { summary: resolved({}) },
+    chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved({}) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
     nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }) },
@@ -70,7 +76,7 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -160,6 +166,167 @@ it('opens the board again from the open project\'s own row in the sidebar', asyn
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
   // The row has no control that does nothing: it is always open.
   expect(container.querySelector('.rail-project-expand')).toBeNull()
+})
+it('opens Chat on every agent of every business, with Sparky\'s conversation first, without switching business', async () => {
+  const agent = (id, name, more = {}) => ({ id, name, role: 'builder', runtime: 'elsewhere', model: '', instructions: '', createdAt: 1, ...more })
+  team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
+  await start()
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '5', metaKey: true })) })
+  await act(async () => {})
+  const rows = () => [...container.querySelectorAll('.chats-row')]
+  expect(rows().map(row => row.querySelector('.chats-row-name > span').textContent)).toEqual(['Sparky', 'Ada', 'Mia'])
+  // Sparky's conversation shows first, and the sidebar marks Chat.
+  expect(rows()[0].getAttribute('aria-current')).toBe('true')
+  expect(container.querySelector('.chats-pane .stage h1').textContent).toBe('Sparky')
+  expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Chat')
+  // An agent of another business opens here too, and the open business stays the one it was.
+  await act(async () => { rows()[2].click() })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane .stage h1').textContent).toBe('Mia')
+  expect(rows()[2].getAttribute('aria-current')).toBe('true')
+  expect(setActive).not.toHaveBeenCalled()
+})
+const agent = (id, name, more = {}) => ({ id, name, role: 'builder', runtime: 'elsewhere', model: '', instructions: '', createdAt: 1, ...more })
+const said = (...lines) => lines.map((content, at) => ({ role: 'assistant', content, at }))
+const chatRows = () => [...container.querySelectorAll('.chats-row')]
+const shown = () => container.querySelector('.chats-pane [data-conversation]')
+async function openChat() {
+  team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
+  await start()
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '5', metaKey: true })) })
+  await act(async () => {})
+}
+it('keeps an agent of another business in Chat when the agents or projects change, and reads its messages once', async () => {
+  historyOf = async id => said(`${id} one`, `${id} two`)
+  await openChat()
+  await act(async () => { chatRows()[2].click() })
+  await act(async () => {})
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(shown().textContent).toBe('mia one | mia two')
+  const asked = () => window.perkos.chats.history.mock.calls.filter(call => call[0] === 'mia').length
+  expect(asked()).toBe(1)
+  // The open business is another one. Its agents and projects change: Mia stays, with her own messages.
+  await act(async () => { listeners.forEach(fn => fn({ type: 'bots', bots: team })) })
+  await act(async () => { listeners.forEach(fn => fn({ type: 'projects', projects: [] })) })
+  await act(async () => {})
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(shown().textContent).toBe('mia one | mia two')
+  expect(chatRows()[2].getAttribute('aria-current')).toBe('true')
+  expect(asked()).toBe(1)
+  expect(setActive).not.toHaveBeenCalled()
+})
+it('shows only the messages of the agent picked in Chat, even when another agent\'s arrive late', async () => {
+  const waiting = {}
+  historyOf = id => id === 'sparky' ? Promise.resolve(said('sparky says')) : new Promise(resolve => { waiting[id] = resolve })
+  await openChat()
+  expect(shown().textContent).toBe('sparky says')
+  // Two quick picks: Ada, then Mia, before either has answered. Sparky's messages are gone at once.
+  await act(async () => { chatRows()[1].click() })
+  expect(shown().dataset.conversation).toBe('ada')
+  expect(shown().textContent).toBe('')
+  await act(async () => { chatRows()[2].click() })
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(shown().textContent).toBe('')
+  // Mia's arrive first, Ada's after: Ada's are dropped.
+  await act(async () => { waiting.mia(said('mia says')) })
+  expect(shown().textContent).toBe('mia says')
+  await act(async () => { waiting.ada(said('ada says')) })
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(shown().textContent).toBe('mia says')
+})
+it('stays in Chat, on the same agent, after that agent is edited and saved from there', async () => {
+  await openChat()
+  await act(async () => { chatRows()[2].click() })
+  await act(async () => {})
+  const edit = [...container.querySelectorAll('.chats-pane button')].find(button => button.textContent === 'Edit')
+  await act(async () => { edit.click() })
+  await act(async () => { container.querySelector('[data-save-agent]').click() })
+  await act(async () => {})
+  expect(container.querySelector('[data-save-agent]')).toBeNull()
+  expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Chat')
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(chatRows()[2].getAttribute('aria-current')).toBe('true')
+})
+it('puts the picked agent back when Chat is left and opened again', async () => {
+  historyOf = async id => said(`${id} says`)
+  await openChat()
+  await act(async () => { chatRows()[2].click() })
+  await act(async () => {})
+  expect(shown().textContent).toBe('mia says')
+  // Away from Chat the window holds an agent of the open business again, not the one of another business.
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '4', metaKey: true })) })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane')).toBeNull()
+  expect(window.perkos.chats.history.mock.calls.at(-1)[0]).toBe('sparky')
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '5', metaKey: true })) })
+  await act(async () => {})
+  expect(shown().dataset.conversation).toBe('mia')
+  expect(shown().textContent).toBe('mia says')
+  expect(chatRows()[2].getAttribute('aria-current')).toBe('true')
+})
+it('opens an agent of another business from Home on that agent, before the core has answered', async () => {
+  team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
+  // The core refuses the switch here and sends no news of it: the window still opens Mia in her business.
+  await start(undefined, true)
+  await act(async () => { container.querySelector('[data-home-chat="mia"]').click() })
+  await act(async () => {})
+  expect(setActive).toHaveBeenCalledExactlyOnceWith('perkos')
+  expect(container.querySelector('.chats-pane')).toBeNull()
+  expect(container.querySelector('[data-conversation]').dataset.conversation).toBe('mia')
+  expect(container.querySelector('.stage h1').textContent).toBe('Mia')
+})
+it('opens an agent whose business this computer does not have in Chat, without switching business', async () => {
+  team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('lost', 'Orphan', { orgId: 'closed' })]
+  await start()
+  await act(async () => { container.querySelector('[data-home-chat="lost"]').click() })
+  await act(async () => {})
+  expect(setActive).not.toHaveBeenCalled()
+  expect(container.querySelector('.rail-group').getAttribute('aria-label')).toBe('My business')
+  expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Chat')
+  expect(shown().dataset.conversation).toBe('lost')
+  expect(chatRows().find(row => row.getAttribute('aria-current') === 'true').textContent).toContain('Orphan')
+})
+it('keeps an agent of a linked computer picked while that computer does not list it, shows it again when it does, and lets go once it is unlinked', async () => {
+  const zed = agent('zed', 'Zed')
+  linked.nodes = [{ id: 'studio', name: 'Studio', state: 'online' }]
+  linked.teams = { studio: { bots: [zed], runtimes: [] } }
+  await openChat()
+  const row = () => chatRows().find(each => each.textContent.includes('Zed'))
+  await act(async () => { row().click() })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane [data-node-chat]').dataset.nodeChat).toBe('zed')
+  // The computer fails to say who its agents are: the row goes, the pick stays, and the page says why.
+  linked.teams = { studio: { bots: [], runtimes: [] } }
+  await act(async () => { listeners.forEach(fn => fn({ type: 'bots', bots: [...team] })) })
+  await act(async () => {})
+  expect(row()).toBeUndefined()
+  expect(container.querySelector('.chats-pane [data-node-chat]')).toBeNull()
+  expect(shown()).toBeNull()
+  expect(container.querySelector('.chats-pane h2').textContent).toBe('That agent is not in reach')
+  expect(chatRows().some(each => each.getAttribute('aria-current') === 'true')).toBe(false)
+  // It answers again: the same conversation is back.
+  linked.teams = { studio: { bots: [zed], runtimes: [] } }
+  await act(async () => { listeners.forEach(fn => fn({ type: 'bots', bots: [...team] })) })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane [data-node-chat]').dataset.nodeChat).toBe('zed')
+  expect(row().getAttribute('aria-current')).toBe('true')
+  // The computer is unlinked: nothing is left to wait for, and the first of the list shows.
+  linked.nodes = []
+  linked.teams = {}
+  await act(async () => { listeners.forEach(fn => fn({ type: 'bots', bots: [...team] })) })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane h2')).toBeNull()
+  expect(shown().dataset.conversation).toBe('sparky')
+  expect(chatRows()[0].getAttribute('aria-current')).toBe('true')
+})
+it('shows Chat under the sections of the open business, outside its group', async () => {
+  await openChat()
+  const tab = [...container.querySelectorAll('.rail-tab')].find(each => each.textContent.includes('Chat'))
+  expect(tab.closest('.rail-group')).toBeNull()
+  expect(tab.closest('.rail-tabs-after')).not.toBeNull()
+  // In reading order it comes right after the business's own sections.
+  const order = [...container.querySelectorAll('.rail-tab')].map(each => each.textContent.replace(/\W|\d/g, ''))
+  expect(order.indexOf('Chat')).toBe(order.indexOf('Agents') + 1)
 })
 it('leaves the previous board after a business switch', async () => {
   await start({ id: 'p', orgId: 'perkos' })
