@@ -626,7 +626,18 @@ export class Nodes extends Service {
         this.problems.set(nodeId, `${name} no longer knows this computer. Link it again with a new code.`)
         this.changed()
       },
-    }, this.config.link)
+      refused: () => {
+        const name = this.linked().find(each => each.id === nodeId)?.name ?? 'That computer'
+        const problem = `${name} did not take this computer's proof that it is the one that linked. Check the date and time on both computers. If they are right, link ${name} again.`
+        if (this.problems.get(nodeId) === problem) return
+        this.problems.set(nodeId, problem)
+        this.changed()
+      },
+    }, {
+      ...this.config.link,
+      // Signed with this computer's key, when it has one: a computer that let this one in by the account asks for it.
+      prove: async request => this.ctx.get('account')?.proof(request),
+    })
     this.links.set(nodeId, link)
     link.start()
   }

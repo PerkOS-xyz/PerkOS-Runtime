@@ -18,7 +18,7 @@ import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { signedBy } from './core/node-key'
+import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { forwardEvents } from './events'
@@ -91,7 +91,25 @@ interface Device {
   scope?: DeviceScope
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
+  /**
+   * Set for a computer let in by the account: the key it showed then. The link's token alone no longer opens a
+   * connection for it: each time it asks for one it signs the asking with this key, which stays in its keychain.
+   * A token copied from it is of no use on another machine.
+   */
+  key?: PublicJwk
 }
+
+/** How far the clock of a computer that proves its key may be from this one's. */
+const PROOF_SKEW_MS = 120_000
+
+/** How many proofs are remembered so that none is taken twice. */
+const MAX_PROOFS = 2000
+
+/**
+ * What a computer let in by the account is told when it asks for a connection without proving it holds its key.
+ * It is shown at that computer.
+ */
+export const NEEDS_KEY = 'This link opens only for the computer that made it, which proves it with its key.'
 
 const hash = (token: string): string => createHash('sha256').update(token).digest('hex')
 
@@ -556,6 +574,37 @@ export class RemoteAccess {
     })
   }
 
+  /** The proofs taken in the last minutes, by their id, with when each may be forgotten. */
+  private readonly proofs = new Map<string, number>()
+
+  /**
+   * Whether a request carries a proof that the computer holding this key made it: signed with the key, for this
+   * way of asking and this page, just now, and not seen before.
+   * @param request - the request.
+   * @param key - the key the device showed when it was let in.
+   * @param page - the page asked, such as `/ticket`.
+   */
+  private proves(request: IncomingMessage, key: PublicJwk, page: string): boolean {
+    const header = request.headers['dpop']
+    const said = signedBy(typeof header === 'string' ? header : undefined, key, 'dpop+jwt')
+    if (said === undefined) return false
+    const { htm, htu, iat, jti } = said
+    if (htm !== request.method || typeof htu !== 'string' || typeof iat !== 'number' || typeof jti !== 'string' || jti === '' || jti.length > 100) return false
+    try {
+      if (new URL(htu).pathname !== page) return false
+    } catch {
+      return false
+    }
+    const now = Date.now()
+    if (Math.abs(now - iat * 1000) > PROOF_SKEW_MS) return false
+    for (const [id, until] of this.proofs) if (until <= now) this.proofs.delete(id)
+    // Taken once: the same proof sent again is someone else's copy of it. With no room to remember another, none
+    // is taken, rather than one that could then be used twice.
+    if (this.proofs.has(jti) || this.proofs.size >= MAX_PROOFS) return false
+    this.proofs.set(jti, now + 2 * PROOF_SKEW_MS)
+    return true
+  }
+
   /** The device a request names with its token, whether or not it is served right now. */
   private named(request: IncomingMessage): Device | undefined {
     if (!nearby(request.socket.remoteAddress)) return undefined
@@ -603,13 +652,14 @@ export class RemoteAccess {
       // Unpaired since it asked: the ticket goes with the device.
       return this.devices().some(device => device.id === found.deviceId) ? { deviceId: found.deviceId, reload: false } : undefined
     }
-    const named = this.authorize(request)
-    if (named !== undefined) return { deviceId: named, reload: false }
+    // A computer that proves its key comes in with a ticket only: asking for the ticket is where it proves it.
+    const sent = this.named(request)
+    if (sent !== undefined) return this.unconfirmed(sent) || sent.key !== undefined ? undefined : { deviceId: sent.id, reload: false }
     // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined || this.unconfirmed(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
@@ -711,6 +761,9 @@ export class RemoteAccess {
       const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
       if (device === undefined) response.writeHead(401, headers).end(JSON.stringify({ error: 'This device is not paired.' }))
       else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
+      // Not 401, which that computer takes for being unpaired for good: one on a version from before this, or
+      // with its clock off, keeps the link and is let in when it can prove its key.
+      else if (device.key !== undefined && !this.proves(request, device.key, '/ticket')) response.writeHead(403, headers).end(JSON.stringify({ error: NEEDS_KEY, proof: true }))
       else response.writeHead(200, headers).end(JSON.stringify(this.ticket(device.id)))
       return
     }
@@ -778,9 +831,9 @@ export class RemoteAccess {
    * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string): Record<string, unknown> {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk): Record<string, unknown> {
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }) }
+    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
     // A computer that links again replaces its old link.
     // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
     const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)
@@ -864,7 +917,7 @@ export class RemoteAccess {
         return
       }
       // The computer the account knows it as: its name and node id are the ones it signed in with.
-      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId))
+      json(200, this.letIn(waiting.peer.nodeId === undefined ? undefined : { id: waiting.peer.nodeId, name: waiting.peer.name }, waiting.peer.name, waiting.peer.deviceId, waiting.peer.jwk))
       return
     }
 

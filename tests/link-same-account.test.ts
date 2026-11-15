@@ -16,12 +16,12 @@ import { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
-import { NodeKey } from '../src/main/core/node-key'
+import { NodeKey, nodeKey } from '../src/main/core/node-key'
 import { type LinkClosed, Nodes, UNCHECKED_MS, closedNotice } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
-import { LINK_PROOF, RemoteAccess } from '../src/main/remote'
+import { LINK_PROOF, NEEDS_KEY, RemoteAccess } from '../src/main/remote'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 
 const JULIA = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
@@ -739,7 +739,9 @@ it('ends a connection a computer taken out already has open, without waiting for
   const laptop = await computer({ wallet: JULIA })
   await laptop.ctx.nodes.link(home.address, '')
   const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
-  const { ticket } = await (await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })).json() as { ticket: string }
+  // As the laptop asks: with its token, and its key's proof that it is the one asking.
+  const dpop = await laptop.ctx.account.proof({ method: 'POST', url: `http://${home.address}/ticket` }) ?? ''
+  const { ticket } = await (await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}`, dpop } })).json() as { ticket: string }
   const socket = new WebSocket(`ws://${home.address}/ws?ticket=${ticket}`)
   await new Promise(resolve => socket.once('open', resolve))
   const closed = new Promise<number>(resolve => socket.once('close', code => resolve(code)))
@@ -835,3 +837,104 @@ it('does nothing more with the account\'s list once the computer stopped serving
   home.ctx.emit('account/changed', undefined)
   expect(letInBy(home)).toHaveLength(1)
 })
+
+/** Whether a connection opens when asked for this way. */
+const opens = async (url: string, headers?: Record<string, string>): Promise<boolean> => new Promise(resolve => {
+  const socket = new WebSocket(url, headers === undefined ? {} : { headers })
+  socket.once('open', () => { socket.terminate(); resolve(true) })
+  socket.once('error', () => resolve(false))
+  socket.once('unexpected-response', () => { socket.terminate(); resolve(false) })
+})
+
+it('opens a link made by the account only for the computer that made it: its token alone opens nothing', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  // The computer that let it in kept the key it showed, the public half.
+  const kept = (letIn(home)[0] as { key?: Record<string, string> }).key
+  expect(kept).toEqual(laptop.ctx.account.device() === undefined ? undefined : (await nodeKey(laptop.ctx.secrets, false))?.jwk)
+  expect(Object.keys(kept ?? {}).sort()).toEqual(['crv', 'kty', 'x', 'y'])
+
+  const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
+  const page = `http://${home.address}/ticket`
+  const ask = async (headers: Record<string, string> = {}): Promise<{ status: number; body: Record<string, unknown> }> => {
+    const answer = await fetch(page, { method: 'POST', headers: { authorization: `Bearer ${token}`, ...headers } })
+    return { status: answer.status, body: await answer.json().catch(() => ({})) as Record<string, unknown> }
+  }
+  const own = await nodeKey(laptop.ctx.secrets, false)
+  const made = (claims: Record<string, unknown>): string => own?.sign('dpop+jwt', { htm: 'POST', htu: page, jti: randomBytes(12).toString('hex'), iat: Math.floor(Date.now() / 1000), ...claims }) ?? ''
+
+  // The token alone, as someone who copied it from this computer would send it. Not 401: the link is not forgotten.
+  expect(await ask()).toEqual({ status: 403, body: { error: NEEDS_KEY, proof: true } })
+  // A proof signed with another key, also when it carries that key in its header as if it were the one.
+  const stranger = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  expect((await ask({ dpop: stranger.proof({ method: 'POST', url: page }) })).status).toBe(403)
+  expect((await ask({ dpop: stranger.sign('dpop+jwt', { htm: 'POST', htu: page, jti: 'a-stranger', iat: Math.floor(Date.now() / 1000) }) })).status).toBe(403)
+  // The computer's own proof is taken, and only once.
+  const proof = await laptop.ctx.account.proof({ method: 'POST', url: page }) ?? ''
+  const first = await ask({ dpop: proof })
+  expect(first.status).toBe(200)
+  expect(typeof first.body['ticket']).toBe('string')
+  expect((await ask({ dpop: proof })).status).toBe(403)
+  // One made by hand with the right key is taken too, so what follows fails for what it says and not for how it is made.
+  expect((await ask({ dpop: made({}) })).status).toBe(200)
+  // For another page, another way of asking, another moment, another kind of statement, or with no id to tell it by.
+  expect((await ask({ dpop: made({ htu: `http://${home.address}/pair` }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ htm: 'GET' }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ iat: Math.floor(Date.now() / 1000) - 600 }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ iat: Math.floor(Date.now() / 1000) + 600 }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ jti: '' }) })).status).toBe(403)
+  expect((await ask({ dpop: made({ htu: 'not an address' }) })).status).toBe(403)
+  expect((await ask({ dpop: own?.sign('link+jwt', { htm: 'POST', htu: page, jti: 'another-kind', iat: Math.floor(Date.now() / 1000) }) ?? '' })).status).toBe(403)
+  // A minute off is a clock that is a little wrong, not a copy.
+  expect((await ask({ dpop: made({ iat: Math.floor(Date.now() / 1000) - 60 }) })).status).toBe(200)
+
+  // The connection itself: the token in the address or in a header opens nothing for this computer.
+  expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(false)
+  expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(false)
+  expect(await opens(`ws://${home.address}/ws?ticket=${String(first.body['ticket'])}`)).toBe(true)
+  // And the link is up all the while, and comes back by itself: the computer proves its key each time it connects.
+  expect(laptop.ctx.nodes.list()[0]?.state).toBe('online')
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
+  await home.remote?.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+})
+
+it('asks no proof of a computer linked with a code, which is let in as before', async () => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  await linkWithCode(laptop, home)
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(letIn(home)[0]).not.toHaveProperty('key')
+  const token = await laptop.ctx.secrets.get(`node/${home.ctx.nodes.self().id}`)
+  const answer = await fetch(`http://${home.address}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
+  expect(answer.status).toBe(200)
+  expect(await opens(`ws://${home.address}/ws?token=${token}`)).toBe(true)
+  expect(await opens(`ws://${home.address}/ws`, { authorization: `Bearer ${token}` })).toBe(true)
+})
+
+it('keeps the link of a computer whose proof is not taken, says why on that computer, and lets it back in when it can prove its key', async () => {
+  const home = await computer({ wallet: JULIA, serve: true })
+  const laptop = await computer({ wallet: JULIA })
+  await laptop.ctx.nodes.link(home.address, '')
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  // As a version from before this would do, or a computer that lost its key: it asks with its token alone.
+  const silent = vi.spyOn(laptop.ctx.account, 'proof').mockResolvedValue(undefined)
+  await home.remote?.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
+  await home.remote?.enable()
+  await until(() => laptop.ctx.nodes.list()[0]?.problem !== undefined)
+  const name = laptop.ctx.nodes.list()[0]?.name
+  expect(laptop.ctx.nodes.list()[0]?.problem).toBe(`${name} did not take this computer's proof that it is the one that linked. Check the date and time on both computers. If they are right, link ${name} again.`)
+  // Not forgotten on either side: it keeps trying.
+  expect(linkedBy(laptop)).toHaveLength(1)
+  expect(letIn(home)).toHaveLength(1)
+  expect(laptop.ctx.nodes.list()[0]?.state).not.toBe('online')
+  // With its key again, it is back by itself and the notice is gone.
+  silent.mockRestore()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  expect(laptop.ctx.nodes.list()[0]?.problem).toBeUndefined()
+})
+

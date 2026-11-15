@@ -46,7 +46,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
 import { computerName } from './computer'
 import { field } from './json'
-import { nodeKey, publicJwk, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { nodeKey, publicJwk, thumbprintOf, type NodeKey, type ProofFor, type PublicJwk } from './node-key'
 import type {} from './nodes'
 import type {} from './secrets'
 import { readJson, writeJson } from './store'
@@ -517,6 +517,17 @@ export class Account extends Service {
   private async proving(make: boolean): Promise<NodeKey | undefined> {
     this.key ??= await nodeKey(this.ctx.secrets, make)
     return this.key
+  }
+
+  /**
+   * Sign a proof that this computer holds its key, for one request to another computer: one that let this one in
+   * by the account asks for it each time a connection is opened. The key is the one the sign-in made; it is not
+   * made here.
+   * @param request - the request the proof goes with.
+   * @returns the value of the `DPoP` header, or undefined when this computer has no key.
+   */
+  async proof(request: ProofFor): Promise<string | undefined> {
+    return (await this.proving(false))?.proof(request)
   }
 
   /** The headers of a request for tokens: with a fresh proof when this computer has a key. */
