@@ -2162,7 +2162,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app .user-text { align-items: stretch; }
   .app .user-name, .app .user-chevron { display: block; }
   .app .rail .rail-projects-group { display: flex; }
-  .app[data-rail-expanded='false'] .rail :is(.wordmark, .rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
+  /* The rail of icons keeps the PerkOS mark at its top: the image is cut to the mark, without the name. */
+  .app[data-rail-expanded='false'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 29px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-expanded='false'] .rail .wordmark img { flex: none; max-width: none; }
+  .app[data-rail-expanded='false'] .rail .wordmark span { display: none; }
+  .app[data-rail-expanded='false'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
   .app[data-rail-expanded='false'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
   .app[data-rail-expanded='false'] .rail-project:not(:has([aria-current='page'])) { display: none; }
   .app[data-rail-expanded='false'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
