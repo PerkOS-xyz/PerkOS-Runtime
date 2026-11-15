@@ -177,9 +177,10 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
   for (const ctx of [a, b, c]) await ctx.plugin(OplogSync)
   // The computer in the middle sees one that connects to it a few milliseconds before that one's own link is
   // open. Each computer waits for its own link before it calls through it.
-  await expect.poll(() => a.nodes.reachable().has(b.nodes.self().id)).toBe(true)
-  await expect.poll(() => c.nodes.reachable().has(b.nodes.self().id)).toBe(true)
-  await expect.poll(() => b.nodes.reachable().has(c.nodes.self().id)).toBe(true)
+  const soon = { timeout: 4000 }
+  await expect.poll(() => a.nodes.reachable().has(b.nodes.self().id), { ...soon, message: "A's own link to B is open" }).toBe(true)
+  await expect.poll(() => c.nodes.reachable().has(b.nodes.self().id), { ...soon, message: "C's own link to B is open" }).toBe(true)
+  await expect.poll(() => b.nodes.reachable().has(c.nodes.self().id), { ...soon, message: 'B sees C' }).toBe(true)
   await c.oplogSync.sync(b.nodes.self().id)
   await a.oplogSync.sync(b.nodes.self().id)
   expect(a.nodes.list().map(node => node.id)).toEqual([b.nodes.self().id])

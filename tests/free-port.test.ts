@@ -12,6 +12,8 @@ describe('a port for a test server', () => {
   }
   afterEach(async () => { for (const server of open.splice(0)) await new Promise<void>(resolve => server.close(() => resolve())) })
 
+  // On macOS a port held on one of the two addresses can still be opened on the other, so each check below is
+  // needed there. Other systems may refuse both with either check alone.
   it('is not one that another program holds on the loopback address alone', async () => {
     // What an editor's language server or a virtual machine does. A server may still open such a port on every
     // address, and what is sent to 127.0.0.1 then goes to that program.
