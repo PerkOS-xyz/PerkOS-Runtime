@@ -2,6 +2,7 @@ import { type CSSProperties, useEffect, useMemo, useState } from 'react'
 import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
+import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
@@ -75,6 +76,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
   const alone = sparky !== undefined && !talking && live === undefined
   const say = (text: string): void => { setTalking(true); onSend(text) }
+  // Where a live conversation stands, so his face shows that he listens or speaks.
+  const [talkPhase, setTalkPhase] = useState<LivePhase>('off')
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
@@ -169,7 +172,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
-            <span className="home-sparky-face" data-live={live !== undefined}>
+            <span className="home-sparky-face" data-live={live !== undefined} data-talk={talkPhase}>
               <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 124 : 72} thinking={live !== undefined} />
             </span>
           )}
@@ -190,6 +193,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
+              liveTalk
+              onTalk={setTalkPhase}
               onSend={say}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}

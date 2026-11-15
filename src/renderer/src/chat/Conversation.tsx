@@ -1,6 +1,9 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react'
+import { AudioLines, Volume2, VolumeX } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
-import { DictationButton } from './DictationButton'
+import { type LivePhase, liveLine } from '../../../shared/live-talk'
+import { DictationControl } from './DictationButton'
+import { useLiveTalk } from './useLiveTalk'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { messageTime } from './message-time'
 
@@ -108,7 +111,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, onSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -132,6 +135,10 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   compact?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
+  /** Offer a live conversation: the agent listens, answers out loud and listens again. Only on this computer. */
+  liveTalk?: boolean
+  /** Told where the live conversation stands, so the page around it can show it. */
+  onTalk?: (phase: LivePhase) => void
   onSend: (text: string) => void
   onStop: () => void
 }) {
@@ -145,6 +152,11 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   const days = new Set<string>()
   const now = new Date()
   const liveAuthor = authorOf(live?.botId)
+  // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
+  const talk = useLiveTalk({ name: speaker.name, history, live, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
+  const talking = liveTalk && talk.supported
+  const line = talking ? liveLine(talk.state, speaker.name) : ''
+  useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
 
   useEffect(() => {
     const element = scroller.current
@@ -180,6 +192,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
     if (text === '' || live !== undefined) return
     setDraft('')
     follow.current = true
+    talk.asked()
     onSend(text)
   }
 
@@ -244,7 +257,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       {dock}
       <div className="composer" data-compact={compact}>
         {above}
-        <div className="composer-box">
+        {line !== '' && <p className="live-line" role="status" data-phase={talk.state.phase}>{line}</p>}
+        <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined}>
           <textarea
             rows={1}
             value={draft}
@@ -258,7 +272,17 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               }
             }}
           />
-          <DictationButton onText={text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text)} />
+          <DictationControl dictation={talk.dictation} />
+          {talking && (
+            <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
+              <AudioLines size={18} aria-hidden="true" />
+            </button>
+          )}
+          {talking && talk.voice && (
+            <button type="button" className="ghost live-mute" aria-pressed={talk.muted} aria-label={talk.muted ? `Unmute ${speaker.name}` : `Mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only` : `${speaker.name} answers out loud in a live conversation`} onClick={() => talk.setMuted(!talk.muted)}>
+              {talk.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
+            </button>
+          )}
           {live !== undefined
             ? <button type="button" className="ghost" onClick={onStop}>Stop</button>
             : <button type="button" className="primary" onClick={send} disabled={draft.trim() === ''}>Send</button>}
