@@ -2337,3 +2337,4 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .desk-summary-group dl > div { grid-template-columns: 1fr; gap: 2px; }
   .desk-problem { max-width: none; }
 }
+.home-start[data-proposed='true'] { font-weight: 650; border-color: rgba(255, 178, 122, 0.7); }

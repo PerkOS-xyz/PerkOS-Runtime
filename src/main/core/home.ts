@@ -11,6 +11,7 @@
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
+import { actionBrief } from '../../shared/sparky-actions'
 import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
 import type {} from './coordinator'
 import type {} from './nodes'
@@ -68,7 +69,9 @@ export class Home extends Service {
       'You are on Home, where the person starts the day. You coordinate every business they run on this computer:',
       businesses.join('\n'),
       review.length === 0 ? 'Nothing is waiting for the person\'s review.' : `Waiting for the person's review:\n${review.join('\n')}`,
-      'Help them pick up a project (where it stands and what is next; they open it from Projects), start a new one (help them name it and set a goal, then they use "Start a new project"), or just answer their questions. You cannot create, move or start anything yourself from here. Answer in plain text, without Markdown.',
+      'Help them pick up a project (where it stands and what is next), start a new one (help them name it and set a goal), or just answer their questions. Answer in plain text, without Markdown.',
+      // What Sparky may propose: the person presses the button, and a new project still goes through its desk's questions.
+      actionBrief(this.ctx.get('desks')?.list() ?? []),
     ].join('\n\n')
   }
 

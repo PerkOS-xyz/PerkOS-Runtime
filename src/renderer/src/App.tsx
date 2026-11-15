@@ -632,6 +632,7 @@ export function App() {
               window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
             onNewProject={() => setStarting({})}
+            onStartDesk={(deskId, seed) => setStarting({ deskId, seed })}
           />
         )
         : view === 'agents'

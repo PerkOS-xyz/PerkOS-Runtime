@@ -6,6 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { COMPUTER_ONLY, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -80,6 +82,33 @@ describe('the desks this computer has', () => {
       expect(COMPUTER_ONLY.has(call), call).toBe(true)
       expect(VIEW_CALLS.has(call), call).toBe(false)
     }
+  })
+})
+
+describe('what Sparky is told on Home', () => {
+  it('knows the desks this computer has, and that it only proposes', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'perkos-desks-home-'))
+    folders.push(dataDir)
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    // Before the desks are loaded, Sparky is not told how to start one.
+    expect(ctx.home.sparkyBrief()).toContain('No desks are on this computer.')
+    expect(ctx.home.sparkyBrief()).not.toContain('ACTION: start')
+    await ctx.plugin(Desks)
+    ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    const brief = ctx.home.sparkyBrief()
+    expect(brief).toContain('- Cafe site: no tasks yet')
+    expect(brief).toContain('Desks a new project can start from:\n- Development: Build software in a repository on this computer')
+    expect(brief).toContain('You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.')
+    expect(brief).toContain('ACTION: open <the project\'s name>')
+    expect(brief).toContain('ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>')
+    await ctx.fiber.dispose()
   })
 })
 
