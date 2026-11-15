@@ -18,7 +18,8 @@ vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: () => n
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: () => null }))
+// Home, as the way in to a project of any business: by the business it is listed under, right or stale.
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject }) => <>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
@@ -96,11 +97,24 @@ it('does not ask a computer that was already asked, or one whose core says nothi
     act(() => root.unmount()); root = undefined
   }
 })
-it('opens a sidebar project in its business and renders its board', async () => {
+it('lists no project in the sidebar until one is open, then shows that one with the way back', async () => {
   await start()
-  const button = container.querySelector('.rail-project-head')
-  expect(button?.textContent).toContain('PerkOS')
-  await act(async () => { button.click() })
+  // On Home the sidebar holds no list of projects: they are on the Projects page.
+  expect(container.querySelector('.rail-project')).toBeNull()
+  expect(container.querySelector('.rail-projects-group')).toBeNull()
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
+  // Open: its own section, with its conversations and the way back to all projects.
+  expect(container.querySelectorAll('.rail-project')).toHaveLength(1)
+  expect(container.querySelector('.rail-project-head').textContent).toContain('Runtime')
+  expect(container.querySelector('.rail-thread')).not.toBeNull()
+  expect(container.querySelector('.rail-projects-group [aria-label="All projects"]')).not.toBeNull()
+  // It lives only on this computer: no chip repeats the computer's name under it.
+  expect(container.querySelector('.rail-project-chips')).toBeNull()
+})
+it('opens a project of another business from Home, in its business, and renders its board', async () => {
+  await start()
+  expect(container.querySelector('[data-board="p"]')).toBeNull()
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
   expect(JSON.parse(localStorage.getItem('perkos.updateProject')).orgId).toBe('perkos')
@@ -116,21 +130,13 @@ it('uses local ownership and shows the board when the business is unknown', asyn
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })
 
-it('opens a sidebar chat from another business before its project is current', async () => {
+it('opens a conversation of the open project from its section in the sidebar', async () => {
   await start()
-  expect(container.querySelector('[data-board="p"]')).toBeNull()
-  await act(async () => { container.querySelector('[aria-label="Expand Runtime"]').click() })
-  expect(setActive).not.toHaveBeenCalled()
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
+  setActive.mockClear()
   await act(async () => { container.querySelector('.rail-thread').click() })
-  expect(setActive).toHaveBeenCalledWith('perkos')
-  expect(container.querySelector('[data-board="p"]')).not.toBeNull()
-})
-it('opens the expanded board in its own business', async () => {
-  await start()
-  await act(async () => { container.querySelector('[aria-label="Expand Runtime"]').click() })
-  const board = [...container.querySelectorAll('button')].find(button => button.textContent === 'Board')
-  await act(async () => { board.click() })
-  expect(setActive).toHaveBeenCalledWith('perkos')
+  // Already in its business: nothing is switched, and the board stays.
+  expect(setActive).not.toHaveBeenCalled()
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })
 it('leaves the previous board after a business switch', async () => {
@@ -143,7 +149,7 @@ it('leaves the previous board after a business switch', async () => {
 
 it('opens a local board using local ownership when the joined business and nodes are stale', async () => {
   await start(undefined, true, { orgId: 'stale', nodes: [] })
-  await act(async () => { container.querySelector('.rail-project-head').click() })
+  await act(async () => { container.querySelector('[data-home-open="stale"]').click() })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })

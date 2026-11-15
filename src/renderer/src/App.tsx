@@ -34,6 +34,7 @@ import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
 import { RailProjects } from './work/RailProjects'
+import { projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
 import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
 import { type JoinedProject, shortNodeName } from '../../shared/projects-across-nodes'
@@ -667,7 +668,21 @@ export function App() {
         : view === 'agents'
         ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(live).map(turn => turn.botId))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
         : view === 'projects'
-        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={startProject} />
+        ? (
+          <ProjectsView
+            projects={orgProjects}
+            progress={summary?.projects}
+            org={activeOrg}
+            bots={bots}
+            elsewhere={projectsElsewhere(allProjects)}
+            onOpen={id => openProject(id, activeOrgId)}
+            onOpenElsewhere={item => {
+              const there = item.nodes.find(chip => chip.nodeId !== undefined)
+              if (there?.nodeId !== undefined) openRemoteThread(there.nodeId, item.projectId, undefined)
+            }}
+            onNew={startProject}
+          />
+        )
         : view === 'project' && project !== undefined
         ? (
           <ProjectBoard

@@ -1122,6 +1122,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .overview-new span { font-size: 15px; font-weight: 700; }
 .overview-new small { max-width: 26ch; font-size: 12px; line-height: 1.45; color: var(--text-faint); }
 .overview-new:hover { color: var(--text); border-color: var(--ember-soft); background: rgba(255, 106, 43, 0.05); }
+/* Projects that live only on linked computers, under this computer's own. */
+.overview-elsewhere { margin-top: 30px; }
+.overview-elsewhere h2 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
+.overview-elsewhere > p { margin: 4px 0 14px; max-width: 62ch; font-size: 12.5px; line-height: 1.5; color: var(--text-faint); }
+.project-card[data-elsewhere='true'] { border-style: dashed; }
+.project-card-where { display: flex; align-items: center; gap: 7px; min-width: 0; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-card-where svg { flex: none; width: 14px; height: 14px; color: var(--ember-soft); }
 
 /* ── a project: its chat beside its board ──────────────────────────── */
 

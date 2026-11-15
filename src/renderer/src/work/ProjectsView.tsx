@@ -1,5 +1,6 @@
-import { ArrowRight, Plus, SquareKanban } from 'lucide-react'
+import { ArrowRight, MonitorSmartphone, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, Org, Project, ProjectProgress } from '../../../shared/contract'
+import type { JoinedProject } from '../../../shared/projects-across-nodes'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
@@ -18,12 +19,16 @@ const FACES = 4
  * The Projects tab: every project of the business with how far along it is
  * and who works on it. Opening one shows its chat beside its board.
  */
-export function ProjectsView({ projects, progress, org, bots, onOpen, onNew }: {
+export function ProjectsView({ projects, progress, org, bots, elsewhere = [], onOpen, onOpenElsewhere, onNew }: {
   projects: Project[]
   progress: ProjectProgress[] | undefined
   org: Org | undefined
   bots: Bot[]
+  /** Projects that live only on linked computers: this one has no board for them, only their chat there. */
+  elsewhere?: JoinedProject[]
   onOpen: (projectId: string) => void
+  /** Open a project's chat on the computer it lives on. */
+  onOpenElsewhere?: (project: JoinedProject) => void
   onNew: () => void
 }) {
   // The most recently active first; projects the summary has not seen yet go last.
@@ -84,6 +89,35 @@ export function ProjectsView({ projects, progress, org, bots, onOpen, onNew }: {
             </button>
           </li>
         </ul>
+        {elsewhere.length > 0 && onOpenElsewhere !== undefined && (
+          <section className="overview-elsewhere" aria-labelledby="overview-elsewhere-title">
+            <h2 id="overview-elsewhere-title">On your other computers</h2>
+            <p>These projects live on a linked computer and not on this one. Opening one shows its chat there.</p>
+            <ul className="overview-grid">
+              {elsewhere.map(project => {
+                const where = project.nodes.map(chip => chip.name).join(', ')
+                const away = project.nodes.every(chip => chip.offline === true)
+                return (
+                  <li key={project.projectId}>
+                    <button type="button" className="project-card" data-elsewhere="true" onClick={() => onOpenElsewhere(project)}>
+                      <span className="project-card-head">
+                        <span className="project-mark" aria-hidden="true" />
+                        <span className="project-card-name">{project.name}</span>
+                        <ArrowRight className="project-card-go" aria-hidden="true" />
+                      </span>
+                      <span className="project-card-where"><MonitorSmartphone aria-hidden="true" />{where}{away ? ' · offline' : ''}</span>
+                      <span className="project-card-stats">
+                        {project.working && <span data-stage="working">Working now</span>}
+                        {project.waiting && <span data-stage="review">Waits for you</span>}
+                        {!project.working && !project.waiting && <span>Nothing running</span>}
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+        )}
       </div>
     </main>
   )
