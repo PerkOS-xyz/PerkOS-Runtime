@@ -1,5 +1,5 @@
 import { Mic } from 'lucide-react'
-import { type Dictation, useDictation } from './useDictation'
+import { type Dictation, type Meter, useDictation, useMeter } from './useDictation'
 
 /** The button that dictates into a box: what was said is handed over, never sent. */
 export function DictationButton({ onText }: { onText: (text: string) => void }) {
@@ -10,12 +10,19 @@ export function DictationButton({ onText }: { onText: (text: string) => void }) 
 /** The dictation button over a dictation someone else holds, such as a live conversation. */
 export function DictationControl({ dictation }: { dictation: Dictation }) {
   if (!dictation.supported) return null
-  const { state, error, meter } = dictation
+  const { state, error } = dictation
   return <span className="dictation">
     <button type="button" className="ghost" aria-label={state === 'Recording' ? 'Stop dictation' : 'Dictate'} aria-pressed={state === 'Recording'} disabled={state !== '' && state !== 'Recording'} onClick={dictation.toggle} title={error || 'Dictate on this computer'}>
       <Mic size={18} aria-hidden="true" />
-      {state === 'Recording' ? <><meter min={0} max={1} value={meter.level} aria-label="Microphone level" /> {meter.seconds.toFixed(1)} s</> : state}
+      {state === 'Recording' ? <Level meter={dictation.meter} /> : state}
     </button>
     {error && <span role="alert">{error}</span>}
   </span>
 }
+
+/** The microphone's level and time. It draws itself for each frame, and nothing around it does. */
+function Level({ meter }: { meter: Meter }) {
+  const { level, seconds } = useMeter(meter)
+  return <><meter min={0} max={1} value={level} aria-label="Microphone level" /> {seconds.toFixed(1)} s</>
+}
+

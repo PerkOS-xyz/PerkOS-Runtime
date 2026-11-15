@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import pcmWorkletUrl from './pcm-worklet.js?no-inline&url'
 
 /** Dictation on this computer: one recording at a time, cut where the person stops speaking. */
@@ -8,13 +8,24 @@ export interface Dictation {
   /** Empty when idle; otherwise what it is doing, in words the person reads. */
   state: string
   error: string
-  meter: { level: number; seconds: number }
+  /** How loud the microphone is and for how long it has recorded. Read with `useMeter`: it changes many times a second, and only what shows it should draw again. */
+  meter: Meter
   /** Start, or stop and read what was said when it is recording. */
   toggle(): void
   /** Start when nothing is recording. */
   begin(): void
   /** Drop what is being recorded: nothing is read from it. */
   cancel(): void
+}
+
+export interface Meter {
+  get(): { level: number; seconds: number }
+  subscribe(listener: () => void): () => void
+}
+
+/** @returns the microphone's level and time, drawn again each time they change. */
+export function useMeter(meter: Meter): { level: number; seconds: number } {
+  return useSyncExternalStore(meter.subscribe, meter.get, meter.get)
 }
 
 /**
@@ -26,8 +37,17 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   const api = typeof window === 'undefined' ? undefined : window.runtimeSpeech
   const [state, setState] = useState('')
   const [error, setError] = useState('')
-  const [meter, setMeter] = useState({ level: 0, seconds: 0 })
-  const active = useRef<{ id: string; context: AudioContext; stream: MediaStream; node: AudioWorkletNode; queue: Promise<void> } | undefined>(undefined)
+  // Kept outside the component's own state: a frame arrives about thirty times a second, and a conversation must not draw itself again for each.
+  const level = useRef({ level: 0, seconds: 0 })
+  const watching = useRef(new Set<() => void>())
+  const meter = useRef<Meter>({
+    get: () => level.current,
+    subscribe: listener => { watching.current.add(listener); return () => { watching.current.delete(listener) } },
+  })
+  const setMeter = (next: { level: number; seconds: number }): void => { level.current = next; for (const listener of watching.current) listener() }
+  const active = useRef<{ id: string; context: AudioContext; stream: MediaStream; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean } | undefined>(undefined)
+  // A recording being read: a new one waits for it, since the computer reads one at a time.
+  const reading = useRef<Promise<void> | undefined>(undefined)
   const alive = useRef(true)
   const busy = useRef(false)
   // Each start has a number; a start that was cancelled, or outlived by a newer one, goes no further.
@@ -57,14 +77,25 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     const session = release()
     if (!session || !api) return
     setState('Transcribing')
-    try {
-      // Drain captured frames before flushing VAD, including a manual stop.
-      await session.queue
-      const text = await api.stop(session.id)
-      busy.current = false
-      if (alive.current) { setState(''); heard.current(text) }
-    }
-    catch (failure) { busy.current = false; if (alive.current) fail(failure) }
+    const mine = run.current
+    const read = (async () => {
+      try {
+        // Drain captured frames before flushing VAD, including a manual stop.
+        await session.queue
+        const text = await api.stop(session.id)
+        // Cancelled while it was being read: nothing is read from it, and whoever started since owns the state.
+        if (run.current !== mine) return
+        busy.current = false
+        if (alive.current) { setState(''); heard.current(text) }
+      } catch (failure) {
+        if (run.current !== mine) return
+        busy.current = false
+        if (alive.current) fail(failure)
+      }
+    })()
+    reading.current = read
+    await read
+    if (reading.current === read) reading.current = undefined
   }
   const start = async () => {
     if (!api) return
@@ -75,6 +106,11 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     const going = (): boolean => alive.current && run.current === mine
     setError('')
     setState('Getting speech ready')
+    // The one before is still being read: this one starts when that is done.
+    if (reading.current !== undefined) {
+      await reading.current
+      if (!going()) return
+    }
     let stream: MediaStream | undefined
     let context: AudioContext | undefined
     let id: string | undefined
@@ -94,7 +130,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
       id = await api.start()
       if (!going()) { await api.cancel(id); stream.getTracks().forEach(track => track.stop()); await context.close(); return }
       const node = new AudioWorkletNode(context, 'microphone-pcm')
-      const session = { id, stream, context, node, queue: Promise.resolve() }
+      const session = { id, stream, context, node, queue: Promise.resolve(), dropped: false }
       active.current = session
       context.createMediaStreamSource(stream).connect(node)
       node.connect(context.destination) // The processor outputs silence.
@@ -105,11 +141,15 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
         samples += pcm.length
         setMeter({ level: Math.min(1, Math.sqrt(pcm.reduce((sum, value) => sum + value * value, 0) / pcm.length) * 5), seconds: samples / 16000 })
         session.queue = session.queue.then(async () => {
+          // Dropped: what was still waiting to be sent is not sent.
+          if (session.dropped) return
           // Do not await stop here: it waits for this queue to drain.
           if (await api.pcm(session.id, pcm)) void stop()
         }).catch(async failure => {
-          const session = release()
-          if (session) await api.cancel(session.id).catch(() => {})
+          // A frame of a recording that was dropped fails where nobody waits for it.
+          if (session.dropped) return
+          const held = release()
+          if (held) await api.cancel(held.id).catch(() => {})
           busy.current = false
           if (alive.current) fail(failure)
         })
@@ -125,7 +165,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   const cancel = (): void => {
     run.current += 1
     const session = release()
-    if (session) void api?.cancel(session.id).catch(() => {})
+    if (session) { session.dropped = true; void api?.cancel(session.id).catch(() => {}) }
     busy.current = false
     if (alive.current) setState('')
   }
@@ -133,7 +173,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     supported: api !== undefined,
     state,
     error,
-    meter,
+    meter: meter.current,
     toggle: () => void start(),
     begin: () => { if (active.current === undefined && !busy.current) void start() },
     cancel,

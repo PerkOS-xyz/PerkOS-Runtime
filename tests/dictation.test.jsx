@@ -56,3 +56,89 @@ it('delivers queued PCM before manual stop and inserts text without sending', as
     vi.unstubAllGlobals()
   }
 })
+
+// The recording as something other than the button holds it: a live conversation starts it, drops it and hears it.
+const { useDictation } = await import('../src/renderer/src/chat/useDictation')
+
+/** A microphone and a speech bridge whose answers the test releases one by one. */
+function bridge() {
+  const waiting = { stop: [], pcm: [] }
+  const port = { onmessage: null }
+  const trackStop = vi.fn()
+  const api = {
+    ready: vi.fn(async () => {}),
+    start: vi.fn(async () => `recording-${api.start.mock.calls.length}`),
+    pcm: vi.fn(() => new Promise((resolve, reject) => { waiting.pcm.push({ resolve, reject }) })),
+    stop: vi.fn(() => new Promise(resolve => { waiting.stop.push(resolve) })),
+    cancel: vi.fn(async () => {}),
+    status: vi.fn(async () => ({ installed: true, bytes: 1 })),
+    remove: vi.fn(async () => {}),
+  }
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: trackStop }] })) } })
+  vi.stubGlobal('AudioContext', class { audioWorklet = { addModule: async () => {} }; destination = {}; resume = async () => {}; close = async () => {}; createMediaStreamSource = () => ({ connect: () => {} }) })
+  vi.stubGlobal('AudioWorkletNode', class { port = port; connect() {} disconnect() {} })
+  window.runtimeSpeech = api
+  return { api, port, waiting, trackStop }
+}
+
+async function held(run) {
+  const heard = vi.fn(); const failed = vi.fn()
+  let dictation
+  const Holder = () => { dictation = useDictation(heard, failed); return createElement('output', null, `${dictation.state}|${dictation.error}`) }
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => { root.render(createElement(Holder)) })
+  const shown = () => container.querySelector('output').textContent
+  let unmounted = false
+  const unmount = async () => { unmounted = true; await act(async () => { root.unmount() }) }
+  try { await run({ get dictation() { return dictation }, heard, failed, shown, unmount }) } finally {
+    if (!unmounted) await unmount()
+    container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals()
+  }
+}
+const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+
+it('drops a recording, waits for the one being read before the next, and stays quiet about frames nobody waits for', async () => {
+  const { api, port, waiting, trackStop } = bridge()
+  await held(async (hold) => {
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Recording|')
+    // The person stops it: it is being read.
+    await act(async () => { hold.dictation.toggle() })
+    await settle()
+    expect(hold.shown()).toBe('Transcribing|')
+    expect(api.stop).toHaveBeenCalledTimes(1)
+    // Dropped while it is read, and started again at once: the next one waits its turn.
+    await act(async () => { hold.dictation.cancel(); hold.dictation.begin() })
+    await settle()
+    expect(api.start).toHaveBeenCalledTimes(1)
+    // The first is read at last: its words go nowhere, and only now does the second begin.
+    await act(async () => { waiting.stop[0]('Words of the dropped recording') })
+    await settle()
+    expect(hold.heard).not.toHaveBeenCalled()
+    expect(api.start).toHaveBeenCalledTimes(2)
+    expect(hold.shown()).toBe('Recording|')
+
+    // Two frames arrive before the first is taken; the recording is dropped; the first then fails as the bridge
+    // does for a recording that ended. Nothing is said, and the second frame is never sent.
+    await act(async () => { port.onmessage({ data: new Float32Array(512) }); port.onmessage({ data: new Float32Array(512) }) })
+    await act(async () => { hold.dictation.cancel() })
+    await act(async () => { waiting.pcm[0].reject(new Error('This dictation has ended.')) })
+    await settle()
+    expect(api.pcm).toHaveBeenCalledTimes(1)
+    expect(hold.failed).not.toHaveBeenCalled()
+    expect(hold.shown()).toBe('|')
+    expect(api.cancel).toHaveBeenCalledWith('recording-2')
+
+    // Left while recording: the microphone closes and the recording is dropped.
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Recording|')
+    const stopped = trackStop.mock.calls.length
+    await hold.unmount()
+    expect(trackStop.mock.calls.length).toBeGreaterThan(stopped)
+    expect(api.cancel).toHaveBeenCalledWith('recording-3')
+  })
+})
