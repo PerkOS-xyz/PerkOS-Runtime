@@ -2440,8 +2440,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .rail-minimize { display: grid; place-items: center; flex: none; width: 30px; height: 30px; margin-top: -3px; padding: 0; border-color: transparent; color: var(--text-faint); }
   .rail-minimize:hover { color: var(--text); border-color: var(--line-strong); }
   .app[data-rail-minimized='true'] { grid-template-columns: 60px minmax(0, 1fr); }
-  /* Above what a narrower window lays over the page beside it, so the user menu opens over it. */
-  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; z-index: 32; }
+  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; }
+  /* The user menu opens over what a narrower window lays beside the rail; the rail itself stays under a dialog's backdrop. */
+  .app[data-rail-minimized='true'] .user-pop { z-index: 11; }
   /* The build shows as the short commit, as in the rail of icons. */
   .app[data-rail-minimized='true'] .user-version { padding: 0 0 4px; text-align: center; }
   .app[data-rail-minimized='true'] .user-version-full { display: none; }

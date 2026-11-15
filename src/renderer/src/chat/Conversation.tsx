@@ -281,7 +281,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               <AudioLines size={18} aria-hidden="true" />
             </button>
           )}
-          {talking && talk.voice && (
+          {/* His voice matters only while the conversation is on: the button comes with it and the choice is kept. */}
+          {talking && talk.voice && talk.on && (
             <button type="button" className="ghost live-mute" aria-pressed={talk.muted} aria-label={talk.muted ? `Unmute ${speaker.name}` : `Mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only` : `${speaker.name} answers out loud in a live conversation`} onClick={() => talk.setMuted(!talk.muted)}>
               {talk.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
             </button>

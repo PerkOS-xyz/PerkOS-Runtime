@@ -22,6 +22,9 @@ export interface LiveTalk {
   dictation: Dictation
 }
 
+/** What the core says when the person stopped an answer before it had any words. */
+const STOPPED = 'Stopped.'
+
 /** Whether an answer is on its way in this conversation. */
 const answering = (live: unknown): boolean => live !== undefined && live !== null
 
@@ -50,6 +53,8 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   // The turn this conversation waits for: how long the history was when it was asked, and whether it began.
   const asked = useRef({ length: 0, began: false })
   const dictation = useRef<Dictation | undefined>(undefined)
+  // The last notice this conversation saw, to tell a new one from one that was already there.
+  const noticed = useRef<string | undefined>(input.notice)
 
   const dispatch = (event: LiveEvent): void => {
     const step = liveStep(now.current, event, quiet.current || !canSpeak())
@@ -80,6 +85,15 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   const { history, live, notice } = input
   useEffect(() => {
     const phase = now.current.phase
+    // Something new went wrong in this conversation, whatever he was doing. A notice that was already showing when
+    // the conversation was turned on is old news and ends nothing.
+    const news = notice !== undefined && notice !== noticed.current
+    noticed.current = notice
+    if (news && phase !== 'off') {
+      // The person stopped the answer: not a failure. He listens again, as after an answer stopped half way.
+      if (notice !== STOPPED) return dispatch({ type: 'failed', why: `${latest.current.name} could not answer, so the live conversation stopped.` })
+      if (phase === 'answering') return dispatch({ type: 'answered', text: '' })
+    }
     // An answer that began some other way while he listens or speaks (a quick start, another window): the microphone
     // closes, he stops talking, and that answer is the one he waits for.
     if (answering(live) && (phase === 'listening' || phase === 'speaking')) {
@@ -88,8 +102,6 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     }
     if (phase !== 'answering') return
     if (answering(live)) { asked.current.began = true; return }
-    // Something went wrong with the answer: the conversation ends, and the microphone stays closed.
-    if (notice !== undefined) return dispatch({ type: 'failed', why: `${latest.current.name} could not answer, so the live conversation stopped.` })
     const last = history.at(-1)
     if (asked.current.began && last?.role === 'assistant' && history.length > asked.current.length) return dispatch({ type: 'answered', text: last.partial === true ? '' : last.content })
     const began = asked.current.began

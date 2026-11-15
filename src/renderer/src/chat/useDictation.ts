@@ -144,7 +144,8 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
           // Dropped: what was still waiting to be sent is not sent.
           if (session.dropped) return
           // Do not await stop here: it waits for this queue to drain.
-          if (await api.pcm(session.id, pcm)) void stop()
+          // Only the recording that is still the one running is stopped by its own last frame.
+          if (await api.pcm(session.id, pcm) && active.current === session) void stop()
         }).catch(async failure => {
           // A frame of a recording that was dropped fails where nobody waits for it.
           if (session.dropped) return

@@ -86,10 +86,12 @@ it('keeps dictation as it was while no live conversation is on: words land in th
 
 it('answers in text only when muted, and remembers it', async () => {
   await show([])
+  // His voice matters only while the conversation is on: the button comes with it.
+  expect(button('Mute Sparky')).toBeNull()
+  await press(button('Live conversation'))
   await press(button('Mute Sparky'))
   expect(button('Unmute Sparky').getAttribute('aria-pressed')).toBe('true')
   expect(window.localStorage.getItem('perkos.live-talk.muted')).toBe('1')
-  await press(button('Live conversation'))
   await hear('Hello')
   await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
   const listened = mic.begin.mock.calls.length
@@ -201,6 +203,29 @@ it('ends when the answer goes wrong, with the microphone closed', async () => {
   expect(line()).toBe('Sparky could not answer, so the live conversation stopped.')
   expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
   expect(mic.begin.mock.calls.length).toBe(listened)
+})
+
+it('ends on anything new that goes wrong, whatever he was doing, and not on old news or a stop', async () => {
+  // An error that was already showing when the conversation is turned on is old news.
+  await show([], undefined, { notice: 'An earlier answer failed.' })
+  await press(button('Live conversation'))
+  await hear('Hello')
+  expect(line()).toBe('Sparky is answering.')
+  // The answer stops half way and the failure arrives a moment later, when he is already listening again.
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Half an ans', partial: true, at: 2 }], undefined)
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Half an ans', partial: true, at: 2 }], undefined, { notice: 'The model stopped answering.' })
+  expect(line()).toBe('Sparky could not answer, so the live conversation stopped.')
+  expect(mic.cancel).toHaveBeenCalled()
+
+  // The person stops an answer before it has any words: that is not a failure, and he listens again.
+  await press(button('Live conversation'))
+  await hear('Again')
+  await show([{ role: 'user', content: 'Again', at: 3 }], turn, { notice: undefined })
+  await show([{ role: 'user', content: 'Again', at: 3 }], undefined, { notice: 'Stopped.' })
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('true')
 })
 
 it('stops talking when the conversation is left', async () => {

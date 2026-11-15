@@ -85,14 +85,15 @@ function bridge() {
 async function held(run) {
   const heard = vi.fn(); const failed = vi.fn()
   let dictation
-  const Holder = () => { dictation = useDictation(heard, failed); return createElement('output', null, `${dictation.state}|${dictation.error}`) }
+  const drawn = { times: 0 }
+  const Holder = () => { drawn.times += 1; dictation = useDictation(heard, failed); return createElement('output', null, `${dictation.state}|${dictation.error}`) }
   const container = document.createElement('div'); document.body.append(container)
   const root = createRoot(container)
   await act(async () => { root.render(createElement(Holder)) })
   const shown = () => container.querySelector('output').textContent
   let unmounted = false
   const unmount = async () => { unmounted = true; await act(async () => { root.unmount() }) }
-  try { await run({ get dictation() { return dictation }, heard, failed, shown, unmount }) } finally {
+  try { await run({ get dictation() { return dictation }, heard, failed, shown, unmount, drawn }) } finally {
     if (!unmounted) await unmount()
     container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals()
   }
@@ -120,6 +121,21 @@ it('drops a recording, waits for the one being read before the next, and stays q
     expect(hold.heard).not.toHaveBeenCalled()
     expect(api.start).toHaveBeenCalledTimes(2)
     expect(hold.shown()).toBe('Recording|')
+
+    // A frame arrives about thirty times a second: the level follows each one, and whoever holds the recording is
+    // not drawn again for it. Only what reads the level is.
+    const before = hold.drawn.times
+    const seen = []
+    const unwatch = hold.dictation.meter.subscribe(() => { seen.push(hold.dictation.meter.get().seconds) })
+    await act(async () => { port.onmessage({ data: new Float32Array(512).fill(0.2) }) })
+    expect(hold.drawn.times).toBe(before)
+    expect(seen).toEqual([512 / 16000])
+    expect(hold.dictation.meter.get().level).toBeGreaterThan(0)
+    unwatch()
+    await act(async () => { waiting.pcm[0].resolve(false) })
+    await settle()
+    waiting.pcm.length = 0
+    api.pcm.mockClear()
 
     // Two frames arrive before the first is taken; the recording is dropped; the first then fails as the bridge
     // does for a recording that ended. Nothing is said, and the second frame is never sent.

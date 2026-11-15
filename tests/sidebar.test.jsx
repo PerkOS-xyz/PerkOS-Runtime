@@ -104,5 +104,13 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \{ grid-template-columns: 60px minmax\(0, 1fr\); \}/)
     expect(css).toMatch(/\.app\[data-rail-minimized='true'\] \.rail \.wordmark \{ display: flex;/)
     expect(css).not.toMatch(/data-rail-minimized='true'\] \.rail :is\(\.wordmark/)
+    // Folded, the build shows as the short commit, the user menu opens over what lies beside the rail, and the rail
+    // itself stays under a dialog's backdrop.
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-version-short { display: block; }")
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-version-full { display: none; }")
+    expect(css).toContain(".app[data-rail-minimized='true'] .user-pop { z-index: 11; }")
+    expect(css).not.toMatch(/data-rail-minimized='true'\] > \.rail \{[^}]*z-index/)
+    // On Home the notes keep their own buttons clear of the corner the fold button takes.
+    expect(css).toContain('.home-map .kn { padding-top: 52px; }')
   } finally { await act(async () => root.unmount()) }
 })
