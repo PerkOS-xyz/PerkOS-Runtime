@@ -23,11 +23,12 @@ const PICK = 3
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
 /**
- * Home, in two halves. On the left, Sparky waits for the person: to pick up a
- * project or a conversation from any business, to start a new project, or just
- * to answer a question with no project at all. On the right, the knowledge
- * graph of everything on this computer: businesses, agents, projects, tasks,
- * the work the team finished and the conversations the system keeps.
+ * Home. On arriving, Sparky is alone in the middle with the box to write in:
+ * the person says what they want, starts a project, or picks something up.
+ * With the first word the window splits in two halves. On the left, the talk
+ * with Sparky. On the right, the knowledge graph of everything on this
+ * computer: businesses, agents, projects, tasks, the work the team finished
+ * and the conversations the system keeps.
  */
 export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
   profile: Profile
@@ -62,6 +63,11 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   const proposal = live === undefined && lastMessage?.role === 'assistant' ? readAction(lastMessage.content, known, desks).action : undefined
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
+  // Alone until the person says or opens something. An answer on its way always shows.
+  const [talking, setTalking] = useState(false)
+  useEffect(() => { if (live !== undefined) setTalking(true) }, [live])
+  const alone = sparky !== undefined && !talking && live === undefined
+  const say = (text: string): void => { setTalking(true); onSend(text) }
   // With more than one business, every item says whose it is.
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
@@ -136,13 +142,27 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
     </section>
   )
 
+  // What the person can start from. A proposal belongs to the talk it came from, so it shows only there.
+  const offered = alone ? undefined : proposal
+  const starts = (
+    <div className="home-starts">
+      {/* What Sparky proposed: it happens only when the person presses it. */}
+      {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
+      <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
+      <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
+      <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
+      {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
+      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => setTalking(true)}><Network aria-hidden="true" />Map and notes</button>}
+    </div>
+  )
+
   return (
-    <main className="stage home">
+    <main className="stage home" data-alone={alone}>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
             <span className="home-sparky-face" data-live={live !== undefined}>
-              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={72} thinking={live !== undefined} />
+              <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={alone ? 124 : 72} thinking={live !== undefined} />
             </span>
           )}
           <div>
@@ -155,28 +175,23 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
           : (
             <Conversation
               speaker={sparky}
-              history={shown}
+              history={alone ? [] : shown}
               live={arriving}
               notice={notice}
               placeholder="Ask Sparky anything, about any project or none"
-              lead={pickUp}
+              lead={alone ? undefined : pickUp}
               startAtTop
               empty={null}
-              onSend={onSend}
+              onSend={say}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
-              above={(
-                <div className="home-starts">
-                  {/* What Sparky proposed: it happens only when the person presses it. */}
-                  {proposal !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (proposal.kind === 'open' ? onOpenProject(proposal.projectId, proposal.orgId) : onStartDesk(proposal.deskId, { ...(proposal.name === undefined ? {} : { name: proposal.name }), ...(proposal.goal === undefined ? {} : { goal: proposal.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(proposal)}</button>}
-                  <button type="button" className="home-start" data-primary={proposal === undefined} onClick={onNewProject}><Plus aria-hidden="true" />Start a new project</button>
-                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What needs me today?')}>What needs me today?</button>
-                  <button type="button" className="home-start" disabled={live !== undefined} onClick={() => onSend('What can you and the team do for me?')}>What can you do?</button>
-                </div>
-              )}
+              above={alone ? undefined : starts}
             />
           )}
+        {alone && starts}
+        {alone && pickUp}
       </section>
 
+      {!alone && (
       <section className="home-map" data-side={side} aria-label="What this computer knows">
         <div className="home-map-tabs" role="group" aria-label="Show">
           <button type="button" aria-pressed={side === 'map'} onClick={() => setSide('map')}><Network aria-hidden="true" />Map</button>
@@ -216,6 +231,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
             </>
           )}
       </section>
+      )}
     </main>
   )
 }

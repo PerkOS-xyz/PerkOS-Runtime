@@ -57,6 +57,8 @@ export function App() {
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
+  // Going Home from the sidebar lands on its first view, with Sparky alone, even when Home is already open.
+  const [homeVisit, setHomeVisit] = useState(0)
   const [railExpanded, setRailExpanded] = useState(false)
   useEffect(() => {
     const close = (event: KeyboardEvent): void => { if (event.key === 'Escape') setRailExpanded(false) }
@@ -497,7 +499,7 @@ export function App() {
   return (
     <AppShell
       railExpanded={railExpanded} onRailExpanded={setRailExpanded}
-      tab={tab} onNavigate={setView} activeOrg={activeOrg}
+      tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projects={(
@@ -613,6 +615,7 @@ export function App() {
       {view === 'home'
         ? (
           <HomeView
+            key={homeVisit}
             profile={profile}
             sparky={sparky}
             summary={summary}
