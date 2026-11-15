@@ -23,6 +23,7 @@ import { Welcome } from './welcome/Welcome'
 import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
+import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
@@ -76,6 +77,8 @@ export function App() {
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
+  /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
+  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
   const [profile, setProfile] = useState<Profile>({ name: 'You' })
   // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
@@ -525,6 +528,29 @@ export function App() {
           />
         )}
 
+        {starting !== undefined && starting.deskId === undefined && (
+          <DeskPicker
+            onPick={deskId => setStarting(current => ({ ...current, deskId }))}
+            onBlank={() => { setStarting(undefined); setProjectDialog({}) }}
+            onClose={() => setStarting(undefined)}
+          />
+        )}
+        {starting?.deskId !== undefined && activeOrg !== undefined && (
+          <DeskWizard
+            deskId={starting.deskId}
+            org={activeOrg}
+            bots={bots}
+            runtimes={runtimes}
+            seed={starting.seed}
+            onClose={() => setStarting(undefined)}
+            onCreated={made => {
+              setStarting(undefined)
+              setProjectId(made.id)
+              setView('project')
+            }}
+          />
+        )}
+
         {projectDialog !== undefined && (
           <ProjectDialog
             {...(projectDialog.project === undefined ? {} : { project: projectDialog.project })}
@@ -574,7 +600,7 @@ export function App() {
           onRenameBusiness={org => setBusinessDialog({ org })}
           onProjects={() => setView('projects')}
           onProject={id => openProject(id, activeOrgId)}
-          onNewProject={() => setProjectDialog({})}
+          onNewProject={() => setStarting({})}
           onAgents={() => setView('agents')}
           onAgent={id => openChat(id)}
           onNewAgent={() => setDialog({})}
@@ -605,13 +631,13 @@ export function App() {
               setHistory(messages => [...messages, { role: 'user', content: text, at: Date.now() }])
               window.perkos.chats.send(sparky.id, text).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
-            onNewProject={() => setProjectDialog({})}
+            onNewProject={() => setStarting({})}
           />
         )
         : view === 'agents'
         ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(live).map(turn => turn.botId))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
         : view === 'projects'
-        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={() => setProjectDialog({})} />
+        ? <ProjectsView projects={orgProjects} progress={summary?.projects} org={activeOrg} bots={bots} onOpen={id => openProject(id, activeOrgId)} onNew={() => setStarting({})} />
         : view === 'project' && project !== undefined
         ? (
           <ProjectBoard
