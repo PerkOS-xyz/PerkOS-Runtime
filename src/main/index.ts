@@ -6,7 +6,6 @@
 import { AutoUpdate, runUpdateCommand } from './core/auto-update'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
-import { userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
@@ -19,6 +18,7 @@ import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
+import { accountName } from './core/account-name'
 import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
 
@@ -28,17 +28,6 @@ const keychain: SecretBox = {
     && !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text'),
   encrypt: async plain => safeStorage.encryptStringAsync(plain),
   decrypt: async data => (await safeStorage.decryptStringAsync(data)).result,
-}
-
-/** The computer account's name, capitalized, as the person's name until they set one. */
-function accountName(): string {
-  try {
-    const name = userInfo().username
-    return name.charAt(0).toUpperCase() + name.slice(1)
-  } catch {
-    // Some sandboxes hide the account: the profile then starts as "You".
-    return ''
-  }
 }
 
 declare const __PERKOS_VERSION__: string
