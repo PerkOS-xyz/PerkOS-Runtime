@@ -11,7 +11,7 @@ describe('what Sparky is told about the person and the computer', () => {
     const runtimes = [
       status('builtin', 'Built-in model', { local: true, builtin: computer() }),
       status('ollama', 'Ollama', { local: true, state: 'unavailable', models: [] }),
-      status('claude-code', 'Claude Code', { state: 'needs-setup', models: [], actions: [{ id: 'connect', label: 'Connect Claude Code', primary: true }], ...cli(true, false) }),
+      status('claude-code', 'Claude Code', { state: 'needs-setup', models: [], actions: [{ id: 'logout', label: 'Sign out of Claude Code' }, { id: 'connect', label: 'Use my Claude plan', primary: true }], ...cli(true, false) }),
       status('codex', 'Codex', cli(true, true)),
       status('grok', 'Grok', { state: 'needs-setup', models: [], ...cli(false, false) }),
     ]
@@ -20,7 +20,7 @@ describe('what Sparky is told about the person and the computer', () => {
       'This computer: Apple M2 Max, 32 GB of memory, macOS.',
       'What can answer on it now: Built-in model, Codex.',
       'What you think with now: Codex.',
-      'Claude Code is already installed and signed in on this computer, but the app does not use it yet. One press is all it needs: Connect Claude Code, on its card in Settings, Models.',
+      'Claude Code is already installed and signed in on this computer, but it is not connected to the app yet. One press at the computer itself connects it: Use my Claude plan, on its card in Settings, Models. After that an agent uses it once it is chosen under Runs on, and you with the switch in your box on Home.',
     ])
   })
 
@@ -30,8 +30,10 @@ describe('what Sparky is told about the person and the computer', () => {
     expect(personAndComputer('  ', [], 'codex')).toBe('')
     // A runtime that left the list answers nothing this turn, and nothing is said about it.
     expect(personAndComputer('Ana', [status('codex', 'Codex', { state: 'unavailable', models: [] })], 'builtin')).toBe('The person you are talking to is called Ana.')
+    // Signed in, but its card offers no press now (it is updating, or resting): nothing is promised.
+    expect(personAndComputer('', [status('codex', 'Codex', { state: 'busy', models: [], actions: [{ id: 'cancel', label: 'Cancel' }], ...cli(true, false) })])).toBe('')
     // A program that is signed in but was removed is not one press away.
-    expect(personAndComputer('', [status('grok', 'Grok', { state: 'unavailable', models: [], ...cli(true, false, false) })])).toBe('')
+    expect(personAndComputer('', [status('grok', 'Grok', { state: 'unavailable', models: [], actions: [{ id: 'connect', label: 'Connect Grok' }], ...cli(true, false, false) })])).toBe('')
   })
 
   it('keeps the name on one line and names a chip the system did not name', () => {
