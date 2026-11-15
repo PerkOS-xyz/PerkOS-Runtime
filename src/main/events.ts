@@ -17,6 +17,13 @@ import type {} from './remote'
  * @param send - delivers an event to the client.
  * @returns a disposer that stops sending.
  */
+/**
+ * Events that never leave this computer's own window. A terminal is the person's own shell, with nothing between
+ * it and the computer, and only the window may open one: what it prints stays there too, and goes to no paired
+ * phone or browser and to no linked computer.
+ */
+export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit'])
+
 export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): () => void {
   const disposers = [
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),

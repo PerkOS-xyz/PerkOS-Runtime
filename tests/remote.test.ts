@@ -9,6 +9,7 @@ import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
+import type {} from '../src/main/core/terminals'
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -238,6 +239,45 @@ describe('remote access', () => {
     await settle()
     expect(late.messages[0]).toMatchObject({ reset: true })
     late.socket.close()
+  })
+
+  it('never sends a paired device what a terminal prints, live or when it catches up', async () => {
+    await remote.enable()
+    const code = remote.pair().pairing?.code ?? ''
+    const { token } = await (await pairWith(code)).json() as { token: string }
+    const open = async (since?: number, boot?: string): Promise<{ socket: WebSocket; messages: Array<Record<string, unknown>> }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}${since === undefined ? '' : `&since=${since}`}${boot === undefined ? '' : `&boot=${boot}`}`)
+      const messages: Array<Record<string, unknown>> = []
+      socket.on('message', raw => messages.push(JSON.parse(String(raw)) as Record<string, unknown>))
+      await new Promise(resolve => socket.once('open', resolve))
+      return { socket, messages }
+    }
+    const settle = async (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+    const types = (messages: Array<Record<string, unknown>>): string[] => messages.filter(message => typeof message['seq'] === 'number').map(message => (message['event'] as { type: string }).type)
+
+    const first = await open()
+    await settle()
+    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
+    // The person's own shell prints at the computer; then something every device hears of.
+    ctx.emit('terminal/data', 't1', 'export EXAMPLE_KEY=only-at-the-computer')
+    ctx.emit('terminal/exit', 't1', 0)
+    ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
+    await settle()
+    expect(types(first.messages)).toContain('bots')
+    expect(types(first.messages).filter(type => type.startsWith('terminal/'))).toEqual([])
+    expect(JSON.stringify(first.messages)).not.toContain('only-at-the-computer')
+    // The numbers a device counts by have no gap where the terminal spoke.
+    expect(first.messages.map(message => message['seq']).find(seq => typeof seq === 'number')).toBe(start + 1)
+    first.socket.close()
+    await settle()
+
+    // Nor is it kept for a device that connects again and asks for what it missed.
+    const back = await open(start, boot)
+    await settle()
+    expect(types(back.messages)).toContain('bots')
+    expect(types(back.messages).filter(type => type.startsWith('terminal/'))).toEqual([])
+    expect(JSON.stringify(back.messages)).not.toContain('only-at-the-computer')
+    back.socket.close()
   })
 
   it('keeps one snapshot of each thing for a device catching up, and every part of what only adds', async () => {

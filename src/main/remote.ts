@@ -21,7 +21,7 @@ import type { NotPeer, Peer } from './core/account'
 import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
-import { forwardEvents } from './events'
+import { WINDOW_ONLY_EVENTS, forwardEvents } from './events'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -282,6 +282,8 @@ export class RemoteAccess {
   }
 
   private publish(event: CoreEvent): void {
+    // Not sent and not kept for a device catching up: it is for this computer's own window.
+    if (WINDOW_ONLY_EVENTS.has(event.type)) return
     const seq = ++this.seq
     // Activity is ephemeral: reconnect snapshots recompute its age at send time.
     if (event.type !== 'activity') {

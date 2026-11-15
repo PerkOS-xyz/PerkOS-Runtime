@@ -17,6 +17,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
+import type {} from '../src/main/core/terminals'
 
 interface Computer {
   ctx: Context
@@ -142,6 +143,31 @@ describe('linked computers', () => {
     const history = home.ctx.chats.history(builder.id)
     expect(history.map(message => message.role)).toEqual(['user', 'assistant'])
     expect(history[0]?.id).toMatch(/^[\w-]+$/)
+  })
+
+  it('keeps what a terminal prints at the computer where it was opened', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const nodeId = await linkTo(laptop, home)
+    const events: CoreEvent[] = []
+    laptop.ctx.on('nodes/event', (_id, event) => {
+      events.push(event)
+    })
+    // The person's own shell prints at home; then an agent is added there, which a linked computer hears of.
+    home.ctx.emit('terminal/data', 't1', 'export EXAMPLE_KEY=only-at-home')
+    home.ctx.emit('terminal/exit', 't1', 0)
+    home.ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+    await until(() => events.some(event => event.type === 'bots'))
+    expect(events.map(event => event.type).filter(type => type.startsWith('terminal/'))).toEqual([])
+    expect(JSON.stringify(events)).not.toContain('only-at-home')
+
+    // A computer on an older version still sends them: they stop at this one and never reach its window.
+    const receive = (event: CoreEvent): void => (laptop.ctx.nodes as unknown as { receive(nodeId: string, event: CoreEvent): void }).receive(nodeId, event)
+    receive({ type: 'terminal/data', terminalId: 't1', data: 'export EXAMPLE_KEY=only-at-home' })
+    receive({ type: 'terminal/exit', terminalId: 't1', code: 0 })
+    receive({ type: 'knowledge', scopeId: 'global' })
+    expect(events.at(-1)).toEqual({ type: 'knowledge', scopeId: 'global' })
+    expect(events.map(event => event.type).filter(type => type.startsWith('terminal/'))).toEqual([])
   })
 
   // Real git or two real cores against the clock: under a loaded run it can miss its time once, so it gets another try.
