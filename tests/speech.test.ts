@@ -90,7 +90,7 @@ describe('local dictation', () => {
     const script = `const loaded = await import('sherpa-onnx-node')
       const holds = place => typeof place?.OfflineRecognizer?.createAsync === 'function' && typeof place?.Vad === 'function'
       console.log(JSON.stringify({ direct: holds(loaded), underDefault: holds(loaded.default) }))`
-    const real = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' })) as { direct: boolean; underDefault: boolean }
+    const real = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 20_000 })) as { direct: boolean; underDefault: boolean }
     expect(real.direct || real.underDefault).toBe(true)
     // The same shape, made by hand, goes through the app's loader: it must come out with both names.
     const names = { OfflineRecognizer: class { static createAsync = async (): Promise<undefined> => undefined }, Vad: class {} }
