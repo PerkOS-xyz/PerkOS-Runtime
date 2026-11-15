@@ -34,7 +34,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos; vi.restoreAllMocks() })
 
 const show = async (runtimes, more = {}) => {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><ModelStep runtimes={runtimes} connections={[kilo]} sparky={more.sparky === null ? undefined : sparky} onDone={done} onOthers={others} onOpenConnections={settings} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><ModelStep runtimes={runtimes} connections={[kilo]} sparky={more.sparky === null ? undefined : more.sparky ?? sparky} onDone={done} onOthers={others} onOpenConnections={settings} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 const button = label => [...container.querySelectorAll('button')].find(each => each.textContent.trim() === label)
@@ -57,10 +57,8 @@ it('offers two ways when nothing is here: the small model for this computer, and
   // These are the app's own words: Sparky does not show as thinking.
   expect(container.querySelector('[data-orb]').dataset.thinking).not.toBe('true')
 
-  // The download goes on while the person does: the app opens as soon as it has started.
-  await press('Download it')
-  expect(act_).toHaveBeenCalledExactlyOnceWith('builtin', 'install:small')
-  expect(done).toHaveBeenCalledOnce()
+  // He is on a model of this computer already: nothing moves him.
+  expect(update).not.toHaveBeenCalled()
 })
 
 it('goes on while the download runs: starting it does not wait for its end', async () => {
@@ -70,8 +68,12 @@ it('goes on while the download runs: starting it does not wait for its end', asy
     act_.mockReturnValueOnce(new Promise(() => {}))
     await show([builtin(96), free])
     await press('Download it')
+    expect(act_).toHaveBeenCalledExactlyOnceWith('builtin', 'install:small')
     expect(done).not.toHaveBeenCalled()
+    // Meanwhile nothing else can be pressed, the ways out included.
     expect(button('Download it').disabled).toBe(true)
+    expect(button('Skip for now').disabled).toBe(true)
+    expect(button('I have a key or a subscription').disabled).toBe(true)
     await act(async () => { vi.advanceTimersByTime(600) })
     expect(done).toHaveBeenCalledOnce()
     expect(container.querySelector('.error-line')).toBeNull()
@@ -80,15 +82,71 @@ it('goes on while the download runs: starting it does not wait for its end', asy
   }
 })
 
+it('stays when the download is over at once: it failed, or was whole already, and the screen shows which', async () => {
+  // The runtime does not refuse a download that fails: its call ends, and what it reports says why.
+  await show([builtin(96), free])
+  await press('Download it')
+  expect(act_).toHaveBeenCalledOnce()
+  expect(done).not.toHaveBeenCalled()
+  expect(button('Download it').disabled).toBe(false)
+})
+
+it('does nothing to a screen that was left while the start was awaited', async () => {
+  vi.useFakeTimers()
+  try {
+    act_.mockReturnValueOnce(new Promise(() => {}))
+    await show([builtin(96), free])
+    await press('Download it')
+    act(() => root.unmount())
+    await act(async () => { vi.advanceTimersByTime(600) })
+    expect(done).not.toHaveBeenCalled()
+    root = createRoot(container)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('sets Sparky to the model being fetched when he was on something else', async () => {
+  vi.useFakeTimers()
+  try {
+    act_.mockReturnValueOnce(new Promise(() => {}))
+    await show([builtin(96), free], { sparky: { ...sparky, runtime: 'free' } })
+    await press('Download it')
+    // First him, then the download: the model is for him.
+    expect(update).toHaveBeenCalledExactlyOnceWith('sparky', { runtime: 'builtin', model: '' })
+    expect(update.mock.invocationCallOrder[0]).toBeLessThan(act_.mock.invocationCallOrder[0])
+    await act(async () => { vi.advanceTimersByTime(600) })
+    expect(done).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+  // When he cannot be set, the download is not started and the reason shows.
+  act_.mockClear(); done.mockClear()
+  update.mockRejectedValueOnce(new Error('Agents are changed at the computer itself.'))
+  await show([builtin(96), free], { sparky: { ...sparky, runtime: 'free' } })
+  await press('Download it')
+  expect(act_).not.toHaveBeenCalled()
+  expect(container.querySelector('.error-line').textContent).toBe('Agents are changed at the computer itself.')
+  expect(done).not.toHaveBeenCalled()
+})
+
 it('says when an earlier download stopped, and goes on from there', async () => {
-  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'failed', failure: 'The network dropped.' } })]), free])
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.2, download: { state: 'failed', failure: 'The network dropped' } })]), free])
   const way = container.querySelector('.asks-way').textContent
   expect(way).toContain('It stopped before the end: The network dropped. It goes on from where it was.')
   await press('Continue the download')
   expect(act_).toHaveBeenCalledExactlyOnceWith('builtin', 'install:small')
   // Paused, with no reason to give.
-  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'paused' } })]), free])
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.2, download: { state: 'paused' } })]), free])
   expect(container.querySelector('.asks-way').textContent).toContain('It stopped before the end. It goes on from where it was.')
+  // Nothing of it was kept: it does not say it goes on from anywhere.
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'failed', failure: 'The file did not match and was deleted. Try again.' } })]), free])
+  expect(container.querySelector('.asks-way').textContent).toContain('It could not start: The file did not match and was deleted. Try again.')
+  expect(container.querySelector('.asks-way').textContent).not.toContain('It goes on from where it was.')
+  expect(button('Download it')).toBeDefined()
+  // Its file is here whole and only what runs it is missing.
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { onDisk: true, haveGb: 2.74 })]), free])
+  expect(container.querySelector('.asks-way').textContent).toContain('Qwen3.5 4B is on this computer already, and needs one more download to run.')
 })
 
 it('stays, with the reason, when a way cannot start', async () => {
@@ -115,7 +173,8 @@ it('offers to connect a subscription that is signed in, and says what that will 
   await show([builtin(96), subscription('claude-code', 'Claude Code'), subscription('codex', 'Codex'), free])
   expect(said()).toContain('Claude Code is installed and signed in.')
   expect(said()).toContain('Connect it and I can think with it right now.')
-  expect(container.querySelector('.asks-wills').textContent).toContain('Will: answer through your Claude Code, on your plan.')
+  // What the account is billed by is not known here, so it is not said.
+  expect(container.querySelector('.asks-wills').textContent).toContain('Will: answer through your Claude Code, with the account it is signed in to.')
   expect(container.querySelector('.asks-wills').textContent).toContain('Will not: read, keep or pass on your sign-in.')
   expect(container.textContent).toContain('Also signed in here: Codex.')
   expect(container.querySelector('.asks-way')).toBeNull()
@@ -155,8 +214,10 @@ it('does not offer the model for this computer first when it has little memory, 
 })
 
 it('says how far a model on its way is, and lets the person go on', async () => {
-  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { download: { state: 'running', percent: 42 } })]), free])
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.16, download: { state: 'running', percent: 97 } })]), free])
   expect(container.querySelector('[role="status"]').textContent).toBe('Qwen3.5 4B: 42%. I will answer as soon as it is here.')
+  // The number is on screen and is not read out at every step.
+  expect(container.querySelector('[role="status"] [aria-hidden="true"]').textContent).toBe(': 42%')
   expect(button('Download it')).toBeUndefined()
   await press('Continue')
   expect(done).toHaveBeenCalledOnce()
@@ -181,7 +242,7 @@ it('says so when nothing is here and the internet cannot be reached', async () =
 
 it('chooses nothing from a paired phone or browser: that is done at the computer', async () => {
   await show([builtin(96), base('free', 'ready')], { onDevice: true })
-  expect(said()).toContain('Finish setting up on the computer.')
+  expect(said()).toContain('This is chosen at the computer itself.')
   expect(container.querySelector('.asks-way')).toBeNull()
   expect(button('Show other ways')).toBeUndefined()
   // Sparky is not moved from there either.
@@ -189,3 +250,29 @@ it('chooses nothing from a paired phone or browser: that is done at the computer
   await press('Back to the app')
   expect(done).toHaveBeenCalledOnce()
 })
+
+it('names the model Sparky thinks with, not a higher one he does not use', async () => {
+  await show([builtin(96), base('ollama', 'ready', { label: 'Ollama' }), base('free', 'ready')], { sparky: { ...sparky, runtime: 'free' } })
+  expect(said()).toContain('A free model online is connected, so I can think with it right now.')
+  expect(said()).not.toContain('Ollama')
+  // He answers where he is: nothing moves him.
+  expect(update).not.toHaveBeenCalled()
+})
+
+it('waits for a subscription that is only busy, and puts nothing in its place', async () => {
+  const resting = base('claude-code', 'busy', { label: 'Claude Code', local: false, subscription: true, detail: 'Claude Code reached its limit. It is back at 3:40 PM.', cli: { installed: true, signedIn: true, connected: true, login: 'login' } })
+  await show([builtin(96), resting, base('free', 'ready')], { sparky: { ...sparky, runtime: 'claude-code' } })
+  expect(said()).toContain('I am waiting for Claude Code.')
+  expect(said()).toContain('Claude Code reached its limit. It is back at 3:40 PM.')
+  expect(update).not.toHaveBeenCalled()
+  expect(button('Show other ways')).toBeDefined()
+  await press('Continue')
+  expect(done).toHaveBeenCalledOnce()
+})
+
+it('makes the model on its way the one Sparky thinks with, since he says he is getting it', async () => {
+  await show([builtin(96, [model('small', 'Qwen3.5 4B', 2.74, { haveGb: 1.16, download: { state: 'running' } })]), free], { sparky: { ...sparky, runtime: 'free' } })
+  expect(said()).toContain('I am getting my model.')
+  expect(update).toHaveBeenCalledExactlyOnceWith('sparky', { runtime: 'builtin', model: '' })
+})
+

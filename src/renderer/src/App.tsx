@@ -6,7 +6,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { canAnswer, hasModel, modelAdvice, sparkyOf } from '../../shared/setup'
+import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
@@ -359,11 +359,12 @@ export function App() {
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
   const sparky = sparkyOf(bots)
-  // Sparky cannot answer yet: Home says so, with how far a download is or the way to choose a model.
-  const coming = modelAdvice(runtimes, true)
-  const lacksModel = sparky === undefined || runtimes.length === 0 || canAnswer(sparky, runtimes)
+  // Sparky cannot answer yet: Home says so, with what he waits for, how far a download is, or the way to choose a
+  // model. A subscription that is only busy comes back by itself, so no other way is pressed on the person there.
+  const lacks = sparky === undefined ? undefined : lacking(sparky, runtimes)
+  const lacksModel = lacks === undefined
     ? undefined
-    : { ...(coming.kind === 'getting' ? { getting: { label: coming.label, ...(coming.percent === undefined ? {} : { percent: coming.percent }) } } : {}), ...(onDevice ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
+    : { ...lacks, ...(onDevice || lacks.waiting !== undefined ? {} : { onChoose: () => { setEveryWay(false); setScreen('setup') } }) }
   useEffect(() => {
     if (view === 'home' && sparky !== undefined) setSelectedId(sparky.id)
   }, [view, sparky?.id])

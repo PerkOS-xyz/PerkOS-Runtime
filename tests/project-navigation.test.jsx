@@ -20,7 +20,7 @@ vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, lacksModel }) => <><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, lacksModel }) => <><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
@@ -118,7 +118,7 @@ it('does not ask a computer that was already asked, or one whose core says nothi
 })
 it('opens on Home with no model, where Sparky says what he lacks and how to give it to him', async () => {
   const sparky = { id: 'sparky', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'builtin', model: '', instructions: '', createdAt: 1 }
-  const local = (download) => ({ id: 'builtin', state: 'needs-setup', models: [], actions: [], builtin: { computer: { memoryGb: 32 }, busy: download !== undefined, models: [{ id: 'small', label: 'Small', sizeGb: 2.7, fitsMemory: true, fitsDisk: true, ...(download === undefined ? {} : { download }) }] } })
+  const local = (download) => ({ id: 'builtin', state: 'needs-setup', models: [], actions: [], builtin: { computer: { memoryGb: 32 }, busy: download !== undefined, models: [{ id: 'small', label: 'Small', sizeGb: 2.7, haveGb: download === undefined ? 0 : 1.15, fitsMemory: true, fitsDisk: true, ...(download === undefined ? {} : { download }) }] } })
   team = [sparky]
   thinksWith = [local()]
   await start()
@@ -132,7 +132,7 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   await act(async () => { container.querySelector('[data-model]').click() })
   expect(container.querySelector('.app')).not.toBeNull()
   // While his model downloads, Home says how far it is.
-  await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [local({ state: 'running', percent: 42 })] })) })
+  await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [local({ state: 'running' })] })) })
   expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('getting 42')
   // With a model that answers, Home says nothing about it.
   await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [{ ...local(), state: 'ready' }] })) })

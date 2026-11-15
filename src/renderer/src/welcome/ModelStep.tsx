@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Bot, ConnectionView, RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
-import { type ModelAdvice, modelAdvice, runtimeForSparky } from '../../../shared/setup'
+import { isLocal, type ModelAdvice, modelAdvice, runtimeForSparky } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
 
@@ -18,6 +18,9 @@ const REFUSAL_MS = 600
 
 /** A size as people read it: `2.7 GB`. */
 const gb = (value: number): string => `${value.toFixed(1)} GB`
+
+/** A sentence that ends: what the app says of a failure is not always closed with a full stop. */
+const ended = (text: string): string => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`)
 
 /** What can already answer, as Sparky says it. */
 function readyLine(runtime: RuntimeStatus): string {
@@ -54,14 +57,21 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
     return () => { window.removeEventListener('online', read); window.removeEventListener('offline', read) }
   }, [])
 
-  // The moment a model can answer and Sparky's cannot, Sparky takes the new one.
-  const move = sparky === undefined || onDevice ? undefined : runtimeForSparky(sparky, runtimes)
+  const advice: ModelAdvice = modelAdvice(runtimes, online, sparky)
+
+  // The moment a model can answer and Sparky's cannot, Sparky takes the new one. And while a model for this
+  // computer is on its way, that is the one he will think with: he says he is getting it, so it is made true.
+  const move = sparky === undefined || onDevice
+    ? undefined
+    : runtimeForSparky(sparky, runtimes) ?? (advice.kind === 'getting' && !isLocal(sparky.runtime) ? 'builtin' : undefined)
   useEffect(() => {
     if (sparky === undefined || move === undefined) return
     window.perkos.bots.update(sparky.id, { runtime: move, model: '' }).catch((failure: unknown) => setError(reason(failure)))
   }, [sparky, move])
 
-  const advice: ModelAdvice = modelAdvice(runtimes, online)
+  // The screen may be left while a download's start is still awaited: nothing is done to a screen that is gone.
+  const here = useRef(true)
+  useEffect(() => { here.current = true; return () => { here.current = false } }, [])
   const keyless = connections.find(item => item.providerId === KEYLESS)
 
   const run = (task: () => Promise<unknown>): void => {
@@ -70,17 +80,26 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
     task().catch((failure: unknown) => setError(reason(failure))).finally(() => setBusy(false))
   }
 
-  /** Start the model's download and go on: it continues behind the app, and Home says how far it is. */
+  /**
+   * Start the model's download and go on: it continues behind the app, and Home says how far it is. The model is
+   * for Sparky, so he is set to think with it first when he was on something else.
+   */
   const download = (action: string): void => {
     setError(undefined)
     setBusy(true)
     const going = Symbol('going')
-    const ended = window.perkos.runtimes.act('builtin', action).then(() => undefined, (failure: unknown) => ({ failure }))
-    void Promise.race([ended, new Promise<typeof going>(resolve => setTimeout(() => resolve(going), REFUSAL_MS))]).then(first => {
+    const first = sparky === undefined || isLocal(sparky.runtime) ? Promise.resolve() : window.perkos.bots.update(sparky.id, { runtime: 'builtin', model: '' })
+    void first.then(() => {
+      const over = window.perkos.runtimes.act('builtin', action).then(() => undefined, (failure: unknown) => ({ failure }))
+      return Promise.race([over, new Promise<typeof going>(resolve => setTimeout(() => resolve(going), REFUSAL_MS))])
+    }).then(outcome => {
+      if (!here.current) return
       setBusy(false)
-      if (first !== going && first !== undefined) setError(reason(first.failure))
-      else onDone()
-    })
+      // Still running after a moment: it started. A call that is over this soon was refused, or the download
+      // ended at once, whole or failed: the screen stays and shows which.
+      if (outcome === going) onDone()
+      else if (outcome !== undefined) setError(reason(outcome.failure))
+    }, (failure: unknown) => { if (here.current) { setBusy(false); setError(reason(failure)) } })
   }
 
   const sparkyFace = (
@@ -106,7 +125,7 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
         <section className="home-sparky" aria-label="Sparky asks">
           <header className="home-sparky-head">
             {sparkyFace}
-            <div><h1>Finish setting up on the computer.</h1><span className="asks-more">The model I think with is chosen at the computer itself.</span></div>
+            <div><h1>This is chosen at the computer itself.</h1><span className="asks-more">The model I think with is set up there, not from a phone or a browser.</span></div>
           </header>
           <div className="asks-actions"><button type="button" className="pill" autoFocus onClick={onDone}>Back to the app</button></div>
         </section>
@@ -134,13 +153,31 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
           </>
         )}
 
+        {advice.kind === 'waiting' && (
+          <>
+            <header className="home-sparky-head">
+              {sparkyFace}
+              <div id="asks-model">
+                <h1>I am waiting for {advice.runtime.label}.</h1>
+                {advice.runtime.detail !== '' && <span className="asks-more">{advice.runtime.detail}</span>}
+                <p>You can wait, or choose another way.</p>
+              </div>
+            </header>
+            <div className="asks-actions">
+              <button type="button" className="pill" autoFocus aria-describedby="asks-model" onClick={onDone}>Continue</button>
+              {others}
+            </div>
+          </>
+        )}
+
         {advice.kind === 'getting' && (
           <>
             <header className="home-sparky-head">
               {sparkyFace}
               <div>
                 <h1>I am getting my model.</h1>
-                <span className="asks-more" role="status">{advice.label}{advice.percent === undefined ? '' : `: ${advice.percent}%`}. I will answer as soon as it is here.</span>
+                {/* The number is not read out at every step: the sentence is said once. */}
+                <span className="asks-more" role="status">{advice.label}<span aria-hidden="true">{advice.percent === undefined ? '' : `: ${advice.percent}%`}</span>. I will answer as soon as it is here.</span>
                 <p>You can go on meanwhile.</p>
               </div>
             </header>
@@ -162,7 +199,7 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
               </div>
             </header>
             <ul className="asks-wills">
-              <li><b>Will:</b> answer through your {advice.runtime.label}, on your plan.</li>
+              <li><b>Will:</b> answer through your {advice.runtime.label}, with the account it is signed in to.</li>
               <li><b>Will not:</b> read, keep or pass on your sign-in.</li>
             </ul>
             <div className="asks-actions">
@@ -190,18 +227,24 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
               {advice.local !== undefined && !advice.small && (
                 <li className="asks-way" data-recommended="true">
                   <strong>On this computer <span className="option-tag">Recommended</span></strong>
-                  <p>{advice.local.label}, a {gb(advice.local.sizeGb)} download.</p>
-                  {advice.local.stopped !== undefined && <p className="asks-will"><b>It stopped before the end{advice.local.stopped.why === undefined ? '.' : ':'}</b>{advice.local.stopped.why === undefined ? '' : ` ${advice.local.stopped.why}`} It goes on from where it was.</p>}
+                  <p>{advice.local.here === true ? `${advice.local.label} is on this computer already, and needs one more download to run.` : `${advice.local.label}, a ${gb(advice.local.sizeGb)} download.`}</p>
+                  {advice.local.stopped !== undefined && (
+                    <p className="asks-will">
+                      <b>{advice.local.stopped.kept ? 'It stopped before the end' : 'It could not start'}{advice.local.stopped.why === undefined ? '.' : ':'}</b>
+                      {advice.local.stopped.why === undefined ? '' : ` ${ended(advice.local.stopped.why)}`}
+                      {advice.local.stopped.kept ? ' It goes on from where it was.' : ''}
+                    </p>
+                  )}
                   <p className="asks-will"><b>Will:</b> run here, with no account and no key.</p>
                   <p className="asks-will"><b>Will not:</b> send your messages anywhere.</p>
                   {/* The download goes on while the person does: the app opens, and Home says how far it is. */}
-                  <button type="button" className="primary" disabled={busy} onClick={() => { if (advice.local !== undefined) download(advice.local.action) }}>{advice.local.stopped === undefined ? 'Download it' : 'Continue the download'}</button>
+                  <button type="button" className="primary" disabled={busy} onClick={() => { if (advice.local !== undefined) download(advice.local.action) }}>{advice.local.stopped?.kept === true ? 'Continue the download' : 'Download it'}</button>
                 </li>
               )}
               {freeWay}
             </ul>
             <div className="asks-actions">
-              <button type="button" className="link-button" onClick={onOpenConnections}>I have a key or a subscription</button>
+              <button type="button" className="link-button" disabled={busy} onClick={onOpenConnections}>I have a key or a subscription</button>
               {others}
             </div>
           </>
@@ -225,7 +268,7 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
         )}
 
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {advice.kind !== 'ready' && advice.kind !== 'getting' && <button type="button" className="link-button asks-keep" onClick={onDone}>{advice.kind === 'offline' ? 'Open the app without me for now' : 'Skip for now'}</button>}
+        {advice.kind !== 'ready' && advice.kind !== 'getting' && advice.kind !== 'waiting' && <button type="button" className="link-button asks-keep" disabled={busy} onClick={onDone}>{advice.kind === 'offline' ? 'Open the app without me for now' : 'Skip for now'}</button>}
       </section>
     </main>
   )

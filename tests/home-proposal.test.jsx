@@ -181,6 +181,12 @@ it('says when Sparky has no model yet: how far it is, or the way to give him one
   await home([], undefined, { lacksModel: { getting: { label: 'Qwen3.5 4B', percent: 42 }, onChoose: () => {} } })
   expect(container.querySelector('.home-model').getAttribute('role')).toBe('status')
   expect(container.querySelector('.home-model').textContent).toBe('Getting my model ready: 42%. I will answer as soon as it is here.')
+  // The number is on screen and is not read out at every step.
+  expect(container.querySelector('.home-model [aria-hidden="true"]').textContent).toBe(': 42%')
+  // He waits for his subscription: its own sentence, and no other way pressed on the person.
+  await home([], undefined, { lacksModel: { waiting: 'Claude Code reached its limit. It is back at 3:40 PM.' } })
+  expect(container.querySelector('.home-model').textContent).toBe('Claude Code reached its limit. It is back at 3:40 PM.')
+  expect(container.querySelector('.home-model button')).toBeNull()
   // Nothing is on its way: one press opens the choice.
   const choose = vi.fn()
   await home([], undefined, { lacksModel: { onChoose: choose } })
