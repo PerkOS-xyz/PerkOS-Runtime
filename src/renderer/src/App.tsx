@@ -26,6 +26,7 @@ import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
+import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
@@ -87,9 +88,10 @@ export function App() {
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
   const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
-  const [profile, setProfile] = useState<Profile>({ name: 'You' })
+  // Counted as already asked until the real answer is read, so the first-run question never flashes by.
+  const [profile, setProfile] = useState<Profile>({ name: 'You', introduced: true })
   // The app opens on the welcome, moves to the setup when no model can answer, and then to the agents.
-  const [screen, setScreen] = useState<'welcome' | 'setup' | 'app'>('welcome')
+  const [screen, setScreen] = useState<'welcome' | 'names' | 'setup' | 'app'>('welcome')
   const { nodes, teams } = useNodes()
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
@@ -255,9 +257,14 @@ export function App() {
   }, [])
 
   const configured = hasModel(runtimes)
+  // The first time the app opens on a computer, the person says what to call themselves and the computer, before
+  // anything else. A paired phone or browser does not sit at the computer: it is never asked.
+  const unnamed = loaded && profile.introduced === false && !onDevice
   useEffect(() => {
-    if (screen === 'welcome' && loaded && welcomed && configured) setScreen('app')
-  }, [screen, loaded, welcomed, configured])
+    if (screen !== 'welcome' || !loaded || !welcomed) return
+    if (unnamed) setScreen('names')
+    else if (configured) setScreen('app')
+  }, [screen, loaded, welcomed, configured, unnamed])
 
   useEffect(() => {
     setNotice(undefined)
@@ -482,7 +489,9 @@ export function App() {
       <div className="first-run">
         <Embers />
         {screen === 'welcome'
-          ? <Welcome phase={!loaded || !welcomed ? 'checking' : configured ? 'ready' : 'setup'} duration={WELCOME_MS} running={showing} checks={checks} onStart={() => setScreen('setup')} />
+          ? <Welcome phase={!loaded || !welcomed ? 'checking' : configured ? 'ready' : 'setup'} duration={WELCOME_MS} running={showing} checks={checks} onStart={() => setScreen(unnamed ? 'names' : 'setup')} />
+          : screen === 'names'
+          ? <NamesStep profile={profile} onDone={next => { setProfile(next); setScreen(configured ? 'app' : 'setup') }} />
           : (
             <SetupWizard
               runtimes={runtimes}

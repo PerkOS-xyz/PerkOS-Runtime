@@ -581,6 +581,8 @@ export interface StartupCheck {
 /** The person using the app. There is no account; the name only labels them. */
 export interface Profile {
   name: string
+  /** False until the person has been asked, the first time the app opens, what to call themselves and this computer. */
+  introduced: boolean
 }
 
 /** Fields a person sets when creating or editing a bot. */
@@ -1032,6 +1034,8 @@ export type CoreEvent =
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
   | { type: 'computer'; computer: ComputerVersion }
+  /** This computer was given another name. */
+  | { type: 'computer-name'; name: string }
   | { type: 'nodes'; nodes: NodeView[] }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
@@ -1289,6 +1293,8 @@ export interface PerkosApi {
   nodes: {
     /** This computer, as linked computers know it. */
     self(): Promise<{ id: string; name: string } & ComputerVersion>
+    /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
+    rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
     list(): Promise<NodeView[]>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */

@@ -3,6 +3,8 @@ import { ComputerUpdateSetting } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { Activity, ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
+import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
@@ -96,6 +98,55 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
   )
 }
 
+/**
+ * What this computer is called. Linked computers, paired phones and the PerkOS account see it, so it is changed at
+ * the computer itself: a paired phone or browser only reads it.
+ */
+function ComputerNameForm() {
+  const onDevice = useOnDevice()
+  const [called, setCalled] = useState<string | undefined>()
+  const [name, setName] = useState('')
+  const [error, setError] = useState<string | undefined>()
+  const [saved, setSaved] = useState(false)
+  useEffect(() => {
+    let live = true
+    window.perkos.nodes.self().then(self => { if (live) { setCalled(self.name); setName(self.name) } }, () => undefined)
+    return () => { live = false }
+  }, [])
+  const save = (): void => {
+    setError(undefined)
+    setSaved(false)
+    window.perkos.nodes.rename(name).then(
+      next => { setCalled(next.name); setName(next.name); setSaved(true) },
+      (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)),
+    )
+  }
+  return (
+    <>
+      <div className="conn-section-head profile-setup">
+        <h3 id="computer-name-title">This computer</h3>
+        <p>Its name tells your computers apart. Linked computers, paired phones and your PerkOS account see it.</p>
+      </div>
+      {onDevice
+        ? <p className="hint">{called ?? ''}</p>
+        : (
+          <form className="profile-form" aria-labelledby="computer-name-title" onSubmit={event => { event.preventDefault(); save() }}>
+            <div className="field">
+              <label htmlFor="computer-name">This computer&apos;s name</label>
+              <input id="computer-name" value={name} maxLength={COMPUTER_NAME_MOST} autoComplete="off" onChange={event => { setName(event.target.value); setSaved(false) }} />
+              <span className="field-hint">Leave it empty to use the name the system gives this computer.</span>
+            </div>
+            {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+            <div className="profile-actions">
+              <button type="submit" className="primary" disabled={called === undefined || cleanComputerName(name) === called}>Save</button>
+              {saved && <span className="hint" role="status">Saved.</span>}
+            </div>
+          </form>
+        )}
+    </>
+  )
+}
+
 function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onProfile: (profile: Profile) => void; onRunSetup: () => void }) {
   const [name, setName] = useState(profile.name)
   const [error, setError] = useState<string | undefined>()
@@ -115,7 +166,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
     <section className="settings-section" aria-labelledby="profile-title">
       <div className="conn-section-head">
         <h3 id="profile-title">You</h3>
-        <p>Your name only shows in this app.</p>
+        <p>Sparky and your agents use your name. It stays on this computer.</p>
       </div>
       <form className="profile-form" onSubmit={event => { event.preventDefault(); save() }}>
         <div className="field">
@@ -128,6 +179,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
           {saved && <span className="hint" role="status">Saved.</span>}
         </div>
       </form>
+      <ComputerNameForm />
       <AccountSection />
       <div className="conn-section-head profile-setup">
         <h3>Setup</h3>

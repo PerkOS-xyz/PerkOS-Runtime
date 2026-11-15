@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import { cleanComputerName } from '../../shared/computer-name'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { signedBy } from './node-key'
@@ -39,6 +40,10 @@ declare module '@deepseek-ai/cordis' {
     'nodes/reset'(nodeId: string): void
     /** A link made by the PerkOS Cloud account was closed: that computer was taken out of the account, or this one signed out. */
     'nodes/closed'(name: string, why: LinkClosed): void
+    /** The person gave this computer another name. */
+    'nodes/renamed'(name: string): void
+    /** A linked computer says what it is called now. */
+    'nodes/named'(nodeId: string, name: string): void
   }
 }
 
@@ -177,6 +182,7 @@ export class Nodes extends Service {
   private readonly file: string
   private readonly dir: string
   private readonly identity: { id: string; name: string }
+  private readonly nodeFile: string
   private readonly links = new Map<string, NodeLink>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
@@ -209,7 +215,10 @@ export class Nodes extends Service {
     const stored = readJson(nodeFile, {}) as Record<string, unknown>
     const id = typeof stored['id'] === 'string' ? stored['id'] : randomUUID()
     if (stored['id'] !== id) writeJson(nodeFile, { id })
-    this.identity = { id, name: computerName() }
+    this.nodeFile = nodeFile
+    // The name the person gave it here, if they did; else the system's own.
+    const given = typeof stored['name'] === 'string' ? cleanComputerName(stored['name']) : ''
+    this.identity = { id, name: given === '' ? computerName() : given }
     ctx.effect(() => {
       void this.connectAll()
       return () => {
@@ -224,6 +233,35 @@ export class Nodes extends Service {
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
     return { ...this.identity, ...this.version }
+  }
+
+  /**
+   * Give this computer another name, or take the system's own again.
+   * The name is kept here, announced to everyone who looks at this computer, and told to the computers linked to it.
+   * @param value - the new name; empty to use the system's name.
+   * @returns this computer, as it is now known.
+   * @throws when a linked computer already has that name: agents are told which computer does what by name.
+   */
+  rename(value: string): { id: string; name: string } & ComputerVersion {
+    const given = cleanComputerName(value)
+    const name = given === '' ? computerName() : given
+    const taken = this.linked().some(node => node.name.trim().toLowerCase() === name.toLowerCase())
+    if (taken) throw new Error(`A computer linked to this one is already called ${name}. Choose another name.`)
+    writeJson(this.nodeFile, given === '' ? { id: this.identity.id } : { id: this.identity.id, name: given })
+    if (name === this.identity.name) return this.self()
+    this.identity.name = name
+    this.ctx.emit('nodes/renamed', name)
+    // The roster every computer reads is written again with the new name.
+    this.changed()
+    for (const nodeId of this.links.keys()) this.introduce(nodeId)
+    return this.self()
+  }
+
+  /** Tell a computer this one is linked to what this one is called. One on an older version does not know the call: it keeps the name it had. */
+  private introduce(nodeId: string): void {
+    const link = this.links.get(nodeId)
+    if (link?.open !== true) return
+    link.call('nodes.named', [this.identity.name], BY_ITSELF).catch(() => undefined)
   }
 
   private linked(): Linked[] {
@@ -652,9 +690,12 @@ export class Nodes extends Service {
     const link = this.links.get(nodeId)
     if (link === undefined) return
     try {
-      const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF)
-      this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer } : node))
+      const computer = await link.call<ComputerVersion & { name?: unknown }>('nodes.self', [], BY_ITSELF)
+      // It may have been given another name since it was linked.
+      const called = typeof computer.name === 'string' ? cleanComputerName(computer.name) : ''
+      this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer, ...(called === '' ? {} : { name: called }) } : node))
       this.changed()
+      this.introduce(nodeId)
       const [bots, runtimes] = await Promise.all([link.call<Bot[]>('bots.list', [], BY_ITSELF), link.call<RuntimeStatus[]>('runtimes.list', [], BY_ITSELF)])
       this.remember(nodeId, cache => {
         cache.bots = bots
@@ -676,6 +717,14 @@ export class Nodes extends Service {
   private receive(nodeId: string, event: CoreEvent): void {
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
+    if (event.type === 'computer-name') {
+      // That computer was given another name: it is known by it here from now on. Its window's own news, not ours.
+      const called = cleanComputerName(event.name)
+      if (called === '') return
+      this.save(this.linked().map(node => node.id === nodeId ? { ...node, name: called } : node))
+      this.changed()
+      return
+    }
     if (event.type === 'computer') {
       this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer: event.computer } : node))
       this.changed()

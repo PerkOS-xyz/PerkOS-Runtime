@@ -34,6 +34,8 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
       setLocalName(self.name)
       setLocalId(self.id)
     }).catch(() => undefined)
+    // The person gave this computer another name.
+    return window.perkos.onEvent(event => { if (event.type === 'computer-name') setLocalName(event.name) })
   }, [])
 
   // One pending refresh per source, so a burst of events reads once.

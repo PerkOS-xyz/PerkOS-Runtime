@@ -471,7 +471,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Signed out here at once; the answer waits for the service to be told, which the caller does not need.
     'account.signOut': async () => { accountHere(); await ctx.account.signOut() },
     'profile.get': () => ctx.profile.get(),
-    'profile.update': patch => ctx.profile.update({ name: text(field(patch, 'name'), 'name') }),
+    'profile.update': patch => {
+      const name = field(patch, 'name')
+      const introduced = field(patch, 'introduced')
+      // Either field alone is a change; being introduced only ever becomes true.
+      if (name === undefined && introduced !== true) throw new Error('name must be text.')
+      return ctx.profile.update({ ...(name === undefined ? {} : { name: text(name, 'name') }), ...(introduced === true ? { introduced: true } : {}) })
+    },
     'connections.list': () => ctx.connections.views(),
     'connections.connect': (providerId, key) => {
       onThisComputer()
@@ -581,6 +587,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.nodes.keepLatest(enabled)
     },
     'nodes.self': () => ctx.nodes.self(),
+    'nodes.rename': name => {
+      // The window names its own computer. A paired phone, a linked computer and an agent do not.
+      if (!host.local || typeof name !== 'string') throw new Error('Name this computer in PerkOS Runtime on the computer itself.')
+      return ctx.nodes.rename(name)
+    },
+    'nodes.named': name => {
+      // Only a linked computer says what it is called, and only about itself.
+      if (host.peer === undefined || typeof name !== 'string') throw new Error('Only a linked computer says what it is called.')
+      ctx.emit('nodes/named', host.peer, name)
+    },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.link': (address, code) => {
       linksHere()

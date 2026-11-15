@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -24,15 +24,50 @@ async function profile(defaultName: string): Promise<Context> {
 describe('profile', () => {
   it('starts as the computer account, keeps the name the person sets, and refuses an empty one', async () => {
     const ctx = await profile('Alex')
-    expect(ctx.profile.get()).toEqual({ name: 'Alex' })
-    expect(ctx.profile.update({ name: '  Jamie Davis ' })).toEqual({ name: 'Jamie Davis' })
+    expect(ctx.profile.get()).toEqual({ name: 'Alex', introduced: false })
+    expect(ctx.profile.update({ name: '  Jamie Davis ' })).toEqual({ name: 'Jamie Davis', introduced: false })
     expect(() => ctx.profile.update({ name: '   ' })).toThrow('Your name cannot be empty.')
-    expect(JSON.parse(readFileSync(join(dataDir, 'profile.json'), 'utf8'))).toEqual({ name: 'Jamie Davis' })
+    expect(JSON.parse(readFileSync(join(dataDir, 'profile.json'), 'utf8'))).toEqual({ name: 'Jamie Davis', introduced: false })
     await ctx.fiber.dispose()
 
     const again = await profile('Someone else')
     expect(again.profile.get().name).toBe('Jamie Davis')
     await again.fiber.dispose()
+  })
+
+  const stored = (): unknown => JSON.parse(readFileSync(join(dataDir, 'profile.json'), 'utf8'))
+
+  it('asks a new computer once what to call the person and the computer, and remembers it was asked', async () => {
+    // A folder nothing has run in: not asked yet, and that is written down at once, before anything else lands in it.
+    const first = await profile('Alex')
+    expect(first.profile.get().introduced).toBe(false)
+    expect(stored()).toEqual({ introduced: false })
+    await first.fiber.dispose()
+    // The app was closed before the question was answered, and by now the folder holds the computer's identity:
+    // it is still a new computer, and is asked.
+    writeFileSync(join(dataDir, 'node.json'), '{"id":"n1"}')
+    const second = await profile('Alex')
+    expect(second.profile.get().introduced).toBe(false)
+    expect(second.profile.update({ name: 'Jamie', introduced: true })).toEqual({ name: 'Jamie', introduced: true })
+    // Asked happens once: nothing sets it back.
+    expect(second.profile.update({ introduced: false })).toEqual({ name: 'Jamie', introduced: true })
+    await second.fiber.dispose()
+    const third = await profile('Alex')
+    expect(third.profile.get()).toEqual({ name: 'Jamie', introduced: true })
+    await third.fiber.dispose()
+  })
+
+  it('counts a computer already in use as asked: its names are changed in Settings', async () => {
+    for (const [file, before] of [['node.json', undefined], ['bots.json', undefined], ['node.json', '{"name":"Jamie Davis"}']] as const) {
+      rmSync(dataDir, { recursive: true, force: true }); dataDir = mkdtempSync(join(tmpdir(), 'perkos-agent-profile-'))
+      writeFileSync(join(dataDir, file), '{}')
+      if (before !== undefined) writeFileSync(join(dataDir, 'profile.json'), before)
+      const ctx = await profile('Alex')
+      expect(ctx.profile.get(), file).toEqual({ name: before === undefined ? 'Alex' : 'Jamie Davis', introduced: true })
+      // The name the person had is kept as it was written.
+      expect(stored()).toEqual(before === undefined ? { introduced: true } : { name: 'Jamie Davis', introduced: true })
+      await ctx.fiber.dispose()
+    }
   })
 
   it('is "You" when the account name is unknown', async () => {
