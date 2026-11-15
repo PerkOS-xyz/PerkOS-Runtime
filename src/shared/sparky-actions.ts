@@ -27,8 +27,17 @@ const tidy = (value: string | undefined, most: number): string | undefined => {
   const clean = withoutUnseen(value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'\u201c\u201d]+|["'\u201c\u201d.]+$/g, '').trim()
   return clean === '' ? undefined : clean.slice(0, most)
 }
-/** A blank left as the form showed it, such as "<name>" or "[goal]": nothing was agreed on, so nothing is proposed. */
-const unfilled = (value: string | undefined): boolean => value !== undefined && /^(<[^<>]*>|\[[^[\]]*\])$/.test(value)
+/** The form's own words for a blank, as a model repeats them: "name", "Project Name", "the goal in one sentence". */
+const BLANK = /^((the|your|a)\s+)?((project|desk)('s)?\s+)?(name|goal|title)(\s+in\s+one\s+sentence)?$/i
+/** The marks a model may leave around a blank: the form's brackets, others like them, and Markdown's. */
+const MARKS = /^[<>[\]{}()`*_\\\s]+|[<>[\]{}()`*_\\\s]+$/g
+/**
+ * A blank left as the form showed it, such as "<name>", "[goal]" or "the project's name": nothing was agreed on.
+ * It is told by the words, not by the brackets: a model may fill a blank in and keep the brackets around it.
+ */
+const unfilled = (value: string | undefined): boolean => value !== undefined && (core => core === '' || BLANK.test(core))(value.replace(MARKS, ''))
+/** A value the model filled in but left inside the form's brackets, without them: "<Bakery site>" is Bakery site. */
+const unwrapped = (value: string | undefined, most: number): string | undefined => (value !== undefined && /^(<[^<>]*>|\[[^[\]]*\])$/.test(value) ? tidy(value.slice(1, -1), most) : value)
 /** Two names are the same when they read the same: a project called "Acme Inc." is the one proposed as Acme Inc. */
 const same = (a: string, b: string): boolean => (tidy(a, 400) ?? '').toLowerCase() === (tidy(b, 400) ?? '').toLowerCase()
 
@@ -56,30 +65,38 @@ export function readAction(text: string, projects: readonly KnownProject[], desk
   const line = lines[last]!.trim()
   const shown = lines.slice(0, last).join('\n').trimEnd()
   const action = proposed(line, projects, desks)
+  // His form with its blanks is his line whatever its case: it proposes nothing and is never shown.
+  if (action === null) return { text: shown }
   if (action !== undefined) return { text: shown, action }
   // In capitals the line is his, whatever it says, and is never shown. In any other case it is an answer's own
   // last line unless it names something this computer has: "Action: start with the login page" stays.
   return isProposalLine(line) ? { text: shown } : { text }
 }
 
-/** @returns what a last line proposes, when it names a project or a desk this computer really has. */
-function proposed(line: string, projects: readonly KnownProject[], desks: readonly DeskCard[]): SparkyAction | undefined {
+/**
+ * @returns what a last line proposes, when it names a project or a desk this computer really has; null when it is
+ *   the form he was shown, repeated with a blank left in it.
+ */
+function proposed(line: string, projects: readonly KnownProject[], desks: readonly DeskCard[]): SparkyAction | null | undefined {
   const match = LINE.exec(line)
   if (match === null) return undefined
   const rest = match[2] ?? ''
   if (match[1]!.toLowerCase() === 'open') {
     const name = tidy(rest, 200)
+    if (unfilled(name)) return null
     const found = name === undefined ? [] : projects.filter(project => same(project.name, name))
     // Two projects of the same name, in two businesses: Sparky cannot say which, so it proposes neither.
     return found.length === 1 ? { kind: 'open', projectId: found[0]!.projectId, orgId: found[0]!.orgId, name: found[0]!.name } : undefined
   }
   const [deskName, name, ...goal] = rest.split('|')
   const desk = desks.find(each => same(each.name, tidy(deskName, 60) ?? '') || same(each.id, tidy(deskName, 60) ?? ''))
-  if (desk === undefined) return undefined
-  const projectName = tidy(name, 120)
-  const projectGoal = tidy(goal.join('|'), 1000)
+  if (desk === undefined) return unfilled(tidy(deskName, 60)) ? null : undefined
+  const givenName = tidy(name, 120)
+  const givenGoal = tidy(goal.join('|'), 1000)
   // A small model may repeat the form it was shown instead of filling it in: that proposes no project.
-  if (unfilled(projectName) || unfilled(projectGoal)) return undefined
+  if (unfilled(givenName) || unfilled(givenGoal)) return null
+  const projectName = unwrapped(givenName, 120)
+  const projectGoal = unwrapped(givenGoal, 1000)
   return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) }
 }
 

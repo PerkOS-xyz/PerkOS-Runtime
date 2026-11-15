@@ -69,12 +69,37 @@ describe('what Sparky proposes from Home', () => {
 
   it('proposes nothing from the form repeated with its blanks, and never shows the line', () => {
     // As a small model answered "What can you do?": the form it was shown, not a project anyone agreed on.
-    for (const line of ['ACTION: start Development | <name> | <goal>', 'ACTION: start Development | <Project Name> | <Goal>', 'ACTION: start Development | [name] | [the goal in one sentence]', 'ACTION: start Development | Table booking | <the goal in one sentence>', 'ACTION: open <the project\'s name>']) {
-      expect(read(`I can help you start one.\n${line}`), line).toEqual({ text: 'I can help you start one.' })
-    }
-    // Angle brackets inside a real name or goal are the person's own words.
+    const forms = [
+      'ACTION: start Development | <name> | <goal>',
+      'ACTION: start Development | <Project Name> | <Goal>',
+      'ACTION: start Development | [name] | [the goal in one sentence]',
+      // One blank is enough, whichever it is, and so is the form cut short.
+      'ACTION: start Development | Table booking | <the goal in one sentence>',
+      'ACTION: start Development | <name> | Guests can book a table online',
+      'ACTION: start Development | <the project\'s name>',
+      'ACTION: start Development | <> | <>',
+      // The blanks in other marks, or as bare words.
+      'ACTION: start Development | `<name>` | `<goal>`',
+      'ACTION: start Development | **<name>** | {goal}',
+      'ACTION: start Development | (your project name) | \\<goal\\>',
+      'ACTION: start Development | the project\'s name | the goal in one sentence',
+      'ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+      'ACTION: open <the project\'s name>',
+      // Without the capitals it is still his form: it is not left in the answer as something to type.
+      'Action: start Development | <name> | <goal>',
+      'action: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+      'action: open <the project\'s name>',
+    ]
+    for (const line of forms) expect(read(`I can help you start one.\n${line}`), line).toEqual({ text: 'I can help you start one.' })
+    // A blank the model filled in and left inside the form's brackets is a real proposal, without the brackets.
+    expect(read('ACTION: start Development | <Bakery site> | <Take orders for a bakery online>.').action).toEqual({ kind: 'start', deskId: 'development', deskName: 'Development', name: 'Bakery site', goal: 'Take orders for a bakery online' })
+    expect(read('ACTION: start Development | [Acme] | Sell anvils').action).toMatchObject({ name: 'Acme', goal: 'Sell anvils' })
+    // Brackets inside a real name or goal are the person's own words, and so are names that only hold a blank's word.
     expect(read('ACTION: start Development | Shop | Show a <video> on the first page').action).toMatchObject({ name: 'Shop', goal: 'Show a <video> on the first page' })
     expect(read('ACTION: start Development | <3 Cafe | Sell coffee').action).toMatchObject({ name: '<3 Cafe' })
+    expect(read('ACTION: start Development | Goal tracker | Track the goal of every week').action).toMatchObject({ name: 'Goal tracker', goal: 'Track the goal of every week' })
+    // Advice that only looks like the form stays in the answer, as before.
+    expect(read('Do this.\nAction: start with the name of the project, then the goal.')).toEqual({ text: 'Do this.\nAction: start with the name of the project, then the goal.' })
   })
 
   it('proposes nothing for what this computer does not have, and never shows the line', () => {
