@@ -95,7 +95,7 @@ button { cursor: pointer; }
   -webkit-app-region: drag;
 }
 
-.wordmark img { height: 24px; width: auto; display: block; }
+.wordmark img { height: 36px; width: auto; display: block; }
 
 .wordmark span { font-family: var(--font-mono); font-size: 11px; color: var(--ember-soft); letter-spacing: 0.08em; text-transform: uppercase; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--off); }
@@ -2138,7 +2138,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-folder { grid-template-columns: 10px minmax(0, 1fr) auto; }
 .rail-folder-path[data-none='true'] { white-space: nowrap; }
 .user-row { grid-template-columns: 34px minmax(0, 1fr) auto; }
-.rail-toggle, .rail-backdrop, .rail-project-icon { display: none; }
+.rail-toggle, .rail-minimize, .rail-backdrop, .rail-project-icon { display: none; }
+/* The mark and the button that folds the sidebar share its first row. Narrower windows lay them out themselves. */
+.rail-head { display: contents; }
 
 /* Between a phone and a wide window the sidebar is a rail of icons; phones keep their bar at the bottom. */
 @media (720px < width < 1100px) {
@@ -2162,7 +2164,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app .user-text { align-items: stretch; }
   .app .user-name, .app .user-chevron { display: block; }
   .app .rail .rail-projects-group { display: flex; }
-  .app[data-rail-expanded='false'] .rail :is(.wordmark, .rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
+  /* The rail of icons keeps the PerkOS mark at its top: the image is cut to the mark, without the name. */
+  .app[data-rail-expanded='false'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 43px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-expanded='false'] .rail .wordmark img { flex: none; max-width: none; }
+  .app[data-rail-expanded='false'] .rail .wordmark span { display: none; }
+  .app[data-rail-expanded='false'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
   .app[data-rail-expanded='false'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
   .app[data-rail-expanded='false'] .rail-project:not(:has([aria-current='page'])) { display: none; }
   .app[data-rail-expanded='false'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
@@ -2381,3 +2387,95 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 }
 
 .home-start-note { flex: 0 0 100%; font-size: 12.5px; color: var(--text-faint); }
+
+/* A live conversation: he listens, answers out loud and listens again. */
+.live-line { margin: 0 0 8px; padding: 0 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
+.live-line[data-phase='listening'] { color: var(--ember-soft); }
+.live-line[data-phase='speaking'], .live-line[data-phase='answering'] { color: var(--text-muted); }
+.live-toggle, .live-mute { display: grid; place-items: center; }
+.live-toggle[aria-pressed='true'] { color: #fff; border-color: transparent; background: linear-gradient(135deg, rgba(236, 27, 105, 0.75), rgba(255, 106, 43, 0.75)); }
+.live-mute[aria-pressed='true'] { color: var(--warn); }
+.composer-box[data-talk='listening'], .home[data-alone='true'] .composer-box[data-talk='listening'] { border-color: rgba(255, 90, 106, 0.7); box-shadow: 0 0 0 4px rgba(236, 27, 105, 0.16), 0 0 44px -6px rgba(236, 27, 105, 0.7); animation: none; }
+.composer-box[data-talk='speaking'], .home[data-alone='true'] .composer-box[data-talk='speaking'] { border-color: rgba(255, 178, 122, 0.7); box-shadow: 0 0 0 4px var(--ember-glow), 0 0 40px -6px rgba(255, 106, 43, 0.7); animation: none; }
+/* His face says what he is doing: a slow pink breath while he listens, a bright beat while he speaks. */
+.home-sparky-face[data-talk='listening'] { background: radial-gradient(circle, rgba(255, 45, 122, 0.4), rgba(236, 27, 105, 0.14) 55%, transparent 72%); filter: drop-shadow(0 0 16px rgba(255, 45, 122, 0.6)); animation: talk-listen 1.6s ease-in-out infinite; }
+.home-sparky-face[data-talk='speaking'] { background: radial-gradient(circle, rgba(255, 106, 43, 0.5), rgba(236, 27, 105, 0.2) 55%, transparent 76%); filter: drop-shadow(0 0 24px rgba(255, 106, 43, 0.85)) drop-shadow(0 0 60px rgba(236, 27, 105, 0.55)); animation: talk-speak 0.58s ease-in-out infinite; }
+@keyframes talk-listen { 0%, 100% { filter: drop-shadow(0 0 12px rgba(255, 45, 122, 0.45)); } 50% { filter: drop-shadow(0 0 26px rgba(255, 45, 122, 0.85)); } }
+@keyframes talk-speak {
+  0%, 100% { transform: scale(1); filter: drop-shadow(0 0 18px rgba(255, 106, 43, 0.75)) drop-shadow(0 0 46px rgba(236, 27, 105, 0.45)); }
+  50% { transform: scale(1.05); filter: drop-shadow(0 0 30px rgba(255, 138, 90, 1)) drop-shadow(0 0 84px rgba(236, 27, 105, 0.75)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-sparky-face[data-talk='listening'], .home-sparky-face[data-talk='speaking'] { animation: none; }
+}
+
+/* What the agent thinks with, inside the box to write in: on this computer or online, and a list to switch. */
+/* The words and the buttons share one row; with a foot the box stacks the row over it. In a narrow column the
+   buttons drop under the words together instead of squeezing them. */
+.composer-row { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 10px; }
+.composer-box[data-foot='true'] { flex-direction: column; align-items: stretch; gap: 6px; }
+.composer-box[data-foot='true'] .composer-row { flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.composer-box[data-foot='true'] .composer-row textarea { flex: 1 1 170px; }
+.composer-foot { display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
+.model-switch { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 2px 4px 2px 9px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--text-muted); }
+.model-switch svg { flex: none; }
+.model-switch-place { flex: none; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; }
+.model-switch[data-place='Local'] { border-color: rgba(127, 214, 163, 0.32); }
+.model-switch[data-place='Local'] svg, .model-switch[data-place='Local'] .model-switch-place { color: var(--ok); }
+.model-switch[data-place='Online'] svg, .model-switch[data-place='Online'] .model-switch-place { color: var(--ember-soft); }
+.model-switch[data-place='Not available'] { border-color: rgba(242, 192, 99, 0.45); color: var(--warn); }
+.model-switch select { min-width: 0; max-width: 260px; padding: 3px 4px; border: 0; border-radius: 999px; background: transparent; color: var(--text); font: inherit; outline: none; text-overflow: ellipsis; cursor: pointer; }
+.model-switch select:hover:not(:disabled), .model-switch select:focus-visible { background: rgba(255, 255, 255, 0.05); }
+.model-switch select:disabled { cursor: default; opacity: 0.6; }
+.model-switch-name { padding: 3px 6px 3px 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Send and stop are marks, not words: an arrow up sends, a square stops. */
+.send-go, .send-stop { flex: none; display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; }
+.send-stop svg { fill: currentColor; }
+
+/* A wide window can fold its sidebar into the rail of icons a narrower one has, and open it again. The folded
+   rules below are the icon rail's own, said once more for this width. */
+@media (width >= 1100px) {
+  .rail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+  .rail-minimize { display: grid; place-items: center; flex: none; width: 30px; height: 30px; margin-top: -3px; padding: 0; border-color: transparent; color: var(--text-faint); }
+  .rail-minimize:hover { color: var(--text); border-color: var(--line-strong); }
+  .app[data-rail-minimized='true'] { grid-template-columns: 60px minmax(0, 1fr); }
+  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; }
+  /* The user menu opens over what a narrower window lays beside the rail; the rail itself stays under a dialog's backdrop. */
+  .app[data-rail-minimized='true'] .user-pop { z-index: 11; }
+  /* The build shows as the short commit, as in the rail of icons. */
+  .app[data-rail-minimized='true'] .user-version { padding: 0 0 4px; text-align: center; }
+  .app[data-rail-minimized='true'] .user-version-full { display: none; }
+  .app[data-rail-minimized='true'] .user-version-short { display: block; }
+  .app[data-rail-minimized='true'] .rail-head { flex-direction: column; align-items: center; gap: 0; }
+  .app[data-rail-minimized='true'] .rail-minimize { width: 100%; height: 34px; margin: 0 0 18px; border-color: var(--line); }
+  .app[data-rail-minimized='true'] .rail-tabs, .app[data-rail-minimized='true'] .rail-tabs-home { margin: 0 0 16px; padding: 0; border: 0; }
+  .app[data-rail-minimized='true'] .user-pop { left: 0; right: auto; min-width: 220px; }
+  .app[data-rail-minimized='true'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 43px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
+  .app[data-rail-minimized='true'] .rail .wordmark img { flex: none; max-width: none; }
+  .app[data-rail-minimized='true'] .rail .wordmark span { display: none; }
+  .app[data-rail-minimized='true'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
+  .app[data-rail-minimized='true'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
+  .app[data-rail-minimized='true'] .rail-project:not(:has([aria-current='page'])) { display: none; }
+  .app[data-rail-minimized='true'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
+  .app[data-rail-minimized='true'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
+  .app[data-rail-minimized='true'] .user-row { display: flex; justify-content: center; padding: 8px 0; }
+}
+
+/* Home's knowledge side folds into a slim strip at the right, and starts that way: the talk has the window. */
+.stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr) 46px; }
+.home[data-knowledge='closed'] .home-sparky { align-items: center; }
+.home[data-knowledge='closed'] .home-sparky > * { width: min(900px, 100%); }
+.home-map-rail { display: flex; flex-direction: column; align-items: center; padding: 14px 0; min-height: 0; border-left: 1px solid var(--line); }
+.home-map-rail button { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 8px 6px; border-color: transparent; color: var(--text-faint); }
+.home-map-rail button:hover { color: var(--text); border-color: var(--line-strong); }
+.home-map-rail span { writing-mode: vertical-rl; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; }
+.home-map-fold { position: absolute; top: 12px; right: 12px; z-index: 4; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-color: transparent; color: var(--text-faint); }
+.home-map-fold:hover { color: var(--text); border-color: var(--line-strong); }
+.home-map .home-legend { top: 52px; }
+/* The notes keep their own buttons clear of the fold's corner. */
+.home-map .kn { padding-top: 52px; }
+@media (max-width: 720px) {
+  .stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr); }
+  .home-map-rail { display: none; }
+}

@@ -1,0 +1,282 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+// The microphone and the voice of this computer, as the conversation drives them.
+const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), heard: undefined, failed: undefined, supported: true }
+const voice = { said: [], end: undefined, hushed: 0, can: true }
+vi.mock('../src/renderer/src/chat/useDictation', () => ({
+  useDictation: (onHeard, onFailed) => {
+    mic.heard = onHeard; mic.failed = onFailed
+    return { supported: mic.supported, state: '', error: '', meter: { get: () => ({ level: 0, seconds: 0 }), subscribe: () => () => {} }, begin: mic.begin, cancel: mic.cancel, toggle: mic.toggle }
+  },
+}))
+vi.mock('../src/renderer/src/chat/speak', () => ({
+  canSpeak: () => voice.can,
+  speak: (text, onEnd) => { voice.said.push(text); voice.end = onEnd; return () => { voice.hushed += 1 } },
+}))
+vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
+
+const { Conversation } = await import('../src/renderer/src/chat/Conversation')
+
+const sparky = { id: 'sparky', name: 'Sparky', role: '', runtime: 'fake', model: '', instructions: '', createdAt: 1 }
+const turn = { turnId: 't', source: 'fake', text: '' }
+let root
+let container
+let sent
+let phases
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+  Object.assign(mic, { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), supported: true })
+  Object.assign(voice, { said: [], end: undefined, hushed: 0, can: true })
+  window.localStorage.clear()
+  sent = vi.fn(); phases = []
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container)
+})
+afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers() })
+
+async function show(history, live, more = {}) {
+  await act(async () => { root.render(<Conversation speaker={sparky} history={history} live={live} notice={more.notice} placeholder="Ask" empty={null} liveTalk onTalk={phase => phases.push(phase)} onSend={sent} onStop={() => {}} {...more} />) })
+}
+const button = (label) => container.querySelector(`button[aria-label="${label}"]`)
+const line = () => container.querySelector('.live-line')?.textContent ?? ''
+const press = async (element) => { await act(async () => { element.click() }) }
+const hear = async (text) => { await act(async () => { mic.heard(text) }) }
+
+it('listens, sends what was said, speaks the answer and listens again', async () => {
+  await show([])
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  expect(mic.begin).not.toHaveBeenCalled()
+
+  await press(button('Live conversation'))
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('true')
+  expect(mic.begin).toHaveBeenCalled()
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+
+  await hear('What needs me today?')
+  // Sent at once, not left in the box.
+  expect(sent).toHaveBeenCalledExactlyOnceWith('What needs me today?')
+  expect(container.querySelector('textarea').value).toBe('')
+  expect(line()).toBe('Sparky is answering.')
+
+  // The turn runs, then ends with the answer on the page.
+  const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
+  await show(asked, turn)
+  expect(voice.said).toEqual([])
+  await show([...asked, { role: 'assistant', content: 'Two tasks wait for **your** review.', at: 2 }], undefined)
+  expect(voice.said).toEqual(['Two tasks wait for your review.'])
+  expect(line()).toBe('Sparky is speaking.')
+
+  const listened = mic.begin.mock.calls.length
+  await act(async () => { voice.end() })
+  expect(mic.begin.mock.calls.length).toBeGreaterThan(listened)
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  expect(phases.filter((phase, index) => phase !== phases[index - 1])).toEqual(['off', 'listening', 'answering', 'speaking', 'listening'])
+})
+
+it('keeps dictation as it was while no live conversation is on: words land in the box, unsent', async () => {
+  await show([])
+  await hear('Draft this')
+  await hear('and this')
+  expect(container.querySelector('textarea').value).toBe('Draft this and this')
+  expect(sent).not.toHaveBeenCalled()
+})
+
+it('answers in text only when muted, and remembers it', async () => {
+  await show([])
+  // His voice matters only while the conversation is on: the button comes with it.
+  expect(button('Mute Sparky')).toBeNull()
+  await press(button('Live conversation'))
+  await press(button('Mute Sparky'))
+  expect(button('Unmute Sparky').getAttribute('aria-pressed')).toBe('true')
+  expect(window.localStorage.getItem('perkos.live-talk.muted')).toBe('1')
+  await hear('Hello')
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  const listened = mic.begin.mock.calls.length
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Hi.', at: 2 }], undefined)
+  expect(voice.said).toEqual([])
+  expect(mic.begin.mock.calls.length).toBeGreaterThan(listened)
+})
+
+it('stops talking and listening the moment it is turned off, muted or left', async () => {
+  await show([])
+  await press(button('Live conversation'))
+  await hear('Hello')
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'A long answer.', at: 2 }], undefined)
+  expect(line()).toBe('Sparky is speaking.')
+
+  // Muted while he speaks: he stops, and listens.
+  await press(button('Mute Sparky'))
+  expect(voice.hushed).toBe(1)
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+
+  await press(button('Live conversation'))
+  expect(mic.cancel).toHaveBeenCalled()
+  expect(line()).toBe('')
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  // Words that arrive late are not sent.
+  await hear('Too late')
+  expect(sent).toHaveBeenCalledOnce()
+})
+
+it('ends on a silent round, on a failure, and when no answer ever starts', async () => {
+  vi.useFakeTimers()
+  await show([])
+  await press(button('Live conversation'))
+  await hear('')
+  expect(line()).toBe('Sparky heard nothing, so he stopped listening.')
+  expect(sent).not.toHaveBeenCalled()
+
+  await press(button('Live conversation'))
+  await act(async () => { mic.failed('Microphone access was denied.') })
+  expect(line()).toBe('Microphone access was denied.')
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+
+  await press(button('Live conversation'))
+  await hear('Hello')
+  expect(line()).toBe('Sparky is answering.')
+  await act(async () => { vi.advanceTimersByTime(21_000) })
+  expect(line()).toBe('Sparky did not answer, so the live conversation stopped.')
+})
+
+it('speaks only the answer to what was just said', async () => {
+  const before = [{ role: 'user', content: 'Earlier', at: 1 }, { role: 'assistant', content: 'An earlier answer.', at: 2 }]
+  await show(before)
+  await press(button('Live conversation'))
+  await hear('Hello')
+  // The message is on the page and no turn has begun: the earlier answer, or one that lands from elsewhere, is not his reply.
+  await show([...before, { role: 'user', content: 'Hello', at: 3 }], undefined)
+  await show([...before, { role: 'user', content: 'Hello', at: 3 }, { role: 'assistant', content: 'A note from elsewhere.', at: 4 }], undefined)
+  expect(voice.said).toEqual([])
+  expect(line()).toBe('Sparky is answering.')
+  await show([...before, { role: 'user', content: 'Hello', at: 3 }, { role: 'assistant', content: 'A note from elsewhere.', at: 4 }], turn)
+  await show([...before, { role: 'user', content: 'Hello', at: 3 }, { role: 'assistant', content: 'A note from elsewhere.', at: 4 }, { role: 'assistant', content: 'Hello to you.', at: 5 }], undefined)
+  expect(voice.said).toEqual(['Hello to you.'])
+})
+
+it('is not turned on in the middle of an answer, and never sends into one', async () => {
+  // Typed, and Sparky is answering: the button waits.
+  await show([{ role: 'user', content: 'Typed', at: 1 }], turn)
+  expect(button('Live conversation').disabled).toBe(true)
+  await press(button('Live conversation'))
+  expect(mic.begin).not.toHaveBeenCalled()
+  await show([{ role: 'user', content: 'Typed', at: 1 }, { role: 'assistant', content: 'The answer to what was typed.', at: 2 }], undefined)
+  expect(voice.said).toEqual([])
+  expect(button('Live conversation').disabled).toBe(false)
+
+  // On, listening; an answer begins some other way and the words of the round that was open arrive after it:
+  // they go in the box, not into that answer.
+  await press(button('Live conversation'))
+  await show([{ role: 'user', content: 'From elsewhere', at: 3 }], turn)
+  await hear('Spoken into the answer')
+  expect(sent).not.toHaveBeenCalled()
+  expect(container.querySelector('textarea').value).toBe('Spoken into the answer')
+})
+
+it('closes the microphone when an answer begins some other way, and speaks that answer', async () => {
+  await show([])
+  await press(button('Live conversation'))
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  // A quick start on the page, or another window, asked: no words went through the box.
+  const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
+  await show(asked, turn)
+  expect(mic.cancel).toHaveBeenCalled()
+  expect(line()).toBe('Sparky is answering.')
+  await show([...asked, { role: 'assistant', content: 'Two tasks wait for you.', at: 2 }], undefined)
+  expect(voice.said).toEqual(['Two tasks wait for you.'])
+  // And while he speaks, another one begins: he stops talking and answers that.
+  await show([...asked, { role: 'assistant', content: 'Two tasks wait for you.', at: 2 }, { role: 'user', content: 'And tomorrow?', at: 3 }], turn)
+  expect(voice.hushed).toBe(1)
+  expect(line()).toBe('Sparky is answering.')
+})
+
+it('ends when the answer goes wrong, with the microphone closed', async () => {
+  await show([])
+  await press(button('Live conversation'))
+  await hear('Hello')
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  const listened = mic.begin.mock.calls.length
+  await show([{ role: 'user', content: 'Hello', at: 1 }], undefined, { notice: 'The model is not running.' })
+  expect(line()).toBe('Sparky could not answer, so the live conversation stopped.')
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  expect(mic.begin.mock.calls.length).toBe(listened)
+})
+
+it('ends on anything new that goes wrong, whatever he was doing, and not on old news or a stop', async () => {
+  // An error that was already showing when the conversation is turned on is old news.
+  await show([], undefined, { notice: 'An earlier answer failed.' })
+  await press(button('Live conversation'))
+  await hear('Hello')
+  expect(line()).toBe('Sparky is answering.')
+  // The answer stops half way and the failure arrives a moment later, when he is already listening again.
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Half an ans', partial: true, at: 2 }], undefined)
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Half an ans', partial: true, at: 2 }], undefined, { notice: 'The model stopped answering.' })
+  expect(line()).toBe('Sparky could not answer, so the live conversation stopped.')
+  expect(mic.cancel).toHaveBeenCalled()
+
+  // The person stops an answer before it has any words: that is not a failure, and he listens again.
+  await press(button('Live conversation'))
+  await hear('Again')
+  await show([{ role: 'user', content: 'Again', at: 3 }], turn, { notice: undefined })
+  await show([{ role: 'user', content: 'Again', at: 3 }], undefined, { notice: 'Stopped.' })
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('stops talking when the conversation is left', async () => {
+  await show([])
+  await press(button('Live conversation'))
+  await hear('Hello')
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'A long answer.', at: 2 }], undefined)
+  expect(line()).toBe('Sparky is speaking.')
+  act(() => root.unmount()); root = createRoot(container)
+  expect(voice.hushed).toBe(1)
+})
+
+it('goes back to listening when the answer was stopped', async () => {
+  vi.useFakeTimers()
+  await show([])
+  await press(button('Live conversation'))
+  await hear('Hello')
+  await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
+  await show([{ role: 'user', content: 'Hello', at: 1 }, { role: 'assistant', content: 'Half an ans', partial: true, at: 2 }], undefined)
+  expect(voice.said).toEqual([])
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+})
+
+it('lets the person write while it is on, and offers nothing where the computer cannot listen', async () => {
+  await show([], undefined, { foot: <i data-probe="foot" /> })
+  // What a page puts inside the box sits in it, under the words.
+  expect(container.querySelector('.composer-box[data-foot="true"] > .composer-foot > [data-probe="foot"]')).not.toBeNull()
+  await press(button('Live conversation'))
+  const box = container.querySelector('textarea')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(box, 'Typed instead')
+    box.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  // Send is an arrow, named for those who cannot see it.
+  expect(button('Send').textContent).toBe('')
+  await press(button('Send'))
+  expect(sent).toHaveBeenCalledExactlyOnceWith('Typed instead')
+  expect(mic.cancel).toHaveBeenCalled()
+  expect(line()).toBe('Sparky is answering.')
+
+  act(() => root.unmount()); root = createRoot(container)
+  mic.supported = false
+  await show([])
+  expect(button('Live conversation')).toBeNull()
+  expect(button('Mute Sparky')).toBeNull()
+
+  // No voice on this computer: it can still listen, and there is nothing to mute.
+  act(() => root.unmount()); root = createRoot(container)
+  mic.supported = true; voice.can = false
+  await show([])
+  expect(button('Live conversation')).not.toBeNull()
+  expect(button('Mute Sparky')).toBeNull()
+})

@@ -18,6 +18,10 @@ const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.include
 type ShellProps = {
   railExpanded: boolean
   onRailExpanded: (expanded: boolean) => void
+  /** In a wide window: the sidebar folded into a rail of icons, by the person's choice. */
+  railMinimized?: boolean
+  /** Left out where the sidebar cannot be minimized. */
+  onRailMinimized?: (minimized: boolean) => void
   tab: string
   onNavigate: (tab: typeof TABS[number]['id']) => void
   activeOrg: Org | undefined
@@ -33,7 +37,7 @@ type ShellProps = {
 }
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
-export function AppShell({ railExpanded, onRailExpanded, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projects, userMenu, overlays, shotReady, children }: ShellProps) {
+export function AppShell({ railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projects, userMenu, overlays, shotReady, children }: ShellProps) {
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
     <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
@@ -44,11 +48,16 @@ export function AppShell({ railExpanded, onRailExpanded, tab, onNavigate, active
     </button>
   )
   return (
-    <div className="app" data-rail-expanded={railExpanded} data-shot-ready={shotReady || undefined}>
+    <div className="app" data-rail-expanded={railExpanded} data-rail-minimized={railMinimized || undefined} data-shot-ready={shotReady || undefined}>
       {railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => onRailExpanded(false)} />}
       <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
-        <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => onRailExpanded(!railExpanded)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
-        <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /><span>Runtime</span></button>
+        {/* The PerkOS mark is always the first thing at the top left, and always goes Home. */}
+        <div className="rail-head">
+          <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /></button>
+          <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => onRailExpanded(!railExpanded)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
+          {/* A wide window folds the sidebar into the same rail of icons, and back. */}
+          {onRailMinimized !== undefined && <button type="button" className="rail-minimize ghost" title={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-label={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-expanded={!railMinimized} aria-controls="app-sidebar" onClick={() => onRailMinimized(!railMinimized)}>{railMinimized ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>}
+        </div>
         {/* Sections only, never single items. Home spans every business; the sections under it belong to the open business, named at the top of the window. */}
         <div className="rail-tabs rail-tabs-home">{TABS.filter(item => GLOBAL_TABS.has(item.id)).map(railTab)}</div>
         <div className="rail-group" aria-label={activeOrg === undefined ? 'This business' : activeOrg.name}>

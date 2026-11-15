@@ -65,6 +65,12 @@ export function App() {
   const onDevice = useOnDevice()
   const startProject = (): void => (onDevice ? setProjectDialog({}) : setStarting({}))
   const [railExpanded, setRailExpanded] = useState(false)
+  // The person's own choice for a wide window, kept between visits.
+  const [railMinimized, setRailMinimized] = useState(() => { try { return window.localStorage.getItem('perkos.rail.minimized') === '1' } catch { return false } })
+  const minimizeRail = (minimized: boolean): void => {
+    setRailMinimized(minimized)
+    try { window.localStorage.setItem('perkos.rail.minimized', minimized ? '1' : '0') } catch { /* The choice then lasts for this window. */ }
+  }
   useEffect(() => {
     const close = (event: KeyboardEvent): void => { if (event.key === 'Escape') setRailExpanded(false) }
     window.addEventListener('keydown', close)
@@ -504,7 +510,7 @@ export function App() {
 
   return (
     <AppShell
-      railExpanded={railExpanded} onRailExpanded={setRailExpanded}
+      railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
       tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
@@ -627,6 +633,11 @@ export function App() {
             summary={summary}
             bots={bots}
             orgs={orgs}
+            runtimes={runtimes}
+            onModel={(runtime, model) => {
+              if (sparky === undefined) return
+              window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
+            }}
             history={sparky !== undefined && selectedId === sparky.id ? history : []}
             live={sparky === undefined ? undefined : live[sparky.id]}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
