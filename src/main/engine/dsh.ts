@@ -21,6 +21,7 @@ import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type { EngineRoute } from '../core/runtime'
 import { EngineCredentials } from './credentials'
+import { heldSubprocess } from './held-subprocess'
 
 export type { EngineRoute }
 
@@ -59,6 +60,9 @@ export interface TurnRequest {
   ask: ApprovalAsker
 }
 
+/** The package of the service that starts programs for an agent: its shell, and what its other tools run. */
+const SUBPROCESS = '@deepseek-ai/dsh-subprocess-local'
+
 /** The plugins of the kernel, by package, with their configuration. */
 function composition(home: string): Array<[string, Record<string, unknown>]> {
   return [
@@ -76,7 +80,7 @@ function composition(home: string): Array<[string, Record<string, unknown>]> {
     ['@deepseek-ai/dsh-tools', {}],
     ['@deepseek-ai/dsh-tool-executor-native', {}],
     ['@deepseek-ai/dsh-working-directory', {}],
-    ['@deepseek-ai/dsh-subprocess-local', {}],
+    [SUBPROCESS, {}],
     ['@deepseek-ai/dsh-sandbox-local', {}],
     // Each session's own folder is its writable root; this one covers calls with no session.
     ['@deepseek-ai/dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: join(home, 'scratch') }],
@@ -153,9 +157,13 @@ export class DshKernel {
     await ctx.plugin(EngineCredentials)
     const credentials = ctx.get('credentials') as EngineCredentials
     const fibers = new Map<string, Fiber>()
+    // Where `gh` in an agent's shell looks for a sign-in: an empty folder, so it finds none.
+    const noGitHub = join(home, 'no-github')
+    mkdirSync(noGitHub, { recursive: true })
     for (const [name, config] of composition(home)) {
       const module = await import(name) as { default?: unknown }
-      const plugin = (module.default ?? module) as Parameters<Context['plugin']>[0]
+      // The subprocess service is the engine's own with the app's rule for the environment put on every spawn.
+      const plugin = (name === SUBPROCESS ? heldSubprocess(noGitHub) : module.default ?? module) as Parameters<Context['plugin']>[0]
       fibers.set(name, ctx.plugin(plugin, config))
     }
     const timeout = new Promise<never>((_, reject) => setTimeout(() => {

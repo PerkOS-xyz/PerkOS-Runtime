@@ -94,7 +94,7 @@ it('says once what it keeps from them, by name, with how many, and never a value
   expect(withheldNote({ PATH: '/usr/bin', HOME: '/home/cafe' })).toBeUndefined()
   const note = withheldNote({ PATH: '/usr/bin', NPM_TOKEN: 'npm-value', DATABASE_URL: 'postgres://cafe:two-tables@db.example.com/menu' })
   expect(note?.names).toEqual(['DATABASE_URL', 'NPM_TOKEN'])
-  expect(note?.msg).toBe("Kept from project commands and from the turns of a subscription: 2 variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.")
+  expect(note?.msg).toBe("Kept from project commands and from what agents run: 2 variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.")
   expect(JSON.stringify(note)).not.toMatch(/npm-value|two-tables/)
   // More than the journal keeps of a list: the sentence has them all counted and says how many are named.
   const many = withheldNote(Object.fromEntries(Array.from({ length: 130 }, (_, index) => [`SERVICE_${index}_TOKEN`, 'x'])))
