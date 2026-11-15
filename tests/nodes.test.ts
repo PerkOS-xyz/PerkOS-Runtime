@@ -11,6 +11,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
 import { nodeAddress, Nodes } from '../src/main/core/nodes'
+import { cleanComputerName, sameComputer } from '../src/shared/computer-name'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -88,6 +89,17 @@ afterEach(async () => {
   }
 })
 
+describe('two names for one computer', () => {
+  it('are the same by the whole name or the short one, in any case', () => {
+    expect(sameComputer('Studio', 'studio ')).toBe(true)
+    expect(sameComputer("Julio's Studio", 'Studio')).toBe(true)
+    expect(sameComputer('Studio', "Ana\u2019s Studio")).toBe(true)
+    expect(sameComputer("Julio's Studio", "Ana's Studio")).toBe(true)
+    expect(sameComputer('Studio', 'Studio 2')).toBe(false)
+    expect(sameComputer('', 'Studio')).toBe(false)
+  })
+})
+
 describe('nodeAddress', () => {
   it('reads a name or address the way the other computer shows it', () => {
     expect(nodeAddress('zknexuss-mac-studio')).toBe('http://zknexuss-mac-studio:3170')
@@ -138,6 +150,9 @@ describe('linked computers', () => {
     await first.ctx.fiber.dispose()
     const again = await computer({ dataDir: first.dataDir })
     expect(again.ctx.nodes.self()).toMatchObject({ id, name: 'Workshop' })
+    // The system's own name is held to the same rule as a given one: other computers and agents read it too.
+    expect(system).toBe(cleanComputerName(system))
+    expect(system).not.toBe('')
     // Cleared: the system's own name, and nothing kept.
     expect(again.ctx.nodes.rename('   ').name).toBe(system)
     expect(JSON.parse(readFileSync(join(again.dataDir, 'node.json'), 'utf8'))).toEqual({ id })
@@ -159,9 +174,21 @@ describe('linked computers', () => {
     laptop.ctx.nodes.rename('Travel laptop')
     await until(() => home.remote?.status().devices[0]?.name === 'Travel laptop')
 
-    // Agents are told which computer does what by name: two of them never share one.
-    expect(() => laptop.ctx.nodes.rename('  studio ')).toThrow('A computer linked to this one is already called studio. Choose another name.')
+    // Agents are told which computer does what by name: two of them never share one. Refused on the computer that
+    // made the link and on the one that was linked to, in any case.
+    expect(() => laptop.ctx.nodes.rename('  studio ')).toThrow('A computer linked with this one is already called Studio. Choose another name.')
     expect(laptop.ctx.nodes.self().name).toBe('Travel laptop')
+    expect(() => home.ctx.nodes.rename('TRAVEL LAPTOP')).toThrow('A computer linked with this one is already called Travel laptop. Choose another name.')
+    expect(home.ctx.nodes.self().name).toBe('Studio')
+    // By its short name too, which is how plans and Sparky call a computer: "Ana's Studio" is also "Studio".
+    expect(() => laptop.ctx.nodes.rename("Ana's Studio")).toThrow('already called Studio')
+    home.ctx.nodes.rename("Julio's Attic")
+    await until(() => laptop.ctx.nodes.list()[0]?.name === "Julio's Attic")
+    expect(() => laptop.ctx.nodes.rename('attic')).toThrow("already called Julio's Attic")
+    // Keeping the name it has is never refused, and neither is saving it again.
+    expect(laptop.ctx.nodes.rename('Travel laptop').name).toBe('Travel laptop')
+    home.ctx.nodes.rename('Studio')
+    await until(() => laptop.ctx.nodes.list()[0]?.name === 'Studio')
 
     // Renamed while the link was down: learned when it comes back.
     await home.remote?.dispose()

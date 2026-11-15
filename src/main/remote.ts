@@ -222,6 +222,8 @@ export class RemoteAccess {
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
+      // The computers that linked themselves to this one, for whoever must not take one of their names.
+      ctx.on('nodes/names-wanted', add => { for (const device of this.devices()) if (device.nodeId !== undefined) add(device.name) }),
       // A linked computer was given another name: its row here follows.
       ctx.on('nodes/named', (nodeId, name) => {
         const called = cleanComputerName(name)

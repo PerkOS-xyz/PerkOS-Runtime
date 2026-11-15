@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ComputerVersion, Bot, ChatMessage, CoreEvent, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus } from '../../shared/contract'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
-import { cleanComputerName } from '../../shared/computer-name'
+import { cleanComputerName, sameComputer } from '../../shared/computer-name'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { signedBy } from './node-key'
@@ -44,8 +44,13 @@ declare module '@deepseek-ai/cordis' {
     'nodes/renamed'(name: string): void
     /** A linked computer says what it is called now. */
     'nodes/named'(nodeId: string, name: string): void
+    /** Asked of whoever keeps computers that linked themselves to this one: what they are called. */
+    'nodes/names-wanted'(add: (name: string) => void): void
   }
 }
+
+/** The system's own name for this computer, held to the same rule as one the person gives: other computers and agents read it too. */
+const systemName = (): string => cleanComputerName(computerName()) || 'This computer'
 
 export interface NodesConfig {
   dataDir: string
@@ -218,7 +223,7 @@ export class Nodes extends Service {
     this.nodeFile = nodeFile
     // The name the person gave it here, if they did; else the system's own.
     const given = typeof stored['name'] === 'string' ? cleanComputerName(stored['name']) : ''
-    this.identity = { id, name: given === '' ? computerName() : given }
+    this.identity = { id, name: given === '' ? systemName() : given }
     ctx.effect(() => {
       void this.connectAll()
       return () => {
@@ -244,9 +249,12 @@ export class Nodes extends Service {
    */
   rename(value: string): { id: string; name: string } & ComputerVersion {
     const given = cleanComputerName(value)
-    const name = given === '' ? computerName() : given
-    const taken = this.linked().some(node => node.name.trim().toLowerCase() === name.toLowerCase())
-    if (taken) throw new Error(`A computer linked to this one is already called ${name}. Choose another name.`)
+    const name = given === '' ? systemName() : given
+    // Keeping the name it has is never refused; taking another is, when a computer linked with this one answers to it.
+    if (name !== this.identity.name) {
+      const other = this.others().find(each => sameComputer(each, name))
+      if (other !== undefined) throw new Error(`A computer linked with this one is already called ${other}. Choose another name.`)
+    }
     writeJson(this.nodeFile, given === '' ? { id: this.identity.id } : { id: this.identity.id, name: given })
     if (name === this.identity.name) return this.self()
     this.identity.name = name
@@ -255,6 +263,13 @@ export class Nodes extends Service {
     this.changed()
     for (const nodeId of this.links.keys()) this.introduce(nodeId)
     return this.self()
+  }
+
+  /** The names of the computers linked with this one: the ones it dialed, and the ones that dialed it. */
+  private others(): string[] {
+    const names = this.linked().map(node => node.name)
+    this.ctx.emit('nodes/names-wanted', name => { names.push(name) })
+    return names
   }
 
   /** Tell a computer this one is linked to what this one is called. One on an older version does not know the call: it keeps the name it had. */

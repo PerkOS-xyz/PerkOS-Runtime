@@ -17,7 +17,12 @@ let listeners
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   listeners = []
-  rename = vi.fn(async name => ({ id: 'n1', name: name.trim() === '' ? 'Ana MacBook' : name.trim() }))
+  // The core answers with the name and tells every open window, this one included.
+  rename = vi.fn(async name => {
+    const called = name.trim() === '' ? 'Ana MacBook' : name.trim()
+    for (const tell of listeners) tell({ type: 'computer-name', name: called })
+    return { id: 'n1', name: called }
+  })
   update = vi.fn(async patch => ({ name: 'Ana', introduced: false, ...patch }))
   window.perkos = {
     nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename },
@@ -64,6 +69,16 @@ it('names the computer first, and stays on the question when that name is refuse
   expect(rename).toHaveBeenLastCalledWith('Travel laptop')
   expect(update).toHaveBeenCalledExactlyOnceWith({ name: 'Ana', introduced: true })
   expect(done).toHaveBeenCalledOnce()
+  // The computer was renamed and then something else failed: changing their mind renames it back.
+  update.mockRejectedValueOnce(new Error('The profile could not be saved.'))
+  await type('#names-computer', 'Workshop')
+  await submit()
+  expect(rename).toHaveBeenLastCalledWith('Workshop')
+  expect(container.querySelector('.error-line').textContent).toBe('The profile could not be saved.')
+  await type('#names-computer', 'Travel laptop')
+  await submit()
+  expect(rename).toHaveBeenLastCalledWith('Travel laptop')
+  expect(rename).toHaveBeenCalledTimes(4)
   // An empty name for the person cannot go on.
   await type('#names-you', '   ')
   expect(container.querySelector('button[type="submit"]').disabled).toBe(true)
@@ -81,6 +96,9 @@ it('lets a computer already in use be named in Settings, at the computer itself'
   const save = () => field.closest('form').querySelector('button[type="submit"]')
   // Nothing to save until it changes.
   expect(save().disabled).toBe(true)
+  // The same name written with other spacing is not a change.
+  await type('#computer-name', ' Ana  MacBook ')
+  expect(save().disabled).toBe(true)
   await type('#computer-name', 'Studio')
   expect(save().disabled).toBe(false)
   await submit('form[aria-labelledby="computer-name-title"]')
@@ -97,6 +115,10 @@ it('only shows the computer\'s name on a paired phone or browser', async () => {
   await settings(true)
   expect(container.querySelector('#computer-name')).toBeNull()
   expect(container.textContent).toContain('Ana MacBook')
+  // Renamed at the computer while the phone has the page open: it follows.
+  await act(async () => { for (const tell of listeners) tell({ type: 'computer-name', name: 'Studio' }) })
+  expect(container.textContent).toContain('Studio')
+  expect(container.textContent).not.toContain('Ana MacBook')
 })
 
 it('shows the new name in an open window as soon as the computer is renamed', async () => {

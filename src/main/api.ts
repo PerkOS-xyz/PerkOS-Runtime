@@ -473,7 +473,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'profile.get': () => ctx.profile.get(),
     'profile.update': patch => {
       const name = field(patch, 'name')
-      const introduced = field(patch, 'introduced')
+      // Only the person at the computer has been asked: a paired phone or a linked computer cannot answer for them.
+      const introduced = host.local ? field(patch, 'introduced') : undefined
       // Either field alone is a change; being introduced only ever becomes true.
       if (name === undefined && introduced !== true) throw new Error('name must be text.')
       return ctx.profile.update({ ...(name === undefined ? {} : { name: text(name, 'name') }), ...(introduced === true ? { introduced: true } : {}) })

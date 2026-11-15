@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { type ApiHost, createApi } from '../src/main/api'
 import { ProfileService } from '../src/main/core/profile'
 
 let dataDir: string
@@ -55,6 +56,19 @@ describe('profile', () => {
     const third = await profile('Alex')
     expect(third.profile.get()).toEqual({ name: 'Jamie', introduced: true })
     await third.fiber.dispose()
+  })
+
+  it('lets only the person at the computer answer that they were asked', async () => {
+    const ctx = await profile('Alex')
+    const away: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }
+    const update = (host: ApiHost, patch: unknown): unknown => createApi(ctx, host).handlers['profile.update']!(patch)
+    // A paired phone and a linked computer may still change the name; they cannot answer the question for the person.
+    for (const host of [away, { ...away, peer: 'another-node' }]) {
+      expect(() => update(host, { introduced: true })).toThrow('name must be text.')
+      expect(update(host, { name: 'Jamie', introduced: true })).toEqual({ name: 'Jamie', introduced: false })
+    }
+    expect(update({ ...away, local: true }, { introduced: true })).toEqual({ name: 'Jamie', introduced: true })
+    await ctx.fiber.dispose()
   })
 
   it('counts a computer already in use as asked: its names are changed in Settings', async () => {
