@@ -259,7 +259,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       {dock}
       <div className="composer" data-compact={compact}>
         {above}
-        {line !== '' && <p className="live-line" role="status" data-phase={talk.state.phase}>{line}</p>}
+        {line !== '' && <p className="live-line" role={talk.state.failed === true ? 'alert' : 'status'} data-phase={talk.state.phase} data-failed={talk.state.failed}>{line}</p>}
         <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
           <div className="composer-row">
           <textarea
@@ -275,7 +275,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               }
             }}
           />
-          <DictationControl dictation={talk.dictation} />
+          {/* A live conversation that stopped says why on its own line: the reason is not written twice. */}
+          <DictationControl dictation={talk.dictation} quiet={talk.state.failed === true && line === talk.dictation.error} />
           {talking && (
             <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
               <AudioLines size={18} aria-hidden="true" />

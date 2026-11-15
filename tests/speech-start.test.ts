@@ -1,0 +1,61 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// The app's side of dictation, with the speech library in the shape the app's own import gives it: one name by
+// itself and the rest under `default`. The test runner would spread the real library's names out and hide the
+// difference, so the library is stood in for here.
+const library = vi.hoisted(() => {
+  const made: object[] = []
+  class Vad {
+    constructor(readonly config: object, readonly seconds: number) {}
+    acceptWaveform(): void {}
+    isEmpty(): boolean { return true }
+    isDetected(): boolean { return false }
+    front(): { start: number; samples: Float32Array } { return { start: 0, samples: new Float32Array() } }
+    pop(): void {}
+    flush(): void {}
+  }
+  const OfflineRecognizer = { createAsync: async (config: object) => { made.push(config); return { createStream: () => ({ acceptWaveform: () => {} }), decodeAsync: async () => ({ text: '' }) } } }
+  return { made, names: { OfflineRecognizer, Vad } }
+})
+const handlers = vi.hoisted(() => new Map<string, (event: unknown, ...args: unknown[]) => unknown>())
+// A real import has no `OfflineRecognizer` and no `Vad` of its own: reading them gives undefined. The runner refuses
+// to read a name a stand-in does not list, so they are listed, as undefined.
+vi.mock('sherpa-onnx-node', () => ({ OnlineRecognizer: class {}, OfflineRecognizer: undefined, Vad: undefined, default: library.names }))
+vi.mock('electron', () => ({ ipcMain: { handle: (name: string, handler: (event: unknown, ...args: unknown[]) => unknown) => { handlers.set(name, handler) }, removeHandler: (name: string) => { handlers.delete(name) } } }))
+vi.mock('../src/main/core/download', () => ({ downloadVerified: async () => undefined }))
+
+const { connectSpeech } = await import('../src/main/speech')
+
+describe('dictation in the app', () => {
+  let dir: string
+  let stop: () => void
+  const frame = {}
+  const window = { webContents: { mainFrame: frame } }
+  const call = async (name: string, ...args: unknown[]): Promise<unknown> => handlers.get(`perkos:speech.${name}`)!({ sender: window.webContents, senderFrame: frame }, ...args)
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'perkos-speech-start-'))
+    library.made.length = 0
+    stop = connectSpeech(window as never, dir, () => true)
+  })
+  afterEach(() => { stop(); rmSync(dir, { recursive: true, force: true }) })
+
+  it('gets speech ready and records with the library as the app imports it', async () => {
+    await call('ready')
+    expect(library.made).toHaveLength(1)
+    const id = await call('start')
+    expect(typeof id).toBe('string')
+    expect(await call('pcm', id, new Float32Array(512))).toBe(false)
+    expect(await call('stop', id)).toBe('')
+    // Ready once: a second call does not load the model again.
+    await call('ready')
+    expect(library.made).toHaveLength(1)
+  })
+
+  it('answers only the app window', async () => {
+    const other = { sender: {}, senderFrame: frame }
+    expect(() => handlers.get('perkos:speech.ready')!(other)).toThrow('Speech is available only in this computer')
+  })
+})

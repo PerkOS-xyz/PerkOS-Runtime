@@ -4,12 +4,12 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 // The microphone and the voice of this computer, as the conversation drives them.
-const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), heard: undefined, failed: undefined, supported: true }
+const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), heard: undefined, failed: undefined, supported: true, error: '' }
 const voice = { said: [], end: undefined, hushed: 0, can: true }
 vi.mock('../src/renderer/src/chat/useDictation', () => ({
   useDictation: (onHeard, onFailed) => {
     mic.heard = onHeard; mic.failed = onFailed
-    return { supported: mic.supported, state: '', error: '', meter: { get: () => ({ level: 0, seconds: 0 }), subscribe: () => () => {} }, begin: mic.begin, cancel: mic.cancel, toggle: mic.toggle }
+    return { supported: mic.supported, state: '', error: mic.error, meter: { get: () => ({ level: 0, seconds: 0 }), subscribe: () => () => {} }, begin: mic.begin, cancel: mic.cancel, toggle: mic.toggle }
   },
 }))
 vi.mock('../src/renderer/src/chat/speak', () => ({
@@ -29,7 +29,7 @@ let phases
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   globalThis.ResizeObserver = class { observe() {} disconnect() {} }
-  Object.assign(mic, { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), supported: true })
+  Object.assign(mic, { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), supported: true, error: '' })
   Object.assign(voice, { said: [], end: undefined, hushed: 0, can: true })
   window.localStorage.clear()
   sent = vi.fn(); phases = []
@@ -129,11 +129,16 @@ it('ends on a silent round, on a failure, and when no answer ever starts', async
   await hear('')
   expect(line()).toBe('Sparky heard nothing, so he stopped listening.')
   expect(sent).not.toHaveBeenCalled()
+  // Nothing went wrong: it reads as a status.
+  expect(container.querySelector('.live-line').getAttribute('role')).toBe('status')
 
   await press(button('Live conversation'))
   await act(async () => { mic.failed('Microphone access was denied.') })
   expect(line()).toBe('Microphone access was denied.')
   expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  // Something went wrong: it reads as an error.
+  expect(container.querySelector('.live-line').getAttribute('role')).toBe('alert')
+  expect(container.querySelector('.live-line').dataset.failed).toBe('true')
 
   await press(button('Live conversation'))
   await hear('Hello')
@@ -280,3 +285,22 @@ it('lets the person write while it is on, and offers nothing where the computer 
   expect(button('Live conversation')).not.toBeNull()
   expect(button('Mute Sparky')).toBeNull()
 })
+
+it('says once why the microphone failed: on the live line when a live conversation stopped, beside the button otherwise', async () => {
+  await show([])
+  const beside = () => container.querySelector('.dictation [role="alert"]')?.textContent
+  // A dictation that failed with no live conversation on: the reason sits beside the button.
+  mic.error = 'Speech could not start.'
+  await show([])
+  expect(line()).toBe('')
+  expect(beside()).toBe('Speech could not start.')
+  // A live conversation that the same failure stopped says it on its own line, and only there.
+  await press(button('Live conversation'))
+  await act(async () => { mic.failed('Speech could not start.') })
+  expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  expect(line()).toBe('Speech could not start.')
+  expect(beside()).toBeUndefined()
+  expect(container.textContent.split('Speech could not start.')).toHaveLength(2)
+  expect(button('Dictate').getAttribute('title')).toBe('Speech could not start.')
+})
+

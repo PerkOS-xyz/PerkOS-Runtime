@@ -13,6 +13,8 @@ export interface LiveState {
   phase: LivePhase
   /** Why it stopped, when it stopped on its own. */
   note?: string
+  /** It stopped because something went wrong, and the note says what: the page shows it as an error. */
+  failed?: true
 }
 
 export type LiveEvent =
@@ -53,7 +55,7 @@ export const SPOKEN_LIMIT = 700
 export function liveStep(state: LiveState, event: LiveEvent, muted: boolean): { state: LiveState; effects: LiveEffect[] } {
   const same = { state, effects: [] }
   if (event.type === 'off') return state.phase === 'off' ? { state: LIVE_OFF, effects: [] } : { state: LIVE_OFF, effects: [{ kind: 'stop-listening' }, { kind: 'hush' }] }
-  if (event.type === 'failed') return state.phase === 'off' ? same : { state: { phase: 'off', note: event.why }, effects: [{ kind: 'stop-listening' }, { kind: 'hush' }] }
+  if (event.type === 'failed') return state.phase === 'off' ? same : { state: { phase: 'off', note: event.why, failed: true }, effects: [{ kind: 'stop-listening' }, { kind: 'hush' }] }
   if (event.type === 'on') return state.phase === 'off' ? { state: { phase: 'listening' }, effects: [{ kind: 'listen' }] } : same
   if (state.phase === 'listening') {
     if (event.type === 'heard') {
