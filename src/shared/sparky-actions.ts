@@ -27,17 +27,41 @@ const tidy = (value: string | undefined, most: number): string | undefined => {
   const clean = withoutUnseen(value ?? '').replace(/\s+/g, ' ').trim().replace(/^["'\u201c\u201d]+|["'\u201c\u201d.]+$/g, '').trim()
   return clean === '' ? undefined : clean.slice(0, most)
 }
-/** The form's own words for a blank, as a model repeats them: "name", "Project Name", "the goal in one sentence". */
-const BLANK = /^((the|your|a)\s+)?((project|desk)('s)?\s+)?(name|goal|title)(\s+in\s+one\s+sentence)?$/i
-/** The marks a model may leave around a blank: the form's brackets, others like them, and Markdown's. */
+/** The marks a model may leave around a value: the form's brackets, others like them, and Markdown's. */
 const MARKS = /^[<>[\]{}()`*_\\\s]+|[<>[\]{}()`*_\\\s]+$/g
+/** Every word the form uses for its blanks, and the small words a model puts between them. */
+const FORM_WORD = /^(the|your|a|an|of|for|in|one|here|new|short|project('s)?|desk('s)?|name|goal|title|sentence)$/i
+/** The form's blanks word for word, as a model repeats them without their brackets: "the project's name". */
+const FORM_PHRASE = /^((the|your)\s+)?((project|desk)('s)?\s+(name|title)|goal\s+in\s+one\s+sentence)$/i
 /**
- * A blank left as the form showed it, such as "<name>", "[goal]" or "the project's name": nothing was agreed on.
- * It is told by the words, not by the brackets: a model may fill a blank in and keep the brackets around it.
+ * A blank left as the form showed it: nothing was agreed on. It is told by its words, not by its brackets, since a
+ * model may fill a blank in and keep the brackets. Inside marks, such as "<name>", "[Project Name]" or
+ * "`<project_name>`", any words of the form are a blank. Without marks only the form's own phrases are, such as
+ * "the goal in one sentence": a project may really be called Goal.
  */
-const unfilled = (value: string | undefined): boolean => value !== undefined && (core => core === '' || BLANK.test(core))(value.replace(MARKS, ''))
-/** A value the model filled in but left inside the form's brackets, without them: "<Bakery site>" is Bakery site. */
-const unwrapped = (value: string | undefined, most: number): string | undefined => (value !== undefined && /^(<[^<>]*>|\[[^[\]]*\])$/.test(value) ? tidy(value.slice(1, -1), most) : value)
+const unfilled = (value: string | undefined): boolean => {
+  if (value === undefined) return false
+  const inside = value.replace(MARKS, '')
+  const core = inside.replace(/[\u2018\u2019]/g, "'").replace(/[_-]+/g, ' ').replace(/[\s.,:;!?]+$/, '').trim()
+  if (inside === value) return FORM_PHRASE.test(core)
+  return core === '' || core.split(/\s+/).every(word => FORM_WORD.test(word))
+}
+/** A value the model filled in but left inside the form's brackets or Markdown's marks, without them: "<Bakery site>" is Bakery site. */
+const unwrapped = (value: string | undefined, most: number): string | undefined => {
+  const inner = value === undefined ? null : /^(?:<([^<>]*)>|\[([^[\]]*)\]|`([^`]*)`|\*\*([^*]*)\*\*|\*([^*]*)\*)$/.exec(value)
+  return inner === null ? value : tidy(inner.slice(1).find(part => part !== undefined), most)
+}
+/**
+ * The form he was shown, repeated with a blank left in it, in any letter case: "action: start Development | <name> |
+ * <goal>". It is his line, it proposes nothing, and it is never shown. Told from the line alone, so that it is
+ * hidden the same way while an answer arrives and once it is whole.
+ */
+const repeatsForm = (line: string): boolean => {
+  const match = LINE.exec(line)
+  if (match === null) return false
+  const rest = match[2] ?? ''
+  return match[1]!.toLowerCase() === 'open' ? unfilled(tidy(rest, 200)) : rest.split('|').some(part => unfilled(tidy(part, 1000)))
+}
 /** Two names are the same when they read the same: a project called "Acme Inc." is the one proposed as Acme Inc. */
 const same = (a: string, b: string): boolean => (tidy(a, 400) ?? '').toLowerCase() === (tidy(b, 400) ?? '').toLowerCase()
 
@@ -65,36 +89,38 @@ export function readAction(text: string, projects: readonly KnownProject[], desk
   const line = lines[last]!.trim()
   const shown = lines.slice(0, last).join('\n').trimEnd()
   const action = proposed(line, projects, desks)
-  // His form with its blanks is his line whatever its case: it proposes nothing and is never shown.
-  if (action === null) return { text: shown }
   if (action !== undefined) return { text: shown, action }
-  // In capitals the line is his, whatever it says, and is never shown. In any other case it is an answer's own
-  // last line unless it names something this computer has: "Action: start with the login page" stays.
-  return isProposalLine(line) ? { text: shown } : { text }
+  // In capitals the line is his, whatever it says, and is never shown; so is his form with a blank left in it,
+  // whatever its case. Any other line is an answer's own last line unless it names something this computer has:
+  // "Action: start with the login page" stays.
+  return isProposalLine(line) || repeatsForm(line) ? { text: shown } : { text }
 }
 
-/**
- * @returns what a last line proposes, when it names a project or a desk this computer really has; null when it is
- *   the form he was shown, repeated with a blank left in it.
- */
-function proposed(line: string, projects: readonly KnownProject[], desks: readonly DeskCard[]): SparkyAction | null | undefined {
+/** @returns what a last line proposes, when it names a project or a desk this computer really has. */
+function proposed(line: string, projects: readonly KnownProject[], desks: readonly DeskCard[]): SparkyAction | undefined {
   const match = LINE.exec(line)
   if (match === null) return undefined
   const rest = match[2] ?? ''
+  // A name is looked up as it was written first, then without the brackets a model may have kept around it.
+  const named = <T>(written: string | undefined, most: number, find: (name: string) => T[]): T[] => {
+    const given = tidy(written, most)
+    const asWritten = given === undefined ? [] : find(given)
+    const bare = unwrapped(given, most)
+    return asWritten.length > 0 || bare === undefined || bare === given ? asWritten : find(bare)
+  }
   if (match[1]!.toLowerCase() === 'open') {
-    const name = tidy(rest, 200)
-    if (unfilled(name)) return null
-    const found = name === undefined ? [] : projects.filter(project => same(project.name, name))
+    // A project this computer has opens whatever it is called, a project called Goal included.
+    const found = named(rest, 200, name => projects.filter(project => same(project.name, name)))
     // Two projects of the same name, in two businesses: Sparky cannot say which, so it proposes neither.
     return found.length === 1 ? { kind: 'open', projectId: found[0]!.projectId, orgId: found[0]!.orgId, name: found[0]!.name } : undefined
   }
   const [deskName, name, ...goal] = rest.split('|')
-  const desk = desks.find(each => same(each.name, tidy(deskName, 60) ?? '') || same(each.id, tidy(deskName, 60) ?? ''))
-  if (desk === undefined) return unfilled(tidy(deskName, 60)) ? null : undefined
+  const desk = named(deskName, 60, wanted => desks.filter(each => same(each.name, wanted) || same(each.id, wanted)))[0]
+  if (desk === undefined) return undefined
   const givenName = tidy(name, 120)
   const givenGoal = tidy(goal.join('|'), 1000)
   // A small model may repeat the form it was shown instead of filling it in: that proposes no project.
-  if (unfilled(givenName) || unfilled(givenGoal)) return null
+  if (unfilled(givenName) || unfilled(givenGoal)) return undefined
   const projectName = unwrapped(givenName, 120)
   const projectGoal = unwrapped(givenGoal, 1000)
   return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) }
@@ -110,8 +136,9 @@ export function withoutAction(text: string): string {
   while (last >= 0 && lines[last]!.trim() === '') last--
   if (last < 0) return text
   const line = lines[last]!.trim()
-  // Half written: "ACT", "ACTION", "ACTION: st" all stay out of sight until the answer is whole. Only in capitals, as he is told to write it.
-  return isProposalLine(line) ? lines.slice(0, last).join('\n').trimEnd() : text
+  // Half written: "ACT", "ACTION", "ACTION: st" all stay out of sight until the answer is whole. Only in capitals, as
+  // he is told to write it; his form with a blank left in it is hidden in any case, as `readAction` hides it.
+  return isProposalLine(line) || repeatsForm(line) ? lines.slice(0, last).join('\n').trimEnd() : text
 }
 
 /** @returns the words on the button for a proposal. */
