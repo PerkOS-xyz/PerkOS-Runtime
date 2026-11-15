@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, FolderOpen, TriangleAlert } from 'lucide-react'
 import type { Bot, Org, Project, RuntimeStatus } from '../../../shared/contract'
 import { POWER_WORDS, type SeatChoice, type WizardState, answersOf, firstProblem, newAgent, repositoryLines, reviewerSeated, seatCandidates, startState, stepProblem, summary, withLook } from '../../../shared/desk-wizard'
@@ -9,6 +9,37 @@ import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+/**
+ * What makes a dialog one: it takes the focus when it opens, Escape closes it, and Tab stays inside it.
+ * @returns what to put on the dialog's own element.
+ */
+function useModal(onClose: () => void): { ref: (element: HTMLDivElement | null) => void; tabIndex: -1; onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void } {
+  const box = useRef<HTMLDivElement | null>(null)
+  const close = useRef(onClose)
+  close.current = onClose
+  useEffect(() => {
+    // The page behind keeps the focus otherwise, and its keys keep working under the dialog.
+    if (box.current !== null && !box.current.contains(document.activeElement)) box.current.focus()
+    const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') close.current() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+  return {
+    ref: element => { box.current = element },
+    tabIndex: -1,
+    onKeyDown: event => {
+      if (event.key !== 'Tab' || box.current === null) return
+      const stops = [...box.current.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter(each => !each.hasAttribute('disabled'))
+      const first = stops[0]
+      const last = stops.at(-1)
+      if (first === undefined || last === undefined) return event.preventDefault()
+      const at = document.activeElement
+      if (event.shiftKey && (at === first || at === box.current)) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && at === last) { event.preventDefault(); first.focus() }
+    },
+  }
+}
 
 /** Daily token limits to choose from; zero means none. The same ones the agent dialog offers. */
 const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [[0, 'No limit'], [50_000, '50K tokens a day'], [200_000, '200K tokens a day'], [500_000, '500K tokens a day'], [1_000_000, '1M tokens a day'], [2_000_000, '2M tokens a day']]
@@ -27,9 +58,10 @@ export function DeskPicker({ onPick, onBlank, onClose }: { onPick: (deskId: stri
     window.perkos.desks.list().then(found => { if (live) setDesks(found) }, (failure: unknown) => { if (live) { setError(reason(failure)); setDesks([]) } })
     return () => { live = false }
   }, [])
+  const modal = useModal(onClose)
   return (
-    <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
-      <div className="dialog desk-picker" role="dialog" aria-modal="true" aria-labelledby="desk-picker-title">
+    <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+      <div className="dialog desk-picker" role="dialog" aria-modal="true" aria-labelledby="desk-picker-title" {...modal}>
         <h2 id="desk-picker-title">Start a project</h2>
         <p className="dialog-lead">A desk brings a team and asks what it needs to know. You answer, look it over, and then it is made.</p>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
@@ -78,6 +110,13 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   const [busy, setBusy] = useState(false)
   const [typing, setTyping] = useState<string | undefined>()
   const [typedName, setTypedName] = useState(seed?.name !== undefined && seed.name.trim() !== '')
+  // Escape does not throw away a project that is being made.
+  const modal = useModal(() => { if (!busy) onClose() })
+  // Who reviews follows the reviewer's seat only until the person chooses it themselves.
+  const reviewChosen = useRef(false)
+  // The last screen is there to be read: its button takes a press only a moment after it appears, so the second
+  // press of a hurried double press on Next never makes the project.
+  const [armed, setArmed] = useState(false)
 
   useEffect(() => {
     let live = true
@@ -92,6 +131,12 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   }, [deskId])
 
   const last = desk === undefined ? 0 : desk.steps.length
+  useEffect(() => {
+    setArmed(false)
+    if (desk === undefined || step !== last) return
+    const timer = window.setTimeout(() => setArmed(true), 600)
+    return () => window.clearTimeout(timer)
+  }, [desk, step, last])
   const problem = desk === undefined || state === undefined || step >= last ? undefined : stepProblem(desk, step, state, bots, org.id)
   const blocked = desk === undefined || state === undefined ? undefined : firstProblem(desk, state, bots, org.id)
   const lines = useMemo(() => (desk === undefined || state === undefined ? undefined : summary(desk, state, bots, runtimes, org.name)), [desk, state, bots, runtimes, org.name])
@@ -106,7 +151,7 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
     void chooseFolder(async () => { took(await window.perkos.desks.pickFolder()) }, setTyping).catch((failure: unknown) => setError(reason(failure)))
   }
   const create = (): void => {
-    if (desk === undefined || state === undefined || blocked !== undefined) return
+    if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
     setBusy(true)
     setError(undefined)
     window.perkos.desks.create({ deskId: desk.id, orgId: org.id, answers: answersOf(desk, state, !onDevice) })
@@ -116,11 +161,17 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   const setValue = (id: string, value: string): void => setState(current => (current === undefined ? current : { ...current, values: { ...current.values, [id]: value } }))
   const setSeat = (id: string, choice: SeatChoice): void => setState(current => {
     if (current === undefined || desk === undefined) return current
-    const next = { ...current, seats: { ...current.seats, [id]: choice } }
-    // Who reviews follows the reviewer's seat until the person chooses: nobody seated means the person reviews.
-    return reviewerSeated(desk, next) === reviewerSeated(desk, current) ? next : { ...next, power: { ...next.power, review: reviewerSeated(desk, next) ? 'reviewer' : 'person', ...(next.power.merger === id && choice.kind === 'empty' ? { merger: '' } : {}) } }
+    // A seat with nobody in it merges nothing: the choice goes back to the person.
+    const power = current.power.merger === id && choice.kind === 'empty' ? { ...current.power, merger: '' } : current.power
+    const next = { ...current, seats: { ...current.seats, [id]: choice }, power }
+    if (reviewerSeated(desk, next) === reviewerSeated(desk, current)) return next
+    // Nobody in the reviewer's seat means the person reviews. Someone in it means the agent does, unless the person already chose.
+    return !reviewerSeated(desk, next) ? { ...next, power: { ...power, review: 'person' } } : reviewChosen.current ? next : { ...next, power: { ...power, review: 'reviewer' } }
   })
-  const setPower = (patch: Partial<WizardState['power']>): void => setState(current => (current === undefined ? current : { ...current, power: { ...current.power, ...patch } }))
+  const setPower = (patch: Partial<WizardState['power']>): void => {
+    if (patch.review !== undefined) reviewChosen.current = true
+    setState(current => (current === undefined ? current : { ...current, power: { ...current.power, ...patch } }))
+  }
 
   const question = (each: DeskQuestion) => {
     if (desk === undefined || state === undefined) return null
@@ -177,8 +228,8 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
   }
 
   return (
-    <div className="scrim" role="presentation" onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
-      <div className="dialog desk-wizard" role="dialog" aria-modal="true" aria-labelledby="desk-wizard-title">
+    <div className="scrim" role="presentation">
+      <div className="dialog desk-wizard" role="dialog" aria-modal="true" aria-labelledby="desk-wizard-title" {...modal}>
         <h2 id="desk-wizard-title">{desk === undefined ? 'Opening the desk' : `${desk.name} desk`}</h2>
         {desk !== undefined && (
           <ol className="desk-steps" aria-label="Steps">
@@ -204,8 +255,8 @@ export function DeskWizard({ deskId, org, bots, runtimes, seed, onCreated, onClo
           {problem !== undefined && <span className="desk-problem" role="status">{problem}</span>}
           {step > 0 && <button type="button" className="ghost" onClick={() => setStep(step - 1)}>Back</button>}
           {step < last
-            ? <button type="button" className="primary" disabled={desk === undefined || problem !== undefined} onClick={() => setStep(step + 1)}>Next</button>
-            : <button type="button" className="primary" disabled={busy || blocked !== undefined} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button>}
+            ? <button key="next" type="button" className="primary" disabled={desk === undefined || problem !== undefined} onClick={() => setStep(step + 1)}>Next</button>
+            : <button key="create" type="button" className="primary" disabled={busy || blocked !== undefined || !armed} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button>}
         </div>
       </div>
     </div>
@@ -264,6 +315,8 @@ function Seat({ seat, choice, candidates, runtimes, onChange }: { seat: DeskSeat
           <small>{reviewer ? 'Reviews finished tasks, with no tools' : 'Does tasks in the project\'s folder'}{seat.optional === true ? ' · optional' : ''}</small>
         </div>
         <select aria-label={`Who sits as ${seat.name}`} value={value} onChange={event => pick(event.target.value)}>
+          {/* Seated, and since gone or moved: the field says so instead of showing someone else as if chosen. */}
+          {choice.kind === 'agent' && picked === undefined && <option value={value} disabled>No longer available</option>}
           {seat.optional === true && <option value="empty">Nobody</option>}
           {candidates.map(bot => <option key={bot.id} value={`agent:${bot.id}`}>{bot.name}{bot.role === '' ? '' : ` · ${bot.role}`}</option>)}
           <option value="new">A new agent</option>
@@ -299,13 +352,12 @@ function Seat({ seat, choice, candidates, runtimes, onChange }: { seat: DeskSeat
               {DAILY_LIMITS.map(([amount, label]) => <option key={amount} value={amount}>{label}</option>)}
             </select>
           </div>
-          {!reviewer && (
-            <div className="field desk-seat-wide">
-              <label htmlFor={`seat-instructions-${seat.id}`}>Instructions</label>
-              <textarea id={`seat-instructions-${seat.id}`} value={choice.instructions} maxLength={8000} placeholder="How this agent should work. Leave empty for none." onChange={event => onChange({ ...choice, instructions: event.target.value })} />
-              {seat.instructions !== undefined && <span className="field-hint">Proposed by this desk. Change it or clear it: this is everything the new agent is told.</span>}
-            </div>
-          )}
+          {/* Every seat, the reviewer's too: what a new agent is told is always shown whole before it is made. */}
+          <div className="field desk-seat-wide">
+            <label htmlFor={`seat-instructions-${seat.id}`}>Instructions</label>
+            <textarea id={`seat-instructions-${seat.id}`} value={choice.instructions} maxLength={8000} placeholder="How this agent should work. Leave empty for none." onChange={event => onChange({ ...choice, instructions: event.target.value })} />
+            {seat.instructions !== undefined && <span className="field-hint">Proposed by this desk. Change it or clear it: this is everything the new agent is told.</span>}
+          </div>
           <p className="field-hint desk-seat-wide">The new agent joins the business and can work in its other projects too.</p>
         </div>
       )}
