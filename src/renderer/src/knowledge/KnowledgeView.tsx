@@ -1,6 +1,8 @@
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Copy, FolderOpen, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, FolderOpen, Info, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
 import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
+import { handbookForReading } from '../../../shared/handbook'
+import { HANDBOOK_VERSION } from '../../../shared/handbook-text'
 import { AnswerText } from '../chat/Conversation'
 import { BrainGraph, type BrainScope } from './BrainGraph'
 import { categoryHue } from './categories'
@@ -66,6 +68,8 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
   const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [confirmDelete, setConfirmDelete] = useState(false)
+  /** The handbook Sparky is given about this app, shown as it is: it comes with the app and is not a note. */
+  const [about, setAbout] = useState(false)
 
   const load = useCallback((): void => {
     window.perkos.knowledge.notes(scope.id).then(setNotes, (failure: unknown) => setError(reason(failure)))
@@ -73,6 +77,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
   useEffect(() => {
     setNotes(undefined)
     setOpen(undefined)
+    setAbout(false)
     setDraft(undefined)
     setFilter(undefined)
     setExported(undefined)
@@ -129,6 +134,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
   const read = (note: KnowledgeNoteView): void => {
     setError(undefined)
     setConfirmDelete(false)
+    setAbout(false)
     window.perkos.knowledge.read(scope.id, note.id).then(setOpen, (failure: unknown) => setError(reason(failure)))
   }
   const save = (): void => {
@@ -179,7 +185,13 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
           <button type="button" className="ghost icon-label" onClick={() => void window.perkos.knowledge.open(scope.id).catch((failure: unknown) => setError(reason(failure)))} title="Show the Markdown files in the file manager">
             <FolderOpen aria-hidden="true" />Show folder
           </button>
-          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setDraft({ title: '', category: filter ?? '', body: '' }) }}>
+          {/* The handbook is about the app, the same for every business: it sits with the Global knowledge. */}
+          {scope.kind === 'global' && (
+            <button type="button" className="ghost icon-label" aria-pressed={about} onClick={() => { setDraft(undefined); setOpen(undefined); setAbout(true) }} title="What Sparky is told about this app">
+              <Info aria-hidden="true" />About PerkOS
+            </button>
+          )}
+          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setAbout(false); setDraft({ title: '', category: filter ?? '', body: '' }) }}>
             <Plus aria-hidden="true" />New note
           </button>
         </div>
@@ -209,6 +221,16 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject }: {
               <button type="button" className="ghost" onClick={() => setDraft(undefined)}>Cancel</button>
             </div>
           </form>
+        )
+        : about
+        ? (
+          <article className="kn-note kn-about">
+            <button type="button" className="kn-back" onClick={() => setAbout(false)}><ArrowLeft aria-hidden="true" />All notes</button>
+            <span className="kn-note-category"><i aria-hidden="true" />Comes with the app</span>
+            <h3>About PerkOS</h3>
+            <p className="kn-note-meta">What Sparky is told about this app, so he can answer your questions about it. Read only · version {HANDBOOK_VERSION}</p>
+            <div className="kn-note-body"><AnswerText text={handbookForReading()} /></div>
+          </article>
         )
         : open !== undefined
         ? (
