@@ -7,8 +7,11 @@ export function DictationButton({ onText }: { onText: (text: string) => void }) 
   return <DictationControl dictation={dictation} />
 }
 
-/** The dictation button over a dictation someone else holds, such as a live conversation. */
-export function DictationControl({ dictation }: { dictation: Dictation }) {
+/**
+ * The dictation button over a dictation someone else holds, such as a live conversation.
+ * @param quiet - what went wrong is already said beside the box: the button keeps it in its tooltip only.
+ */
+export function DictationControl({ dictation, quiet = false }: { dictation: Dictation; quiet?: boolean }) {
   if (!dictation.supported) return null
   const { state, error } = dictation
   return <span className="dictation">
@@ -16,7 +19,7 @@ export function DictationControl({ dictation }: { dictation: Dictation }) {
       <Mic size={18} aria-hidden="true" />
       {state === 'Recording' ? <Level meter={dictation.meter} /> : state}
     </button>
-    {error && <span role="alert">{error}</span>}
+    {error && !quiet && <span role="alert">{error}</span>}
   </span>
 }
 

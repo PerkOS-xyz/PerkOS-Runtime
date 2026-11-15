@@ -275,7 +275,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
               }
             }}
           />
-          <DictationControl dictation={talk.dictation} />
+          {/* A live conversation that stopped says why on its own line: the reason is not written twice. */}
+          <DictationControl dictation={talk.dictation} quiet={line !== '' && line === talk.dictation.error} />
           {talking && (
             <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
               <AudioLines size={18} aria-hidden="true" />
