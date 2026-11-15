@@ -27,7 +27,7 @@ import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
-import { type ChatRow, chatGroups, findChat } from '../../shared/chat-list'
+import { type ChatRow, chatGroups, findChat, localKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
@@ -56,6 +56,8 @@ export function App() {
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
   const [selectedId, setSelectedId] = useState<string | undefined>()
   const [history, setHistory] = useState<ChatMessage[]>([])
+  // Whose messages `history` holds: an agent's conversation shows them only when they are its own.
+  const [historyOf, setHistoryOf] = useState<string | undefined>()
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
@@ -278,11 +280,14 @@ export function App() {
 
   useEffect(() => {
     setNotice(undefined)
-    if (selectedId === undefined) {
-      setHistory([])
-      return
-    }
-    void window.perkos.chats.history(selectedId).then(setHistory)
+    // The messages on screen are one agent's. Another one is picked: the old ones go at once, and an answer that
+    // arrives late for an agent that is no longer the one picked is dropped.
+    setHistory([])
+    setHistoryOf(selectedId)
+    if (selectedId === undefined) return
+    let current = true
+    window.perkos.chats.history(selectedId).then(messages => { if (current) setHistory(messages) }, () => undefined)
+    return () => { current = false }
   }, [selectedId])
 
   useEffect(() => {
@@ -442,9 +447,10 @@ export function App() {
   // Switching business leaves the other business's agent and project behind.
   useEffect(() => {
     if (activeOrgId === '') return
-    setSelectedId(current => (bots.some(item => item.id === current && (item.orgId === undefined || item.orgId === activeOrgId)) ? current : bots.find(item => item.orgId === undefined || item.orgId === activeOrgId)?.id))
+    // Chat shows the agents of every business: the one picked there is not thrown out for working for another.
+    if (view !== 'chats') setSelectedId(current => (bots.some(item => item.id === current && (item.orgId === undefined || item.orgId === activeOrgId)) ? current : bots.find(item => item.orgId === undefined || item.orgId === activeOrgId)?.id))
     setProjectId(current => (projects.some(item => item.id === current && item.orgId === activeOrgId) ? current : undefined))
-  }, [activeOrgId, bots, projects])
+  }, [activeOrgId, bots, projects, view])
   useEffect(() => {
     if (loaded && view === 'project' && project === undefined) setView('projects')
   }, [view, project, loaded])
@@ -472,7 +478,7 @@ export function App() {
   }, [view, chatRow?.key, chatList, selectedId])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
-    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={selectedId === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
@@ -621,6 +627,12 @@ export function App() {
             onClose={() => setDialog(undefined)}
             onSaved={saved => {
               setDialog(undefined)
+              // Saved from Chat: the person stays there, on that agent, whatever business it works for.
+              if (view === 'chats') {
+                setChatKey(localKey(saved.id))
+                setSelectedId(saved.id)
+                return
+              }
               setSelectedId(saved.id)
               setView('chat')
             }}
@@ -669,7 +681,7 @@ export function App() {
               if (sparky === undefined) return
               window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
-            history={sparky !== undefined && selectedId === sparky.id ? history : []}
+            history={sparky !== undefined && historyOf === sparky.id ? history : []}
             live={sparky === undefined ? undefined : live[sparky.id]}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}

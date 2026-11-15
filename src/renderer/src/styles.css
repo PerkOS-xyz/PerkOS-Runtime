@@ -1235,8 +1235,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .rail-group-label { display: flex; align-items: center; gap: 8px; padding: 0 10px 8px; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); min-width: 0; }
 .rail-group-label .business-tile { border-radius: 5px; }
 .rail-group-label span:last-child { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rail-group .rail-tabs { margin-top: 0; padding-bottom: 0; border-bottom: 0; }
+.rail-group .rail-tabs { margin-top: 0; margin-bottom: 2px; padding-bottom: 0; border-bottom: 0; }
 .rail-tabs-home { margin: -10px 0 16px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+/* Chat, under the open business's sections and not one of them. */
+.rail-tabs-after { margin: 0 0 18px; padding-bottom: 0; border-bottom: 0; }
 .rail-fill { flex: 1; min-height: 12px; }
 
 /* ── rail: projects across nodes ─────────────────────────────────── */
@@ -1683,6 +1685,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .rail-tabs, .rail-tabs-home, .rail-group .rail-tabs { flex-direction: row; margin: 0; padding: 0; border: 0; gap: 2px; }
   .rail-tabs-home { flex: 1; }
   .rail-group .rail-tabs { flex: 2; }
+  .rail-tabs-after { flex: 1; }
   .rail-tab { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; padding: 6px 2px; font-size: 11px; border: 0; }
   .rail-tab svg { width: 20px; height: 20px; }
   .rail-tab[aria-current='page'] { background: transparent; }
@@ -2189,6 +2192,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   }
   .rail-toggle { display: flex; align-items: center; justify-content: center; flex: none; padding: 8px; margin-bottom: 18px; }
   .app .rail-tabs, .app .rail-tabs-home, .app .rail-group .rail-tabs { flex: none; flex-direction: column; margin: 0 0 16px; padding: 0; gap: 2px; border: 0; }
+  .app .rail-group .rail-tabs { margin-bottom: 2px; }
   .app .rail-group { display: flex; flex-direction: column; }
   .app .rail-tab { flex: none; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 10px; padding: 8px 10px; font-size: 14px; border: 1px solid transparent; }
   .app .rail-tab svg { width: 16px; height: 16px; }
@@ -2222,7 +2226,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .user-version-full { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-version-short { display: none; }
 .user-version:hover { color: var(--text-muted); }
-/* On a phone the bar gives its five places the same width, and the version is read in Settings, under Health. */
+/* On a phone the bar gives its six places the same width, and the version is read in Settings, under Health. */
 @media (max-width: 720px) {
   .rail-tabs-home { flex: 2; }
   .user-version { display: none; }
@@ -2485,6 +2489,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .app[data-rail-minimized='true'] .rail-head { flex-direction: column; align-items: center; gap: 0; }
   .app[data-rail-minimized='true'] .rail-minimize { width: 100%; height: 34px; margin: 0 0 18px; border-color: var(--line); }
   .app[data-rail-minimized='true'] .rail-tabs, .app[data-rail-minimized='true'] .rail-tabs-home { margin: 0 0 16px; padding: 0; border: 0; }
+  .app[data-rail-minimized='true'] .rail-group .rail-tabs { margin-bottom: 2px; }
   .app[data-rail-minimized='true'] .user-pop { left: 0; right: auto; min-width: 220px; }
   .app[data-rail-minimized='true'] .rail .wordmark { display: flex; justify-content: flex-start; gap: 0; width: 43px; margin: -6px auto 12px; padding: 6px 0; overflow: hidden; }
   .app[data-rail-minimized='true'] .rail .wordmark img { flex: none; max-width: none; }
