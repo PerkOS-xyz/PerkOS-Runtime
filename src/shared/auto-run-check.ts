@@ -72,10 +72,17 @@ export function autoRunProblems(project: Pick<Project, 'review' | 'merger'>, tas
     const reviewers = withRole.filter(({ agent }) => canReview(agent))
     if (withRole.length === 0) problems.push({ text: 'No reviewer agent is on any computer that is on.', fix: 'Add an agent with the role reviewer, turn on a computer that has one, or choose to review yourself in Project settings.' })
     // The role alone is not enough: every review would end unanswered, with the task waiting for the person.
-    else if (reviewers.length === 0) problems.push({
-      text: withRole.length === 1 ? `${withRole[0]!.agent.name} is the reviewer, and what it runs on cannot review.` : 'No reviewer agent runs on something that can review.',
-      fix: 'A review runs with no commands and no file writes, which not every subscription can promise. Change what a reviewer runs on, add a reviewer that runs on something else, or choose to review yourself in Project settings.',
-    })
+    else if (reviewers.length === 0) {
+      // A reviewer that can, on a computer that is off: turning it on changes nothing else.
+      const away = computers.filter(computer => computer.offline && computer.agents.some(agent => isReviewer(agent) && canReview(agent)))
+      const how = 'A review runs with no commands and no file writes, which not every subscription can promise.'
+      if (away.length > 0) problems.push({ text: 'No reviewer agent that can review is on a computer that is on.', fix: `${how} Turn on ${away.map(computer => computer.short).join(' or ')}, change what a reviewer runs on, or choose to review yourself in Project settings.` })
+      // This window sees the computers linked to this one. The work service also reaches a reviewer through another computer.
+      else problems.push({
+        text: withRole.length === 1 ? `${withRole[0]!.agent.name} is the only reviewer this computer can see, and what it runs on cannot review.` : 'No reviewer this computer can see runs on something that can review.',
+        fix: `${how} Change what a reviewer runs on, add a reviewer that runs on something else, or choose to review yourself in Project settings. If a reviewer works on a computer this one reaches only through another, turn the board on anyway.`,
+      })
+    }
     else {
       // A reviewer never reviews its own work.
       const own = open.filter(task => reviewers.every(({ computer, agent }) => agent.id === task.agentId && computer.nodeId === (task.ownerNode ?? computers.find(each => each.local)?.nodeId)))
