@@ -82,6 +82,8 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
       if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
       else if (event.type === 'node/reset') readRemote(event.nodeId)
       else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
+      // A linked computer that was off when its projects were read has them now: read them again.
+      else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online) readRemote(event.nodeId)
     })
     return () => {
       off()
