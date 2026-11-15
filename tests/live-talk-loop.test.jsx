@@ -167,7 +167,9 @@ it('goes back to listening when the answer was stopped', async () => {
 })
 
 it('lets the person write while it is on, and offers nothing where the computer cannot listen', async () => {
-  await show([])
+  await show([], undefined, { foot: <i data-probe="foot" /> })
+  // What a page puts inside the box sits in it, under the words.
+  expect(container.querySelector('.composer-box[data-foot="true"] > .composer-foot > [data-probe="foot"]')).not.toBeNull()
   await press(button('Live conversation'))
   const box = container.querySelector('textarea')
   await act(async () => {

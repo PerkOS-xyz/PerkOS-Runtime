@@ -111,7 +111,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, dock, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -126,6 +126,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   lead?: ReactNode
   /** What sits just above the box to write in, such as quick starts. */
   above?: ReactNode
+  /** What sits inside the box to write in, under the words, such as what the agent thinks with. */
+  foot?: ReactNode
   /** A panel between the conversation and the box to write in, such as a terminal. */
   dock?: ReactNode
   /** Offered on approvals: let the agent reach the whole computer for the rest of the chat. */
@@ -258,7 +260,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
       <div className="composer" data-compact={compact}>
         {above}
         {line !== '' && <p className="live-line" role="status" data-phase={talk.state.phase}>{line}</p>}
-        <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined}>
+        <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
           <textarea
             rows={1}
             value={draft}
@@ -286,6 +288,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           {live !== undefined
             ? <button type="button" className="ghost" onClick={onStop}>Stop</button>
             : <button type="button" className="primary" onClick={send} disabled={draft.trim() === ''}>Send</button>}
+          {foot !== undefined && <div className="composer-foot">{foot}</div>}
         </div>
       </div>
     </>

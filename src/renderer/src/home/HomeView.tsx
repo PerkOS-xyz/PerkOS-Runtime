@@ -1,11 +1,12 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
 import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, Plus, SquareKanban } from 'lucide-react'
-import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile } from '../../../shared/contract'
+import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
@@ -32,12 +33,14 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, bots, orgs, history, live, notice, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
   bots: Bot[]
   orgs: Org[]
+  /** What this computer can think with, for the switch in Sparky's box. */
+  runtimes: RuntimeStatus[]
   history: ChatMessage[]
   live: LiveTurn | undefined
   notice: string | undefined
@@ -46,6 +49,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
+  /** Switch what Sparky thinks with. Left out where it cannot be changed. */
+  onModel?: (runtime: string, model: string) => void
   onSend: (text: string) => void
   onNewProject: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
@@ -195,6 +200,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               empty={null}
               liveTalk
               onTalk={setTalkPhase}
+              foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               onSend={say}
               onStop={() => void window.perkos.chats.stop(sparky.id)}
               above={alone ? undefined : starts}
