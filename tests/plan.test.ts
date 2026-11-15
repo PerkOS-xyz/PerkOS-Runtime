@@ -183,6 +183,30 @@ describe('a project\'s shared plan', () => {
     await ctx.fiber.dispose()
   })
 
+  it('refuses to approve a plan that was dropped or that a new draft replaced', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Design the booking page' }] })
+    const dropped = await ctx.plans.draft(project.id)
+    ctx.plans.discard(project.id, dropped.id)
+    expect(() => ctx.plans.approve(project.id, dropped.id, true)).toThrow('That plan was replaced or dropped. Look at the current one.')
+    // Nothing reached the board, and the board was not turned on.
+    expect(ctx.projects.board(project.id)).toEqual([])
+    expect(ctx.projects.project(project.id)?.autoRun).not.toBe(true)
+
+    const first = await ctx.plans.draft(project.id)
+    draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Add the booking API' }] })
+    const second = await ctx.plans.draft(project.id)
+    expect(() => ctx.plans.approve(project.id, first.id, true)).toThrow('That plan was replaced or dropped. Look at the current one.')
+    expect(ctx.projects.board(project.id)).toEqual([])
+    expect(ctx.projects.project(project.id)?.autoRun).not.toBe(true)
+    // The plan that is waiting still goes on the board, and approving it again adds nothing.
+    expect(ctx.plans.approve(project.id, second.id, false).state).toBe('materialized')
+    expect(ctx.projects.board(project.id).map(task => task.name)).toEqual(['Add the booking API'])
+    expect(ctx.plans.approve(project.id, second.id, false).state).toBe('materialized')
+    await ctx.fiber.dispose()
+  })
+
   it('gives the same board without conflicts when two computers approve the same plan at once', async () => {
     const laptop = await core()
     const studio = await core()

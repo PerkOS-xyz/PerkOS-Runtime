@@ -271,6 +271,8 @@ export class Plans extends Service {
     const plan = this.read(projectId, planId)
     if (plan === undefined) throw new Error('That plan was replaced or dropped. Look at the current one.')
     if (plan.state !== 'materialized') {
+      // A plan the person dropped, or that a new draft replaced, is no longer the project's plan: it adds nothing.
+      if (this.pointer(projectId) !== planId) throw new Error('That plan was replaced or dropped. Look at the current one.')
       const scope = projectScope(projectId)
       // One step and one value per field, so two computers approving at once write the same thing.
       this.ctx.db.transaction(() => {

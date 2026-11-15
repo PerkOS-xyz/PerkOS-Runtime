@@ -381,7 +381,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           setClosingCycle(false)
           void window.perkos.projects.closeCycle(project.id, current).catch(failure => setError(String(failure)))
         }} />}
-      {planning && <PlanDialog project={project} agents={agents} crews={crews} onClose={() => setPlanning(false)} />}
+      {planning && <PlanDialog project={project} agents={agents} crews={crews} board={cycleTasks(project, tasks)} onClose={() => setPlanning(false)} />}
     </main>
   )
 }
