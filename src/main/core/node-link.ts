@@ -158,9 +158,10 @@ export class NodeLink {
    * Ask the other computer for a ticket that opens one connection. The token goes in a header and never in the
    * address, where logs would keep it.
    * @returns the ticket; the token for a computer on a version that has no tickets yet; `unpaired` when that
-   *   computer no longer knows this one; undefined when it did not answer.
+   *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
+   *   did not answer.
    */
-  private async admission(): Promise<{ ticket: string } | { token: string } | 'unpaired' | undefined> {
+  private async admission(): Promise<{ ticket: string } | { token: string } | { refused: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', this.url)
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
     const answer = await fetch(page, {
@@ -173,7 +174,7 @@ export class NodeLink {
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
-    if (answer.status === 403 && body.proof === true && typeof body.error === 'string') this.on.refused?.(body.error)
+    if (answer.status === 403 && body.proof === true && typeof body.error === 'string') return { refused: body.error }
     return answer.ok && typeof body.ticket === 'string' ? { ticket: body.ticket } : undefined
   }
 
@@ -187,7 +188,11 @@ export class NodeLink {
         this.stop()
         this.on.unpaired()
       } else if (key === undefined) this.schedule()
-      else this.dial(this.target(key), 'token' in key)
+      else if ('refused' in key) {
+        // Said only for the try that is still the link's: one that was stopped meanwhile has nothing to say.
+        this.on.refused?.(key.refused)
+        this.schedule()
+      } else this.dial(this.target(key), 'token' in key)
     })
   }
 

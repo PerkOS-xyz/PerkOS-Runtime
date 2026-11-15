@@ -346,7 +346,8 @@ export class Nodes extends Service {
     }
     const second = await this.ask(url, '/pair/account/finish', {
       challenge: shown.challenge,
-      proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000) }),
+      // `proves`: this computer will sign each connection with its key, so the other may keep the key and ask for it.
+      proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000), proves: true }),
     })
     const admitted = await second.json().catch(() => ({})) as Admitted
     if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
@@ -635,8 +636,9 @@ export class Nodes extends Service {
       },
     }, {
       ...this.config.link,
-      // Signed with this computer's key, when it has one: a computer that let this one in by the account asks for it.
-      prove: async request => this.ctx.get('account')?.proof(request),
+      // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
+      // in by the account asks for it.
+      prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),
     })
     this.links.set(nodeId, link)
     link.start()

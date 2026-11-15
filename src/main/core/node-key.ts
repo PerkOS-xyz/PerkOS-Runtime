@@ -70,6 +70,11 @@ export interface ProofFor {
   url: string
   /** The access token the request carries, when it carries one: the proof then names it. */
   accessToken?: string
+  /**
+   * Who the proof is for, when it is for another computer of the person: that computer's node id. A proof this
+   * computer makes for one linked computer is then of no use at another, which would otherwise take it too.
+   */
+  for?: string
 }
 
 /** This computer's key: what proves a request came from it. */
@@ -110,6 +115,7 @@ export class NodeKey {
       jti: randomUUID(),
       iat: Math.floor(Date.now() / 1000),
       ...(request.accessToken === undefined ? {} : { ath: createHash('sha256').update(request.accessToken).digest('base64url') }),
+      ...(request.for === undefined ? {} : { aud: request.for }),
     })}`
     return `${body}.${sign('sha256', Buffer.from(body), { key: this.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
   }
