@@ -92,6 +92,8 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     project.goal === '' ? '' : `Project goal: ${project.goal}`,
     `Your task: ${task.name}`,
     task.prompt === '' ? '' : `What to do: ${task.prompt}`,
+    // The reviewer judges the work against this, so the builder reads it too.
+    task.acceptance === undefined || task.acceptance.trim() === '' ? '' : `Done when: ${task.acceptance}`,
     task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.knowledge ?? '',
