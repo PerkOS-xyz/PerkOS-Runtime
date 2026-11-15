@@ -191,6 +191,8 @@ const NAMES: Array<[string, string, string?]> = [
   ['Start a new project', 'src/renderer/src/home/HomeView.tsx'],
   ['What needs me today?', 'src/renderer/src/home/HomeView.tsx'],
   ['What can you do?', 'src/renderer/src/home/HomeView.tsx'],
+  ['Start a project', 'src/renderer/src/home/HomeView.tsx', "'Start a project'"],
+  ['Add an agent', 'src/renderer/src/home/HomeView.tsx'],
   ['Our conversation', 'src/renderer/src/home/HomeView.tsx'],
   ['Map and notes', 'src/renderer/src/home/HomeView.tsx'],
   ['Waiting for your review', 'src/renderer/src/home/HomeView.tsx'],
