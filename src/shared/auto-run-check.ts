@@ -4,6 +4,7 @@
  * what to do about it, so the board is never left starting work that cannot finish.
  */
 import type { Project, Task } from './contract'
+import { supportsReview } from './review'
 
 /** A computer of the project as the window sees it. */
 export interface CheckComputer {
@@ -12,7 +13,8 @@ export interface CheckComputer {
   short: string
   local: boolean
   offline: boolean
-  agents: ReadonlyArray<{ id: string; name: string; role: string }>
+  /** `runtime` is what the agent runs on; left out when this window does not know it. */
+  agents: ReadonlyArray<{ id: string; name: string; role: string; runtime?: string }>
 }
 
 export interface AutoRunProblem {
@@ -51,6 +53,8 @@ export function beyondAnAgent(text: string): BeyondAnAgent[] {
 
 const named = (tasks: readonly CheckTask[]): string[] => tasks.map(task => task.code ?? task.name)
 const isReviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
+/** The work service gives a review only to an agent whose runtime can do one; an agent this window knows no runtime of is taken as able. */
+const canReview = (agent: { runtime?: string }): boolean => agent.runtime === undefined || supportsReview(agent.runtime)
 
 /**
  * @param project - the project and its review and merge settings.
@@ -64,8 +68,14 @@ export function autoRunProblems(project: Pick<Project, 'review' | 'merger'>, tas
   const on = computers.filter(computer => !computer.offline)
 
   if (project.review === 'reviewer') {
-    const reviewers = on.flatMap(computer => computer.agents.filter(isReviewer).map(agent => ({ computer, agent })))
-    if (reviewers.length === 0) problems.push({ text: 'No reviewer agent is on any computer that is on.', fix: 'Add an agent with the role reviewer, turn on a computer that has one, or choose to review yourself in Project settings.' })
+    const withRole = on.flatMap(computer => computer.agents.filter(isReviewer).map(agent => ({ computer, agent })))
+    const reviewers = withRole.filter(({ agent }) => canReview(agent))
+    if (withRole.length === 0) problems.push({ text: 'No reviewer agent is on any computer that is on.', fix: 'Add an agent with the role reviewer, turn on a computer that has one, or choose to review yourself in Project settings.' })
+    // The role alone is not enough: every review would end unanswered, with the task waiting for the person.
+    else if (reviewers.length === 0) problems.push({
+      text: withRole.length === 1 ? `${withRole[0]!.agent.name} is the reviewer, and what it runs on cannot review.` : 'No reviewer agent runs on something that can review.',
+      fix: 'A review runs with no commands and no file writes, which not every subscription can promise. Change what a reviewer runs on, add a reviewer that runs on something else, or choose to review yourself in Project settings.',
+    })
     else {
       // A reviewer never reviews its own work.
       const own = open.filter(task => reviewers.every(({ computer, agent }) => agent.id === task.agentId && computer.nodeId === (task.ownerNode ?? computers.find(each => each.local)?.nodeId)))

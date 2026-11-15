@@ -43,6 +43,12 @@ export function diffSize(diff: string): string {
   return `${files} ${files === 1 ? 'file' : 'files'}, +${added}/-${removed} ${added + removed === 1 ? 'line' : 'lines'}`
 }
 
+/**
+ * Whether an agent on this runtime can review: a review runs with no commands and no file writes, and only these
+ * can promise that. Codex has no such mode.
+ */
+export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)
+
 /** Review turn deadlines by runtime, in milliseconds. */
 export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000, 'claude-code': 300_000, default: 120_000 }
 
