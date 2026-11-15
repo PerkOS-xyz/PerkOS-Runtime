@@ -70,6 +70,9 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     await act(async () => root.render(<AppShell {...props} railExpanded={false}><main>Board</main></AppShell>))
     expect(host.querySelector('.app').dataset.railExpanded).toBe('false')
     expect(host.querySelector('.frame > main').textContent).toBe('Board')
+    // The PerkOS mark is the first thing in the sidebar, so it sits at the top left; the rail of icons keeps it.
+    expect(host.querySelector('.rail').firstElementChild.className).toBe('wordmark')
+    expect(readFileSync('src/renderer/src/styles.css', 'utf8')).not.toMatch(/data-rail-expanded='false'\] \.rail :is\(\.wordmark/)
     await act(async () => host.querySelector('.rail-toggle').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(true)
     await act(async () => host.querySelector('.wordmark').click())
