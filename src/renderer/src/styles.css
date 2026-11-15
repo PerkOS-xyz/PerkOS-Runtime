@@ -2486,6 +2486,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 /* The notes keep their own buttons clear of the fold's corner. */
 .home-map .kn { padding-top: 52px; }
 @media (max-width: 720px) {
-  .stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr); }
+  /* A narrow window has no knowledge side: Home is one column whatever was chosen in a wider one. */
+  .stage.home[data-knowledge='closed'], .stage.home[data-alone='true'][data-knowledge='open'] { grid-template-columns: minmax(0, 1fr); }
+  .home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 0; }
   .home-map-rail { display: none; }
 }
