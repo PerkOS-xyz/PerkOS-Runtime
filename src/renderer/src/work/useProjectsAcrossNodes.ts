@@ -38,6 +38,10 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     return window.perkos.onEvent(event => { if (event.type === 'computer-name') setLocalName(event.name) })
   }, [])
 
+  // The computers linked from here: only they can be asked for their projects.
+  const linked = useRef(new Set<string>())
+  linked.current = new Set(nodes.map(node => node.id))
+
   // One pending refresh per source, so a burst of events reads once.
   const localTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const remoteTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
@@ -82,8 +86,9 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
       if (AFFECTS_OVERVIEW.has(event.type)) readLocal()
       else if (event.type === 'node/reset') readRemote(event.nodeId)
       else if (event.type === 'node/event' && AFFECTS_OVERVIEW.has(event.event.type)) readRemote(event.nodeId)
-      // A linked computer that was off when its projects were read has them now: read them again.
-      else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online) readRemote(event.nodeId)
+      // A linked computer that was off when its projects were read has them now: read them again. A computer that
+      // only links into this one says it is online too, and it cannot be asked.
+      else if (event.type === 'node/event' && event.event.type === 'activity/link' && event.event.online && linked.current.has(event.nodeId)) readRemote(event.nodeId)
     })
     return () => {
       off()

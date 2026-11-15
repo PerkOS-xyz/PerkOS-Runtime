@@ -67,6 +67,11 @@ it('reads a linked computer\'s projects again when it comes online', async () =>
   act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: true } }))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
   expect(asked()).toBe(before + 1)
+  // A computer that links into this one, and is not linked from here, cannot be asked: it is not.
+  act(() => listener({ type: 'node/event', nodeId: 'laptop', event: { type: 'activity/link', online: true } }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)) })
+  expect(window.perkos.nodes.call.mock.calls.some(([id]) => id === 'laptop')).toBe(false)
+  expect(asked()).toBe(before + 1)
 })
 it('reloads the linked version when its event stream resets after restart', async () => {
   const container = await mount()
