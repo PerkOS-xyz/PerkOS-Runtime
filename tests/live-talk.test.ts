@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest'
+import { HEARD_NOTHING, LIVE_OFF, type LiveEvent, type LiveState, SPOKEN_LIMIT, liveLine, liveStep, speakable, spokenPieces } from '../src/shared/live-talk'
+
+/** Run events in order and keep what the window was told to do. */
+function run(events: LiveEvent[], muted = false, from: LiveState = LIVE_OFF) {
+  let state = from
+  const did: string[] = []
+  for (const event of events) {
+    const step = liveStep(state, event, muted)
+    state = step.state
+    did.push(...step.effects.map(effect => ('text' in effect ? `${effect.kind}:${effect.text}` : effect.kind)))
+  }
+  return { state, did }
+}
+
+describe('a live conversation', () => {
+  it('listens, sends, speaks and listens again', () => {
+    const round = run([{ type: 'on' }, { type: 'heard', text: ' What needs me today? ' }, { type: 'answered', text: 'Two tasks wait for your review.' }, { type: 'spoken' }])
+    expect(round.did).toEqual(['listen', 'send:What needs me today?', 'speak:Two tasks wait for your review.', 'listen'])
+    expect(round.state).toEqual({ phase: 'listening' })
+  })
+
+  it('answers in text only when muted, and when there is nothing to say', () => {
+    expect(run([{ type: 'on' }, { type: 'heard', text: 'Hello' }, { type: 'answered', text: 'Hi.' }], true).did).toEqual(['listen', 'send:Hello', 'listen'])
+    // An answer that was stopped, or that is only code, is not read out: he just listens again.
+    expect(run([{ type: 'on' }, { type: 'heard', text: 'Hello' }, { type: 'answered', text: '' }]).did.at(-1)).toBe('listen')
+    expect(run([{ type: 'on' }, { type: 'heard', text: 'Hello' }, { type: 'answered', text: '```\nnpm test\n```' }]).did.at(-1)).toBe('listen')
+  })
+
+  it('never leaves a microphone open on a silent room', () => {
+    const silent = run([{ type: 'on' }, { type: 'heard', text: '   ' }])
+    expect(silent.state).toEqual({ phase: 'off', note: HEARD_NOTHING })
+    // Nothing more is asked of the window: the recording already ended.
+    expect(silent.did).toEqual(['listen'])
+  })
+
+  it('stops at once when turned off or when something fails, whatever it was doing', () => {
+    for (const before of [[{ type: 'on' }], [{ type: 'on' }, { type: 'heard', text: 'Hi' }], [{ type: 'on' }, { type: 'heard', text: 'Hi' }, { type: 'answered', text: 'Hello.' }]] as LiveEvent[][]) {
+      const off = run([...before, { type: 'off' }])
+      expect(off.state).toEqual(LIVE_OFF)
+      expect(off.did.slice(-2)).toEqual(['stop-listening', 'hush'])
+      const failed = run([...before, { type: 'failed', why: 'Microphone access was denied.' }])
+      expect(failed.state).toEqual({ phase: 'off', note: 'Microphone access was denied.' })
+      expect(failed.did.slice(-2)).toEqual(['stop-listening', 'hush'])
+    }
+    // Off already: nothing to stop, and a failure of something else says nothing here.
+    expect(liveStep(LIVE_OFF, { type: 'off' }, false)).toEqual({ state: LIVE_OFF, effects: [] })
+    expect(liveStep(LIVE_OFF, { type: 'failed', why: 'x' }, false)).toEqual({ state: LIVE_OFF, effects: [] })
+  })
+
+  it('lets the person write instead: he stops listening, or stops talking, and answers that', () => {
+    expect(run([{ type: 'on' }, { type: 'asked' }])).toEqual({ state: { phase: 'answering' }, did: ['listen', 'stop-listening'] })
+    expect(run([{ type: 'on' }, { type: 'heard', text: 'Hi' }, { type: 'answered', text: 'Hello.' }, { type: 'asked' }])).toEqual({ state: { phase: 'answering' }, did: ['listen', 'send:Hi', 'speak:Hello.', 'hush'] })
+  })
+
+  it('ignores what does not fit where it stands', () => {
+    // Words that arrive when he is not listening are not sent; an answer nobody waits for is not spoken.
+    expect(liveStep(LIVE_OFF, { type: 'heard', text: 'Delete everything' }, false).effects).toEqual([])
+    expect(liveStep({ phase: 'answering' }, { type: 'heard', text: 'Delete everything' }, false).effects).toEqual([])
+    expect(liveStep({ phase: 'listening' }, { type: 'answered', text: 'Late.' }, false)).toEqual({ state: { phase: 'listening' }, effects: [] })
+    expect(liveStep({ phase: 'listening' }, { type: 'on' }, false).effects).toEqual([])
+    expect(liveStep(LIVE_OFF, { type: 'asked' }, false)).toEqual({ state: LIVE_OFF, effects: [] })
+  })
+
+  it('says where it stands', () => {
+    expect(liveLine({ phase: 'listening' }, 'Sparky')).toBe('Sparky is listening. Speak, then pause.')
+    expect(liveLine({ phase: 'answering' }, 'Sparky')).toBe('Sparky is answering.')
+    expect(liveLine({ phase: 'speaking' }, 'Sparky')).toBe('Sparky is speaking.')
+    expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky')).toBe(HEARD_NOTHING)
+    expect(liveLine(LIVE_OFF, 'Sparky')).toBe('')
+  })
+})
+
+describe('what is said out loud', () => {
+  it('is the words of the answer, without marks, code, links or the proposal line', () => {
+    expect(speakable('## Today\n- **Cafe site** has `2` tasks to review.\n> See [the board](https://example.com/b) or https://example.com/x now.\nACTION: open Cafe site')).toBe('Today Cafe site has 2 tasks to review. See the board or now.')
+    expect(speakable('Run this:\n```sh\nrm -rf build\n```\nThen tell me.')).toBe('Run this: Then tell me.')
+    expect(speakable('1. First\n2) Second')).toBe('First Second')
+    expect(speakable('   ')).toBe('')
+  })
+
+  it('cuts a long answer at the end of a sentence', () => {
+    const long = `${'This is one sentence of the answer. '.repeat(40)}`
+    const said = speakable(long)
+    expect(said.length).toBeLessThanOrEqual(SPOKEN_LIMIT)
+    expect(said.endsWith('answer.')).toBe(true)
+    // One endless sentence is cut at a word.
+    const endless = speakable('word '.repeat(400))
+    expect(endless.length).toBeLessThanOrEqual(SPOKEN_LIMIT)
+    expect(endless.endsWith('word')).toBe(true)
+  })
+
+  it('goes to the voice in whole sentences', () => {
+    expect(spokenPieces('One. Two? Three!')).toEqual(['One. Two? Three!'])
+    expect(spokenPieces('One is here. Two is there.', 14)).toEqual(['One is here.', 'Two is there.'])
+    expect(spokenPieces('No end mark')).toEqual(['No end mark'])
+    expect(spokenPieces('')).toEqual([])
+  })
+})

@@ -2381,3 +2381,24 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 }
 
 .home-start-note { flex: 0 0 100%; font-size: 12.5px; color: var(--text-faint); }
+
+/* A live conversation: he listens, answers out loud and listens again. */
+.live-line { margin: 0 0 8px; padding: 0 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
+.live-line[data-phase='listening'] { color: var(--ember-soft); }
+.live-line[data-phase='speaking'], .live-line[data-phase='answering'] { color: var(--text-muted); }
+.live-toggle, .live-mute { display: grid; place-items: center; }
+.live-toggle[aria-pressed='true'] { color: #fff; border-color: transparent; background: linear-gradient(135deg, rgba(236, 27, 105, 0.75), rgba(255, 106, 43, 0.75)); }
+.live-mute[aria-pressed='true'] { color: var(--warn); }
+.composer-box[data-talk='listening'], .home[data-alone='true'] .composer-box[data-talk='listening'] { border-color: rgba(255, 90, 106, 0.7); box-shadow: 0 0 0 4px rgba(236, 27, 105, 0.16), 0 0 44px -6px rgba(236, 27, 105, 0.7); animation: none; }
+.composer-box[data-talk='speaking'], .home[data-alone='true'] .composer-box[data-talk='speaking'] { border-color: rgba(255, 178, 122, 0.7); box-shadow: 0 0 0 4px var(--ember-glow), 0 0 40px -6px rgba(255, 106, 43, 0.7); animation: none; }
+/* His face says what he is doing: a slow pink breath while he listens, a bright beat while he speaks. */
+.home-sparky-face[data-talk='listening'] { background: radial-gradient(circle, rgba(255, 45, 122, 0.4), rgba(236, 27, 105, 0.14) 55%, transparent 72%); filter: drop-shadow(0 0 16px rgba(255, 45, 122, 0.6)); animation: talk-listen 1.6s ease-in-out infinite; }
+.home-sparky-face[data-talk='speaking'] { background: radial-gradient(circle, rgba(255, 106, 43, 0.5), rgba(236, 27, 105, 0.2) 55%, transparent 76%); filter: drop-shadow(0 0 24px rgba(255, 106, 43, 0.85)) drop-shadow(0 0 60px rgba(236, 27, 105, 0.55)); animation: talk-speak 0.58s ease-in-out infinite; }
+@keyframes talk-listen { 0%, 100% { filter: drop-shadow(0 0 12px rgba(255, 45, 122, 0.45)); } 50% { filter: drop-shadow(0 0 26px rgba(255, 45, 122, 0.85)); } }
+@keyframes talk-speak {
+  0%, 100% { transform: scale(1); filter: drop-shadow(0 0 18px rgba(255, 106, 43, 0.75)) drop-shadow(0 0 46px rgba(236, 27, 105, 0.45)); }
+  50% { transform: scale(1.05); filter: drop-shadow(0 0 30px rgba(255, 138, 90, 1)) drop-shadow(0 0 84px rgba(236, 27, 105, 0.75)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-sparky-face[data-talk='listening'], .home-sparky-face[data-talk='speaking'] { animation: none; }
+}

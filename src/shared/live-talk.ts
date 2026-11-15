@@ -1,0 +1,117 @@
+/**
+ * A live conversation with Sparky, as rules and no browser: he listens, what the person said is sent, he answers,
+ * the answer is spoken unless he is muted, and he listens again. It goes on until the person turns it off, until
+ * a whole round passes with nothing heard, or until something fails. Nothing here touches a microphone or a voice:
+ * each step says what should happen next, and the window does it.
+ */
+import { withoutAction } from './sparky-actions'
+
+/** Where a live conversation stands. */
+export type LivePhase = 'off' | 'listening' | 'answering' | 'speaking'
+
+export interface LiveState {
+  phase: LivePhase
+  /** Why it stopped, when it stopped on its own. */
+  note?: string
+}
+
+export type LiveEvent =
+  /** The person turned it on or off. */
+  | { type: 'on' }
+  | { type: 'off' }
+  /** A round of listening ended with these words; none when nothing was said. */
+  | { type: 'heard'; text: string }
+  /** The person sent something by hand while it was on. */
+  | { type: 'asked' }
+  /** The answer is whole; empty when it was stopped or never came. */
+  | { type: 'answered'; text: string }
+  /** The answer was said to the end. */
+  | { type: 'spoken' }
+  | { type: 'failed'; why: string }
+
+/** What the window does after a step. */
+export type LiveEffect =
+  | { kind: 'listen' }
+  | { kind: 'stop-listening' }
+  | { kind: 'send'; text: string }
+  | { kind: 'speak'; text: string }
+  | { kind: 'hush' }
+
+export const LIVE_OFF: LiveState = { phase: 'off' }
+
+/** Said when a whole round of listening heard nothing. */
+export const HEARD_NOTHING = 'Sparky heard nothing, so he stopped listening.'
+
+/** The longest answer said out loud, in characters. The rest stays on the page. */
+export const SPOKEN_LIMIT = 700
+
+/**
+ * One step of a live conversation.
+ * @param muted - Sparky answers in text only.
+ * @returns the state after the event and what the window does about it. An event that does not fit the state changes nothing.
+ */
+export function liveStep(state: LiveState, event: LiveEvent, muted: boolean): { state: LiveState; effects: LiveEffect[] } {
+  const same = { state, effects: [] }
+  if (event.type === 'off') return state.phase === 'off' ? { state: LIVE_OFF, effects: [] } : { state: LIVE_OFF, effects: [{ kind: 'stop-listening' }, { kind: 'hush' }] }
+  if (event.type === 'failed') return state.phase === 'off' ? same : { state: { phase: 'off', note: event.why }, effects: [{ kind: 'stop-listening' }, { kind: 'hush' }] }
+  if (event.type === 'on') return state.phase === 'off' ? { state: { phase: 'listening' }, effects: [{ kind: 'listen' }] } : same
+  if (state.phase === 'listening') {
+    if (event.type === 'heard') {
+      const text = event.text.trim()
+      // A round with nothing in it ends the conversation: a microphone is never left open on a silent room.
+      return text === '' ? { state: { phase: 'off', note: HEARD_NOTHING }, effects: [] } : { state: { phase: 'answering' }, effects: [{ kind: 'send', text }] }
+    }
+    if (event.type === 'asked') return { state: { phase: 'answering' }, effects: [{ kind: 'stop-listening' }] }
+    return same
+  }
+  if (state.phase === 'answering' && event.type === 'answered') {
+    const text = muted ? '' : speakable(event.text)
+    return text === '' ? { state: { phase: 'listening' }, effects: [{ kind: 'listen' }] } : { state: { phase: 'speaking' }, effects: [{ kind: 'speak', text }] }
+  }
+  if (state.phase === 'speaking') {
+    if (event.type === 'spoken') return { state: { phase: 'listening' }, effects: [{ kind: 'listen' }] }
+    // The person wrote over him: he stops talking and answers that.
+    if (event.type === 'asked') return { state: { phase: 'answering' }, effects: [{ kind: 'hush' }] }
+  }
+  return same
+}
+
+/**
+ * An answer as it is said out loud: its words, without the marks a model writes around them, without code, and
+ * without the line that proposes an action.
+ * @returns what to say, cut at the end of a sentence when the answer is long; empty when there is nothing to say.
+ */
+export function speakable(answer: string): string {
+  const plain = withoutAction(answer)
+    .replace(/```[\s\S]*?(```|$)/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[*-]\s+|\d+[.)]\s+)/gm, '')
+    .replace(/[*_~|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (plain.length <= SPOKEN_LIMIT) return plain
+  const head = plain.slice(0, SPOKEN_LIMIT)
+  const end = Math.max(head.lastIndexOf('. '), head.lastIndexOf('? '), head.lastIndexOf('! '))
+  return end > SPOKEN_LIMIT / 2 ? head.slice(0, end + 1) : head.slice(0, head.lastIndexOf(' ')).trim()
+}
+
+/** The answer in pieces a voice says one after another: whole sentences, none very long. */
+export function spokenPieces(text: string, longest = 220): string[] {
+  const pieces: string[] = []
+  for (const sentence of text.match(/[^.!?]+[.!?]*\s*/g) ?? []) {
+    const last = pieces.at(-1)
+    if (last !== undefined && last.length + sentence.length <= longest) pieces[pieces.length - 1] = last + sentence
+    else pieces.push(sentence)
+  }
+  return pieces.map(piece => piece.trim()).filter(piece => piece !== '')
+}
+
+/** What the person reads while it is on. */
+export function liveLine(state: LiveState, name: string): string {
+  if (state.phase === 'listening') return `${name} is listening. Speak, then pause.`
+  if (state.phase === 'answering') return `${name} is answering.`
+  if (state.phase === 'speaking') return `${name} is speaking.`
+  return state.note ?? ''
+}
