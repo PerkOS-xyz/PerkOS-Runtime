@@ -319,6 +319,33 @@ it('keeps an agent of a linked computer picked while that computer does not list
   expect(shown().dataset.conversation).toBe('sparky')
   expect(chatRows()[0].getAttribute('aria-current')).toBe('true')
 })
+it('goes to Settings and to Sparky on Home when a menu of the app asks, and not during the first run', async () => {
+  let go
+  window.runtimeLifecycle = { onQuit: () => () => {}, answer: () => {}, onGo: listener => { go = listener; return () => {} } }
+  const current = () => container.querySelector('.rail-tab[aria-current="page"]')?.textContent ?? ''
+  try {
+    await start()
+    expect(current()).toContain('Home')
+    await act(async () => { go('settings') })
+    // Settings is no section of the sidebar: none is marked, and the user menu is.
+    expect(current()).toBe('')
+    await act(async () => { go('help') })
+    expect(current()).toContain('Home')
+    await act(async () => { go('elsewhere') })
+    expect(current()).toContain('Home')
+
+    // The first run has no Settings to show yet: a menu asked for is left alone, and the app opens on Home after it.
+    act(() => root.unmount()); root = undefined
+    profileSays = { name: 'Person', introduced: false }
+    await start()
+    await act(async () => { go('settings') })
+    expect(container.querySelector('[data-names]')).not.toBeNull()
+    await act(async () => { container.querySelector('[data-names]').click() })
+    expect(current()).toContain('Home')
+  } finally {
+    delete window.runtimeLifecycle
+  }
+})
 it('shows Chat under the sections of the open business, outside its group', async () => {
   await openChat()
   const tab = [...container.querySelectorAll('.rail-tab')].find(each => each.textContent.includes('Chat'))

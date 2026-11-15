@@ -536,6 +536,15 @@ export function App() {
     setSettingsTab(tab)
     setView('settings')
   }
+  // The app's menus lead here: Settings on the tab last seen, and Help to Sparky on Home, the help this app has.
+  // Not during the first run, which has no Settings to show yet.
+  const fromMenu = useRef<(place: string) => void>(() => undefined)
+  fromMenu.current = place => {
+    if (screen !== 'app') return
+    if (place === 'settings') openSettings(settingsTab)
+    if (place === 'help') { setHomeVisit(visit => visit + 1); setView('home') }
+  }
+  useEffect(() => window.runtimeLifecycle?.onGo?.(place => fromMenu.current(place)), [])
 
   if (screen !== 'app') {
     return (

@@ -8,13 +8,14 @@ import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
+import { applicationMenu, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
@@ -164,8 +165,16 @@ async function main(): Promise<void> {
   }
   ctx.nodes.publishVersion()
 
+  // The menu bar and the icon's menu lead to the same places in the window.
+  const go = (place: MenuPlace): void => {
+    showPrimary()
+    window.webContents.send('perkos:go', place)
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu(process.platform, go)))
+
   keepRunning(window, {
     icon,
+    places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
     dispose: async () => {

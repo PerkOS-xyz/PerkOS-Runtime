@@ -17,13 +17,13 @@ vi.mock('electron', async () => {
 import { app, ipcMain, type BrowserWindow } from 'electron'
 import { keepRunning } from '../src/main/lifecycle'
 
-function setup(count = 1) {
+function setup(count = 1, places?: Array<{ label: string }>) {
   const window = Object.assign(new EventEmitter(), {
     webContents: { send: vi.fn() }, hide: vi.fn(), show: vi.fn(), focus: vi.fn(),
     isMinimized: () => false, restore: vi.fn(),
   })
   const dispose = vi.fn(async () => {})
-  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, dispose })
+  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, dispose, ...(places === undefined ? {} : { places }) })
   return { window, dispose }
 }
 function emitQuit() {
@@ -37,6 +37,12 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 describe('desktop background lifecycle', () => {
+  it('lists the places it is given in the icon\'s menu, between Open and Quit', () => {
+    setup(0, [{ label: 'Settings' }, { label: 'Help' }])
+    expect((mocks.menu as Array<{ label?: string; type?: string }>).map(item => item.label ?? item.type)).toEqual(['PerkOS Runtime · idle', 'Open', 'Settings', 'Help', 'separator', 'Quit'])
+    setup(0)
+    expect((mocks.menu as Array<{ label?: string; type?: string }>).map(item => item.label ?? item.type)).toEqual(['PerkOS Runtime · idle', 'Open', 'separator', 'Quit'])
+  })
   it('hides on close without disposing the core or quitting and opens on Dock activation', () => {
     const { window, dispose } = setup()
     const event = { preventDefault: vi.fn() }
