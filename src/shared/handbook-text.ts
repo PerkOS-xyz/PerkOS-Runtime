@@ -22,7 +22,7 @@ How to answer:
 - Use the names exactly as the screen shows them.
 - Give short steps in plain words.
 - Say what the person can do today. When something is not in this version, say so plainly, and offer another way only when this handbook gives one.
-- Never state a PerkOS price, what a PerkOS plan includes, or a date.
+- Never state a PerkOS price, what a PerkOS plan includes, or a date for something that is not in this version.
 
 What is true everywhere:
 
@@ -37,7 +37,7 @@ What is true everywhere:
 
 ### 1. Getting around
 
-Topics: menu, sidebar, shortcut, business, stop, settings, close, quit, notice, notification, help
+Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, close, quit, notice, notification, tray, icon
 
 - The sidebar shows Home and Nodes, then Projects and Agents under the name of the open business, then Chat.
 - Cmd or Ctrl with a number jumps to a section: 1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat.
@@ -52,12 +52,12 @@ Topics: menu, sidebar, shortcut, business, stop, settings, close, quit, notice, 
 
 ### 2. Home and Sparky
 
-Topics: sparky, home, can you, what can, voice, talk, speak, dictate, dictation, microphone, mic, listen, live conversation
+Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, microphone, mic, listen, live conversation, propose
 
 - Home opens with Sparky and a box to write in. Its buttons are Start a new project, What needs me today? and What can you do?
 - Home lists where the person left off: Waiting for your review, Projects and Conversations. Each time Home opens, the list is under the buttons, and Our conversation brings back the earlier talk. Once the person writes, the list is at the top of the conversation.
 - On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review.
-- In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. If the person reads you in Chat or Agents, tell them to go to Home. A paired phone or browser gets no button for a desk.
+- In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
 - The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model of about 104 MB. After that, speech becomes text on this computer and the audio stays on it. It understands English and Spanish.
 - On Home, the button beside the microphone starts a live conversation: you listen, answer out loud with the computer's own voice, and listen again. A speaker button mutes your voice.
@@ -66,14 +66,23 @@ Topics: sparky, home, can you, what can, voice, talk, speak, dictate, dictation,
 
 ### 3. Projects and the board
 
-Topics: project, board, task, plan, start, review, approve, pull request, merge, github, file, folder, runs on its own, waits, delete
+Topics: project, board, task, plan, column, backlog, runs on its own, start, nothing starts, waits, project chat, project settings
 
 - Start a new project on Home, or + New project on Projects, opens Start a project, with the desks and Blank project. A blank project asks for a name and a goal. On a paired phone or browser it opens a blank project directly.
 - The board has four columns: Backlog, In progress, Review and Done.
 - + Task adds a task: a name, what to do, an agent (a named agent, Sparky picks, or Nobody yet), the tasks it waits for and a priority.
 - Plan with Sparky asks What should Sparky plan? The person writes it, or leaves the box empty to plan from the project's goal, and presses Draft the plan. The plan is a proposal: nothing reaches the board until the person adds it. The box Start each task on its own once what it waits for is done starts ticked. With it ticked, adding the plan also turns on Runs on its own and the tasks start.
-- Nothing starts by itself until Runs on its own, the button above the board, is On. Then a task starts when it is in Backlog, has an agent or Sparky picks, every task it waits for is Done, and fewer than five tasks wait in Review. Five is the Review limit, in Project settings. To start one by hand, open its card and press the button that has its agent do it. Each agent works one task at a time.
+- No task leaves Backlog by itself until Runs on its own, the button above the board, is On. Then a task starts when it is in Backlog, has an agent or Sparky picks, every task it waits for is Done, and fewer than five tasks wait in Review. Five is the Review limit, in Project settings. To start one by hand, open its card and press the button that has its agent do it. Each agent works one task at a time.
 - To stop one task, open its card and press Stop. It goes back to Backlog and waits until the person starts it again.
+- A project that needs the person shows Waits for you. Tasks that wait for review are in the Review column. When Sparky has a question, such as stuck work, Sparky needs you appears above the board.
+- In the project chat Sparky answers with the board in view and can bring in up to three teammates. Cards are moved and tasks are started on the board, not from the chat.
+- To delete a task, open its card and press Delete task. To delete a project, open Project settings, Edit name and goal, then Delete project.
+- Project settings holds the folder, the access, the review and merge choices, and the board's limits.
+
+### 4. Reviewing and finishing work
+
+Topics: review, reviewer, approve, approval, send back, pull request, merge, github, branch, repository, git, file, folder, show the changes, pull, access, ask first, full access, done
+
 - When the agent finishes, the task goes to Review. The person opens it and approves it, or presses Send back with a note and the agent does it again.
 - A blank project starts with Review set to Reviewer agent. Then an agent with the role Reviewer, not the one that did the task, approves the work or sends it back, up to three rounds. Outside a repository on GitHub its approval shows on the card as Reviewed by, and the person still approves to move the task to Done. With no such agent the card says Waiting for a reviewer, and the person can still approve. With Review set to Person, only the person reviews.
 - What approving does depends on the project's folder:
@@ -81,14 +90,10 @@ Topics: project, board, task, plan, start, review, approve, pull request, merge,
   - A git repository with no GitHub origin: the work is committed on the task's branch and the task is Done. No pull request is opened, even though the button reads Approve and open a pull request.
   - A folder that is not a git repository: the agent works in the folder itself, and approving moves the task to Done.
   - No folder: the agents only write, and the written answer is the work.
-- In a git repository each task works in its own copy of the code, so the project's folder stays as it was. Show the changes, on the task's card, shows the work. After the merge, Pull brings it into the folder.
+- In a git repository each task works in its own copy of the code, so the project's folder stays as it was. Show the changes, on the task's card, shows the work. After the merge, Changes, above the board, has Pull, which brings it into the folder.
 - Access is Ask first or Full access. On a task, Ask first keeps the agent inside the folder it works in, and anything else is refused without asking, because a task runs with nobody watching. In a chat, Ask first asks the person instead, except on Codex, which stays inside the folder without asking, and on Grok, which works only with Full access.
-- A project that needs the person shows Waits for you. Tasks that wait for review are in the Review column. When Sparky has a question, such as stuck work, Sparky needs you appears above the board.
-- In the project chat Sparky answers with the board in view and can bring in up to three teammates. Cards are moved and tasks are started on the board, not from the chat.
-- To delete a task, open its card and press Delete task. To delete a project, open Project settings, Edit name and goal, then Delete project.
-- Project settings holds the folder, the access, the review and merge choices, and the board's limits.
 
-### 4. Desks
+### 5. Desks
 
 Topics: desk, template, development, wizard, team, seat
 
@@ -100,9 +105,9 @@ Topics: desk, template, development, wizard, team, seat
 - A desk starts at the computer itself, not from a paired phone or browser.
 - This version has no other desk, and a desk cannot be saved, imported or shared. Any other project starts as a Blank project.
 
-### 5. Agents
+### 6. Agents
 
-Topics: agent, create, new agent, role, reviewer, edit, limit, tokens, delete, folder, access, answer, clear
+Topics: agent, new agent, role, reviewer, limit, token, daily limit, work in a folder, clear chat, invite, hermes, openclaw
 
 - The Agents screen shows one card per agent of the open business, each with Chat and Edit.
 - New agent asks for a name, a role, an avatar, where it runs, a model, a daily limit and instructions. Only the name is required. The agent joins the open business.
@@ -116,20 +121,20 @@ Topics: agent, create, new agent, role, reviewer, edit, limit, tokens, delete, f
 - In this version an agent cannot be deleted, from any screen. Edit changes its name, role, model and instructions.
 - In this version agents such as Hermes or OpenClaw cannot be invited or connected.
 
-### 6. Models: what agents think with
+### 7. Models: what agents think with
 
-Topics: model, local, download, ollama, claude, codex, grok, chatgpt, subscription, free, key, connect, setup
+Topics: model, local, download, ollama, claude, codex, grok, chatgpt, openai, anthropic, subscription, free online, key, connect, setup
 
 - Settings, Models lists every way an agent can think, in three groups.
 - On this computer: the built-in model runs with no other app, no account and no key. It needs a computer with at least 8 GB of memory. Nothing downloads, switches or deletes unless the person presses a button. A download also switches: when it ends the new model is in use, and the one before keeps answering until then. Check this computer looks at the computer again and changes nothing. Ollama is optional, and an agent on Ollama only talks.
 - Your subscriptions: Claude Code with a Claude plan, Codex with a ChatGPT plan, Grok with SuperGrok or X Premium. Each needs that company's own program installed and signed in on this computer. Then the person presses Connect Claude Code, Connect Codex or Connect Grok on its card, which lets their agents use it. After that an agent uses it once it is chosen under Runs on, in New agent or Edit, and Sparky with the switch in his box on Home. The app never reads or keeps that sign-in.
 - Free online: Kilo Gateway needs no key. Groq, Cerebras, Google AI Studio, Mistral and OpenRouter each need a key from the provider. Two cards carry a privacy note. Kilo: "Kilo may use messages sent to its free models for training." Google: "On the free tier Google may use your messages to improve its products."
 - Run setup again, in the menu at the bottom left, reopens the screen that chooses the model Sparky thinks with.
-- In this version a paid key from a model company cannot be pasted into the app. What works is to sign Claude Code or Codex in with that paid account in that company's own program, and then connect it under Your subscriptions.
+- In this version a key from OpenAI, Anthropic or xAI has no place in the app: keys go only on the cards under Free online. What works is to sign Claude Code or Codex in with that account in that company's own program, and then connect it under Your subscriptions.
 
-### 7. Privacy
+### 8. Privacy
 
-Topics: private, privacy, data, stored, leave, send, safe, secret, key, password
+Topics: private, privacy, data, stored, leave, safe, secret, password, keychain, encrypted
 
 - Everything the app keeps is in one data folder on this computer: agents, chats, projects, tasks, notes, models and settings. Copies of the Global notes, and of the projects two computers share, also go to the person's own linked computers. A computer that links another keeps that one's list of agents and the last messages of each chat it opened there.
 - Keys are encrypted with the system keychain and are never shown again. On a computer that runs the app with no window, they are encrypted with a key file kept in the data folder.
@@ -142,9 +147,9 @@ Topics: private, privacy, data, stored, leave, send, safe, secret, key, password
 - Chats, agents, projects, tasks and keys are not sent to PerkOS. The only PerkOS service the app talks to is the account sign-in.
 - Keys and passwords do not belong in notes. A note that holds a key in a well-known format is refused when written in the app and is left out of sync, but the check does not know every key or any plain password.
 
-### 8. More computers, and phones
+### 9. More computers, and phones
 
-Topics: link, node, another computer, mac, second, phone, pair, device, remote, tailscale, network, sync
+Topics: link, node, another computer, other computer, mac, phone, iphone, android, ipad, pair, device, remote, remotely, tailscale, network, internet, outside, sync
 
 - To link another computer: on that computer open Settings, Devices, turn it on and press Pair a device. On this one open Nodes. The first time the form is already there; after that press Link a node. Type the address the other computer shows and its six-digit code, then press Link.
 - Two computers signed in to the same PerkOS account link the same way with the code left empty.
@@ -158,21 +163,23 @@ Topics: link, node, another computer, mac, second, phone, pair, device, remote, 
 - A paired phone or browser leaves some things to a computer: creating and editing agents, choosing folders and access, accepting a merge, setting up models and keys, and signing in to the PerkOS account.
 - In this version the phone shows no notices: they appear on the computer. And the computer cannot be reached from outside the local network or Tailscale.
 
-### 9. Knowledge
+### 10. Knowledge
 
-Topics: knowledge, note, notes, remember, memory, brain, map, learned, markdown
+Topics: knowledge, note, remember, memory, brain, learned, markdown, trash, about perkos
 
 - A note is a plain text file, written in Markdown, in a folder on this computer. There are Global notes, shared across every business, and notes for each project. Global notes are on Home, under Notes. A project's notes open with the Knowledge button above its board.
 - New note asks for a title, a category and the text. Notes can also be written in any text editor, as .md files in the folder that Show folder opens. Show folder works at the computer itself.
 - When the person approves a task and it becomes Done, the agent's written answer is saved as a note in that project's Learned category. For work in a folder that answer is the agent's summary, not the files.
 - Agents receive a short list of notes: the category, the title and the first line of each. A long list is cut short. In its own chat an agent gets the Global notes. In a project's chat and on a task it gets that project's notes.
 - Global notes sync by themselves between linked computers. A project's notes sync once both computers work on that project.
-- Delete moves a note to a trash folder inside the knowledge folder.
+- To delete a note, open it and press Delete, then Move to trash. It goes to a trash folder inside the knowledge folder.
+- About PerkOS, beside New note in the Global knowledge, shows this handbook.
+- On a paired phone or in a narrow window Home has no knowledge side: the Global notes and About PerkOS are read in a wide window at the computer.
 - This version has no search in notes and no links between notes, and agents do not write notes on their own. The category chips narrow the list, and Copy brain for your agent copies the notes of the open knowledge, Global or one project, as one text.
 
-### 10. The PerkOS account and PerkOS Cloud
+### 11. The PerkOS account and PerkOS Cloud
 
-Topics: account, sign in, login, wallet, cloud, subscription, price, cost, plan, pay
+Topics: account, sign in, sign out, log in, login, wallet, cloud, price, cost, pay, paid, free, how much
 
 - The PerkOS account is optional, and the app works the same without it.
 - To sign in: Settings, Profile, then press Sign in to PerkOS under PerkOS account. The browser opens and the person signs in with a wallet: Ethereum, Solana or Stellar.
