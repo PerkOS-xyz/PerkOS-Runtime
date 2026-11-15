@@ -129,11 +129,16 @@ it('ends on a silent round, on a failure, and when no answer ever starts', async
   await hear('')
   expect(line()).toBe('Sparky heard nothing, so he stopped listening.')
   expect(sent).not.toHaveBeenCalled()
+  // Nothing went wrong: it reads as a status.
+  expect(container.querySelector('.live-line').getAttribute('role')).toBe('status')
 
   await press(button('Live conversation'))
   await act(async () => { mic.failed('Microphone access was denied.') })
   expect(line()).toBe('Microphone access was denied.')
   expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  // Something went wrong: it reads as an error.
+  expect(container.querySelector('.live-line').getAttribute('role')).toBe('alert')
+  expect(container.querySelector('.live-line').dataset.failed).toBe('true')
 
   await press(button('Live conversation'))
   await hear('Hello')

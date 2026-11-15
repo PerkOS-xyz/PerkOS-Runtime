@@ -2443,6 +2443,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .live-line { margin: 0 0 8px; padding: 0 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
 .live-line[data-phase='listening'] { color: var(--ember-soft); }
 .live-line[data-phase='speaking'], .live-line[data-phase='answering'] { color: var(--text-muted); }
+/* It stopped because something failed: the reason reads as an error, not as a status. */
+.live-line[data-failed='true'] { color: var(--danger); font-family: inherit; font-size: 13px; }
 .live-toggle, .live-mute { display: grid; place-items: center; }
 .live-toggle[aria-pressed='true'] { color: #fff; border-color: transparent; background: linear-gradient(135deg, rgba(236, 27, 105, 0.75), rgba(255, 106, 43, 0.75)); }
 .live-mute[aria-pressed='true'] { color: var(--warn); }

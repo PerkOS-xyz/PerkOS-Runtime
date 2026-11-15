@@ -40,7 +40,7 @@ describe('a live conversation', () => {
       expect(off.state).toEqual(LIVE_OFF)
       expect(off.did.slice(-2)).toEqual(['stop-listening', 'hush'])
       const failed = run([...before, { type: 'failed', why: 'Microphone access was denied.' }])
-      expect(failed.state).toEqual({ phase: 'off', note: 'Microphone access was denied.' })
+      expect(failed.state).toEqual({ phase: 'off', note: 'Microphone access was denied.', failed: true })
       expect(failed.did.slice(-2)).toEqual(['stop-listening', 'hush'])
     }
     // Off already: nothing to stop, and a failure of something else says nothing here.
