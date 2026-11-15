@@ -35,6 +35,8 @@ let root
 let container
 /** What the core says of the person: older cores say nothing about having been asked. */
 let profileSays = { name: 'Person' }
+/** The agents on this computer. */
+let team = []
 let listeners
 let setActive
 async function start(saved, unknown = false, overrides = {}) {
@@ -51,13 +53,13 @@ async function start(saved, unknown = false, overrides = {}) {
     listeners.forEach(fn => fn({ type: 'orgs', orgs: [{ id: 'perkos', name: 'PerkOS' }], activeOrgId: id }))
   })
   window.perkos = {
-    bots: { list: resolved([]) },
+    bots: { list: resolved(team) },
     runtimes: { list: resolved([{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]), refresh: resolved([]) },
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved([{ id: 'p', orgId: 'perkos', name: 'Runtime' }]), chat: { history: resolved([]) } },
     tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
-    chats: { live: resolved([]) }, home: { summary: resolved({}) },
+    chats: { live: resolved([]), history: resolved([]), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved({}) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
     nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }) },
@@ -68,7 +70,7 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; vi.useRealTimers(); vi.unstubAllGlobals() })
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -132,6 +134,25 @@ it('opens the expanded board in its own business', async () => {
   await act(async () => { board.click() })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+})
+it('opens Chat on every agent of every business, with Sparky\'s conversation first, without switching business', async () => {
+  const agent = (id, name, more = {}) => ({ id, name, role: 'builder', runtime: 'elsewhere', model: '', instructions: '', createdAt: 1, ...more })
+  team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('ada', 'Ada', { orgId: 'default' }), agent('mia', 'Mia', { orgId: 'perkos' })]
+  await start()
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: '5', metaKey: true })) })
+  await act(async () => {})
+  const rows = () => [...container.querySelectorAll('.chats-row')]
+  expect(rows().map(row => row.querySelector('.chats-row-name > span').textContent)).toEqual(['Sparky', 'Ada', 'Mia'])
+  // Sparky's conversation shows first, and the sidebar marks Chat.
+  expect(rows()[0].getAttribute('aria-current')).toBe('true')
+  expect(container.querySelector('.chats-pane .stage h1').textContent).toBe('Sparky')
+  expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Chat')
+  // An agent of another business opens here too, and the open business stays the one it was.
+  await act(async () => { rows()[2].click() })
+  await act(async () => {})
+  expect(container.querySelector('.chats-pane .stage h1').textContent).toBe('Mia')
+  expect(rows()[2].getAttribute('aria-current')).toBe('true')
+  expect(setActive).not.toHaveBeenCalled()
 })
 it('leaves the previous board after a business switch', async () => {
   await start({ id: 'p', orgId: 'perkos' })

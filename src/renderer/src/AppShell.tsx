@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { House, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
+import { House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
@@ -10,6 +10,8 @@ export const TABS = [
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
   { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
   { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
+  // Under Agents: every agent to talk to, on this computer and on the linked ones, whichever business is open.
+  { id: 'chats', label: 'Chat', Icon: MessagesSquare, key: '5' },
 ] as const
 /** Sections that span every business, above the open business's sections. */
 const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes'])

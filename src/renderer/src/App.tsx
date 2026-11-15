@@ -2,7 +2,7 @@ import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
@@ -26,6 +26,8 @@ import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
+import { ChatsView } from './chat/ChatsView'
+import { type ChatRow, chatGroups, findChat } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
 import { ProjectChat } from './work/ProjectChat'
@@ -42,7 +44,7 @@ import type { Crew } from './work/crews'
 /** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
 
-type View = 'home' | 'agents' | 'chat' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
+type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -101,6 +103,8 @@ export function App() {
   const { nodes, teams } = useNodes()
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
+  // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
+  const [chatKey, setChatKey] = useState<string | undefined>()
   /** A linked node's project chat open in the window: by node and project, with the speaker (undefined for the project chat). */
   const [remoteChat, setRemoteChat] = useState<{ nodeId: string; projectId: string; botId?: string } | undefined>()
   /** The open project shows its knowledge instead of its board. */
@@ -452,6 +456,24 @@ export function App() {
   }, [loaded, view, projectId, project, activeOrgId])
 
   const bot = agents.find(item => item.id === selectedId)
+  // Every agent to talk to, in one list that does not depend on the open business.
+  const chatList = useMemo(() => chatGroups({ bots, orgs, recent: summary?.chats ?? [], answering: new Set(Object.values(live).map(turn => turn.botId)), nodes, teams }), [bots, orgs, summary, live, nodes, teams])
+  const chatRow = findChat(chatList, chatKey)
+  const pickChat = (row: ChatRow): void => {
+    setChatKey(row.key)
+    // An agent of this computer: its conversation is the one the window holds.
+    if (row.nodeId === undefined) setSelectedId(row.bot.id)
+  }
+  useEffect(() => {
+    if (view !== 'chats') return
+    // Nobody picked yet, or the one picked is gone: the first of the list, which is Sparky.
+    const row = chatRow ?? chatList[0]?.rows[0]
+    if (row !== undefined && (row.key !== chatKey || (row.nodeId === undefined && selectedId !== row.bot.id))) pickChat(row)
+  }, [view, chatRow?.key, chatList, selectedId])
+  /** An agent's own conversation on this computer. */
+  const stageOf = (item: Bot): ReactNode => (
+    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={selectedId === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+  )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
   const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view === 'remote-project-chat' ? 'projects' : view
@@ -719,9 +741,24 @@ export function App() {
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
         ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => setScreen('setup')} />
+        : view === 'chats'
+        ? (
+          <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>
+            {chatRow === undefined
+              ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent yet</h2><p>Create an agent in Agents to talk to it here.</p></div></div></main>
+              : chatRow.nodeId === undefined
+              ? stageOf(chatRow.bot)
+              : (() => {
+                const there = nodes.find(item => item.id === chatRow.nodeId)
+                return there === undefined
+                  ? <main className="stage"><div className="transcript"><div className="empty"><h2>That agent is not here</h2><p>The computer was unlinked, or the agent was removed there.</p></div></div></main>
+                  : <NodeChat key={chatRow.key} node={there} bot={chatRow.bot} runtime={teams[there.id]?.runtimes.find(item => item.id === chatRow.bot.runtime)} />
+              })()}
+          </ChatsView>
+        )
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
-        : <Stage key={bot.id} bot={bot} runtime={runtimeOf(bot)} history={history} live={live[bot.id]} notice={notice?.chatId === bot.id ? notice.text : undefined} onEdit={() => setDialog({ bot })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: bot.id, text })} onSent={message => setHistory(messages => [...messages, message])} />}
+        : stageOf(bot)}
     </AppShell>
   )
 }
