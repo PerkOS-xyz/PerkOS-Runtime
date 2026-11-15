@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
-import type { Bot, CoreEvent, PlanTask, Project, ProjectPlan } from '../../../shared/contract'
+import type { AutoRunProblem } from '../../../shared/auto-run-check'
+import type { Bot, CoreEvent, PlanTask, Project, ProjectPlan, Task } from '../../../shared/contract'
+import { planStoppers } from '../../../shared/plan-auto-run'
 import { planFileOverlaps } from '../../../shared/plans'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { AutoRunCheck } from './AutoRunCheck'
 import type { Crew } from './crews'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -17,12 +20,15 @@ const pick = (nodeId: string, agentId: string): string => `${nodeId}|${agentId}`
  * the goal and the agents on each computer; the person changes who does what,
  * drops tasks, and approves it. Nothing reaches the board until then, and
  * approving it adds each task once.
+ * @param board - the tasks of the cycle the board shows, for the check before the plan turns the board on.
  */
-export function PlanDialog({ project, agents, crews, onClose }: { project: Project; agents: Bot[]; crews: Crew[]; onClose: () => void }) {
+export function PlanDialog({ project, agents, crews, board, onClose }: { project: Project; agents: Bot[]; crews: Crew[]; board: Task[]; onClose: () => void }) {
   const [plan, setPlan] = useState<ProjectPlan | undefined>()
   const [drafting, setDrafting] = useState(false)
   const [error, setError] = useState<string | undefined>()
   const [autoRun, setAutoRun] = useState(true)
+  /** What would stop the board, shown before the plan turns it on; nothing when it is ready. */
+  const [stoppers, setStoppers] = useState<AutoRunProblem[] | undefined>()
   const [adding, setAdding] = useState(false)
   // What the person asks Sparky to plan; empty plans from the project's goal.
   const [brief, setBrief] = useState('')
@@ -69,8 +75,12 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
       }
     }))
   }
-  const approve = (): void => {
+  /** @param anyway - the person saw what would stop the board and turns it on all the same. */
+  const approve = (anyway = false): void => {
     if (plan === undefined) return
+    // Turning the board on from here goes through the same check as the board's own switch.
+    const problems = autoRun && !anyway ? planStoppers(project, board, plan.tasks, crews) : []
+    if (problems.length > 0) return setStoppers(problems)
     setAdding(true)
     setError(undefined)
     window.perkos.plans.approve(project.id, plan.id, autoRun).then(onClose, (failure: unknown) => setError(reason(failure))).finally(() => setAdding(false))
@@ -87,6 +97,7 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
   const done = plan !== undefined && plan.state !== 'plan_proposed'
 
   return (
+    <>
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog plan-dialog" role="dialog" aria-modal="true" aria-labelledby="plan-title">
         <h2 id="plan-title">
@@ -168,9 +179,12 @@ export function PlanDialog({ project, agents, crews, onClose }: { project: Proje
             ? <button type="button" className="primary" onClick={onClose}>Close</button>
             : asking
             ? <button type="button" className="primary" onClick={draft}>Draft the plan</button>
-            : <button type="button" className="primary" disabled={drafting || adding || tasks.length === 0} onClick={approve}>{adding ? 'Adding…' : drafting || tasks.length === 0 ? 'Add to the board' : `Add ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'} to the board`}</button>}
+            : <button type="button" className="primary" disabled={drafting || adding || tasks.length === 0} onClick={() => approve()}>{adding ? 'Adding…' : drafting || tasks.length === 0 ? 'Add to the board' : `Add ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'} to the board`}</button>}
         </div>
       </div>
     </div>
+    {/* Beside the plan, not inside it: Escape here answers the check and leaves the plan open. Not yet: the plan can still go on the board, without turning it on. */}
+    {stoppers !== undefined && <AutoRunCheck problems={stoppers} onCancel={() => { setStoppers(undefined); setAutoRun(false) }} onConfirm={() => { setStoppers(undefined); approve(true) }} />}
+    </>
   )
 }
