@@ -538,13 +538,24 @@ export function App() {
   }
   // The app's menus lead here: Settings on the tab last seen, and Help to Sparky on Home, the help this app has.
   // Not during the first run, which has no Settings to show yet.
-  const fromMenu = useRef<(place: string) => void>(() => undefined)
-  fromMenu.current = place => {
-    if (screen !== 'app') return
+  const toPlace = (place: string): void => {
     if (place === 'settings') openSettings(settingsTab)
     if (place === 'help') { setHomeVisit(visit => visit + 1); setView('home') }
   }
+  // Asked for while the welcome is still up, as on every start: it opens once the app shows.
+  const [placeAsked, setPlaceAsked] = useState<string | undefined>()
+  const fromMenu = useRef<(place: string) => void>(() => undefined)
+  fromMenu.current = place => {
+    if (screen === 'welcome') setPlaceAsked(place)
+    else if (screen === 'app') toPlace(place)
+  }
   useEffect(() => window.runtimeLifecycle?.onGo?.(place => fromMenu.current(place)), [])
+  useEffect(() => {
+    if (placeAsked === undefined || screen === 'welcome') return
+    // The first run's questions come before anything else: what was asked for is let go.
+    if (screen === 'app') toPlace(placeAsked)
+    setPlaceAsked(undefined)
+  }, [screen, placeAsked])
 
   if (screen !== 'app') {
     return (

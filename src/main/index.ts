@@ -15,7 +15,7 @@ import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
-import { applicationMenu, type MenuPlace, trayPlaces } from './menu'
+import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
@@ -67,6 +67,8 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
+  // About says this app's own name and version, not those of the bundle it runs from.
+  app.setAboutPanelOptions({ applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__ })
   const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })

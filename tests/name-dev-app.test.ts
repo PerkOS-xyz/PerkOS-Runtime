@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-// @ts-expect-error A plain script, run by npm before the app starts.
 import { nameDevApp } from '../scripts/name-dev-app.mjs'
 
 const mac = process.platform === 'darwin'

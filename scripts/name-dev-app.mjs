@@ -3,7 +3,7 @@
 // starts. It only writes two names in the bundle's Info.plist: the program itself, what it may do and where the
 // app keeps its data stay as they were. An installed app is named when it is packaged and never comes here.
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -44,7 +44,16 @@ function devPlist() {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/** @returns whether this file is the one node was asked to run, also when it was reached through a link. */
+function ranDirectly() {
+  try {
+    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (ranDirectly()) {
   // Naming the app must never keep it from starting.
   try {
     const plist = devPlist()
