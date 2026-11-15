@@ -177,12 +177,13 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What needs me today?')}>What needs me today?</button>
       <button type="button" className="home-start" disabled={live !== undefined} onClick={() => say('What can you and the team do for me?')}>What can you do?</button>
       {alone && history.length > 0 && <button type="button" className="home-start" data-opens="talk" onClick={() => setTalking(true)}><MessageSquare aria-hidden="true" />Our conversation</button>}
-      {alone && <button type="button" className="home-start" data-opens="map" onClick={() => { setTalking(true); showKnowledge(true) }}><Network aria-hidden="true" />Map and notes</button>}
+      {/* The knowledge side opens beside him; he stays alone until the person says something. */}
+      {alone && !knowledge && <button type="button" className="home-start" data-opens="map" onClick={() => showKnowledge(true)}><Network aria-hidden="true" />Map and notes</button>}
     </div>
   )
 
   return (
-    <main className="stage home" data-alone={alone} data-knowledge={alone ? undefined : knowledge ? 'open' : 'closed'}>
+    <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
       <section className="home-sparky" aria-label={`${sparky?.name ?? 'Sparky'} on Home`}>
         <header className="home-sparky-head">
           {sparky !== undefined && (
@@ -221,7 +222,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
         {alone && pickUp}
       </section>
 
-      {!alone && !knowledge && (
+      {/* Always there, on the first view too: folded it is a strip at the right edge with the button that opens it. */}
+      {!knowledge && (
         <aside className="home-map-rail" aria-label="What this computer knows">
           <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>
             <PanelRightOpen size={18} aria-hidden="true" />
@@ -229,7 +231,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, runtimes, histo
           </button>
         </aside>
       )}
-      {!alone && knowledge && (
+      {knowledge && (
       <section className="home-map" data-side={side} aria-label="What this computer knows">
         <button type="button" className="ghost home-map-fold" aria-expanded="true" aria-label="Minimize the knowledge graph and notes" title="Minimize" onClick={() => showKnowledge(false)}><PanelRightClose size={18} aria-hidden="true" /></button>
         <div className="home-map-tabs" role="group" aria-label="Show">
