@@ -31,7 +31,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={[]} lacksModel={more.lacksModel} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -174,3 +174,21 @@ it('offers nothing from an answer that was cut short, and no desk on a paired ph
   expect(buttons()[0]).toBe('Open Cafe site')
 })
 
+it('says when Sparky has no model yet: how far it is, or the way to give him one', async () => {
+  await home([], undefined)
+  expect(container.querySelector('.home-model')).toBeNull()
+  // His model is on its way.
+  await home([], undefined, { lacksModel: { getting: { label: 'Qwen3.5 4B', percent: 42 }, onChoose: () => {} } })
+  expect(container.querySelector('.home-model').getAttribute('role')).toBe('status')
+  expect(container.querySelector('.home-model').textContent).toBe('Getting my model ready: 42%. I will answer as soon as it is here.')
+  // Nothing is on its way: one press opens the choice.
+  const choose = vi.fn()
+  await home([], undefined, { lacksModel: { onChoose: choose } })
+  expect(container.querySelector('.home-model').textContent).toBe('I have no model to think with yet. Choose how I think')
+  await act(async () => { container.querySelector('.home-model button').click() })
+  expect(choose).toHaveBeenCalledOnce()
+  // On a paired phone or browser it is said, with no button: it is chosen at the computer.
+  await home([], undefined, { onDevice: true, lacksModel: {} })
+  expect(container.querySelector('.home-model').textContent).toBe('I have no model to think with yet. It is chosen at the computer itself.')
+  expect(container.querySelector('.home-model button')).toBeNull()
+})

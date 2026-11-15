@@ -14,12 +14,13 @@ vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => 
 vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ tab }) => <i data-settings={tab} /> }))
 vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
-vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: () => null }))
+vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
+vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers }) => <><button data-model onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button></> }))
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat }) => <>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, lacksModel }) => <><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
@@ -41,6 +42,8 @@ let container
 let profileSays = { name: 'Person' }
 /** The agents on this computer. */
 let team = []
+/** What this computer can think with. */
+let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 /** How this computer answers when asked for an agent's messages; none by default. */
 let historyOf = async () => []
 let listeners
@@ -60,7 +63,7 @@ async function start(saved, unknown = false, overrides = {}) {
   })
   window.perkos = {
     bots: { list: resolved(team) },
-    runtimes: { list: resolved([{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]), refresh: resolved([]) },
+    runtimes: { list: resolved(thinksWith), refresh: resolved([]) },
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved([{ id: 'p', orgId: 'perkos', name: 'Runtime' }]), chat: { history: resolved([]) } },
@@ -76,7 +79,7 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -85,6 +88,15 @@ it('asks a new computer for its names once, before the app, and never asks a pai
   expect(container.querySelector('.app')).toBeNull()
   await act(async () => { container.querySelector('[data-names]').click() })
   expect(container.querySelector('[data-names]')).toBeNull()
+  // Then Sparky says how he will think, with every other way one press away and a way back from there.
+  expect(container.querySelector('[data-model]')).not.toBeNull()
+  expect(container.querySelector('.app')).toBeNull()
+  await act(async () => { container.querySelector('[data-others]').click() })
+  expect(container.querySelector('[data-every-way]')).not.toBeNull()
+  expect(container.querySelector('[data-model]')).toBeNull()
+  await act(async () => { container.querySelector('[data-every-way]').click() })
+  await act(async () => { container.querySelector('[data-model]').click() })
+  expect(container.querySelector('[data-model]')).toBeNull()
   expect(container.querySelector('.app')).not.toBeNull()
 
   // The same page on a paired phone or browser: it does not sit at the computer, so it goes straight in.
@@ -103,6 +115,36 @@ it('does not ask a computer that was already asked, or one whose core says nothi
     expect(container.querySelector('.app')).not.toBeNull()
     act(() => root.unmount()); root = undefined
   }
+})
+it('opens on Home with no model, where Sparky says what he lacks and how to give it to him', async () => {
+  const sparky = { id: 'sparky', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'builtin', model: '', instructions: '', createdAt: 1 }
+  const local = (download) => ({ id: 'builtin', state: 'needs-setup', models: [], actions: [], builtin: { computer: { memoryGb: 32 }, busy: download !== undefined, models: [{ id: 'small', label: 'Small', sizeGb: 2.7, fitsMemory: true, fitsDisk: true, ...(download === undefined ? {} : { download }) }] } })
+  team = [sparky]
+  thinksWith = [local()]
+  await start()
+  // No screen stands in the way: the app is open, and Home says it.
+  expect(container.querySelector('.app')).not.toBeNull()
+  expect(container.querySelector('[data-model]')).toBeNull()
+  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('a model')
+  // From there the setup opens on what Sparky recommends, and going on returns to the app.
+  await act(async () => { container.querySelector('[data-lacks]').click() })
+  expect(container.querySelector('[data-model]')).not.toBeNull()
+  await act(async () => { container.querySelector('[data-model]').click() })
+  expect(container.querySelector('.app')).not.toBeNull()
+  // While his model downloads, Home says how far it is.
+  await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [local({ state: 'running', percent: 42 })] })) })
+  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('getting 42')
+  // With a model that answers, Home says nothing about it.
+  await act(async () => { listeners.forEach(fn => fn({ type: 'runtimes', runtimes: [{ ...local(), state: 'ready' }] })) })
+  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('nothing')
+
+  // A paired phone or browser is told the same, without the way to choose: that is done at the computer.
+  act(() => root.unmount())
+  thinksWith = [local()]
+  root = createRoot(container)
+  await act(async () => { root.render(<OnDevice.Provider value><App /></OnDevice.Provider>) })
+  await act(async () => { vi.advanceTimersByTime(10001) })
+  expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('a model, chosen elsewhere')
 })
 it('lists no project in the sidebar until one is open, then shows that one with the way back', async () => {
   await start()
@@ -352,6 +394,7 @@ it('goes to Settings and to Sparky on Home when a menu of the app asks, and not 
     await act(async () => { go('settings') })
     expect(container.querySelector('[data-names]')).not.toBeNull()
     await act(async () => { container.querySelector('[data-names]').click() })
+    await act(async () => { container.querySelector('[data-model]').click() })
     expect(container.querySelector('[data-settings]')).toBeNull()
     expect(current()).toContain('Home')
   } finally {
