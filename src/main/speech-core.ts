@@ -1,4 +1,4 @@
-import type { Vad } from 'sherpa-onnx-node'
+import type { OfflineRecognizer, Vad } from 'sherpa-onnx-node'
 import { PcmFrames } from '../shared/speech'
 
 const base = 'https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c'
@@ -8,6 +8,27 @@ export const SPEECH_FILES = [
   { name: 'tiny-tokens.txt', url: `${base}/tiny-tokens.txt`, sha256: 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126', bytes: 816730 },
   { name: 'silero_vad.onnx', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', sha256: '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6', bytes: 643854 },
 ] as const
+
+/** What this app uses of the speech library. */
+export interface SpeechLibrary {
+  OfflineRecognizer: typeof OfflineRecognizer
+  Vad: typeof Vad
+}
+
+/**
+ * The speech library, out of what an `import()` of it gives. The library is a CommonJS module that sets its names
+ * from other modules' properties, so an import in the app sees only the first of them and `default`, which holds
+ * them all; the test runner spreads them out. Both shapes are taken.
+ * @param loaded - what `import('sherpa-onnx-node')` resolved to.
+ * @throws when the names are in neither place, so a library that changed is told apart from a bug of ours.
+ */
+export function speechLibrary(loaded: unknown): SpeechLibrary {
+  const direct = loaded as Partial<SpeechLibrary> & { default?: Partial<SpeechLibrary> } | undefined
+  for (const place of [direct, direct?.default]) {
+    if (typeof place?.OfflineRecognizer?.createAsync === 'function' && typeof place.Vad === 'function') return place as SpeechLibrary
+  }
+  throw new Error('Speech could not start: the speech library is not the one this app was built with.')
+}
 
 export const vadConfig = (model: string) => ({ sileroVad: { model, threshold: 0.5, minSpeechDuration: 0.25, minSilenceDuration: 1.2, maxSpeechDuration: 60, windowSize: 512 }, sampleRate: 16000, numThreads: 1, provider: 'cpu' })
 

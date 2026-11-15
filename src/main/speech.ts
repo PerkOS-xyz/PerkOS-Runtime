@@ -5,7 +5,7 @@ import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadVerified } from './core/download'
-import { SPEECH_FILES, SpeechCut, vadConfig } from './speech-core'
+import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from './speech-core'
 
 export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean): () => void {
   const dir = join(dataDir, 'speech')
@@ -27,14 +27,14 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
             await downloadVerified(file, join(dir, file.name), done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, controller.signal)
             complete += file.bytes
           }
-          const native = await import('sherpa-onnx-node')
+          const native = speechLibrary(await import('sherpa-onnx-node'))
           recognizer ??= await native.OfflineRecognizer.createAsync({ featConfig: { sampleRate: 16000, featureDim: 80 }, modelConfig: { whisper: { encoder: join(dir, SPEECH_FILES[0].name), decoder: join(dir, SPEECH_FILES[1].name), language: '', task: 'transcribe' }, tokens: join(dir, 'tiny-tokens.txt'), numThreads: 2, provider: 'cpu' } })
         } finally { progress = undefined; preparing = undefined }
       })()
       return preparing
     },
     start: async () => {
-      const { Vad } = await import('sherpa-onnx-node')
+      const { Vad } = speechLibrary(await import('sherpa-onnx-node'))
       if (!recognizer || preparing || recording || decoding) throw new Error('Speech is not ready or another dictation is active.')
       const id = randomUUID()
       recording = { id, cut: new SpeechCut(new Vad(vadConfig(join(dir, 'silero_vad.onnx')), 65)), started: performance.now() }

@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
-import { SPEECH_FILES, SpeechCut, vadConfig } from '../src/main/speech-core'
+import { execFileSync } from 'node:child_process'
+import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from '../src/main/speech-core'
 import { downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -81,6 +82,33 @@ describe('local dictation', () => {
       expect(existsSync(dest)).toBe(false)
       expect(existsSync(`${dest}.part`)).toBe(false)
     } finally { vi.unstubAllGlobals(); rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('finds the speech library where a real import puts it, which is not where the test runner puts it', () => {
+    // Asked of Node itself, outside the test runner: the runner spreads a CommonJS module's names out, and the
+    // app's own import does not.
+    const script = `const loaded = await import('sherpa-onnx-node')
+      const holds = place => typeof place?.OfflineRecognizer?.createAsync === 'function' && typeof place?.Vad === 'function'
+      console.log(JSON.stringify({ direct: holds(loaded), underDefault: holds(loaded.default) }))`
+    const real = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' })) as { direct: boolean; underDefault: boolean }
+    expect(real.direct || real.underDefault).toBe(true)
+    // The same shape, made by hand, goes through the app's loader: it must come out with both names.
+    const names = { OfflineRecognizer: class { static createAsync = async (): Promise<undefined> => undefined }, Vad: class {} }
+    const asTheAppSeesIt = { OnlineRecognizer: class {}, ...(real.direct ? names : {}), ...(real.underDefault ? { default: names } : {}) }
+    const found = speechLibrary(asTheAppSeesIt)
+    expect(found.OfflineRecognizer.createAsync).toBe(names.OfflineRecognizer.createAsync)
+    expect(found.Vad).toBe(names.Vad)
+  })
+
+  it('takes the speech library spread out or under default, and says so when it is neither', async () => {
+    const names = { OfflineRecognizer: class { static createAsync = async (): Promise<undefined> => undefined }, Vad: class {} }
+    expect(speechLibrary(names)).toBe(names)
+    expect(speechLibrary({ OnlineRecognizer: class {}, default: names })).toBe(names)
+    // The library as the test runner hands it over is taken too.
+    expect(speechLibrary(await import('sherpa-onnx-node')).Vad).toBe(Vad)
+    for (const broken of [undefined, {}, { default: {} }, { OfflineRecognizer: class {}, Vad: class {} }, { default: { OfflineRecognizer: names.OfflineRecognizer } }]) {
+      expect(() => speechLibrary(broken)).toThrow('Speech could not start: the speech library is not the one this app was built with.')
+    }
   })
 
   it('allows only microphone media in the app window and exact app URL', () => {
