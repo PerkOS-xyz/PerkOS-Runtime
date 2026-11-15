@@ -23,6 +23,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_PROOF, NEEDS_KEY, RemoteAccess } from '../src/main/remote'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { freePort } from './free-port'
 
 const JULIA = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
 const OTHER = 'EsXvSdkQ9mTn3pRw7uYb2cHj5LfA8Zg4VxKq1oN6SLA1'
@@ -141,15 +142,6 @@ afterEach(async () => {
   service.closeAllConnections()
   await new Promise(resolve => service.close(resolve))
 })
-
-/** A port nothing listens on, asked from the system: suites run side by side, and a made-up number may be someone's. */
-async function freePort(): Promise<number> {
-  const probe = createServer()
-  await new Promise<void>(resolve => probe.listen(0, () => resolve()))
-  const { port } = probe.address() as AddressInfo
-  await new Promise(resolve => probe.close(resolve))
-  return port
-}
 
 /**
  * A computer with PerkOS Runtime's core and the account service.
