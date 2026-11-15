@@ -155,7 +155,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   const now = new Date()
   const liveAuthor = authorOf(live?.botId)
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
-  const talk = useLiveTalk({ name: speaker.name, history, live, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
+  const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
   const talking = liveTalk && talk.supported
   const line = talking ? liveLine(talk.state, speaker.name) : ''
   useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
@@ -261,6 +261,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
         {above}
         {line !== '' && <p className="live-line" role="status" data-phase={talk.state.phase}>{line}</p>}
         <div className="composer-box" data-talk={talking && talk.on ? talk.state.phase : undefined} data-foot={foot === undefined ? undefined : 'true'}>
+          <div className="composer-row">
           <textarea
             rows={1}
             value={draft}
@@ -276,7 +277,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           />
           <DictationControl dictation={talk.dictation} />
           {talking && (
-            <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
+            <button type="button" className="ghost live-toggle" aria-pressed={talk.on} aria-label="Live conversation" disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
               <AudioLines size={18} aria-hidden="true" />
             </button>
           )}
@@ -288,6 +289,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           {live !== undefined
             ? <button type="button" className="ghost send-stop" aria-label="Stop" title="Stop the answer" onClick={onStop}><Square size={14} aria-hidden="true" /></button>
             : <button type="button" className="primary send-go" aria-label="Send" title="Send (Enter)" onClick={send} disabled={draft.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>}
+          </div>
           {foot !== undefined && <div className="composer-foot">{foot}</div>}
         </div>
       </div>

@@ -2410,8 +2410,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 }
 
 /* What the agent thinks with, inside the box to write in: on this computer or online, and a list to switch. */
-.composer-box[data-foot='true'] { flex-wrap: wrap; row-gap: 6px; }
-.composer-foot { flex: 0 0 100%; order: 9; display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
+/* The words and the buttons share one row; with a foot the box stacks the row over it. In a narrow column the
+   buttons drop under the words together instead of squeezing them. */
+.composer-row { flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 10px; }
+.composer-box[data-foot='true'] { flex-direction: column; align-items: stretch; gap: 6px; }
+.composer-box[data-foot='true'] .composer-row { flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.composer-box[data-foot='true'] .composer-row textarea { flex: 1 1 170px; }
+.composer-foot { display: flex; align-items: center; gap: 8px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
 .model-switch { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 2px 4px 2px 9px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--text-muted); }
 .model-switch svg { flex: none; }
 .model-switch-place { flex: none; font-family: var(--font-mono); font-size: 10.5px; letter-spacing: 0.06em; text-transform: uppercase; }
@@ -2435,7 +2440,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .rail-minimize { display: grid; place-items: center; flex: none; width: 30px; height: 30px; margin-top: -3px; padding: 0; border-color: transparent; color: var(--text-faint); }
   .rail-minimize:hover { color: var(--text); border-color: var(--line-strong); }
   .app[data-rail-minimized='true'] { grid-template-columns: 60px minmax(0, 1fr); }
-  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; }
+  /* Above what a narrower window lays over the page beside it, so the user menu opens over it. */
+  .app[data-rail-minimized='true'] > .rail { padding: 22px 8px 14px; z-index: 32; }
+  /* The build shows as the short commit, as in the rail of icons. */
+  .app[data-rail-minimized='true'] .user-version { padding: 0 0 4px; text-align: center; }
+  .app[data-rail-minimized='true'] .user-version-full { display: none; }
+  .app[data-rail-minimized='true'] .user-version-short { display: block; }
   .app[data-rail-minimized='true'] .rail-head { flex-direction: column; align-items: center; gap: 0; }
   .app[data-rail-minimized='true'] .rail-minimize { width: 100%; height: 34px; margin: 0 0 18px; border-color: var(--line); }
   .app[data-rail-minimized='true'] .rail-tabs, .app[data-rail-minimized='true'] .rail-tabs-home { margin: 0 0 16px; padding: 0; border: 0; }
@@ -2462,6 +2472,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .home-map-fold { position: absolute; top: 12px; right: 12px; z-index: 4; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-color: transparent; color: var(--text-faint); }
 .home-map-fold:hover { color: var(--text); border-color: var(--line-strong); }
 .home-map .home-legend { top: 52px; }
+/* The notes keep their own buttons clear of the fold's corner. */
+.home-map .kn { padding-top: 52px; }
 @media (max-width: 720px) {
   .stage.home[data-knowledge='closed'] { grid-template-columns: minmax(0, 1fr); }
   .home-map-rail { display: none; }

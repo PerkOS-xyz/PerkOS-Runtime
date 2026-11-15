@@ -22,6 +22,9 @@ export interface LiveTalk {
   dictation: Dictation
 }
 
+/** Whether an answer is on its way in this conversation. */
+const answering = (live: unknown): boolean => live !== undefined && live !== null
+
 const MUTED = 'perkos.live-talk.muted'
 const readMuted = (): boolean => {
   try { return window.localStorage.getItem(MUTED) === '1' } catch { return false }
@@ -32,10 +35,11 @@ const ANSWER_SHOWS_MS = 3000
 const TURN_STARTS_MS = 20_000
 
 /**
+ * @param input.notice - what went wrong in this conversation, when something did.
  * @param input.onSend - sends what the person said.
  * @param input.onDraft - what was dictated while no live conversation is on: it goes in the box, never sent.
  */
-export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
+export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; notice?: string | undefined; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
   const [muted, setMutedState] = useState(readMuted)
   const now = useRef<LiveState>(LIVE_OFF)
@@ -63,22 +67,35 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   }
 
   const held = useDictation(
-    text => { if (now.current.phase === 'listening') dispatch({ type: 'heard', text }); else if (text !== '') latest.current.onDraft(text) },
+    text => {
+      // Sent only while he listens and nothing is being answered: the box itself refuses to send into a running answer.
+      if (now.current.phase === 'listening' && !answering(latest.current.live)) dispatch({ type: 'heard', text })
+      else if (text !== '') latest.current.onDraft(text)
+    },
     why => dispatch({ type: 'failed', why }),
   )
   dictation.current = held
 
   // The answer: whole once the turn is over and the page has it.
-  const { history, live } = input
+  const { history, live, notice } = input
   useEffect(() => {
-    if (now.current.phase !== 'answering') return
-    if (live !== undefined && live !== null) { asked.current.began = true; return }
+    const phase = now.current.phase
+    // An answer that began some other way while he listens or speaks (a quick start, another window): the microphone
+    // closes, he stops talking, and that answer is the one he waits for.
+    if (answering(live) && (phase === 'listening' || phase === 'speaking')) {
+      asked.current = { length: history.length, began: true }
+      return dispatch({ type: 'asked' })
+    }
+    if (phase !== 'answering') return
+    if (answering(live)) { asked.current.began = true; return }
+    // Something went wrong with the answer: the conversation ends, and the microphone stays closed.
+    if (notice !== undefined) return dispatch({ type: 'failed', why: `${latest.current.name} could not answer, so the live conversation stopped.` })
     const last = history.at(-1)
     if (asked.current.began && last?.role === 'assistant' && history.length > asked.current.length) return dispatch({ type: 'answered', text: last.partial === true ? '' : last.content })
     const began = asked.current.began
     const timer = window.setTimeout(() => dispatch(began ? { type: 'answered', text: '' } : { type: 'failed', why: `${latest.current.name} did not answer, so the live conversation stopped.` }), began ? ANSWER_SHOWS_MS : TURN_STARTS_MS)
     return () => window.clearTimeout(timer)
-  }, [live, history, state.phase])
+  }, [live, history, notice, state.phase])
 
   // Listening means a recording is running: one that ended without a word to say starts again.
   useEffect(() => {
@@ -94,7 +111,11 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     on: state.phase !== 'off',
     muted,
     voice: canSpeak(),
-    toggle: () => dispatch({ type: now.current.phase === 'off' ? 'on' : 'off' }),
+    toggle: () => {
+      // Not turned on in the middle of an answer: he would hear words meant for a turn he did not start.
+      if (now.current.phase === 'off' && answering(latest.current.live)) return
+      dispatch({ type: now.current.phase === 'off' ? 'on' : 'off' })
+    },
     setMuted: next => {
       quiet.current = next
       setMutedState(next)

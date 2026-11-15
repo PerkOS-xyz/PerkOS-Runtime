@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { HEARD_NOTHING, LIVE_OFF, type LiveEvent, type LiveState, SPOKEN_LIMIT, liveLine, liveStep, speakable, spokenPieces } from '../src/shared/live-talk'
+import { HEARD_NOTHING, LIVE_OFF, type LiveEvent, type LiveState, SPOKEN_LIMIT, liveLine, liveStep, speakable, spokenLimitMs, spokenPieces } from '../src/shared/live-talk'
 
 /** Run events in order and keep what the window was told to do. */
 function run(events: LiveEvent[], muted = false, from: LiveState = LIVE_OFF) {
@@ -95,5 +95,13 @@ describe('what is said out loud', () => {
     expect(spokenPieces('One is here. Two is there.', 14)).toEqual(['One is here.', 'Two is there.'])
     expect(spokenPieces('No end mark')).toEqual(['No end mark'])
     expect(spokenPieces('')).toEqual([])
+    // One endless sentence is cut at a word, so no piece is longer than a voice says well.
+    const endless = spokenPieces(`${'and then another thing '.repeat(40)}happened.`)
+    expect(endless.length).toBeGreaterThan(3)
+    expect(endless.every(piece => piece.length <= 220)).toBe(true)
+    expect(endless.join(' ')).toBe(`${'and then another thing '.repeat(40)}happened.`)
+    // A piece that never ends is waited for no longer than it could take.
+    expect(spokenLimitMs('Short.')).toBeLessThan(10_000)
+    expect(spokenLimitMs('x'.repeat(220))).toBeGreaterThan(spokenLimitMs('Short.'))
   })
 })

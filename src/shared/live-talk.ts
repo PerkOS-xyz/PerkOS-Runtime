@@ -97,15 +97,28 @@ export function speakable(answer: string): string {
   return end > SPOKEN_LIMIT / 2 ? head.slice(0, end + 1) : head.slice(0, head.lastIndexOf(' ')).trim()
 }
 
-/** The answer in pieces a voice says one after another: whole sentences, none very long. */
+/** The answer in pieces a voice says one after another: whole sentences where they fit, and none longer than `longest`. */
 export function spokenPieces(text: string, longest = 220): string[] {
   const pieces: string[] = []
   for (const sentence of text.match(/[^.!?]+[.!?]*\s*/g) ?? []) {
+    // A sentence longer than a piece is cut at a space: a voice may stall on a very long one.
+    let rest = sentence
+    while (rest.length > longest) {
+      const cut = rest.lastIndexOf(' ', longest)
+      const at = cut > longest / 2 ? cut : longest
+      pieces.push(rest.slice(0, at))
+      rest = rest.slice(at)
+    }
     const last = pieces.at(-1)
-    if (last !== undefined && last.length + sentence.length <= longest) pieces[pieces.length - 1] = last + sentence
-    else pieces.push(sentence)
+    if (last !== undefined && last.length + rest.length <= longest) pieces[pieces.length - 1] = last + rest
+    else pieces.push(rest)
   }
   return pieces.map(piece => piece.trim()).filter(piece => piece !== '')
+}
+
+/** How long one piece may take to say before it is left behind: a voice that never says it ended does not hold the conversation. */
+export function spokenLimitMs(piece: string): number {
+  return 6000 + piece.length * 150
 }
 
 /** What the person reads while it is on. */
