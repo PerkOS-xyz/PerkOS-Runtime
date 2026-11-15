@@ -56,8 +56,11 @@ const CACHED_MESSAGES = 200
 const BUSY_RETRY_MS = 15_000
 /** How long after an answer ends there the next waiting message goes. */
 const AFTER_TURN_MS = 250
-/** Events that belong to the other computer's own window, never forwarded from it. */
-const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote'])
+/**
+ * Events that belong to the other computer's own window, never forwarded from it. A computer on an older version
+ * still sends what its terminals print: it stops here.
+ */
+const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit'])
 
 /** Why a link made by the account was closed. */
 export type LinkClosed = 'taken-out' | 'signed-out'

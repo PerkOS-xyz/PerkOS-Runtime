@@ -12,6 +12,26 @@ import type {} from './core/plan'
 import type {} from './remote'
 
 /**
+ * Events that never leave this computer's own window. A terminal is the person's own shell, with nothing between
+ * it and the computer, and only the window may open one: what it prints stays there too, and goes to no paired
+ * phone or browser and to no linked computer.
+ */
+export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit'])
+
+/**
+ * An event as a paired device or a linked computer may have it. The code that pairs a new device is shown to the
+ * person at the computer and to nobody else: a device that read it could pair again as something it was not let
+ * in as.
+ * @returns the event to send, or nothing when it stays with this computer's own window.
+ */
+export function forOthers(event: CoreEvent): CoreEvent | undefined {
+  if (WINDOW_ONLY_EVENTS.has(event.type)) return undefined
+  if (event.type !== 'remote' || event.remote.pairing === undefined) return event
+  const { pairing: _code, ...remote } = event.remote
+  return { ...event, remote }
+}
+
+/**
  * Send every core event to one client.
  * @param ctx - the core context.
  * @param send - delivers an event to the client.
