@@ -54,6 +54,11 @@ export function PlanDialog({ project, agents, crews, board, onClose }: { project
     setPlan(current => (event.plan === undefined ? (current === undefined ? undefined : { ...current, state: 'materialized' }) : event.plan))
   }), [project.id])
 
+  // The check is about one plan as it was. When another computer changes, replaces or drops that plan, the check
+  // closes and the person looks again. By what the plan holds: the core says "changed" for anything in the project.
+  const checked = plan === undefined ? '' : `${plan.id}|${plan.state}|${JSON.stringify(plan.tasks)}`
+  useEffect(() => setStoppers(undefined), [checked])
+
   const change = (tasks: PlanTask[]): void => {
     if (plan === undefined) return
     setPlan({ ...plan, tasks })

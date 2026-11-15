@@ -36,13 +36,17 @@ it('checks the plan as the board would hold it, with what is already there', () 
 let root
 let container
 let approve
+let listeners
+/** What another computer on the project did to the plan, as the core tells every window. */
+const elsewhere = async (changed) => { await act(async () => { for (const listener of listeners) listener({ type: 'plan', projectId: 'p1', ...(changed === undefined ? {} : { plan: changed }) }) }) }
 const plan = { id: 'plan-1', projectId: 'p1', state: 'plan_proposed', byName: 'This computer', createdAt: 1, tasks: [step('a'), step('b')] }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   // jsdom has the element and not its modal state.
   HTMLDialogElement.prototype.showModal = function showModal() { this.setAttribute('open', '') }
   approve = vi.fn(async () => ({ ...plan, state: 'materialized' }))
-  window.perkos = { plans: { get: async () => plan, approve, update: async () => plan, discard: async () => undefined }, onEvent: () => () => {} }
+  listeners = new Set()
+  window.perkos = { plans: { get: async () => plan, approve, update: async () => plan, discard: async () => undefined }, onEvent: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } }
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
@@ -100,3 +104,40 @@ it('asks nothing when the box is unticked or the board already runs on its own',
   expect(container.querySelector('.auto-run-check')).toBeNull()
   expect(approve).toHaveBeenCalledExactlyOnceWith('p1', 'plan-1', true)
 })
+
+it('closes the check when another computer changes or replaces the plan, so nothing is turned on for a plan the person did not see checked', async () => {
+  await open([builder])
+  await click('Add 2 tasks to the board')
+  expect(container.querySelector('.auto-run-check')).not.toBeNull()
+  // The same plan said again, as the core does for any change in the project: the check stays.
+  await elsewhere({ ...plan, tasks: plan.tasks.map(task => ({ ...task })) })
+  expect(container.querySelector('.auto-run-check')).not.toBeNull()
+  // Sparky drafted again on another computer: a new plan, with a task nobody was given.
+  const replaced = { ...plan, id: 'plan-2', tasks: [step('c', { agentId: undefined, ownerNode: undefined })] }
+  await elsewhere(replaced)
+  expect(container.querySelector('.auto-run-check')).toBeNull()
+  expect(button('Turn it on anyway')).toBeUndefined()
+  expect(approve).not.toHaveBeenCalled()
+  // Adding it asks again, about the plan as it is now.
+  await click('Add 1 task to the board')
+  expect(container.querySelector('.auto-run-check').textContent).toContain('A task has no agent.')
+  // The same plan with other tasks closes it too.
+  await elsewhere({ ...replaced, tasks: [step('c'), step('d')] })
+  expect(container.querySelector('.auto-run-check')).toBeNull()
+  await click('Add 2 tasks to the board')
+  await click('Turn it on anyway')
+  expect(approve).toHaveBeenCalledExactlyOnceWith('p1', 'plan-2', true)
+})
+
+it('adds nothing when the plan was dropped or approved on another computer while the check was open', async () => {
+  await open([builder])
+  await click('Add 2 tasks to the board')
+  expect(container.querySelector('.auto-run-check')).not.toBeNull()
+  await elsewhere(undefined)
+  expect(container.querySelector('.auto-run-check')).toBeNull()
+  expect(button('Turn it on anyway')).toBeUndefined()
+  expect(button('Add 2 tasks to the board')).toBeUndefined()
+  expect(container.querySelector('.plan-dialog').textContent).toContain('This plan is on the board now.')
+  expect(approve).not.toHaveBeenCalled()
+})
+
