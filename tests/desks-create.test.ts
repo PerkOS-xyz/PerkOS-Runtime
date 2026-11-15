@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
-import { COMPUTER_ONLY, VIEW_CALLS } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
@@ -244,6 +244,38 @@ describe('making a project from the Development desk', () => {
     // Passes the desk's own check (text, short) and is refused by the project: it is not one plain command.
     await expect(make(ctx, answers(folder, { power: { 'project.allow': ['npm test | tee out'] } }))).rejects.toThrow(/is not one plain command/)
     untouched(ctx, before)
+    await ctx.fiber.dispose()
+  })
+
+  it('decides who is at the computer itself from the caller, never from what the caller sends', async () => {
+    const ctx = await core()
+    const folder = repository()
+    const before = ctx.bots.list().length
+    const away: ApiHost = { local: false, pickFolder: async () => { throw new Error('Choose a folder on the computer itself.') }, openExternal: async () => undefined }
+    const input = (more: Record<string, unknown> = {}) => ({ deskId: 'development', orgId: ctx.orgs.active(), answers: answers(folder, { power: { 'project.merger': { seat: 'reviewer' } } }), ...more })
+    // A linked computer may make a project from a desk, but not choose who merges; a paired phone or browser may not
+    // make one at all. Saying "I am at the window" in the call changes nothing for either.
+    for (const [host, refusal] of [[{ ...away, peer: 'linked-node' }, AT_THE_COMPUTER], [away, 'on the computer itself']] as Array<[ApiHost, string]>) {
+      const create = createApi(ctx, host).handlers['desks.create']!
+      await expect(Promise.resolve().then(() => create(input()))).rejects.toThrow(refusal)
+      await expect(Promise.resolve().then(() => create(input({ atTheWindow: true })))).rejects.toThrow(refusal)
+      untouched(ctx, before)
+    }
+    // The window itself may choose who merges.
+    const here = createApi(ctx, { ...away, local: true, pickFolder: async () => folder }).handlers['desks.create']!
+    const made = await here(input()) as { project: { merger?: { name: string } } }
+    expect(made.project.merger?.name).toContain('Reviewer')
+    await ctx.fiber.dispose()
+  })
+
+  it('tells the window which desk a project came from as soon as it is made', async () => {
+    const ctx = await core()
+    const heard: Array<{ desk?: { id: string }; team?: unknown[] }> = []
+    ctx.on('projects/changed', list => { heard.push(...list.filter(each => each.desk !== undefined)) })
+    const { project } = await make(ctx, answers(repository()))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(heard.at(-1)).toMatchObject({ id: project.id, desk: { id: 'development' } })
+    expect(heard.at(-1)?.team).toHaveLength(2)
     await ctx.fiber.dispose()
   })
 

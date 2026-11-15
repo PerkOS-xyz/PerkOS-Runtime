@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeView } from '../src/renderer/src/home/HomeView'
+import { OnDevice } from '../src/renderer/src/remote/device'
 
 // The conversation as text, with the row of buttons Home puts above the box.
 vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, onSend }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{above}<button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
@@ -27,13 +28,13 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
-async function home(history, live) {
-  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={history} live={live} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
+async function home(history, live, more = {}) {
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={summary} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
-async function talk(history, live) {
-  await home(history, live)
+async function talk(history, live, more) {
+  await home(history, live, more)
   await act(async () => { container.querySelector('.home-start[data-opens]')?.click() })
 }
 const alone = () => container.querySelector('main').dataset.alone
@@ -105,3 +106,25 @@ it('offers nothing for a project or a desk this computer does not have, or while
   await talk([...said('Here.\nACTION: open Cafe site'), { role: 'user', content: 'Wait, not yet.', at: 3 }])
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
 })
+
+it('says what went wrong in the talk while Sparky is alone, where the talk is out of sight', async () => {
+  await home(said('Hello.'), undefined, { notice: 'Sparky could not answer: the model is not running.' })
+  expect(container.querySelector('main').dataset.alone).toBe('true')
+  expect(container.querySelector('.home-sparky > .notice[role="alert"]').textContent).toBe('Sparky could not answer: the model is not running.')
+})
+
+it('offers nothing from an answer that was cut short, and no desk on a paired phone or browser', async () => {
+  // Stopped inside its last line: "Cafe" is another project than the one he was naming.
+  const more = { ...summary, projects: [...summary.projects, { ...summary.projects[0], projectId: 'p2', name: 'Cafe' }] }
+  await act(async () => { root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={more} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} history={[{ role: 'user', content: 'Open it', at: 1 }, { role: 'assistant', content: 'Opening it.\nACTION: open Cafe', partial: true, at: 2 }]} live={undefined} notice={undefined} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={() => {}} onStartDesk={started} />) })
+  await act(async () => { container.querySelector('.home-start[data-opens]').click() })
+  expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
+
+  act(() => root.unmount()); root = createRoot(container)
+  // A desk asks for a folder on the computer and makes agents: it starts there. Opening a project works anywhere.
+  await talk(said('Let us set it up.\nACTION: start Development | Table booking | Guests can book a table online.'), undefined, { onDevice: true })
+  expect(container.querySelector('.home-start[data-proposed]')).toBeNull()
+  await talk(said('Here.\nACTION: open Cafe site'), undefined, { onDevice: true })
+  expect(buttons()[0]).toBe('Open Cafe site')
+})
+

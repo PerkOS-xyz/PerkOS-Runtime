@@ -2359,10 +2359,20 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 /* He is already there, in the middle. */
 .home[data-alone='true'] .home-pick-intro > :not(p) { display: none; }
 .home[data-alone='true'] .home-pick { animation: rise 460ms ease 230ms both; }
+.home[data-alone='true'] .home-sparky > .notice { align-self: center; width: auto; max-width: min(660px, 100%); margin: 0 0 14px; }
 @keyframes box-glow {
   0%, 100% { box-shadow: 0 0 0 1px rgba(255, 178, 122, 0.1), 0 0 30px -4px rgba(236, 27, 105, 0.5), 0 0 84px -16px rgba(255, 106, 43, 0.6); }
   50% { box-shadow: 0 0 0 1px rgba(255, 178, 122, 0.2), 0 0 40px -2px rgba(236, 27, 105, 0.68), 0 0 104px -12px rgba(255, 106, 43, 0.78); }
 }
 @media (prefers-reduced-motion: reduce) {
   .home[data-alone='true'] .home-sparky-head, .home[data-alone='true'] .composer, .home[data-alone='true'] .composer-box, .home[data-alone='true'] .home-starts, .home[data-alone='true'] .home-pick { animation: none; }
+}
+
+/* A narrow window has no map beside the talk: the first view does not offer one, and keeps the small sizes. */
+@media (max-width: 720px) {
+  .home-start[data-opens='map'] { display: none; }
+  .home[data-alone='true'] .home-sparky { padding: 20px 14px; }
+  .home[data-alone='true'] .home-sparky-face { width: 112px; height: 112px; }
+  .home[data-alone='true'] .home-sparky-head h1 { font-size: 24px; }
+  .home[data-alone='true'] .home-sparky-head p { font-size: 20px; }
 }

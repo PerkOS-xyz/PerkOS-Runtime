@@ -5,6 +5,7 @@ import type { DeskCard } from '../../../shared/desks'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
 
@@ -60,7 +61,11 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
   // Sparky's answers without their proposal line; the last one's proposal becomes a button once the answer is whole.
   const shown = useMemo(() => history.map(message => (message.role === 'assistant' ? { ...message, content: readAction(message.content, known, desks).text } : message)), [history, known, desks])
   const lastMessage = history.at(-1)
-  const proposal = live === undefined && lastMessage?.role === 'assistant' ? readAction(lastMessage.content, known, desks).action : undefined
+  // An answer that was stopped or failed half way may have cut its proposal short: it proposes nothing. And a desk
+  // starts at the computer itself, so a paired phone or browser is offered none.
+  const onDevice = useOnDevice()
+  const read = live === undefined && lastMessage?.role === 'assistant' && lastMessage.partial !== true ? readAction(lastMessage.content, known, desks).action : undefined
+  const proposal = read?.kind === 'start' && onDevice ? undefined : read
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(live.text) }
   const [side, setSide] = useState<'map' | 'notes'>('map')
   // Alone until the person says or opens something. An answer on its way always shows.
@@ -177,7 +182,7 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               speaker={sparky}
               history={alone ? [] : shown}
               live={arriving}
-              notice={notice}
+              notice={alone ? undefined : notice}
               placeholder="Ask Sparky anything, about any project or none"
               lead={alone ? undefined : pickUp}
               startAtTop
@@ -187,6 +192,8 @@ export function HomeView({ profile, sparky, summary, bots, orgs, history, live, 
               above={alone ? undefined : starts}
             />
           )}
+        {/* The talk is out of sight while he is alone, so what went wrong in it is said here. */}
+        {alone && notice !== undefined && <div className="notice error" role="alert">{notice}</div>}
         {alone && starts}
         {alone && pickUp}
       </section>
