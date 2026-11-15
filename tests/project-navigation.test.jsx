@@ -44,6 +44,8 @@ let profileSays = { name: 'Person' }
 let team = []
 /** The projects on this computer, of every business. */
 let ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]
+/** What Home's summary says, a moment after the app shows. */
+let homeSummary = { projects: [] }
 /** What this computer can think with. */
 let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 /** How this computer answers when asked for an agent's messages; none by default. */
@@ -70,7 +72,7 @@ async function start(saved, unknown = false, overrides = {}) {
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved(ownProjects), chat: { history: resolved([]) } },
     tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
-    chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved({}) },
+    chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
     nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }) },
@@ -81,7 +83,7 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { root.render(<App />) })
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
-afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -330,7 +332,17 @@ it('tells Home it is the first day while there is no project, here or on a linke
   // The first project ends it at once.
   await act(async () => { listeners.forEach(fn => fn({ type: 'projects', projects: [{ id: 'new', orgId: 'default', name: 'Site' }] })) })
   expect(firstDay()).toBe('false')
+  // It is a state, not a date: with the last project gone it is the first day again.
+  await act(async () => { listeners.forEach(fn => fn({ type: 'projects', projects: [] })) })
+  expect(firstDay()).toBe('true')
   act(() => root.unmount())
+  // The list could not be read at launch and came back empty: Home's summary, which holds the projects, corrects it.
+  homeSummary = { projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime' }] }
+  await start()
+  await act(async () => { vi.advanceTimersByTime(400) })
+  expect(firstDay()).toBe('false')
+  act(() => root.unmount())
+  homeSummary = { projects: [] }
   // No project on this computer, but one that lives on a linked computer: the work is there.
   await start(undefined, false, { projectId: 'r', orgId: 'remote-org', nodes: [{ nodeId: 'studio', name: 'Studio', short: 'Studio', orgId: 'remote-org', state: 'idle', offline: false }] })
   expect(firstDay()).toBe('false')
