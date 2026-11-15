@@ -11,7 +11,7 @@ const clock = (at: number): string => new Date(at).toLocaleTimeString([], { hour
 const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
 /** What the strip shows about the computer, as text, so two readings can be compared. */
-function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
+export function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
   const chip = computer.chip ?? (computer.appleSilicon ? 'Apple Silicon' : computer.system === 'macOS' ? 'Intel Mac' : `${computer.system}, ${computer.arch}`)
   return { chip, memory: whole(computer.memoryGb), disk: computer.freeDiskGb === undefined ? undefined : gb(computer.freeDiskGb) }
 }

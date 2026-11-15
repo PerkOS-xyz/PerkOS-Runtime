@@ -7,6 +7,7 @@ import { OnDevice } from '../src/renderer/src/remote/device'
 import { NamesStep } from '../src/renderer/src/welcome/NamesStep'
 
 vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
+vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: ({ thinking }) => <i data-orb data-thinking={thinking} /> }))
 const { SettingsView } = await import('../src/renderer/src/settings/SettingsView')
 
 let root
@@ -23,7 +24,8 @@ beforeEach(() => {
     for (const tell of listeners) tell({ type: 'computer-name', name: called })
     return { id: 'n1', name: called }
   })
-  update = vi.fn(async patch => ({ name: 'Ana', introduced: false, ...patch }))
+  // The core keeps a name without the spaces around it.
+  update = vi.fn(async patch => ({ name: 'Ana', introduced: false, ...patch, ...(patch.name === undefined ? {} : { name: patch.name.trim() }) }))
   window.perkos = {
     nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename },
     profile: { update },
@@ -39,25 +41,69 @@ const type = async (selector, value) => {
 }
 const submit = async (selector = 'form') => { await act(async () => { container.querySelector(selector).dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await act(async () => {}) }
 
-it('asks once what to call the person and the computer, starting from what the system has', async () => {
-  const done = vi.fn()
-  await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} />) })
+const press = async (label) => {
+  const button = [...container.querySelectorAll('button')].find(each => each.textContent === label)
+  await act(async () => { button.click() })
   await act(async () => {})
+}
+const said = () => container.querySelector('.home-sparky-head').textContent
+const mac = { chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 96, budgetGb: 57.6 }
+const ask = async (done, more = {}) => {
+  await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} {...more} />) })
+  await act(async () => {})
+}
+
+it('asks the person\'s name alone, then shows the computer to keep with one press', async () => {
+  const done = vi.fn()
+  await ask(done, { computer: mac })
+  // One question at a time: the name first, starting from what the system has. The computer is not asked yet.
+  expect(said()).toContain('What should I call you?')
   expect(container.querySelector('#names-you').value).toBe('ana')
-  expect(container.querySelector('#names-computer').value).toBe('Ana MacBook')
-  // Going on without typing keeps the computer's name as it is: nothing is renamed, and the question is answered.
+  expect(container.querySelector('#names-computer')).toBeNull()
+  // These are the app's own words: Sparky does not show as thinking.
+  expect(container.querySelector('[data-orb]').dataset.thinking).not.toBe('true')
+  await type('#names-you', ' Ana ')
   await submit()
+  // The name is kept as soon as it is said. The question still counts as open until the computer is answered.
+  expect(update).toHaveBeenCalledExactlyOnceWith({ name: ' Ana ' })
+  expect(done).not.toHaveBeenCalled()
+  // He answers with the name as it was saved, and shows the computer with what the app read of it.
+  expect(said()).toContain('Good to meet you, Ana.')
+  expect(said()).toContain('This computer is called Ana MacBook.')
+  expect(said()).toContain('Keep that name?')
+  expect(container.querySelector('.asks-facts').textContent).toBe('Apple M2 Max · 96 GB of memory')
+  expect(container.querySelector('#names-computer')).toBeNull()
+  await press('Keep it')
+  // Kept as it is: nothing is renamed, and now both questions are answered.
   expect(rename).not.toHaveBeenCalled()
-  expect(update).toHaveBeenCalledExactlyOnceWith({ name: 'ana', introduced: true })
-  expect(done).toHaveBeenCalledExactlyOnceWith({ name: 'ana', introduced: true })
+  expect(update).toHaveBeenLastCalledWith({ introduced: true })
+  expect(done).toHaveBeenCalledExactlyOnceWith({ name: 'Ana', introduced: true })
 })
 
-it('names the computer first, and stays on the question when that name is refused', async () => {
+it('stays on the name when it cannot be saved or is empty', async () => {
+  const done = vi.fn()
+  await ask(done)
+  update.mockRejectedValueOnce(new Error('The profile could not be saved.'))
+  await submit()
+  expect(container.querySelector('.error-line').textContent).toBe('The profile could not be saved.')
+  expect(said()).toContain('What should I call you?')
+  // An empty name cannot go on, by the button or by Enter.
+  await type('#names-you', '   ')
+  expect(container.querySelector('button[type="submit"]').disabled).toBe(true)
+  await submit()
+  expect(update).toHaveBeenCalledOnce()
+  expect(done).not.toHaveBeenCalled()
+})
+
+it('renames the computer first, and stays on the question when that name is refused', async () => {
   const done = vi.fn()
   rename.mockRejectedValueOnce(new Error('A computer linked to this one is already called Studio. Choose another name.'))
-  await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} />) })
-  await act(async () => {})
-  await type('#names-you', 'Ana')
+  await ask(done)
+  await submit()
+  update.mockClear()
+  await press('Rename')
+  expect(said()).toContain('What should I call it?')
+  expect(container.querySelector('#names-computer').value).toBe('Ana MacBook')
   await type('#names-computer', 'Studio')
   await submit()
   expect(container.querySelector('.error-line').textContent).toBe('A computer linked to this one is already called Studio. Choose another name.')
@@ -67,8 +113,9 @@ it('names the computer first, and stays on the question when that name is refuse
   await type('#names-computer', 'Travel laptop')
   await submit()
   expect(rename).toHaveBeenLastCalledWith('Travel laptop')
-  expect(update).toHaveBeenCalledExactlyOnceWith({ name: 'Ana', introduced: true })
+  expect(update).toHaveBeenCalledExactlyOnceWith({ introduced: true })
   expect(done).toHaveBeenCalledOnce()
+  expect(said()).toContain('This computer is called Travel laptop.')
   // The computer was renamed and then something else failed: changing their mind renames it back.
   update.mockRejectedValueOnce(new Error('The profile could not be saved.'))
   await type('#names-computer', 'Workshop')
@@ -80,20 +127,68 @@ it('names the computer first, and stays on the question when that name is refuse
   await submit()
   expect(rename).toHaveBeenLastCalledWith('Ana MacBook')
   expect(rename).toHaveBeenCalledTimes(4)
-  // An empty name for the person cannot go on.
-  await type('#names-you', '   ')
-  expect(container.querySelector('button[type="submit"]').disabled).toBe(true)
+  // From the field, the way on without renaming stays one press away: whatever is typed there is left alone.
+  await type('#names-computer', 'Something else')
+  await press('Keep it as it is')
+  expect(rename).toHaveBeenCalledTimes(4)
+  expect(update).toHaveBeenLastCalledWith({ introduced: true })
 })
 
-it('names the computer as typed even before the app has said what it is called', async () => {
-  // The computer's name has not arrived yet: what the person types still counts.
-  window.perkos.nodes.self = () => new Promise(() => {})
+it('goes on with the field as it came when nothing was typed in it', async () => {
   const done = vi.fn()
-  await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} />) })
+  await ask(done)
+  await submit()
+  await press('Rename')
+  await submit()
+  expect(rename).not.toHaveBeenCalled()
+  expect(done).toHaveBeenCalledOnce()
+})
+
+it('asks for the computer\'s name when the app has not said what it is called', async () => {
+  // The computer's name has not arrived yet: there is no name to keep, so he asks for one, and what is typed counts.
+  let arrive
+  window.perkos.nodes.self = () => new Promise(resolve => { arrive = resolve })
+  const done = vi.fn()
+  await ask(done)
+  await submit()
+  expect(said()).not.toContain('This computer is called')
+  expect(said()).not.toContain('Keep that name?')
+  expect(said()).toContain('What should I call this computer?')
   await type('#names-computer', 'Studio')
+  // The name arrives after the person started typing: the field and what they typed stay.
+  await act(async () => { arrive({ id: 'n1', name: 'Ana MacBook' }) })
+  expect(container.querySelector('#names-computer').value).toBe('Studio')
   await submit()
   expect(rename).toHaveBeenCalledExactlyOnceWith('Studio')
   expect(done).toHaveBeenCalledOnce()
+})
+
+it('offers the name to keep as soon as it arrives, when nothing was typed', async () => {
+  let arrive
+  window.perkos.nodes.self = () => new Promise(resolve => { arrive = resolve })
+  await ask(vi.fn())
+  await submit()
+  expect(container.querySelector('#names-computer')).not.toBeNull()
+  await act(async () => { arrive({ id: 'n1', name: 'Ana MacBook' }) })
+  expect(container.querySelector('#names-computer')).toBeNull()
+  expect(said()).toContain('This computer is called Ana MacBook.')
+  expect(said()).toContain('Keep that name?')
+})
+
+it('still lets the person go on when the computer\'s name cannot be read', async () => {
+  window.perkos.nodes.self = () => Promise.reject(new Error('This computer could not be read.'))
+  const done = vi.fn()
+  await ask(done)
+  await submit()
+  expect(said()).toContain('What should I call this computer?')
+  expect(said()).not.toContain('Keep that name?')
+  // Going on without a name renames nothing; a typed one is sent.
+  await press('Keep it as it is')
+  expect(rename).not.toHaveBeenCalled()
+  expect(done).toHaveBeenCalledOnce()
+  await type('#names-computer', 'Studio')
+  await submit()
+  expect(rename).toHaveBeenCalledExactlyOnceWith('Studio')
 })
 
 const settings = async (onDevice = false) => {

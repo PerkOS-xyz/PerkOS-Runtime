@@ -6,7 +6,6 @@
 import { AutoUpdate, runUpdateCommand } from './core/auto-update'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
-import { userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
@@ -19,6 +18,7 @@ import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
+import { accountName } from './core/account-name'
 import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
 
@@ -28,17 +28,6 @@ const keychain: SecretBox = {
     && !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text'),
   encrypt: async plain => safeStorage.encryptStringAsync(plain),
   decrypt: async data => (await safeStorage.decryptStringAsync(data)).result,
-}
-
-/** The computer account's name, capitalized, as the person's name until they set one. */
-function accountName(): string {
-  try {
-    const name = userInfo().username
-    return name.charAt(0).toUpperCase() + name.slice(1)
-  } catch {
-    // Some sandboxes hide the account: the profile then starts as "You".
-    return ''
-  }
 }
 
 declare const __PERKOS_VERSION__: string
@@ -66,7 +55,7 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName(), openUrl: url => void shell.openExternal(url) })
+  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
   void remote.start()

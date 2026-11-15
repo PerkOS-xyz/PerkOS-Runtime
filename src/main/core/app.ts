@@ -50,7 +50,7 @@ export interface CoreOptions {
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
-  defaultName: string
+  defaultName: string | (() => string)
   /** Opens a web page in the person's browser. */
   openUrl?: (url: string) => void
   /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */

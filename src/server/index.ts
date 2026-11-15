@@ -27,10 +27,11 @@
  */
 import { acquireInstanceLock } from '../main/instance-lock'
 import { createInterface, emitKeypressEvents } from 'node:readline'
-import { homedir, userInfo } from 'node:os'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { format } from 'node:util'
 import { startCore } from '../main/core/app'
+import { accountName } from '../main/core/account-name'
 import { fileBox } from '../main/core/file-box'
 import { closedNotice } from '../main/core/nodes'
 import { REMOTE_PORT, RemoteAccess } from '../main/remote'
@@ -44,21 +45,12 @@ const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perk
 const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
 const port = Number(process.env['PERKOS_PORT'] ?? REMOTE_PORT)
 
-function personName(): string {
-  try {
-    const name = userInfo().username
-    return name.charAt(0).toUpperCase() + name.slice(1)
-  } catch {
-    return ''
-  }
-}
-
 const release = acquireInstanceLock(dataDir)
 if (!release) { console.error('PerkOS Runtime is already running for ' + dataDir); process.exit(0) }
 process.once('exit', release)
 
 const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
-const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: personName(), openUrl: url => console.log(`  Open this link on any device: ${url}`), ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }) })
+const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`), ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }) })
 const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
 await remote.start()
 
