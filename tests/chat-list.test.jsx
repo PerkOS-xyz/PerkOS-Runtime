@@ -55,6 +55,30 @@ describe('every agent to talk to, in one list', () => {
   })
 })
 
+describe('groups that share a name', () => {
+  it('gives each group its own id, so two businesses or two computers by one name stay apart', async () => {
+    const twins = chatGroups({
+      bots: [bot('a', 'Ada', { orgId: 'one' }), bot('b', 'Bea', { orgId: 'two' })],
+      orgs: [{ id: 'one', name: 'Studio' }, { id: 'two', name: 'Studio' }],
+      recent: [], answering: new Set(),
+      nodes: [{ id: 'n1', name: 'Studio', state: 'online' }, { id: 'n2', name: 'Studio', state: 'online' }],
+      teams: { n1: { bots: [bot('c', 'Cy')] }, n2: { bots: [bot('d', 'Di')] } },
+    })
+    expect(twins.map(group => group.id)).toEqual(['business:one', 'business:two', 'computer:n1', 'computer:n2'])
+    expect(new Set(twins.map(group => group.label)).size).toBeLessThan(twins.length)
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+    const container = document.createElement('div')
+    const root = createRoot(container)
+    const complaints = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await act(async () => { root.render(<ChatsView groups={twins} picked={undefined} onPick={() => {}}><p /></ChatsView>) })
+    // Every group is drawn, and the page is not told that two of its parts share a key.
+    expect([...container.querySelectorAll('.chats-row-name > span')].map(each => each.textContent)).toEqual(['Ada', 'Bea', 'Cy', 'Di'])
+    expect(complaints.mock.calls.filter(call => String(call[0]).includes('same key'))).toEqual([])
+    complaints.mockRestore()
+    act(() => root.unmount())
+  })
+})
+
 describe('the Chat screen', () => {
   let root
   let container
@@ -77,8 +101,10 @@ describe('the Chat screen', () => {
     expect(rows().map(row => row.querySelector('.chats-row-name > span').textContent)).toEqual(['Sparky', 'Remy', 'Ada', 'Mia', 'Orphan', 'Scout', 'Sparky', 'Zed', 'Olga'])
     expect(rows().filter(row => row.getAttribute('aria-current') === 'true')).toHaveLength(1)
     expect(rows()[0].getAttribute('aria-current')).toBe('true')
-    // What each row says under the name: the last message, that it is answering, its role, or that nothing was said yet.
-    expect(rows().map(row => row.querySelector('.chats-row-last').textContent)).toEqual(['You: What next?', 'Approved.', 'Answering now', 'designer', 'builder', 'No messages yet', 'No messages yet', 'builder', 'builder'])
+    // What each row says under the name: the last message this computer knows, that it is answering, or what the
+    // agent is. It never says nothing was said: this computer keeps the last message of a few chats, not of all.
+    expect(rows().map(row => row.querySelector('.chats-row-last').textContent)).toEqual(['You: What next?', 'Approved.', 'Answering now', 'designer', 'builder', 'Generalist', 'Coordinator', 'builder', 'builder'])
+    expect(container.textContent).not.toContain('No messages')
     expect(rows()[2].querySelector('[data-orb]').dataset.thinking).toBe('true')
     expect(rows()[8].dataset.offline).toBe('true')
     // The conversation of the picked agent sits beside the list.

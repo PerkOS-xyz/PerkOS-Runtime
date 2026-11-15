@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from 'react'
 import { MonitorSmartphone, Search } from 'lucide-react'
 import { type ChatGroup, type ChatRow, filterChats } from '../../../shared/chat-list'
+import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
@@ -36,7 +37,7 @@ export function ChatsView({ groups, picked, onPick, children }: {
         <div className="chats-scroll">
           {shown.length === 0 && <p className="chats-none">{groups.length === 0 ? 'No agents yet.' : 'No agent by that name.'}</p>}
           {shown.map(group => (
-            <section key={group.label} aria-label={group.label === '' ? 'Sparky' : group.label}>
+            <section key={group.id} aria-label={group.label === '' ? 'Sparky' : group.label}>
               {group.label !== '' && <h3>{group.label}</h3>}
               <ul>
                 {group.rows.map(row => (
@@ -50,7 +51,8 @@ export function ChatsView({ groups, picked, onPick, children }: {
                         </span>
                         <span className="chats-row-last">
                           {row.nodeId !== undefined && <MonitorSmartphone size={12} aria-hidden="true" />}
-                          {row.working ? 'Answering now' : row.snippet !== undefined ? `${row.fromAgent === true ? '' : 'You: '}${row.snippet}` : row.bot.role === '' ? 'No messages yet' : row.bot.role}
+                          {/* Only what this computer knows: with no last message at hand it says what the agent is, never that nothing was said. */}
+                          {row.working ? 'Answering now' : row.snippet !== undefined ? `${row.fromAgent === true ? '' : 'You: '}${row.snippet}` : row.bot.role === '' ? (row.bot.avatar === SPARKY_AVATAR ? 'Coordinator' : 'Generalist') : row.bot.role}
                         </span>
                       </span>
                     </button>

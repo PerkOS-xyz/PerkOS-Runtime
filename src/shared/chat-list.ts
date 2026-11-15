@@ -25,6 +25,8 @@ export interface ChatRow {
 }
 
 export interface ChatGroup {
+  /** Unique among the groups: two businesses, or two computers, may share a name. */
+  id: string
   /** Empty for the first group, which is Sparky's. */
   label: string
   rows: ChatRow[]
@@ -36,10 +38,12 @@ export const localKey = (botId: string): string => `here:${botId}`
 export const nodeKey = (nodeId: string, botId: string): string => `node:${nodeId}:${botId}`
 
 /**
- * @param input.recent - the last message of the chats this computer keeps, newest first.
+ * @param input.recent - the last message of the chats touched most recently on this computer, newest first: a few,
+ *   not all. An agent that is not among them may still have a conversation.
  * @param input.answering - the agents on this computer that are answering now.
  * @param input.teams - each linked computer's agents, by computer id.
- * @returns the groups in order, none of them empty. Inside a group the chat touched last comes first, then by name.
+ * @returns the groups in order, none of them empty. Inside a group the chats this computer knows were touched
+ *   last come first, newest on top, then the rest by name.
  */
 export function chatGroups(input: {
   bots: readonly Bot[]
@@ -59,11 +63,12 @@ export function chatGroups(input: {
   const rest = input.bots.filter(bot => bot.avatar !== SPARKY_AVATAR)
   const known = new Set(input.orgs.map(org => org.id))
   const groups: ChatGroup[] = [
-    { label: '', rows: sparky.map(here) },
-    ...input.orgs.map(org => ({ label: org.name, rows: order(rest.filter(bot => bot.orgId === org.id).map(here)) })),
+    { id: 'sparky', label: '', rows: sparky.map(here) },
+    ...input.orgs.map(org => ({ id: `business:${org.id}`, label: org.name, rows: order(rest.filter(bot => bot.orgId === org.id).map(here)) })),
     // No business, or one this computer no longer has.
-    { label: 'No business', rows: order(rest.filter(bot => bot.orgId === undefined || !known.has(bot.orgId)).map(here)) },
+    { id: 'none', label: 'No business', rows: order(rest.filter(bot => bot.orgId === undefined || !known.has(bot.orgId)).map(here)) },
     ...input.nodes.map(node => ({
+      id: `computer:${node.id}`,
       label: `On ${node.name}${node.state === 'online' ? '' : ' · offline'}`,
       rows: order((input.teams[node.id]?.bots ?? []).map(bot => ({ key: nodeKey(node.id, bot.id), bot, nodeId: node.id, working: false, offline: node.state !== 'online' }))),
     })),
