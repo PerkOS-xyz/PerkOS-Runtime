@@ -7,7 +7,7 @@ import { reviewerModelWarning, supportsReview } from '../src/shared/review'
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null, avatarImage: () => undefined }))
 const { BotDialog } = await import('../src/renderer/src/BotDialog')
 
-const WARNING = 'Codex cannot review. A review runs with no commands and no file writes, which Codex cannot promise. With this choice, finished tasks wait until another reviewer agent takes them, or until you review them yourself: Project settings, Review, Person.'
+const WARNING = 'Codex cannot review. A review runs with no commands and no file writes, which Codex cannot promise. With this choice, finished tasks wait until a reviewer agent that can review takes them, or until you open each one and review it yourself.'
 const runtime = (id, label) => ({ id, label, where: 'On this computer', state: 'ready', detail: '', models: [], local: true })
 const RUNTIMES = [runtime('builtin', 'Built-in model'), runtime('claude-code', 'Claude Code'), runtime('codex', 'Codex'), runtime('grok', 'Grok')]
 
@@ -56,6 +56,10 @@ it('warns in the agent form the moment a reviewer is put on something that canno
   expect(warning()).toBeUndefined()
   await act(async () => { role('Reviewer').click() })
   expect(warning()).toBe(WARNING)
+  // A warning, not a refusal: the choice is the person's, and it saves.
+  await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === 'Save').click() })
+  expect(window.perkos.bots.update).toHaveBeenCalledTimes(1)
+  expect(window.perkos.bots.update.mock.calls[0][1]).toMatchObject({ role: 'reviewer', runtime: 'codex' })
 })
 
 it('warns for an agent that is already a reviewer on it, and never for a new agent of another role', async () => {

@@ -62,7 +62,7 @@ interface Rule {
 }
 
 /** Causes that pass by themselves and that Sparky moves on its own. */
-const PASSING = /timed out|cancelled|stopped|interrupted|before the deadline|No reachable reviewer/i
+const PASSING = /timed out|cancelled|stopped|interrupted|before the deadline|No reachable reviewer|Available reviewers cannot guarantee/i
 
 function reasonOf(entry: LogEntry): string {
   const data = entry.data as Record<string, unknown> | null

@@ -146,7 +146,7 @@ export class Repair extends Service {
     // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
     if (waitingForReviewer(notice)) {
       if (now - since < NO_REVIEWER_MS) return
-      return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent, or link a computer that has one.')
+      return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent that can review, change what a reviewer runs on, or link a computer that has one.')
     }
     if (now - since < STUCK_MS) return
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {

@@ -57,7 +57,7 @@ export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 
  */
 export function reviewerModelWarning(role: string, runtime: string, label: string): string | undefined {
   if (role.trim().toLowerCase() !== 'reviewer' || supportsReview(runtime)) return undefined
-  return `${label} cannot review. A review runs with no commands and no file writes, which ${label} cannot promise. With this choice, finished tasks wait until another reviewer agent takes them, or until you review them yourself: Project settings, Review, Person.`
+  return `${label} cannot review. A review runs with no commands and no file writes, which ${label} cannot promise. With this choice, finished tasks wait until a reviewer agent that can review takes them, or until you open each one and review it yourself.`
 }
 
 /** Review turn deadlines by runtime, in milliseconds. */
