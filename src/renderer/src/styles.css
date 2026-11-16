@@ -2586,3 +2586,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
   .home[data-alone='true'][data-knowledge='open'] .home-sparky { border-right: 0; }
   .home-map-rail { display: none; }
 }
+
+.project-computers { flex: 0 0 auto; margin: 10px 24px 0; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; min-width: 0; }
+.project-computers > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.project-computers > header button { padding: 2px 8px; font-size: 12px; }
+.project-computers ul { list-style: none; padding: 0; margin: 4px 0 0; }
+.project-computers li { display: flex; align-items: center; gap: 12px; height: 26px; white-space: nowrap; overflow-x: auto; }
+.project-computers li > * { flex-shrink: 0; }
+.project-computers li strong { font-weight: 500; }
+.project-computers li span { color: var(--text-muted); }
+@media (max-width: 720px) { .project-computers { margin: 8px 12px 0; } }
