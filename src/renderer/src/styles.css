@@ -2484,9 +2484,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .live-line[data-phase='speaking'], .live-line[data-phase='answering'] { color: var(--text-muted); }
 /* It stopped because something failed: the reason reads as an error, not as a status. */
 .live-line[data-failed='true'] { color: var(--danger); font-family: inherit; font-size: 13px; }
-.live-toggle, .live-mute { display: grid; place-items: center; }
+.live-toggle { display: grid; place-items: center; }
 .live-toggle[aria-pressed='true'] { color: #fff; border-color: transparent; background: linear-gradient(135deg, rgba(236, 27, 105, 0.75), rgba(255, 106, 43, 0.75)); }
-.live-mute { display: inline-flex; align-items: center; gap: 6px; width: auto; padding: 0 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+/* As tall as the button beside it: the picture sets the height, the words sit on its line. */
+.live-mute { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600; line-height: 18px; white-space: nowrap; }
 .live-mute[data-voice='off'] { color: var(--warn); }
 .composer-box[data-talk='listening'], .home[data-alone='true'] .composer-box[data-talk='listening'] { border-color: rgba(255, 90, 106, 0.7); box-shadow: 0 0 0 4px rgba(236, 27, 105, 0.16), 0 0 44px -6px rgba(236, 27, 105, 0.7); animation: none; }
 .composer-box[data-talk='speaking'], .home[data-alone='true'] .composer-box[data-talk='speaking'] { border-color: rgba(255, 178, 122, 0.7); box-shadow: 0 0 0 4px var(--ember-glow), 0 0 40px -6px rgba(255, 106, 43, 0.7); animation: none; }

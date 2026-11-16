@@ -157,7 +157,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
   const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
   const talking = liveTalk && talk.supported
-  const line = talking ? liveLine(talk.state, speaker.name, talk.muted || !talk.voice) : ''
+  const line = talking ? liveLine(talk.state, speaker.name, !talk.voice ? 'no-voice' : talk.muted ? 'muted' : undefined) : ''
   useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
 
   useEffect(() => {

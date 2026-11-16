@@ -346,14 +346,29 @@ it('lets the person write while it is on, and offers nothing where the computer 
   mic.supported = false
   await show([])
   expect(button('Live conversation')).toBeNull()
-  expect(button('Voice on. Press to mute Sparky')).toBeNull()
 
-  // No voice on this computer: it can still listen, and there is nothing to mute.
+  // No voice on this computer: it can still listen. With the conversation on there is nothing to mute, and the
+  // line says why no answer is heard instead of speaking of a switch that is not there.
   act(() => root.unmount()); root = createRoot(container)
   mic.supported = true; voice.can = false
   await show([])
-  expect(button('Live conversation')).not.toBeNull()
+  await press(button('Live conversation'))
   expect(button('Voice on. Press to mute Sparky')).toBeNull()
+  expect(button('Voice off. Press to hear Sparky')).toBeNull()
+  expect(line()).toBe('Sparky is listening. Speak, then pause. This computer has no voice, so Sparky answers in text.')
+})
+
+it('keeps the voice off for a person who turned it off before', async () => {
+  window.localStorage.setItem('perkos.live-talk.muted', '1')
+  await show([])
+  await press(button('Live conversation'))
+  expect(button('Voice off. Press to hear Sparky').textContent).toBe('Voice off')
+  expect(line()).toBe('Sparky is listening. Speak, then pause. Voice off: Sparky answers in text.')
+  // And back on with one press, kept for the next time.
+  await press(button('Voice off. Press to hear Sparky'))
+  expect(button('Voice on. Press to mute Sparky').textContent).toBe('Voice on')
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  expect(window.localStorage.getItem('perkos.live-talk.muted')).toBe('0')
 })
 
 it('says once why the microphone failed: on the live line when a live conversation stopped, beside the button otherwise', async () => {
