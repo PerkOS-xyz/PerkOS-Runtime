@@ -610,7 +610,9 @@ class SubscriptionRuntime implements BotRuntime {
       // Only Codex also removes system-temp sandbox write grants.
       const env: NodeJS.ProcessEnv = {}
       if (working?.access === 'ask' && ['codex', 'claude-code'].includes(this.vendor.id) && request.reviewOnly !== true) {
-        temporary = mkdtempSync(join(cwd, `.perkos-${this.vendor.id}-tmp-`))
+        const temporaryRoot = join(cwd, '.perkos')
+        mkdirSync(temporaryRoot, { recursive: true })
+        temporary = mkdtempSync(join(temporaryRoot, `.perkos-${this.vendor.id}-tmp-`))
         env.TMPDIR = temporary
         env.TMP = temporary
         env.TEMP = temporary
