@@ -277,6 +277,7 @@ class BuiltinRuntime implements BotRuntime {
     const model = this.ready()
     const server = await this.engine.start(model)
     this.onChange()
+    // The engine reports one slot's window, not the shared KV pool.
     return { id: 'builtin', label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }
   }
 
