@@ -100,7 +100,7 @@ async function main(): Promise<void> {
   window.webContents.session.setPermissionCheckHandler((contents, permission, _origin, details) =>
     allowsMicrophone(permission, contents === window.webContents && details.isMainFrame === true,
       details.requestingUrl?.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', details.mediaType === 'audio' ? ['audio'] : []))
-  const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()), (step, detail) => ctx.log.write('info', 'voice.step', { data: { step, ...detail } }))
+  const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()), (step, detail) => ctx.log.write('info', 'voice.step', { data: { ...detail, step } }))
   const disconnect = connectBridge(ctx, window, remote)
   // An approval waiting on a linked computer, or here while the window is behind, reaches the person anyway.
   const stopApprovals = notifyApprovals(ctx, window)

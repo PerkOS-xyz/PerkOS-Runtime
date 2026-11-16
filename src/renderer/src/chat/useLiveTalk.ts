@@ -73,7 +73,8 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     // What happened, for the journal: a conversation that went wrong can be read afterwards.
     const to = step.state.phase
     if (event.type === 'on') note('on', { from, to, muted: quiet.current, voice: canSpeak() })
-    else if (event.type === 'off' || event.type === 'spoken') note(event.type, { from, to })
+    // 'asked' is how he is hushed half way through an answer: without it the journal would show a saying that never ended.
+    else if (event.type === 'off' || event.type === 'spoken' || event.type === 'asked') note(event.type, { from, to })
     else if (event.type === 'heard') note('heard', { from, to, chars: event.text.trim().length })
     else if (event.type === 'answered') note('answered', { from, to, chars: event.text.length, says: step.effects.some(effect => effect.kind === 'speak') })
     else if (event.type === 'failed') note('failed', { from, to, why: event.why })
@@ -133,7 +134,10 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   }, [state.phase, held.state, held.error])
 
   // Leaving the conversation ends it: nothing keeps talking. The dictation closes its own microphone.
-  useEffect(() => () => { hush.current?.(); hush.current = undefined }, [])
+  useEffect(() => () => {
+    if (now.current.phase !== 'off') note('off', { from: now.current.phase, to: 'off', left: true })
+    hush.current?.(); hush.current = undefined
+  }, [])
 
   return {
     supported: held.supported,

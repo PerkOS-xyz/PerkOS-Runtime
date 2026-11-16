@@ -14,7 +14,7 @@ vi.mock('../src/renderer/src/chat/useDictation', () => ({
 }))
 vi.mock('../src/renderer/src/chat/speak', () => ({
   canSpeak: () => voice.can,
-  speak: (text, onEnd) => { voice.said.push(text); voice.end = onEnd; return () => { voice.hushed += 1 } },
+  speak: (text, onEnd, onStep) => { voice.said.push(text); voice.end = onEnd; voice.step = onStep; return () => { voice.hushed += 1 } },
 }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
 
@@ -55,6 +55,8 @@ it('leaves each step of the conversation in the journal, with how long things we
     const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
     await show(asked, turn)
     await show([...asked, { role: 'assistant', content: 'Two tasks wait for your review.', at: 2 }], undefined)
+    // How the saying went reaches the same journal.
+    voice.step('speak-start', { language: 'en', voice: 'Samantha', waitedMs: 5 })
     await act(async () => { voice.end() })
     // A journal that cannot keep a note stops nothing, and leaves no failure behind for nobody to catch.
     const uncaught = vi.fn()
@@ -73,10 +75,34 @@ it('leaves each step of the conversation in the journal, with how long things we
       ['heard', { from: 'listening', to: 'answering', chars: 20 }],
       ['sent', { chars: 20 }],
       ['answered', { from: 'answering', to: 'speaking', chars: 31, says: true }],
+      ['speak-start', { language: 'en', voice: 'Samantha', waitedMs: 5 }],
       ['spoken', { from: 'speaking', to: 'listening' }],
     ])
     expect(JSON.stringify(kept)).not.toContain('needs me')
     expect(JSON.stringify(kept)).not.toContain('review')
+  } finally { delete window.runtimeSpeech }
+})
+
+it('notes in the journal when he is hushed half way and when the conversation is left', async () => {
+  const kept = []
+  window.runtimeSpeech = { note: async (step, detail) => { kept.push([step, detail]) } }
+  try {
+    await show([])
+    await press(button('Live conversation'))
+    await hear('What needs me today?')
+    const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
+    await show(asked, turn)
+    const answered = [...asked, { role: 'assistant', content: 'Two tasks wait for your review.', at: 2 }]
+    await show(answered, undefined)
+    expect(line()).toBe('Sparky is speaking.')
+    // Another answer starts while he speaks: he is hushed, and the journal says why his saying has no end.
+    await show(answered, turn)
+    expect(voice.hushed).toBe(1)
+    expect(kept.at(-1)).toEqual(['asked', { from: 'speaking', to: 'answering' }])
+    // The person leaves the page with the conversation on.
+    act(() => root.unmount())
+    expect(kept.at(-1)).toEqual(['off', { from: 'answering', to: 'off', left: true }])
+    root = createRoot(container)
   } finally { delete window.runtimeSpeech }
 })
 

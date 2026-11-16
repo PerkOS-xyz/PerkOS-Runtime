@@ -15,7 +15,7 @@ export interface SpeechApi {
 }
 
 /** The steps of a conversation by voice the journal keeps. */
-export const VOICE_STEPS = ['on', 'off', 'heard', 'sent', 'answered', 'speak-start', 'speak-end', 'speak-error', 'speak-left-behind', 'spoken', 'failed'] as const
+export const VOICE_STEPS = ['on', 'off', 'heard', 'sent', 'asked', 'answered', 'speak-start', 'speak-end', 'speak-error', 'speak-left-behind', 'spoken', 'failed'] as const
 export type VoiceStep = typeof VOICE_STEPS[number]
 
 /**

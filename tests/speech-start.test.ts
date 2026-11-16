@@ -71,7 +71,8 @@ describe('dictation in the app', () => {
     await call('note', 'anything', { a: 1 })
     await call('note', undefined)
     await call('note', 'on')
-    expect(kept.map(each => each[0])).toEqual(['speak-error', 'on'])
+    await call('note', 'asked', { from: 'speaking', to: 'answering' })
+    expect(kept.map(each => each[0])).toEqual(['speak-error', 'on', 'asked'])
     expect(kept[1]![1]).toEqual({})
     // At most eight values of one step are kept.
     expect(Object.keys(voiceNote('heard', Object.fromEntries(Array.from({ length: 12 }, (_, at) => [`k${'abcdefghijkl'[at]}`, at])))!.detail)).toHaveLength(8)
