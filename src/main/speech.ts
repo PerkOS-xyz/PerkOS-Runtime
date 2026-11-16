@@ -7,7 +7,7 @@ import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadFromAny } from './core/download'
-import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, vadConfig } from './speech-core'
+import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from './speech-core'
 
 /**
  * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
@@ -18,12 +18,12 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
   // What the person chose is kept beside the models, not among them: removing the models does not forget it.
   const choice = join(dataDir, 'speech-model')
   const chosen = (): string | undefined => { try { return readFileSync(choice, 'utf8').trim() } catch { return undefined } }
-  const using = (): SpeechModelId => speechModelFor(memoryGb, chosen())
   const place = (model: SpeechModelId, name: string): string => join(dir, SPEECH_MODELS[model].folder, name)
   /** Every file a model needs, each with where it is kept: its own, then the detector all of them use. */
   const needs = (model: SpeechModelId): Array<{ file: SpeechFile; at: string }> => [...SPEECH_MODELS[model].files.map(file => ({ file, at: place(model, file.name) })), { file: DETECTOR_FILE, at: join(dir, DETECTOR_FILE.name) }]
   const size = (model: SpeechModelId): number => needs(model).reduce((sum, each) => sum + each.file.bytes, 0)
   const installed = (model: SpeechModelId): boolean => needs(model).every(each => existsSync(each.at))
+  const using = (): SpeechModelId => speechModelFor(memoryGb, chosen(), SPEECH_MODEL_IDS.filter(installed))
   let progress: number | undefined
   let preparing: Promise<void> | undefined
   let recognizer: OfflineRecognizer | undefined
@@ -36,13 +36,13 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     status: async () => {
       const model = using()
       return {
-        installed: installed(model), bytes: size(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()),
+        installed: installed(model), bytes: size(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()), fits: speechModelThatFits(memoryGb),
         models: SPEECH_MODEL_IDS.map(id => ({ id, label: SPEECH_MODELS[id].label, about: SPEECH_MODELS[id].about, credit: SPEECH_MODELS[id].credit, bytes: size(id), installed: installed(id) })),
       }
     },
     choose: async model => {
       const id = SPEECH_MODEL_IDS.find(each => each === model)
-      if (id === undefined) throw new Error('That is not a speech model this app has.')
+      if (id === undefined) throw new Error('That is not a voice model this app has.')
       if (preparing || recording || decoding) throw new Error('Wait for speech to finish before changing the model.')
       mkdirSync(dataDir, { recursive: true })
       writeFileSync(choice, id)
@@ -59,10 +59,15 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
             await downloadFromAny({ urls: [file.ours, file.url], sha256: file.sha256 }, at, done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, controller.signal)
             complete += file.bytes
           }
-          if (loaded !== model) recognizer = undefined
-          const native = speechLibrary(await import('sherpa-onnx-node'))
-          recognizer ??= await native.OfflineRecognizer.createAsync(recognizerConfig(model, name => place(model, name)))
-          loaded = model
+          // The files are here: what is left is loading them, which is not a download.
+          progress = undefined
+          // Another model was chosen since: the recognizer is made again, but never under a dictation that is using it.
+          if (loaded !== model && !recording && !decoding) recognizer = undefined
+          if (recognizer === undefined) {
+            const native = speechLibrary(await import('sherpa-onnx-node'))
+            recognizer = await native.OfflineRecognizer.createAsync(recognizerConfig(model, name => place(model, name)))
+            loaded = model
+          }
         } finally { progress = undefined; preparing = undefined }
       })()
       return preparing

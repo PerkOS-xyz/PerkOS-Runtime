@@ -50,14 +50,26 @@ export const SPEECH_MODELS: Readonly<Record<SpeechModelId, SpeechModel>> = {
 }
 
 /**
- * The speech model a computer uses: the one the person chose, else the large one where there is memory for it.
- * @param memoryGb - the computer's memory.
- * @param chosen - what the person chose in Settings, as it was kept; anything else counts as no choice.
+ * The speech model a computer's memory allows.
+ * @param memoryGb - the computer's memory. Rounded: a computer sold with 16 GB often reports a little less, the
+ *   rest being held by its hardware.
  */
-export function speechModelFor(memoryGb: number, chosen?: unknown): SpeechModelId {
+export function speechModelThatFits(memoryGb: number): SpeechModelId {
+  return Math.round(memoryGb) >= LARGE_MODEL_MEMORY_GB ? 'large' : 'small'
+}
+
+/**
+ * The speech model a computer uses: the one the person chose; else the one its memory allows. A computer that
+ * already has the small model and not the large one goes on with the small one until the person chooses: dictation
+ * that worked yesterday does not wait for a large download nobody asked for, and does not stop working offline.
+ * @param chosen - what the person chose in Settings, as it was kept; anything else counts as no choice.
+ * @param installed - the models whose files are all on this computer.
+ */
+export function speechModelFor(memoryGb: number, chosen?: unknown, installed: readonly SpeechModelId[] = []): SpeechModelId {
   const picked = SPEECH_MODEL_IDS.find(id => id === chosen)
-  // Rounded: a computer sold with 16 GB often reports a little less, the rest being held by its hardware.
-  return picked ?? (Math.round(memoryGb) >= LARGE_MODEL_MEMORY_GB ? 'large' : 'small')
+  if (picked !== undefined) return picked
+  const fits = speechModelThatFits(memoryGb)
+  return fits === 'large' && installed.includes('small') && !installed.includes('large') ? 'small' : fits
 }
 
 /** @returns how a model's files are handed to the speech library, each kind of model its own way. */

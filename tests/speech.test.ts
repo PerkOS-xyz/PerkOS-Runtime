@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
 import { execFileSync } from 'node:child_process'
-import { DETECTOR_FILE, LARGE_SPEECH_FILES, SPEECH_FILES, SPEECH_MODELS, SpeechCut, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, vadConfig } from '../src/main/speech-core'
+import { DETECTOR_FILE, LARGE_SPEECH_FILES, SPEECH_FILES, SPEECH_MODELS, SpeechCut, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from '../src/main/speech-core'
 import { downloadFromAny, downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -124,6 +124,20 @@ describe('local dictation', () => {
     expect(speechModelFor(64, 'small')).toBe('small')
     // What was kept is not one of the models: the memory decides.
     for (const kept of [undefined, '', 'huge', 'LARGE', 3, null, {}]) expect(speechModelFor(64, kept)).toBe('large')
+    expect([16, 15.6, 15.4, 8].map(speechModelThatFits)).toEqual(['large', 'large', 'small', 'small'])
+  })
+
+  it('goes on with a small model that is already there until the person chooses, so dictation never waits for a download nobody asked for', () => {
+    // The small one is here and the large one is not: the small one, whatever the memory.
+    expect(speechModelFor(64, undefined, ['small'])).toBe('small')
+    // Nothing here yet, or the large one already here: the large one where it fits.
+    expect(speechModelFor(64, undefined, [])).toBe('large')
+    expect(speechModelFor(64, undefined, ['large'])).toBe('large')
+    expect(speechModelFor(64, undefined, ['large', 'small'])).toBe('large')
+    // The person's choice is the person's, whatever is here.
+    expect(speechModelFor(64, 'large', ['small'])).toBe('large')
+    expect(speechModelFor(64, 'small', ['large'])).toBe('small')
+    expect(speechModelFor(8, undefined, ['large'])).toBe('small')
   })
 
   it('hands each kind of model to the speech library its own way', () => {

@@ -24,6 +24,8 @@ export interface SpeechStatus {
   model: SpeechModelId
   /** The person chose it; otherwise the computer's memory did. */
   chosen: boolean
+  /** The model this computer's memory allows, which is not always the one in use: a small one already here stays. */
+  fits: SpeechModelId
   models: SpeechModelStatus[]
 }
 

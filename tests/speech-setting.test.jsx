@@ -19,9 +19,9 @@ const text = () => container.textContent
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  state = { model: 'large', chosen: false, installed: [] }
+  state = { model: 'large', chosen: false, fits: 'large', installed: [] }
   api = {
-    status: vi.fn(async () => ({ installed: state.installed.includes(state.model), bytes: 1, model: state.model, chosen: state.chosen, models: models(state.installed) })),
+    status: vi.fn(async () => ({ installed: state.installed.includes(state.model), bytes: 1, model: state.model, chosen: state.chosen, fits: state.fits, models: models(state.installed), ...(state.progress === undefined ? {} : { progress: state.progress }) })),
     choose: vi.fn(async model => { state.model = model; state.chosen = true }),
     remove: vi.fn(async () => { state.installed = [] }),
   }
@@ -60,6 +60,7 @@ it('changes the model with one press and says it is the person\'s choice from th
   expect(text()).toContain('Downloads the first time you use the microphone. Made by another')
   expect(text()).not.toContain('Picked for this computer')
   // The other model is still on the disk, so it can be removed.
+  expect(text()).not.toContain('Remove both voice models')
   const remove = [...container.querySelectorAll('button')].find(button => button.textContent === 'Remove voice model')
   await act(async () => { remove.click() })
   await settle()
@@ -81,3 +82,48 @@ it('shows nothing where the app has no speech, such as a paired phone', async ()
   await show()
   expect(container.innerHTML).toBe('')
 })
+
+it('offers the large model where the small one stayed in use on a computer with the memory, and says what pressing it costs', async () => {
+  state = { model: 'small', chosen: false, fits: 'large', installed: ['small'] }
+  await show()
+  expect(option('Small').getAttribute('aria-checked')).toBe('true')
+  expect(text()).toContain('This computer has the memory for the large one, which understands much better. Press Large to use it: it downloads 671 MB the first time you use the microphone.')
+  expect(text()).not.toContain('Picked for this computer')
+  await act(async () => { option('Large').click() })
+  await settle()
+  expect(api.choose).toHaveBeenCalledWith('large')
+  expect(text()).not.toContain('This computer has the memory')
+  expect(text()).toContain('Downloads the first time you use the microphone. Made by one')
+})
+
+it('says a download is running and how far it is, and names both models when both would be removed', async () => {
+  state = { model: 'large', chosen: true, fits: 'large', installed: [], progress: 37 }
+  await show()
+  expect(text()).toContain('Downloading, 37%. Made by one')
+  expect(text()).not.toContain('Downloads the first time')
+  act(() => root.unmount()); root = createRoot(container)
+  state = { model: 'large', chosen: true, fits: 'large', installed: ['large', 'small'] }
+  await show()
+  expect(text()).toContain('Ready. Made by one')
+  expect([...container.querySelectorAll('button')].some(button => button.textContent === 'Remove both voice models')).toBe(true)
+})
+
+it('reads again while it is open, so a download started from the microphone shows here', async () => {
+  vi.useFakeTimers()
+  try {
+    await show()
+    expect(text()).toContain('Downloads the first time you use the microphone.')
+    state.progress = 12
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(text()).toContain('Downloading, 12%.')
+    state.progress = undefined; state.installed = ['large']
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(text()).toContain('Ready.')
+    const reads = api.status.mock.calls.length
+    act(() => root.unmount()); root = createRoot(container)
+    await vi.advanceTimersByTimeAsync(6000)
+    // Closed: it stops asking.
+    expect(api.status.mock.calls.length).toBe(reads)
+  } finally { vi.useRealTimers() }
+})
+
