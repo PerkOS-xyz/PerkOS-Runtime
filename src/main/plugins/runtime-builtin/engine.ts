@@ -45,6 +45,14 @@ export interface LocalServer {
 
 const GIB = 1024 ** 3
 
+/** Reserve a full context per slot; smaller machines queue requests in one slot. */
+export function contextPlan(memory: number): { slots: number; context: number } {
+  return {
+    slots: memory >= 64 * GIB ? 4 : memory >= 32 * GIB ? 2 : 1,
+    context: memory >= 16 * GIB ? 65536 : 32768,
+  }
+}
+
 /**
  * @returns why this machine cannot run the built-in model, or undefined when it can.
  */
@@ -164,7 +172,7 @@ export class BuiltinEngine {
     if (binary === undefined || !this.has(model)) throw new Error(`${model.label} is not downloaded yet.`)
     const port = await freePort()
     const apiKey = `local-${randomBytes(24).toString('hex')}`
-    const context = totalmem() >= 16 * GIB ? 65536 : 32768
+    const { slots, context } = contextPlan(totalmem())
     const logFile = join(this.root, 'logs', 'llama-server.log')
     mkdirSync(dirname(logFile), { recursive: true })
     const log = openSync(logFile, 'w')
@@ -174,7 +182,10 @@ export class BuiltinEngine {
       '--host', '127.0.0.1',
       '--port', String(port),
       '--api-key', apiKey,
-      '-c', String(context),
+      '-c', String(slots * context),
+      '--parallel', String(slots),
+      '--kv-unified',
+      '--kv-unified-per-slot', String(context),
       '-ngl', '99',
       '--jinja',
       '--no-ui',
