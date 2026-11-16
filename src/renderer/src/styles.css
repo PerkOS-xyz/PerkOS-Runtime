@@ -2461,6 +2461,16 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .asks .asks-way .asks-will + .primary, .asks .asks-way p + .primary { margin-top: 10px; }
 .asks .asks-actions .link-button { font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .asks .asks-ways { animation: none; } }
+/* The first run: the mark with its line in three stretches, and the quiet ways on under each question. The mark sits
+   at the corner of the first-run page itself, so that the question keeps the layer it always had. */
+.asks-progress { position: absolute; z-index: 1; top: 30px; left: clamp(24px, 5vw, 64px); display: flex; flex-direction: column; gap: 12px; }
+.asks-progress img { height: 26px; width: auto; align-self: flex-start; }
+.asks-progress-line { display: flex; gap: 6px; }
+.asks-progress-line i { width: 38px; height: 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); }
+.asks-progress-line i[data-state='done'] { background: linear-gradient(90deg, var(--ember), #ec1b69); opacity: 0.6; }
+.asks-progress-line i[data-state='open'] { background: linear-gradient(90deg, var(--ember), #ec1b69); box-shadow: 0 0 14px rgba(236, 27, 105, 0.55); }
+.asks .asks-nav { display: flex; justify-content: center; gap: 22px; margin-top: 14px; }
+.asks .asks-nav .link-button { font-size: 13px; }
 
 /* On Home, while nothing can answer for Sparky. */
 .home-model { margin: 0 0 12px; padding: 0 24px; font-size: 13.5px; line-height: 1.5; color: var(--text-muted); }

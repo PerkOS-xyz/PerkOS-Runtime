@@ -52,6 +52,100 @@ const ask = async (done, more = {}) => {
   await act(async () => { root.render(<NamesStep profile={{ name: 'ana', introduced: false }} onDone={done} {...more} />) })
   await act(async () => {})
 }
+/** Which of the three questions of the first run is open, as the line under the mark says it. */
+const step = () => { const line = container.querySelector('[role="progressbar"]'); return [line.getAttribute('aria-label'), [...line.children].map(each => each.dataset.state).join(' ')] }
+const link = label => [...container.querySelectorAll('.asks-nav button')].find(each => each.textContent === label)
+
+it('clears what went wrong when the person skips or goes back, and holds both while a name is being saved', async () => {
+  // The name could not be saved: skipping leaves it as it was, without the message.
+  update.mockRejectedValueOnce(new Error('The profile could not be saved.'))
+  await ask(() => {})
+  await submit()
+  expect(container.querySelector('.error-line')).not.toBeNull()
+  await press('Skip')
+  expect(container.querySelector('.error-line')).toBeNull()
+  // A name for the computer was refused: back on the first question the message is gone.
+  rename.mockRejectedValueOnce(new Error('Choose another name.'))
+  await press('Rename')
+  await type('#names-computer', 'Studio')
+  await submit()
+  expect(container.querySelector('.error-line').textContent).toBe('Choose another name.')
+  await press('Back')
+  expect(container.querySelector('.error-line')).toBeNull()
+  // While the name is on its way to the core neither way on answers: the save decides what comes next.
+  let saved
+  update.mockImplementationOnce(() => new Promise(resolve => { saved = resolve }))
+  await act(async () => { container.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  expect(link('Skip').disabled).toBe(true)
+  await act(async () => { saved({ name: 'ana', introduced: false }) })
+  expect(link('Back').disabled).toBe(false)
+  // The line says the step to a screen reader in words, not as a share of the way.
+  const line = container.querySelector('[role="progressbar"]')
+  expect(['aria-valuemin', 'aria-valuemax', 'aria-valuenow', 'aria-valuetext'].map(each => line.getAttribute(each))).toEqual(['1', '3', '2', 'Step 2 of 3'])
+})
+
+it('does not let Enter held down on Back or Skip answer the question that opens under it', async () => {
+  await ask(() => {})
+  await press('Skip')
+  await press('Back')
+  // The name's field took the focus while Enter was still down: the repeats do nothing, a fresh press goes on.
+  const field = container.querySelector('#names-you')
+  const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })
+  await act(async () => { field.dispatchEvent(held) })
+  expect(held.defaultPrevented).toBe(true)
+  const fresh = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+  await act(async () => { field.dispatchEvent(fresh) })
+  expect(fresh.defaultPrevented).toBe(false)
+})
+
+it('shows how far the first run is, lets the name be skipped, and leads back from the computer to the name', async () => {
+  const done = vi.fn()
+  await ask(done)
+  expect(step()).toEqual(['Setup, step 1 of 3', 'open ahead ahead'])
+  expect(container.querySelector('.asks-progress img').alt).toBe('PerkOS')
+  // Skipped: the name stays as the app has it, nothing is saved, and the next question is asked.
+  await type('#names-you', 'Someone else')
+  await press('Skip')
+  expect(update).not.toHaveBeenCalled()
+  expect(step()).toEqual(['Setup, step 2 of 3', 'done open ahead'])
+  expect(said()).toContain('Good to meet you, ana.')
+  expect(said()).toContain('Keep that name?')
+  // Back to the first question, with the name as it stands, and on again with a name this time.
+  await press('Rename')
+  await press('Back')
+  expect(step()).toEqual(['Setup, step 1 of 3', 'open ahead ahead'])
+  expect(container.querySelector('#names-you').value).toBe('ana')
+  expect(container.querySelector('#names-computer')).toBeNull()
+  await type('#names-you', 'Ana')
+  await submit()
+  expect(update).toHaveBeenCalledExactlyOnceWith({ name: 'Ana' })
+  expect(said()).toContain('Good to meet you, Ana.')
+  // The computer's question opens as it first did, not on the field left open before.
+  expect(said()).toContain('Keep that name?')
+  await press('Back')
+  expect(container.querySelector('#names-you').value).toBe('Ana')
+  // Skipping now keeps the name that was saved, not the one the app started with.
+  await type('#names-you', 'Nobody')
+  await press('Skip')
+  expect(update).toHaveBeenCalledOnce()
+  expect(said()).toContain('Good to meet you, Ana.')
+  await press('Keep it')
+  expect(done).toHaveBeenCalledExactlyOnceWith({ name: 'Ana', introduced: true })
+})
+
+it('greets without a name when the app has none to call the person by, and opens on the computer when asked to', async () => {
+  // The account's name could not be read and the person skipped: "You" is not a name to say.
+  await act(async () => { root.render(<NamesStep profile={{ name: 'You', introduced: false }} onDone={() => {}} />) })
+  await act(async () => {})
+  await press('Skip')
+  expect(container.querySelector('.home-sparky-head h1').textContent).toBe('Good to meet you.')
+  // Coming back from the question after it, the computer's question is the one that opens.
+  act(() => root.unmount()); root = createRoot(container)
+  await ask(() => {}, { start: 'computer' })
+  expect(step()).toEqual(['Setup, step 2 of 3', 'done open ahead'])
+  expect(said()).toContain('Good to meet you, ana.')
+  expect(container.querySelector('#names-you')).toBeNull()
+})
 
 it('asks the person\'s name alone, then shows the computer to keep with one press', async () => {
   const done = vi.fn()

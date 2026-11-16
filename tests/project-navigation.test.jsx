@@ -15,9 +15,9 @@ vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ t
 vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
-vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers }) => <><button data-model onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button></> }))
+vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
-vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone }) => <button data-names onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
+vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
 vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: () => null }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
@@ -89,12 +89,20 @@ it('asks a new computer for its names once, before the app, and never asks a pai
   await start()
   // The welcome is over and a model is ready: the question comes first, and the app waits behind it.
   expect(container.querySelector('[data-names]')).not.toBeNull()
+  expect(container.querySelector('[data-names]').dataset.start).toBe('you')
   expect(container.querySelector('.app')).toBeNull()
   await act(async () => { container.querySelector('[data-names]').click() })
   expect(container.querySelector('[data-names]')).toBeNull()
   // Then Sparky says how he will think, with every other way one press away and a way back from there.
   expect(container.querySelector('[data-model]')).not.toBeNull()
   expect(container.querySelector('.app')).toBeNull()
+  // It is the third question of the first run: it leads back to the second, the computer's, and on again.
+  expect(container.querySelector('[data-model]').dataset.firstRun).toBe('true')
+  await act(async () => { container.querySelector('[data-model-back]').click() })
+  expect(container.querySelector('[data-model]')).toBeNull()
+  expect(container.querySelector('[data-names]').dataset.start).toBe('computer')
+  await act(async () => { container.querySelector('[data-names]').click() })
+  expect(container.querySelector('[data-model]').dataset.firstRun).toBe('true')
   await act(async () => { container.querySelector('[data-others]').click() })
   expect(container.querySelector('[data-every-way]')).not.toBeNull()
   expect(container.querySelector('[data-model]')).toBeNull()
@@ -133,6 +141,8 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   // From there the setup opens on what Sparky recommends, and going on returns to the app.
   await act(async () => { container.querySelector('[data-lacks]').click() })
   expect(container.querySelector('[data-model]')).not.toBeNull()
+  // Opened from the app it stands alone: it is no third question, and has no question to lead back to.
+  expect(container.querySelector('[data-model]').dataset.firstRun).toBe('false')
   await act(async () => { container.querySelector('[data-model]').click() })
   expect(container.querySelector('.app')).not.toBeNull()
   // While his model downloads, Home says how far it is.
@@ -158,6 +168,21 @@ it('opens on Home with no model, where Sparky says what he lacks and how to give
   await start()
   expect(container.querySelector('[data-lacks]').dataset.lacks).toBe('waiting: Claude Code (with a button)')
   team = [sparky]
+})
+it('counts the model as the third question only during the first run, not when the setup is opened again', async () => {
+  const sparky = { id: 'sparky', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'builtin', model: '', instructions: '', createdAt: 1 }
+  team = [sparky]
+  thinksWith = [{ id: 'builtin', state: 'needs-setup', models: [], actions: [], builtin: { computer: { memoryGb: 32 }, busy: false, models: [] } }]
+  profileSays = { name: 'Person', introduced: false }
+  await start()
+  await act(async () => { container.querySelector('[data-names]').click() })
+  expect(container.querySelector('[data-model]').dataset.firstRun).toBe('true')
+  // Skipped: the app opens, and the first run is over.
+  await act(async () => { container.querySelector('[data-model]').click() })
+  expect(container.querySelector('.app')).not.toBeNull()
+  // The same question, opened again from Home in the same visit, stands alone.
+  await act(async () => { container.querySelector('[data-lacks]').click() })
+  expect(container.querySelector('[data-model]').dataset.firstRun).toBe('false')
 })
 it('lists no project in the sidebar until one is open, then shows that one with the way back', async () => {
   await start()

@@ -4,6 +4,7 @@ import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { isLocal, type ModelAdvice, modelAdvice, runtimeForSparky } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
+import { FirstRunProgress } from './FirstRunProgress'
 
 /** The free provider that connects in one press: it needs no account and no key. */
 const KEYLESS = 'kilo'
@@ -37,11 +38,13 @@ function readyLine(runtime: RuntimeStatus): string {
  * A model for this computer downloads while the person goes on: pressing its button opens the app, and Home says
  * how far the download is.
  */
-export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onOpenConnections }: {
+export function ModelStep({ runtimes, connections, sparky, onDone, onBack, onOthers, onOpenConnections }: {
   runtimes: RuntimeStatus[]
   connections: ConnectionView[]
   sparky: Bot | undefined
   onDone: () => void
+  /** Back to the question before this one. Given only in the first run, where this is the third question. */
+  onBack?: () => void
   /** Show every way to think, as a list. */
   onOthers: () => void
   onOpenConnections: () => void
@@ -132,8 +135,10 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
     )
   }
 
+  const skips = advice.kind !== 'ready' && advice.kind !== 'getting' && advice.kind !== 'waiting'
   return (
     <main className="stage home asks" data-alone="true">
+      {onBack !== undefined && <FirstRunProgress step={3} />}
       <section className="home-sparky" aria-label="Sparky asks">
         {advice.kind === 'ready' && (
           <>
@@ -268,7 +273,12 @@ export function ModelStep({ runtimes, connections, sparky, onDone, onOthers, onO
         )}
 
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {advice.kind !== 'ready' && advice.kind !== 'getting' && advice.kind !== 'waiting' && <button type="button" className="link-button asks-keep" disabled={busy} onClick={onDone}>{advice.kind === 'offline' ? 'Open the app without me for now' : 'Skip for now'}</button>}
+        {(onBack !== undefined || skips) && (
+          <nav className="asks-nav" aria-label="Other ways on">
+            {onBack !== undefined && <button type="button" className="link-button" disabled={busy} onClick={onBack}>Back</button>}
+            {skips && <button type="button" className="link-button" disabled={busy} onClick={onDone}>{advice.kind === 'offline' ? 'Open the app without me for now' : 'Skip for now'}</button>}
+          </nav>
+        )}
       </section>
     </main>
   )
