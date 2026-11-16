@@ -99,6 +99,10 @@ it('keeps who set each step of a task going: the window, a paired device, a link
   await call(windowHost, 'tasks.approve', task.id)
 
   expect(ctx.projects.task(task.id)?.status).toBe('Done')
+  for (const entry of ctx.log.query({ eventPrefix: 'task.run_finished' })) {
+    expect(entry.data).toMatchObject({ durationMs: expect.any(Number) })
+    expect((entry.data as { durationMs: number }).durationMs).toBeGreaterThanOrEqual(0)
+  }
   expect(steps(task)).toEqual([
     'task.created person',
     'task.started person:Kitchen tablet',

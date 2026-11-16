@@ -8,6 +8,8 @@
  * scripts of its `package.json` run, with the package manager its lockfile names.
  */
 import { existsSync } from 'node:fs'
+import { cpus, loadavg } from 'node:os'
+import type { Log, LogFields } from './log'
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -17,6 +19,30 @@ import { runShell } from './shell'
 export interface Check {
   label: string
   command: string
+}
+
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string) => void
+
+/** Keep only recognized failure headings, never arbitrary output or source excerpts. */
+export function failingNames(output: string): string[] {
+  const names: string[] = []
+  for (const line of output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n')) {
+    const match = line.match(/^\s*(?:FAIL(?:ED)?\s+|[×✕❯]\s+)(.+?)(?:\s+\(\d+.*|\s+\[\d+\/\d+\])?$/)
+      ?? line.match(/^([^\s:]+\.[cm]?[jt]sx?)\(\d+,\d+\): error /)
+    const name = match?.[1]?.trim()
+    if (name && name.length <= 200 && !names.includes(name)) names.push(name)
+    if (names.length === 5) break
+  }
+  return names
+}
+
+export function checkJournal(log: Log | undefined, fields: LogFields): CheckFinished {
+  return (check, durationMs, output = '') => log?.write('info', 'check.finished', {
+    ...fields,
+    data: { label: check.label.slice(0, 60), command: check.command, status: check.status,
+      durationMs, loadavg: loadavg(), processors: cpus().length,
+      ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
+  })
 }
 
 /** The longest one check may run. */
@@ -98,18 +124,27 @@ function noteOf(output: string): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
   const { folder, projectRoot, full, signal, onCheck } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
+    const started = performance.now()
     if (!full && !isSafeCheck(check.command)) {
       proof.push({ status: 'skipped', label: check.label, command: check.command, note: 'Not run: in Ask first only build and test commands run on their own. Give the project Full access to run it.', at: Date.now() })
+      options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started))
       continue
     }
     onCheck?.(check)
-    const result = await runShell({ command: check.command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+    let result: Awaited<ReturnType<typeof runShell>>
+    try {
+      result = await runShell({ command: check.command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+    } catch (error) {
+      options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
+      throw error
+    }
     const note = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
     proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
+    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output)
   }
   return proof
 }
@@ -153,8 +188,9 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
 }
 
 /** Run captures in the app's desktop session, after ordinary checks. */
-export async function runShots(folder: string, dataDir: string, signal?: AbortSignal): Promise<TaskProof[]> {
+export async function runShots(folder: string, dataDir: string, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[]> {
   const proof: TaskProof[] = []
+  const started = performance.now()
   try {
     if (!await hasShotScript(folder)) return proof
     const manifestPath = join(folder, '.perkos/proof/shots.json')
@@ -176,26 +212,31 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
     }
     const names: string[] = []
     for (const [index, raw] of manifest.entries()) {
+      const started = performance.now()
       const label = `Screenshot ${index + 1}`
+      let command = 'npm run shot'
       try {
         if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat))) throw new Error('Invalid shot options')
         if (buildError) throw new Error(buildError)
         const name = `.perkos/proof/shot-${randomUUID()}.png`
-        const command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''} --out ${name}`
+        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''} --out ${name}`
         const result = await run(command)
         if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
         names.push(name)
         proof.push({ status: 'passed', label, command, note: noteOf(result.output), at: Date.now() })
       } catch (error) {
         if (signal?.aborted) throw error
-        proof.push({ status: 'failed', label, note: String(error), at: Date.now() })
+        proof.push({ status: 'failed', label, command, note: String(error), at: Date.now() })
       }
+      onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), proof.at(-1)?.note)
     }
     const images = await readProofImages(folder, names, dataDir)
     let i = 0
     return proof.map(line => line.status === 'passed' ? { ...line, ...images[i++], label: line.label } : line)
   } catch (error) {
     if (signal?.aborted) throw error
-    return [...proof, { status: 'failed', label: 'Screenshots', note: String(error), at: Date.now() }]
+    const failed: TaskProof = { status: 'failed', label: 'Screenshots', command: 'npm run shot', note: String(error), at: Date.now() }
+    onFinished?.(failed, Math.round(performance.now() - started))
+    return [...proof, failed]
   }
 }

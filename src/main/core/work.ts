@@ -24,7 +24,7 @@ import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
 import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
-import { isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
+import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { mergeMainNote, resolveConflictsNote } from '../../shared/review-exits'
 import { DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
@@ -1140,17 +1140,23 @@ export class Work extends Service {
    * @returns the proof line of the merge, or nothing when no merge was open.
    */
   private async finishMerge(taskId: string, worktree: string): Promise<TaskProof[]> {
+    const started = performance.now()
+    const task = this.ctx.projects.task(taskId)
+    const finish = (line: TaskProof, files: string[] = []): TaskProof[] => {
+      checkJournal(this.ctx.get('log'), { taskId, taskCode: task?.code })({ ...line, command: line.status === 'failed' && files.length ? 'git merge --abort' : 'git commit -q --no-edit' }, Math.round(performance.now() - started), files.map(file => `FAIL ${file}`).join('\n'))
+      return [line]
+    }
     try {
       const done = await gitFinishMerge(worktree)
       if (done.kind === 'none') return []
       const task = this.ctx.projects.task(taskId)
       this.ctx.get('log')?.write('info', 'task.merge_finished', { taskId, taskCode: task?.code, projectId: task?.projectId, data: done })
-      if (done.kind === 'markers') return [{ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }]
+      if (done.kind === 'markers') return finish({ status: 'failed', label: 'Latest main', note: `Conflict markers were left in ${done.files.join(', ')}, so the merge was undone.`, at: Date.now() }, done.files)
       // The pull request stops reporting conflicts once the merge is on GitHub.
       if (task?.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) await gitPush(worktree, { github: task.pushRepo, branch: task.branch }).catch(() => undefined)
-      return [{ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() }]
+      return finish({ status: 'passed', label: 'Latest main', note: 'Merged, with its conflicts resolved.', at: Date.now() })
     } catch (error) {
-      return [{ status: 'failed', label: 'Latest main', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
+      return finish({ status: 'failed', label: 'Latest main', note: error instanceof Error ? error.message : String(error), at: Date.now() })
     }
   }
 
@@ -1202,9 +1208,10 @@ export class Work extends Service {
     const runId = randomUUID()
     const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === run.state.taskId)
     const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
+    const runStarted = performance.now()
     if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
     void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
-      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { reason: this.ctx.projects.task(run.state.taskId)?.error } })
+      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
       this.runs.delete(run.state.taskId)
       this.note()
@@ -1242,7 +1249,7 @@ export class Work extends Service {
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder
-        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command) })
+        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), { taskId, taskCode: task.code }) })
         worktree = folder
       }
       // Read the project's check commands so the agent can run them in Ask first without prompts.
@@ -1295,10 +1302,13 @@ export class Work extends Service {
    * A check list that cannot be read is a failed check, not lost work.
    */
   private async check(run: Run, worktree: string, project: Project): Promise<TaskProof[]> {
+    const task = this.ctx.projects.task(run.state.taskId)
+    const onFinished = checkJournal(this.ctx.get('log'), { taskId: run.state.taskId, taskCode: task?.code })
     let proof: TaskProof[]
     try {
       proof = await runChecks({
         folder: worktree,
+        onFinished,
         ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
         full: (project.access ?? 'ask') === 'full',
         signal: run.controller.signal,
@@ -1311,7 +1321,7 @@ export class Work extends Service {
       if (run.controller.signal.aborted) throw error
       proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
     }
-    return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal)]
+    return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
   }
 
   /**
