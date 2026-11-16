@@ -68,6 +68,15 @@ describe('a live conversation', () => {
     expect(liveLine({ phase: 'speaking' }, 'Sparky')).toBe('Sparky is speaking.')
     expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky')).toBe(HEARD_NOTHING)
     expect(liveLine(LIVE_OFF, 'Sparky')).toBe('')
+    // With his voice off the line says so while he listens and answers, and never after the conversation ended.
+    expect(liveLine({ phase: 'listening' }, 'Sparky', 'muted')).toBe('Sparky is listening. Speak, then pause. Voice off: Sparky answers in text.')
+    expect(liveLine({ phase: 'answering' }, 'Sparky', 'muted')).toBe('Sparky is answering. Voice off: Sparky answers in text.')
+    expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky', 'muted')).toBe(HEARD_NOTHING)
+    expect(liveLine(LIVE_OFF, 'Sparky', 'muted')).toBe('')
+    // A computer with no voice is not a voice turned off: there is no switch to look for, and the line says why.
+    expect(liveLine({ phase: 'listening' }, 'Sparky', 'no-voice')).toBe('Sparky is listening. Speak, then pause. This computer has no voice, so Sparky answers in text.')
+    expect(liveLine({ phase: 'answering' }, 'Sparky', 'no-voice')).toBe('Sparky is answering. This computer has no voice, so Sparky answers in text.')
+    expect(liveLine(LIVE_OFF, 'Sparky', 'no-voice')).toBe('')
   })
 })
 

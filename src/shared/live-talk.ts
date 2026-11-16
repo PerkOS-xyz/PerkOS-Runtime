@@ -155,10 +155,18 @@ export function spokenLimitMs(piece: string): number {
   return 6000 + piece.length * 150
 }
 
-/** What the person reads while it is on. */
-export function liveLine(state: LiveState, name: string): string {
-  if (state.phase === 'listening') return `${name} is listening. Speak, then pause.`
-  if (state.phase === 'answering') return `${name} is answering.`
+/** Why an answer is not said out loud: the person turned the voice off, or this computer has none. */
+export type Unspoken = 'muted' | 'no-voice'
+
+/**
+ * What the person reads while it is on.
+ * @param unspoken - why his answers are not said out loud, when they are not: the line says so, since an answer
+ *   nobody hears looks like a voice that failed.
+ */
+export function liveLine(state: LiveState, name: string, unspoken?: Unspoken): string {
+  const quiet = unspoken === 'muted' ? ` Voice off: ${name} answers in text.` : unspoken === 'no-voice' ? ` This computer has no voice, so ${name} answers in text.` : ''
+  if (state.phase === 'listening') return `${name} is listening. Speak, then pause.${quiet}`
+  if (state.phase === 'answering') return `${name} is answering.${quiet}`
   if (state.phase === 'speaking') return `${name} is speaking.`
   return state.note ?? ''
 }
