@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The app's side of dictation, with the speech library in the shape the app's own import gives it: one name by
@@ -27,7 +27,23 @@ const handlers = vi.hoisted(() => new Map<string, (event: unknown, ...args: unkn
 // to read a name a stand-in does not list, so they are listed, as undefined.
 vi.mock('sherpa-onnx-node', () => ({ OnlineRecognizer: class {}, OfflineRecognizer: undefined, Vad: undefined, default: library.names }))
 vi.mock('electron', () => ({ ipcMain: { handle: (name: string, handler: (event: unknown, ...args: unknown[]) => unknown) => { handlers.set(name, handler) }, removeHandler: (name: string) => { handlers.delete(name) } } }))
-vi.mock('../src/main/core/download', () => ({ downloadVerified: async () => undefined }))
+// Every download asked for: the places, in the order they are asked, and where the file goes. The file is put there,
+// empty, as a download would leave it.
+const asked = vi.hoisted(() => [] as Array<{ urls: readonly string[]; sha256: string; dest: string }>)
+// A download can be held half-way: it has told how far it is, and it goes on when it is let go.
+const held = vi.hoisted(() => ({ at: undefined as number | undefined, go: undefined as (() => void) | undefined }))
+vi.mock('../src/main/core/download', () => ({
+  downloadFromAny: async (file: { urls: readonly string[]; sha256: string }, dest: string, onProgress: (done: number) => void) => {
+    asked.push({ ...file, dest })
+    if (held.at !== undefined) {
+      onProgress(held.at)
+      held.at = undefined
+      await new Promise<void>(resolve => { held.go = resolve })
+    }
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, '')
+  },
+}))
 
 const { connectSpeech } = await import('../src/main/speech')
 const { voiceNote } = await import('../src/shared/speech')
@@ -43,8 +59,16 @@ describe('dictation in the app', () => {
     dir = mkdtempSync(join(tmpdir(), 'perkos-speech-start-'))
     library.made.length = 0
     kept.length = 0
-    stop = connectSpeech(window as never, dir, () => true, (step, detail) => { kept.push([step, detail]) })
+    asked.length = 0
+    held.at = undefined
+    held.go = undefined
+    connect(8)
   })
+  /** The app on a computer with this much memory. */
+  const connect = (memoryGb: number): void => {
+    stop?.()
+    stop = connectSpeech(window as never, dir, () => true, (step, detail) => { kept.push([step, detail]) }, memoryGb)
+  }
   afterEach(() => { stop(); rmSync(dir, { recursive: true, force: true }) })
 
   it('gets speech ready and records with the library as the app imports it', async () => {
@@ -95,5 +119,124 @@ describe('dictation in the app', () => {
     expect(kept[1]![1]).toEqual({})
     // At most eight values of one step are kept.
     expect(Object.keys(voiceNote('heard', Object.fromEntries(Array.from({ length: 12 }, (_, at) => [`k${'abcdefghijkl'[at]}`, at])))!.detail)).toHaveLength(8)
+  })
+
+  it('hears with the large model where the computer has the memory, and asks our own server for each file first', async () => {
+    connect(32)
+    const before = await call('status') as { installed: boolean; bytes: number; model: string; chosen: boolean; models: Array<{ id: string; bytes: number; installed: boolean; credit: string }> }
+    expect(before).toMatchObject({ installed: false, model: 'large', chosen: false, fits: 'large', bytes: 671220638 })
+    expect(before.models.map(model => [model.id, model.bytes, model.installed])).toEqual([['large', 671220638, false], ['small', 104253757, false]])
+    expect(before.models[0]!.credit).toContain('NVIDIA')
+    await call('ready')
+    // Our address first, then the publisher's, for every file; the model in its own folder, the detector beside it.
+    expect(asked.map(file => file.dest.slice(dir.length + 1))).toEqual(['speech/large/encoder.int8.onnx', 'speech/large/decoder.int8.onnx', 'speech/large/joiner.int8.onnx', 'speech/large/tokens.txt', 'speech/silero_vad.onnx'])
+    for (const file of asked) {
+      expect(file.urls).toHaveLength(2)
+      expect(file.urls[0]).toMatch(/^https:\/\/api\.perkos\.xyz\/downloads\/voice\//)
+      expect(file.urls[1]).toMatch(/^https:\/\/(huggingface\.co|github\.com)\//)
+      expect(file.sha256).toMatch(/^[0-9a-f]{64}$/)
+    }
+    expect(library.made).toEqual([expect.objectContaining({ modelConfig: expect.objectContaining({ modelType: 'nemo_transducer', transducer: { encoder: join(dir, 'speech/large/encoder.int8.onnx'), decoder: join(dir, 'speech/large/decoder.int8.onnx'), joiner: join(dir, 'speech/large/joiner.int8.onnx') } }) })])
+    expect(await call('status')).toMatchObject({ installed: true, model: 'large' })
+    // Dictation works with it as with the other.
+    const id = await call('start')
+    expect(await call('stop', id)).toBe('')
+  })
+
+  it('hears with the small model on a computer with little memory, in the folder it always had', async () => {
+    expect(await call('status')).toMatchObject({ installed: false, model: 'small', chosen: false, fits: 'small', bytes: 104253757 })
+    await call('ready')
+    expect(asked.map(file => file.dest.slice(dir.length + 1))).toEqual(['speech/tiny-encoder.int8.onnx', 'speech/tiny-decoder.int8.onnx', 'speech/tiny-tokens.txt', 'speech/silero_vad.onnx'])
+    expect(asked.every(file => file.urls[0]!.startsWith('https://api.perkos.xyz/downloads/voice/'))).toBe(true)
+    expect(library.made).toEqual([expect.objectContaining({ modelConfig: expect.objectContaining({ whisper: expect.objectContaining({ encoder: join(dir, 'speech/tiny-encoder.int8.onnx') }) }) })])
+    expect(existsSync(join(dir, 'speech/large'))).toBe(false)
+  })
+
+  it('uses the model the person chose, makes the recognizer again for it, and remembers the choice', async () => {
+    connect(32)
+    await call('ready')
+    await call('choose', 'small')
+    expect(await call('status')).toMatchObject({ model: 'small', chosen: true, installed: false })
+    await call('ready')
+    expect(library.made).toHaveLength(2)
+    expect(library.made[1]).toMatchObject({ modelConfig: { whisper: {} } })
+    // Ready again with nothing changed: the model is not loaded a third time.
+    await call('ready')
+    expect(library.made).toHaveLength(2)
+    expect((await call('status') as { models: Array<{ installed: boolean }> }).models.map(model => model.installed)).toEqual([true, true])
+    // The app closed and opened again, and the models removed: the choice is still the person's.
+    connect(32)
+    expect(await call('status')).toMatchObject({ model: 'small', chosen: true, installed: true })
+    await call('remove')
+    expect(await call('status')).toMatchObject({ model: 'small', chosen: true, installed: false })
+    expect(existsSync(join(dir, 'speech'))).toBe(false)
+    await call('choose', 'large')
+    expect(await call('status')).toMatchObject({ model: 'large', chosen: true })
+  })
+
+  it('refuses a model it does not have, and a change while someone is dictating', async () => {
+    for (const other of ['huge', '', undefined, 3, '../large']) await expect(call('choose', other)).rejects.toThrow('That is not a voice model this app has.')
+    await call('ready')
+    const id = await call('start')
+    await expect(call('choose', 'large')).rejects.toThrow('Wait for speech to finish before changing the model.')
+    expect(await call('status')).toMatchObject({ model: 'small', chosen: false })
+    await call('stop', id)
+    await call('choose', 'large')
+    expect(await call('status')).toMatchObject({ model: 'large', chosen: true })
+  })
+
+  it('goes on with the small model a computer already has, even with memory for the large one, until the person chooses', async () => {
+    // As every earlier version left it: the small model downloaded, on a computer with plenty of memory.
+    await call('ready')
+    expect(asked).toHaveLength(4)
+    connect(32)
+    asked.length = 0
+    library.made.length = 0
+    expect(await call('status')).toMatchObject({ model: 'small', installed: true, chosen: false, fits: 'large' })
+    await call('ready')
+    // Dictation is ready with what is here: every file asked for was already there, and none of the large model's.
+    expect(asked.map(file => file.dest.slice(dir.length + 1))).toEqual(['speech/tiny-encoder.int8.onnx', 'speech/tiny-decoder.int8.onnx', 'speech/tiny-tokens.txt', 'speech/silero_vad.onnx'])
+    expect(library.made).toEqual([expect.objectContaining({ modelConfig: expect.objectContaining({ whisper: expect.anything() }) })])
+    // The person asks for the large one: now it is downloaded and used.
+    await call('choose', 'large')
+    await call('ready')
+    expect(asked.some(file => file.dest.endsWith('speech/large/encoder.int8.onnx'))).toBe(true)
+    expect(library.made[1]).toMatchObject({ modelConfig: { modelType: 'nemo_transducer' } })
+    // With both removed and no choice, a computer with the memory starts with the large one.
+    await call('remove')
+    rmSync(join(dir, 'speech-model'))
+    expect(await call('status')).toMatchObject({ model: 'large', chosen: false, fits: 'large' })
+  })
+
+  it('says how far a download is, lets nothing change under it, and stops saying so once the files are here', async () => {
+    connect(32)
+    // Held half-way through the first and largest file.
+    held.at = 326141147
+    const ready = call('ready') as Promise<void>
+    await vi.waitFor(() => expect(held.go).toBeDefined())
+    expect(await call('status')).toMatchObject({ model: 'large', installed: false, progress: 48 })
+    // Said as what it is: a model on its way, not someone speaking.
+    await expect(call('choose', 'small')).rejects.toThrow('Wait for the voice model to be ready before changing it.')
+    await expect(call('remove')).rejects.toThrow('Wait for the voice model to be ready before removing it.')
+    await expect(call('start')).rejects.toThrow('Speech is not ready or another dictation is active.')
+    // Asked for again meanwhile: the same download, not a second one.
+    const again = call('ready') as Promise<void>
+    held.go!()
+    await Promise.all([ready, again])
+    expect(asked).toHaveLength(5)
+    expect(library.made).toHaveLength(1)
+    const after = await call('status') as { progress?: number; installed: boolean }
+    expect(after.installed).toBe(true)
+    expect(after.progress).toBeUndefined()
+  })
+
+  it('reads the kept choice as it was written, and takes anything else as no choice', async () => {
+    connect(32)
+    writeFileSync(join(dir, 'speech-model'), 'small\n')
+    expect(await call('status')).toMatchObject({ model: 'small', chosen: true })
+    for (const junk of ['', 'huge', '../large', '{"model":"small"}']) {
+      writeFileSync(join(dir, 'speech-model'), junk)
+      expect(await call('status')).toMatchObject({ model: 'large', chosen: false })
+    }
   })
 })

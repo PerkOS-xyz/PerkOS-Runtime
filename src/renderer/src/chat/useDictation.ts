@@ -133,7 +133,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     let context: AudioContext | undefined
     let id: string | undefined
     let preparing = true
-    const timer = window.setInterval(() => { void api.status().then(status => { if (going() && preparing) setState(`Getting speech ready, ${status.progress ?? 0}%`) }).catch(() => {}) }, 300)
+    const timer = window.setInterval(() => { void api.status().then(status => { if (going() && preparing) setState(status.progress === undefined ? 'Getting speech ready' : `Downloading the voice model, ${status.progress}% of ${Math.round(status.bytes / 1_000_000)} MB`) }).catch(() => {}) }, 300)
     const undo = (): void => { stream?.getTracks().forEach(track => track.stop()); if (context) void context.close(); stream = undefined; context = undefined }
     try {
       // A microphone kept from the turn before is used as it is. One whose device went away, or whose audio stopped

@@ -309,3 +309,22 @@ it('opens a microphone again when the one it kept stopped running, as after the 
   })
 })
 
+
+it('says the voice model is downloading, how far it is and how big, and says nothing of a download when there is none', async () => {
+  const { api } = bridge()
+  await held(async (hold) => {
+    let ready
+    api.ready.mockImplementationOnce(() => new Promise(resolve => { ready = resolve }))
+    // The files are there and only being loaded: no progress, and the line does not speak of a download.
+    api.status.mockImplementation(async () => ({ installed: true, bytes: 671_220_638 }))
+    await act(async () => { hold.dictation.begin() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(hold.shown()).toBe('Getting speech ready|')
+    api.status.mockImplementation(async () => ({ installed: false, bytes: 671_220_638, progress: 12 }))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)) })
+    expect(hold.shown()).toBe('Downloading the voice model, 12% of 671 MB|')
+    await act(async () => { ready() })
+    await settle()
+    await act(async () => { hold.dictation.cancel() })
+  })
+})
