@@ -1,4 +1,4 @@
-import { type SpeechModelId, type VoiceStep, SPEECH_MODEL_IDS, voiceNote } from '../shared/speech'
+import { type SpeechModelId, type VoiceStep, DOWNLOAD_PAUSED, SPEECH_MODEL_IDS, voiceNote } from '../shared/speech'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { totalmem } from 'node:os'
 import { join } from 'node:path'
@@ -8,9 +8,6 @@ import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadFromAny } from './core/download'
 import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from './speech-core'
-
-/** What whoever was waiting for the model is told when the person paused its download. */
-export const DOWNLOAD_PAUSED = 'The voice model download is paused. What arrived is kept, and it goes on from there.'
 
 /**
  * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
@@ -50,8 +47,8 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     status: async () => {
       const model = using()
       return {
-        installed: installed(model), bytes: size(model), kept: kept(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()), fits: speechModelThatFits(memoryGb),
-        models: SPEECH_MODEL_IDS.map(id => ({ id, label: SPEECH_MODELS[id].label, about: SPEECH_MODELS[id].about, credit: SPEECH_MODELS[id].credit, bytes: size(id), installed: installed(id) })),
+        installed: installed(model), bytes: size(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()), fits: speechModelThatFits(memoryGb),
+        models: SPEECH_MODEL_IDS.map(id => ({ id, label: SPEECH_MODELS[id].label, about: SPEECH_MODELS[id].about, credit: SPEECH_MODELS[id].credit, bytes: size(id), installed: installed(id), kept: kept(id) })),
       }
     },
     choose: async model => {
@@ -71,6 +68,8 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
         const mine = new AbortController()
         const signal = AbortSignal.any([controller.signal, mine.signal])
         download = mine
+        // Said from the first moment, before the first byte: what is already here is read again before any arrives.
+        if (!installed(model)) progress = Math.min(99, Math.floor(100 * kept(model) / bytes))
         try {
           try {
             for (const { file, at } of needs(model)) {

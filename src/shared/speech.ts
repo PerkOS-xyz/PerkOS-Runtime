@@ -13,14 +13,18 @@ export interface SpeechModelStatus {
   /** What it downloads, with the detector every model uses. */
   bytes: number
   installed: boolean
+  /** How much of it is already on this computer: all of it once installed, a part after a download that stopped. */
+  kept: number
 }
+
+/** What whoever was waiting for the model is told when the person paused its download. */
+export const DOWNLOAD_PAUSED = 'The voice model download is paused. What arrived is kept, and it goes on from there.'
 
 export interface SpeechStatus {
   /** Of the model in use. */
   installed: boolean
   bytes: number
-  /** How much of it is already on this computer: all of it once installed, a part after a download that stopped. */
-  kept: number
+  /** How far a download is, from the moment it is asked for until its files are here. */
   progress?: number
   /** The model in use: the one chosen, else the one this computer's memory allows. */
   model: SpeechModelId
