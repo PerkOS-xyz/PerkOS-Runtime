@@ -43,7 +43,8 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     choose: async model => {
       const id = SPEECH_MODEL_IDS.find(each => each === model)
       if (id === undefined) throw new Error('That is not a voice model this app has.')
-      if (preparing || recording || decoding) throw new Error('Wait for speech to finish before changing the model.')
+      if (preparing) throw new Error('Wait for the voice model to be ready before changing it.')
+      if (recording || decoding) throw new Error('Wait for speech to finish before changing the model.')
       mkdirSync(dataDir, { recursive: true })
       writeFileSync(choice, id)
     },
@@ -106,7 +107,8 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
       if (note !== undefined) journal?.(note.step, note.detail)
     },
     remove: async () => {
-      if (preparing || recording || decoding) throw new Error('Wait for speech to finish before removing the model.')
+      if (preparing) throw new Error('Wait for the voice model to be ready before removing it.')
+      if (recording || decoding) throw new Error('Wait for speech to finish before removing the model.')
       recognizer = undefined
       loaded = undefined
       rmSync(dir, { recursive: true, force: true })

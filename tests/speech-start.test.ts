@@ -61,6 +61,7 @@ describe('dictation in the app', () => {
     kept.length = 0
     asked.length = 0
     held.at = undefined
+    held.go = undefined
     connect(8)
   })
   /** The app on a computer with this much memory. */
@@ -214,8 +215,9 @@ describe('dictation in the app', () => {
     const ready = call('ready') as Promise<void>
     await vi.waitFor(() => expect(held.go).toBeDefined())
     expect(await call('status')).toMatchObject({ model: 'large', installed: false, progress: 48 })
-    await expect(call('choose', 'small')).rejects.toThrow('Wait for speech to finish before changing the model.')
-    await expect(call('remove')).rejects.toThrow('Wait for speech to finish before removing the model.')
+    // Said as what it is: a model on its way, not someone speaking.
+    await expect(call('choose', 'small')).rejects.toThrow('Wait for the voice model to be ready before changing it.')
+    await expect(call('remove')).rejects.toThrow('Wait for the voice model to be ready before removing it.')
     await expect(call('start')).rejects.toThrow('Speech is not ready or another dictation is active.')
     // Asked for again meanwhile: the same download, not a second one.
     const again = call('ready') as Promise<void>
