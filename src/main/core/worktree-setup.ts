@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { runShell } from './shell'
+import type { CheckFinished } from './proof'
 
 /**
  * The install commands a project in Ask first may run on its own: the same ones its
@@ -39,11 +40,12 @@ export async function readSetup(folder: string): Promise<string | undefined> {
  * The command comes from the repository, so `allow` decides whether it may run here.
  * @returns `done` when it ran (now or before), `none` when there is nothing to run, `skipped` when `allow` refused it.
  */
-export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow }: {
+export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished }: {
   projectRoot: string
   worktreePath: string
   signal?: AbortSignal
   allow?: (command: string) => boolean
+  onFinished?: CheckFinished
 }): Promise<'done' | 'none' | 'skipped'> {
   const markers = join(worktreePath, '.perkos')
   if (existsSync(join(markers, 'setup-done'))) return 'done'
@@ -64,9 +66,12 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   const command = typeof config === 'object' && config !== null && 'setup' in config ? config.setup : undefined
   if (typeof command !== 'string' || command.trim() === '') return 'none'
 
+  const started = performance.now()
+  const finish = (status: 'passed' | 'failed' | 'skipped', output = '') => onFinished?.({ label: 'Setup', command, status, at: Date.now() }, Math.round(performance.now() - started), output)
   await mkdir(markers, { recursive: true })
   if (allow !== undefined && !allow(command)) {
     await writeFile(join(markers, 'setup-skipped'), `${command}\nNot run: only plain dependency installs run without the person's OK. Give the project Full access to run it.\n`)
+    finish('skipped')
     return 'skipped'
   }
   await rm(join(markers, 'setup-failed'), { force: true })
@@ -77,10 +82,12 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     output = result.output
     if (result.code !== 0) throw new Error(`Worktree setup failed (${result.signal ?? `exit ${result.code}`}).`)
     await writeFile(join(markers, 'setup-done'), output)
+    finish('passed')
     return 'done'
   } catch (error) {
     output += `\n${error instanceof Error ? error.message : String(error)}\n`
     await writeFile(join(markers, 'setup-failed'), output)
+    finish('failed', output)
     throw error
   } finally {
     await rm(join(markers, 'setup-running'), { force: true })
