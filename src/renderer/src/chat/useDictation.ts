@@ -136,8 +136,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     const timer = window.setInterval(() => { void api.status().then(status => { if (going() && preparing) setState(`Getting speech ready, ${status.progress ?? 0}%`) }).catch(() => {}) }, 300)
     const undo = (): void => { stream?.getTracks().forEach(track => track.stop()); if (context) void context.close(); stream = undefined; context = undefined }
     try {
-      // A microphone kept from the turn before is used as it is. One whose device went away is opened again.
-      if (mic.current !== undefined && mic.current.stream.getTracks().some(track => track.readyState === 'ended')) closeMic()
+      // A microphone kept from the turn before is used as it is. One whose device went away, or whose audio stopped
+      // running (the computer slept, the output changed), is opened again: it would record a turn that never ends.
+      if (mic.current !== undefined && (mic.current.stream.getTracks().some(track => track.readyState === 'ended') || ['closed', 'suspended', 'interrupted'].includes(mic.current.context.state))) closeMic()
       let open = mic.current
       if (open === undefined) {
         // Permission is requested only after the person clicks. Downloads follow permission.
@@ -154,6 +155,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
         await context.resume()
         if (!going()) return undo()
         const made = new AudioWorkletNode(context, 'microphone-pcm')
+        // Its frames are let through from now on, and dropped while nothing records. A port nobody opened keeps
+        // every frame instead, and would hand them all at once to the first recording that listens.
+        made.port.start()
         context.createMediaStreamSource(stream).connect(made)
         made.connect(context.destination) // The processor outputs silence.
         open = { stream, context, node: made }
