@@ -110,7 +110,7 @@ export class Repair extends Service {
     return started
   }
 
-  private look(): void {
+  private async look(): Promise<void> {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
@@ -125,13 +125,13 @@ export class Repair extends Service {
       this.carryRequests(project, self)
       for (const task of board) {
         if (task.ownerNode !== self) continue
-        if (project.review === 'reviewer' && task.status === 'Review') this.stuckReview(project, task, noticeAt, budget, now)
+        if (project.review === 'reviewer' && task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
         if (task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
     }
   }
 
-  private stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): void {
+  private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
     const notice = task.reviewNotice
     if (notice === undefined || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const since = Date.parse(noticeAt.get(task.id) ?? '')
@@ -152,6 +152,7 @@ export class Repair extends Service {
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
       return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
     }
+    if (exit.kind === 'send back' && await this.ctx.work.reconcilePullRequest(task) !== 'OPEN') return
     if (repair.count >= PER_TASK || budget.today >= PER_DAY) {
       const why = repair.count >= PER_TASK ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
@@ -189,7 +190,8 @@ export class Repair extends Service {
 
   /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */
   private async mergeMain(project: Project, task: Task, repair: TaskRepair): Promise<void> {
-    const sendBack = (files: readonly string[], kept = false): void => {
+    const sendBack = async (files: readonly string[], kept = false): Promise<void> => {
+      if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN') return
       const note = `Sparky sent it back: the latest main conflicts with it${files.length === 0 ? '' : ` in ${files.join(', ')}`}.`
       this.ctx.projects.record(task.id, { repair: { ...repair, note } })
       // With the merge left open in the folder, the builder only resolves the files: it often cannot run git.
@@ -203,10 +205,10 @@ export class Repair extends Service {
         if (this.ctx.work.repairReview(task.id, { ...repair, note })) this.tell(project, task, note)
         return
       }
-      sendBack(result.kind === 'conflicts' ? result.files : [], result.kind === 'conflicts' && result.kept === true)
+      await sendBack(result.kind === 'conflicts' ? result.files : [], result.kind === 'conflicts' && result.kept === true)
     } catch (error) {
       this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
-      sendBack([])
+      await sendBack([])
     }
   }
 

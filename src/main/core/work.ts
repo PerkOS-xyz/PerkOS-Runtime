@@ -586,7 +586,7 @@ export class Work extends Service {
     try {
       const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
       if (pr.state === 'closed' && pr.merged === true) {
-        this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) }, LOOKING)
+        if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) }, LOOKING)
         return
       }
       const old = task.mergeRequest
@@ -630,31 +630,46 @@ export class Work extends Service {
     } finally { this.mergeBusy.delete(task.id) }
   }
 
+  /** Read a PR and finish merged work before any repair or merge preparation. */
+  async reconcilePullRequest(task: Task): Promise<'OPEN' | 'CLOSED' | 'MERGED' | undefined> {
+    if (task.pr === undefined) return 'OPEN'
+    const project = this.ctx.projects.project(task.projectId)
+    if (project === undefined) return undefined
+    if (!this.ctx.projects.owns(task)) return undefined
+    const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
+    if (folder === undefined) return undefined
+    const pr = await this.pullRequests.view(folder, task.pr).catch(() => undefined)
+    if (pr?.state === 'MERGED') {
+      const current = this.ctx.projects.task(task.id)
+      if (current === undefined || current.status === 'Done') return 'MERGED'
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
+      if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
+      if (project.folder) this.updatedRepositories.add(project.folder)
+      // The work is in the base branch now: its working copy goes; the branch stays.
+      if (project.folder !== undefined && task.worktree !== undefined) {
+        await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
+      }
+    } else if (pr?.state === 'CLOSED') {
+      this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
+    }
+    return pr?.state === 'OPEN' || pr?.state === 'CLOSED' || pr?.state === 'MERGED' ? pr.state : undefined
+  }
+
   private async lookAtMerges(): Promise<number> {
     let merged = 0
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
         if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
+        const state = await this.reconcilePullRequest(task)
+        if (state === 'MERGED') { merged += 1; continue }
+        // A state this computer could not read still gets its merge prepared: the task may be another computer's and the merger this one.
+        if (state === 'CLOSED') continue
         await this.prepareMerge(project, task).catch(() => undefined)
         const ready = this.ctx.projects.task(task.id)?.mergeRequest
         if (ready?.state === 'ready' && project.merger?.nodeId === this.ctx.nodes.self().id && this.ctx.projects.project(project.id)?.mergeAfterApproval) {
           await this.acceptMerge(task.id, ready.id, true, true)
         }
-        if (!this.ctx.projects.owns(task)) continue
-        const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
-        if (folder === undefined) continue
-        const pr = await this.pullRequests.view(folder, task.pr).catch(() => undefined)
-        if (pr?.state === 'MERGED') {
-          this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, proof: [...(task.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
-          merged += 1
-          if (project.folder) this.updatedRepositories.add(project.folder)
-          // The work is in the base branch now: its working copy goes; the branch stays.
-          if (project.folder !== undefined && task.worktree !== undefined) {
-            await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
-          }
-        } else if (pr?.state === 'CLOSED') {
-          this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
-        }
+        if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
       }
     }
     return merged

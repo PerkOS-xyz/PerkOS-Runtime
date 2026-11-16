@@ -12,6 +12,7 @@ import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, STUCK_MS } from '../s
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import type { GitPullRequest } from '../src/shared/contract'
 import { Work } from '../src/main/core/work'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { reviewExit } from '../src/shared/review-exits'
@@ -26,7 +27,7 @@ afterEach(async () => {
   asked = []
 })
 
-async function machine(): Promise<Context> {
+async function machine(view?: () => Promise<GitPullRequest | undefined>): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-repair-'))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
@@ -37,7 +38,7 @@ async function machine(): Promise<Context> {
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir: dir, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Repair, { everyMs: 0 })
@@ -321,4 +322,57 @@ it('sends a task back with the files when the latest main conflicts with it', as
   await expect.poll(() => sendBack.mock.calls.length).toBe(1)
   expect(sendBack.mock.calls[0]![1]).toContain('resolve the conflicts in src/app.ts')
   expect(sendBack.mock.calls[0]![1]).toContain('Do not copy files from main')
+})
+
+it.each(['MERGED', 'OPEN', 'unreadable'] as const)('checks the PR before repairing failed checks: %s', async state => {
+  const view = vi.fn(async () => {
+    if (state === 'unreadable') throw new Error('GitHub unavailable')
+    return { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state }
+  })
+  const ctx = await machine(view); const { task } = board(ctx)
+  ctx.projects.record(task.id, { pr: 'https://github.com/a/b/pull/1', worktree: machines.at(-1)!.dir, dispatchState: 'awaiting_merge' })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: checks: Tests', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(view).toHaveBeenCalled()
+  expect(sendBack).toHaveBeenCalledTimes(state === 'OPEN' ? 1 : 0)
+  expect(asked).toHaveLength(0)
+  const current = ctx.projects.task(task.id)!
+  if (state === 'MERGED') {
+    expect(current.status).toBe('Done')
+    expect(current.dispatchState).toBeUndefined()
+    expect(current.proof).toContainEqual(expect.objectContaining({ label: 'Merged', status: 'passed' }))
+  } else if (state === 'unreadable') {
+    expect(current.status).toBe('Review')
+    expect(current.dispatchState).toBe('awaiting_merge')
+    expect(current.repair).toBeUndefined()
+    await ctx.repair.pass()
+    expect(view).toHaveBeenCalledTimes(2)
+  }
+})
+
+it('finishes an already merged PR without preparing its merge or checks', async () => {
+  const ctx = await machine(async () => ({ number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state: 'MERGED' }))
+  const { task } = board(ctx)
+  ctx.projects.record(task.id, { status: 'Review', pr: 'https://github.com/a/b/pull/1', worktree: machines.at(-1)!.dir, dispatchState: 'awaiting_merge' })
+  const prepare = vi.spyOn(ctx.work as unknown as { prepareMerge(): Promise<void> }, 'prepareMerge')
+  await ctx.work.checkMerges()
+  expect(ctx.projects.task(task.id)?.status).toBe('Done')
+  expect(prepare).not.toHaveBeenCalled()
+})
+
+it.each(['conflicts', 'failed'] as const)('checks again after merging main returns %s', async kind => {
+  let reads = 0
+  const ctx = await machine(async () => ({ number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state: ++reads === 1 ? 'OPEN' : 'MERGED' }))
+  const { task } = board(ctx)
+  ctx.projects.record(task.id, { pr: 'https://github.com/a/b/pull/1', worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task', dispatchState: 'awaiting_merge' })
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate')
+  if (kind === 'conflicts') bring.mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'] })
+  else bring.mockRejectedValue(new Error('Merge failed'))
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  await ctx.repair.pass()
+  await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Done')
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(asked).toHaveLength(0)
 })
