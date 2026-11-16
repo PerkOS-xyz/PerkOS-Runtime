@@ -4,12 +4,12 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 // The microphone and the voice of this computer, as the conversation drives them.
-const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), heard: undefined, failed: undefined, supported: true, error: '' }
+const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), keep: vi.fn(), heard: undefined, failed: undefined, supported: true, error: '' }
 const voice = { said: [], end: undefined, hushed: 0, can: true }
 vi.mock('../src/renderer/src/chat/useDictation', () => ({
   useDictation: (onHeard, onFailed) => {
     mic.heard = onHeard; mic.failed = onFailed
-    return { supported: mic.supported, state: '', error: mic.error, meter: { get: () => ({ level: 0, seconds: 0 }), subscribe: () => () => {} }, begin: mic.begin, cancel: mic.cancel, toggle: mic.toggle }
+    return { supported: mic.supported, state: '', error: mic.error, meter: { get: () => ({ level: 0, seconds: 0 }), subscribe: () => () => {} }, begin: mic.begin, cancel: mic.cancel, toggle: mic.toggle, keep: on => mic.keep(on) }
   },
 }))
 vi.mock('../src/renderer/src/chat/speak', () => ({
@@ -29,7 +29,7 @@ let phases
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   globalThis.ResizeObserver = class { observe() {} disconnect() {} }
-  Object.assign(mic, { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), supported: true, error: '' })
+  Object.assign(mic, { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), keep: vi.fn(), supported: true, error: '' })
   Object.assign(voice, { said: [], end: undefined, hushed: 0, can: true })
   window.localStorage.clear()
   sent = vi.fn(); phases = []
@@ -363,5 +363,37 @@ it('says once why the microphone failed: on the live line when a live conversati
   expect(beside()).toBeUndefined()
   expect(container.textContent.split('Speech could not start.')).toHaveLength(2)
   expect(button('Dictate').getAttribute('title')).toBe('Speech could not start.')
+})
+
+it('keeps one microphone for the whole conversation, and lets it go however the conversation ends', async () => {
+  const kept = () => mic.keep.mock.calls.at(-1)?.[0]
+  await show([])
+  // No conversation: a dictation in the box opens and closes its own microphone.
+  expect(kept()).toBe(false)
+  await press(button('Live conversation'))
+  expect(kept()).toBe(true)
+  // Through a whole turn it is kept: while he answers and while he speaks.
+  await hear('What needs me today?')
+  const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
+  await show(asked, turn)
+  await show([...asked, { role: 'assistant', content: 'Two tasks wait for your review.', at: 2 }], undefined)
+  expect(line()).toBe('Sparky is speaking.')
+  await act(async () => { voice.end() })
+  expect(mic.keep.mock.calls.filter(([on]) => on === false)).toHaveLength(1)
+  expect(kept()).toBe(true)
+  // Turned off by the person.
+  await press(button('Live conversation'))
+  expect(kept()).toBe(false)
+  // Ended by a silent round.
+  await press(button('Live conversation'))
+  expect(kept()).toBe(true)
+  await hear('')
+  expect(line()).toBe('Sparky heard nothing, so he stopped listening.')
+  expect(kept()).toBe(false)
+  // Ended by a failure of the microphone.
+  await press(button('Live conversation'))
+  expect(kept()).toBe(true)
+  await act(async () => { mic.failed('The microphone went away.') })
+  expect(kept()).toBe(false)
 })
 
