@@ -601,7 +601,9 @@ export const CODEX: Vendor = {
     // Codex has no system prompt flag, so the agent's instructions lead the prompt.
     stdin: `${system}\n\n${prompt}`,
   }),
-  // Codex as the coding agent it is: in "Ask first" it writes only inside the folder (with the network, for installs).
+  // Non-Full runs use workspace-write with network access and no escalation.
+  // Exclude the default system temp grants; the host supplies a per-turn temp folder inside cwd.
+  // This governs agent tools; the CLI still keeps its own state in CODEX_HOME.
   agent: ({ system, prompt, model, cwd, access }) => ({
     args: [
       'exec', '--json', '--skip-git-repo-check', '--ephemeral',
@@ -610,7 +612,10 @@ export const CODEX: Vendor = {
       '-C', cwd,
       ...(access === 'full'
         ? ['--dangerously-bypass-approvals-and-sandbox']
-        : ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true', '-c', 'approval_policy="never"']),
+        : ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true',
+          '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
+          '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
+          '-c', 'approval_policy="never"']),
       ...(model === '' ? [] : ['-m', model]),
       '-',
     ],

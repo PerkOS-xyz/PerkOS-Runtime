@@ -761,3 +761,44 @@ it('reports known CLI context windows and leaves unknown models to the fallback'
     }
   } finally { await ctx.fiber.dispose() }
 })
+
+it.each([{ vendor: CODEX, live: false }, { vendor: CLAUDE_CODE, live: false }, { vendor: CLAUDE_CODE, live: true }])('gives each non-Full $vendor.id turn a workspace temp folder (live: $live) and cleans up', async ({ vendor, live }) => {
+  fakeCli('temp-vendor', `cat >/dev/null
+printf '%s\\n' "$TMPDIR" "$TMP" "$TEMP" >> "${dir}/temp-env"
+if [ "$1" != "--version" ]; then
+  case "$TMPDIR" in
+    "${dir}"/.perkos-*) test -d "$TMPDIR" || exit 2 ;;
+  esac
+  case "$TMPDIR" in
+    "${dir}"/.perkos-claude-code-tmp-*) test "$CLAUDE_CODE_TMPDIR" = "$TMPDIR" || exit 3 ;;
+  esac
+  if [ -f "${dir}/fail-turn" ]; then echo 'turn failed' >&2; exit 1; fi
+  echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
+fi`)
+  const ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
+  const run = async (access: 'ask' | 'full') => {
+    for await (const _chunk of ctx.runtimes.get(vendor.id)!.chat({
+      bot, model: '', signal: new AbortController().signal,
+      messages: [{ role: 'user', content: 'hi', at: 0 }], workspace: { folder: dir, access, live },
+    })) { /* Drain the real process adapter. */ }
+  }
+  try {
+    for (const failing of [false, false, true]) {
+      if (failing) writeFileSync(join(dir, 'fail-turn'), '')
+      if (failing) await expect(run('ask')).rejects.toThrow('turn failed')
+      else await run('ask')
+    }
+    const paths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n').filter(path => path.startsWith(join(dir, `.perkos-${vendor.id}-tmp-`)))
+    expect(paths).toHaveLength(9)
+    const turns = [paths.slice(0, 3), paths.slice(3, 6), paths.slice(6, 9)]
+    for (const turn of turns) {
+      expect(new Set(turn).size).toBe(1)
+      expect(existsSync(turn[0]!)).toBe(false)
+    }
+    expect(new Set(paths).size).toBe(3)
+    rmSync(join(dir, 'fail-turn'))
+    writeFileSync(join(dir, 'temp-env'), '')
+    await run('full')
+    expect(readFileSync(join(dir, 'temp-env'), 'utf8')).not.toContain(`.perkos-${vendor.id}-tmp-`)
+  } finally { await ctx.fiber.dispose() }
+})
