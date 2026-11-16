@@ -40,7 +40,7 @@ export function SpeechSetting() {
   const better = status === undefined || status.chosen || status.fits === status.model ? undefined : status.models.find(model => model.id === status.fits)
   const here = status === undefined ? 0 : status.models.filter(model => model.installed).length
   /** How much of the model in use arrived before a download stopped, in whole percent. */
-  const part = using === undefined || using.installed || using.kept === 0 ? undefined : Math.floor(100 * using.kept / using.bytes)
+  const part = using === undefined || using.installed || using.kept === 0 ? undefined : Math.min(99, Math.floor(100 * using.kept / using.bytes))
   /** A download that stopped half-way left something behind, of the model in use or of the other one. */
   const leftovers = status !== undefined && status.models.some(model => !model.installed && model.kept > 0)
   return <section className="settings-section speech-setting" aria-label="Voice model">

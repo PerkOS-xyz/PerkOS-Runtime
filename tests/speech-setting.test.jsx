@@ -237,6 +237,11 @@ it('lets what a paused download left be removed after the other model was chosen
   state = { model: 'large', chosen: true, fits: 'large', installed: ['small'], kept: { large: 1_000_000 } }
   await show()
   expect(text()).toContain('Less than 1% downloaded.')
+  // Every byte arrived and the file is not yet checked: that is not said as all of it.
+  act(() => root.unmount()); root = createRoot(container)
+  state = { model: 'large', chosen: true, fits: 'large', installed: ['small'], kept: { large: 671_220_638 } }
+  await show()
+  expect(text()).toContain('99% downloaded.')
   expect(button('Continue download')).toBeDefined()
   // A whole model is here too: removing takes both, and is named by the model.
   expect(button('Remove voice model')).toBeDefined()

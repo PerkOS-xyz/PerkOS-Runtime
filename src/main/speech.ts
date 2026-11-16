@@ -68,9 +68,9 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
         const mine = new AbortController()
         const signal = AbortSignal.any([controller.signal, mine.signal])
         download = mine
-        // Said from the first moment, before the first byte: what is already here is read again before any arrives.
-        if (!installed(model)) progress = Math.min(99, Math.floor(100 * kept(model) / bytes))
         try {
+          // Said from the first moment, before the first byte: what is already here is read again before any arrives.
+          if (!installed(model)) progress = Math.min(99, Math.floor(100 * kept(model) / bytes))
           try {
             for (const { file, at } of needs(model)) {
               // Our own server first, then the publisher's address: the same bytes, held to the same pin.
