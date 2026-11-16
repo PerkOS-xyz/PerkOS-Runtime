@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
 import { execFileSync } from 'node:child_process'
-import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from '../src/main/speech-core'
+import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
 import { downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -32,6 +32,20 @@ describe('local dictation', () => {
     expect(joined.slice(0, samples.length)).toEqual(samples)
     expect(joined.slice(samples.length).every(sample => sample === 0)).toBe(true)
     expect(framing.flush()).toEqual([])
+  })
+
+  it('trims a frame that goes past the scale instead of refusing it', () => {
+    // In scale: the frame itself, untouched and not copied.
+    const quiet = Float32Array.from([0, 0.5, -1, 1])
+    expect(microphoneFrame(quiet)).toBe(quiet)
+    // Past the scale: trimmed to it. No number at all: silence. The frame the window sent is left as it was.
+    const loud = Float32Array.from([0.25, 1.5, -2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])
+    expect([...microphoneFrame(loud)]).toEqual([0.25, 1, -1, 0, 1, -1])
+    expect(loud[1]).toBe(1.5)
+    expect(() => microphoneFrame([0.1])).toThrow('Invalid microphone audio.')
+    expect(() => microphoneFrame(new Float64Array(8))).toThrow('Invalid microphone audio.')
+    expect(() => microphoneFrame(new Float32Array(4097))).toThrow('Invalid microphone audio.')
+    expect(microphoneFrame(new Float32Array(4096))).toHaveLength(4096)
   })
 
   it('cuts fixture speech after silence and flushes speech on manual stop', () => {

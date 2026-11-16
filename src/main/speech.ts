@@ -5,7 +5,7 @@ import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadVerified } from './core/download'
-import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from './speech-core'
+import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from './speech-core'
 
 export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean): () => void {
   const dir = join(dataDir, 'speech')
@@ -42,8 +42,7 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     },
     pcm: async (id, samples) => {
       if (recording?.id !== id) throw new Error('This dictation has ended.')
-      if (!(samples instanceof Float32Array) || samples.length > 4096 || !samples.every(value => Number.isFinite(value) && Math.abs(value) <= 1)) throw new Error('Invalid microphone audio.')
-      return recording.cut.push(samples)
+      return recording.cut.push(microphoneFrame(samples))
     },
     stop: async id => {
       if (recording?.id !== id || !recognizer) throw new Error('This dictation has ended.')

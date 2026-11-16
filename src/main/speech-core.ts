@@ -32,6 +32,22 @@ export function speechLibrary(loaded: unknown): SpeechLibrary {
 
 export const vadConfig = (model: string) => ({ sileroVad: { model, threshold: 0.5, minSpeechDuration: 0.25, minSilenceDuration: 1.2, maxSpeechDuration: 60, windowSize: 512 }, sampleRate: 16000, numThreads: 1, provider: 'cpu' })
 
+/** The most samples one frame from the window may hold. */
+export const FRAME_MOST = 4096
+
+/**
+ * One frame of microphone audio as the window sent it, fit to hear. A loud voice or one close to the microphone
+ * goes past the scale of -1 to 1, and a driver may hand over a sample that is no number: those are trimmed to the
+ * scale and silenced, never refused, since refusing one ends the whole recording for a sound a person made.
+ * @returns the frame itself when nothing was out of scale, else a copy with the samples trimmed.
+ * @throws when it is not a frame of audio at all, or is longer than any frame the window sends.
+ */
+export function microphoneFrame(samples: unknown): Float32Array {
+  if (!(samples instanceof Float32Array) || samples.length > FRAME_MOST) throw new Error('Invalid microphone audio.')
+  if (samples.every(value => value >= -1 && value <= 1)) return samples
+  return samples.map(value => (Number.isNaN(value) ? 0 : Math.max(-1, Math.min(1, value))))
+}
+
 /** A single bounded recording. Silero owns speech cuts, including manual-stop flush. */
 export class SpeechCut {
   readonly frames = new PcmFrames()
