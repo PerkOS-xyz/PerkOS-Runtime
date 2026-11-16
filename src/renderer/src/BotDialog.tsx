@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
+import { reviewerModelWarning } from '../../shared/review'
 import { AgentOrb, avatarImage } from './avatars/AgentOrb'
 import sparkyHead from './avatars/sparky-head.webp'
 import { agentVisual, ROLE_CHOICES } from './avatars/agentVisuals'
@@ -63,6 +64,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
   const runtime = runtimes.find(item => item.id === draft.runtime)
+  const cannotReview = reviewerModelWarning(draft.role, draft.runtime, runtime?.label ?? draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
   const avatar = picked ?? defaultAvatar(draft.role, draft.name)
 
@@ -144,6 +146,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
             {runtimes.map(item => <option key={item.id} value={item.id}>{item.label} · {item.where}</option>)}
           </select>
           {runtime !== undefined && runtime.state !== 'ready' && <span className="hint">{runtime.detail}</span>}
+          {cannotReview !== undefined && <span className="field-hint field-warn" role="status">{cannotReview}</span>}
         </div>
         <div className="field">
           <label htmlFor="bot-model">Model</label>

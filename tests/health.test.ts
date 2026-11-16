@@ -81,6 +81,10 @@ it('counts a repeated failure by different tasks, and skips causes that pass by 
   expect(questions(ctx, made.id)).toHaveLength(0)
   for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer timed out.' })
   expect(questions(ctx, made.id)).toHaveLength(0)
+  // Waiting for a reviewer, whichever way it is said, is a wait: the board already says so on each task.
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'No reachable reviewer other than the author. The person needs to review this task.' })
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.' })
+  expect(questions(ctx, made.id)).toHaveLength(0)
   for (const task of tasks.slice(1)) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
   expect(questions(ctx, made.id)[0]?.text).toContain('stopped reviews of 3 different tasks')
 })
@@ -180,7 +184,7 @@ it('reports each computer and what kept failing on it, what still happens first'
   expect(report.problems).toEqual([expect.objectContaining({
     nodeId: self.id, computer: self.name, over: false, projects: ['Project'],
     text: `${self.name} kept finding no reviewer it could reach, so its tasks waited in Review.`,
-    fix: 'Link it to a computer that has a reviewer agent, or add a reviewer agent on it.',
+    fix: 'Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.',
   })])
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)

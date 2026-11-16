@@ -62,7 +62,7 @@ interface Rule {
 }
 
 /** Causes that pass by themselves and that Sparky moves on its own. */
-const PASSING = /timed out|cancelled|stopped|interrupted|before the deadline|No reachable reviewer/i
+const PASSING = /timed out|cancelled|stopped|interrupted|before the deadline|No reachable reviewer|Available reviewers cannot guarantee/i
 
 function reasonOf(entry: LogEntry): string {
   const data = entry.data as Record<string, unknown> | null
@@ -80,9 +80,9 @@ export const RULES: readonly Rule[] = [
     id: 'no-reviewer',
     cause: entry => entry.event === 'reviewer.none_reachable' ? 'no reviewer reachable' : undefined,
     limit: 20,
-    text: (computer, _cause, count) => `${computer} found no reviewer it could reach ${count} times in the last hour, so its tasks wait in Review. Link it to a computer that has a reviewer agent, or add a reviewer agent on it.`,
+    text: (computer, _cause, count) => `${computer} found no reviewer it could reach ${count} times in the last hour, so its tasks wait in Review. Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.`,
     line: computer => `${computer} kept finding no reviewer it could reach, so its tasks waited in Review.`,
-    fix: () => 'Link it to a computer that has a reviewer agent, or add a reviewer agent on it.',
+    fix: () => 'Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.',
     appTask: false,
   },
   {
