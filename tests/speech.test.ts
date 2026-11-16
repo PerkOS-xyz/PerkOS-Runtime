@@ -20,7 +20,7 @@ function fixture(): Float32Array {
   return Float32Array.from({ length: size / 2 }, (_, i) => wav.readInt16LE(offset + 8 + i * 2) / 32768)
 }
 
-import { SPEECH_LEAD } from '../src/main/speech-core'
+import { RECORDING_MOST, SPEECH_LEAD } from '../src/main/speech-core'
 
 describe('local dictation', () => {
   it('frames irregular PCM chunks without losing samples, padding only the final frame', () => {
@@ -155,6 +155,24 @@ describe('local dictation', () => {
     expect(cutting([[20000, 30000]]).map(span)).toEqual([[20000, 30000]])
     expect(cutting([[4000, 9000], [7000, 12000]]).map(span)).toEqual([[0, 9000], [7000, 12000]])
     expect(cutting([])).toEqual([])
+    // A stretch with nothing in it stays nothing: a lead alone is not speech.
+    expect(cutting([[12000, 12000]]).map(piece => piece.length)).toEqual([0])
+  })
+
+  it('takes in a minute of one recording and no more, however long the window goes on sending', () => {
+    let given = 0
+    const detector = { acceptWaveform: (frame: Float32Array) => { given += frame.length }, isDetected: () => false, isEmpty: () => true, flush: () => {}, pop: () => {}, front: () => ({ start: 0, samples: new Float32Array() }) }
+    const cut = new SpeechCut(detector as never)
+    const second = new Float32Array(16000)
+    let full = false
+    for (let i = 0; i < 59; i++) full = cut.push(second)
+    expect(full).toBe(false)
+    for (let i = 0; i < 30; i++) full = cut.push(second)
+    // It says it is full, and what it holds stopped growing at the limit (to the frame).
+    expect(full).toBe(true)
+    expect(RECORDING_MOST).toBe(960000)
+    expect(cut.samples).toBe(Math.ceil(RECORDING_MOST / 512) * 512)
+    expect(given).toBe(cut.samples)
   })
 
   it('finds the real detector marking where it says it does, so the lead is the audio just before the speech', () => {

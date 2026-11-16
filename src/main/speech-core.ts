@@ -48,13 +48,16 @@ export function microphoneFrame(samples: unknown): Float32Array {
   return samples.map(value => (Number.isNaN(value) ? 0 : Math.max(-1, Math.min(1, value))))
 }
 
-/** A single bounded recording. Silero owns speech cuts, including manual-stop flush. */
 /**
  * How much of what came before the detector's mark is read with it, in samples: half a second. The detector marks
  * the start of speech a moment late, so a first word said quickly ("Open", "What") would be left out.
  */
 export const SPEECH_LEAD = 8000
 
+/** The longest one recording goes on, in samples: a minute. Past it nothing more is taken in. */
+export const RECORDING_MOST = 60 * 16000
+
+/** A single bounded recording. Silero owns speech cuts, including manual-stop flush. */
 export class SpeechCut {
   readonly frames = new PcmFrames()
   /** Every frame the detector was given, in order: what it marks is read back from here, with its lead. */
@@ -68,11 +71,13 @@ export class SpeechCut {
   }
   push(pcm: Float32Array): boolean {
     for (const frame of this.frames.push(pcm)) {
+      // What is kept is bounded here, whether or not the window stops sending when it is told to.
+      if (this.samples >= RECORDING_MOST) break
       this.hear(frame)
       this.samples += frame.length
       if (this.vad.isDetected()) this.lastSpeech = this.samples
     }
-    return !this.vad.isEmpty() || this.samples >= 60 * 16000
+    return !this.vad.isEmpty() || this.samples >= RECORDING_MOST
   }
   /** @returns each stretch of speech, from a moment before the detector's mark to its end, and never the same audio twice. */
   finish(): Float32Array[] {
@@ -90,7 +95,7 @@ export class SpeechCut {
       this.lastSpeech = end
       const from = Math.max(read, segment.start - SPEECH_LEAD)
       // A mark that does not fit what was kept is not guessed at: the detector's own stretch is read as it is.
-      segments.push(segment.start >= read && end <= whole.length ? whole.slice(from, end) : segment.samples)
+      segments.push(segment.samples.length > 0 && segment.start >= read && end <= whole.length ? whole.slice(from, end) : segment.samples)
       read = Math.max(read, end)
       this.vad.pop()
     }
