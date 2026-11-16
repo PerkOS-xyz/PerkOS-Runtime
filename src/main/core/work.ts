@@ -338,15 +338,15 @@ export class Work extends Service {
     return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
-  /** @returns the reviewer agents this computer can reach now, as one string to compare. */
+  /** @returns the reachable reviewer agents and their runtimes, as one string to compare. */
   private reachableReviewers(): string {
     try {
       const self = this.ctx.nodes.self()
       const reviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}`)
+      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}`)
       const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))
-        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}`))
+        .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}`))
       return [...here, ...there].sort().join(',')
     } catch { return '' }
   }
