@@ -743,6 +743,41 @@ it('waits for a reviewer with a growing pause instead of trying at every change 
   const arrived = reviewer(ctx)
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(arrived.name)
 })
+it.each(['local', 'linked'])('ends the reviewer pause when a %s reviewer changes runtime', async location => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const reader = reviewer(ctx, 'Reviewer', 'codex')
+  let remoteRuntime = 'codex'
+  if (location === 'linked') {
+    ctx.bots.remove(reader.id)
+    vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+    vi.spyOn(ctx.roster, 'list').mockImplementation(() => [{ nodeId: 'remote', name: 'Remote', busy: 0,
+      agents: [{ id: reader.id, name: reader.name, role: 'reviewer', runtime: remoteRuntime, contextWindow: 60000 }],
+    }])
+    ctx.emit('oplog/changed', 'global')
+  }
+  const tries = vi.spyOn(ctx.work as unknown as { reviewTask(): Promise<void> }, 'reviewTask')
+  vi.useFakeTimers()
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await vi.advanceTimersByTimeAsync(50)
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Available reviewers cannot guarantee')
+    expect(tries).toHaveBeenCalledTimes(1)
+    // An event with the same reviewers must leave the existing pause running.
+    ctx.emit('bots/changed', ctx.bots.list())
+    ctx.emit('oplog/changed', 'global')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(tries).toHaveBeenCalledTimes(1)
+    if (location === 'local') ctx.bots.update(reader.id, { runtime: 'builtin' })
+    else {
+      remoteRuntime = 'builtin'
+      ctx.emit('oplog/changed', 'global')
+    }
+    await vi.advanceTimersByTimeAsync(200)
+    expect(tries).toHaveBeenCalledTimes(2)
+    expect(ctx.projects.reviews(t.projectId)).toHaveLength(1)
+    expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ agentId: reader.id, nodeId: location === 'local' ? ctx.nodes.self().id : 'remote' })
+  } finally { vi.useRealTimers() }
+})
 it('waits for a reviewer runtime that is still starting, and gives up on it once the app has been up a while', async () => {
   const ctx = await machine(); const r = reviewer(ctx)
   const work = ctx.work as unknown as { runtimeGraceMs: number; started: number }
