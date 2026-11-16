@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { type KeyboardEvent, useEffect, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
 import type { BuiltinView, Profile } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
@@ -9,6 +9,8 @@ import { facts } from '../settings/BuiltinModels'
 import { FirstRunProgress } from './FirstRunProgress'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+/** Enter held down on Back or Skip must not answer the question that opens under it. */
+const heldEnter = (event: KeyboardEvent<HTMLInputElement>): void => { if (event.key === 'Enter' && event.repeat) event.preventDefault() }
 
 /**
  * The first things asked the first time the app opens, by Sparky and where Home will find him: what to call the
@@ -128,7 +130,7 @@ export function NamesStep({ profile, computer, start = 'you', onDone }: {
               </header>
               <form className="composer" onSubmit={event => { event.preventDefault(); if (!busy && name.trim() !== '') void sayName() }}>
                 <div className="composer-box">
-                  <input id="names-you" aria-label="Your name" value={name} maxLength={60} autoFocus autoComplete="off" placeholder="Your name" onChange={event => setName(event.target.value)} />
+                  <input id="names-you" aria-label="Your name" value={name} maxLength={60} autoFocus autoComplete="off" placeholder="Your name" onKeyDown={heldEnter} onChange={event => setName(event.target.value)} />
                   <button type="submit" className="primary send-go" aria-label="Continue" title="Continue (Enter)" disabled={busy || name.trim() === ''}><ArrowUp size={18} aria-hidden="true" /></button>
                 </div>
               </form>
@@ -152,7 +154,7 @@ export function NamesStep({ profile, computer, start = 'you', onDone }: {
                 ? (
                   <form className="composer" onSubmit={event => { event.preventDefault(); if (!busy) void sayComputer(true) }}>
                     <div className="composer-box">
-                      <input id="names-computer" aria-label="This computer's name" value={computerName} maxLength={COMPUTER_NAME_MOST} autoFocus autoComplete="off" placeholder={called ?? ''} onChange={event => { setComputerName(event.target.value); setTyped(true); setRenaming(true) }} />
+                      <input id="names-computer" aria-label="This computer's name" value={computerName} maxLength={COMPUTER_NAME_MOST} autoFocus autoComplete="off" placeholder={called ?? ''} onKeyDown={heldEnter} onChange={event => { setComputerName(event.target.value); setTyped(true); setRenaming(true) }} />
                       <button type="submit" className="primary send-go" aria-label="Continue" title="Continue (Enter)" disabled={busy}><ArrowUp size={18} aria-hidden="true" /></button>
                     </div>
                     {/* Changed their mind, or the name was refused: the way on without renaming stays one press away. */}

@@ -11,7 +11,7 @@ export function FirstRunProgress({ step }: { step: (typeof FIRST_RUN_STEPS)[numb
   return (
     <div className="asks-progress">
       <img src={logoName} alt="PerkOS" />
-      <div className="asks-progress-line" role="progressbar" aria-label={`Setup, step ${step} of ${FIRST_RUN_STEPS.length}`} aria-valuemin={1} aria-valuemax={FIRST_RUN_STEPS.length} aria-valuenow={step}>
+      <div className="asks-progress-line" role="progressbar" aria-label={`Setup, step ${step} of ${FIRST_RUN_STEPS.length}`} aria-valuemin={1} aria-valuemax={FIRST_RUN_STEPS.length} aria-valuenow={step} aria-valuetext={`Step ${step} of ${FIRST_RUN_STEPS.length}`}>
         {FIRST_RUN_STEPS.map(each => <i key={each} data-state={each < step ? 'done' : each === step ? 'open' : 'ahead'} />)}
       </div>
     </div>

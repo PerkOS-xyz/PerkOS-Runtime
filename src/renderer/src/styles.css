@@ -2461,8 +2461,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .asks .asks-way .asks-will + .primary, .asks .asks-way p + .primary { margin-top: 10px; }
 .asks .asks-actions .link-button { font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .asks .asks-ways { animation: none; } }
-/* The first run: the mark with its line in three stretches, and the quiet ways on under each question. */
-.first-run .stage.home.asks { position: relative; }
+/* The first run: the mark with its line in three stretches, and the quiet ways on under each question. The mark sits
+   at the corner of the first-run page itself, so that the question keeps the layer it always had. */
 .asks-progress { position: absolute; z-index: 1; top: 30px; left: clamp(24px, 5vw, 64px); display: flex; flex-direction: column; gap: 12px; }
 .asks-progress img { height: 26px; width: auto; align-self: flex-start; }
 .asks-progress-line { display: flex; gap: 6px; }
