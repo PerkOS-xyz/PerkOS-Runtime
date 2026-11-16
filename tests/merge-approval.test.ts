@@ -184,6 +184,17 @@ it('does not start another automatic merge after the setting is turned off', asy
   expect(work.acceptMerge).not.toHaveBeenCalled()
 })
 
+it('still prepares the merge of a task another computer owns, on the computer that merges', async () => {
+  const { work, task, project } = fixture()
+  work.ctx.projects.list = () => [project]
+  work.ctx.projects.board = () => [task]
+  work.ctx.projects.owns = () => false
+  work.prepareMerge = vi.fn(async () => {})
+  work.acceptMerge = vi.fn()
+  await work.lookAtMerges()
+  expect(work.prepareMerge).toHaveBeenCalledWith(project, task)
+})
+
 it('reviewer approval cannot use automatic acceptance intended for the person', async () => {
   const { work, task, project, recordMerge } = fixture()
   Object.assign(project, { mergeAfterApproval: true })

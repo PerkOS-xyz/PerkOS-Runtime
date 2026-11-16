@@ -662,7 +662,8 @@ export class Work extends Service {
         if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
         const state = await this.reconcilePullRequest(task)
         if (state === 'MERGED') { merged += 1; continue }
-        if (state !== 'OPEN') continue
+        // A state this computer could not read still gets its merge prepared: the task may be another computer's and the merger this one.
+        if (state === 'CLOSED') continue
         await this.prepareMerge(project, task).catch(() => undefined)
         const ready = this.ctx.projects.task(task.id)?.mergeRequest
         if (ready?.state === 'ready' && project.merger?.nodeId === this.ctx.nodes.self().id && this.ctx.projects.project(project.id)?.mergeAfterApproval) {
