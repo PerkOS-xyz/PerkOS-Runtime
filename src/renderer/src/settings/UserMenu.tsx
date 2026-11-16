@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ChevronUp, Cpu, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
+import { Activity, ChevronUp, Cpu, Mic, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
 import { version as appVersion } from '../../../../package.json'
 import { useComputer } from '../nodes/useComputer'
 import type { Profile } from '../../../shared/contract'
 import type { SettingsTab } from './SettingsView'
+import { hasVoice } from './SpeechSetting'
 
 /** Up to two initials from the person's name. */
 function initials(name: string): string {
@@ -64,6 +65,7 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
         <div className="user-pop" role="menu" aria-label="Settings menu">
           <div className="user-pop-title"><Settings aria-hidden="true" />Settings</div>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
+          {hasVoice() && <button type="button" role="menuitem" onClick={() => pick(() => onSettings('voice'))}><Mic aria-hidden="true" />Voice</button>}
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('health'))}><Activity aria-hidden="true" />Health</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('devices'))}><Smartphone aria-hidden="true" />Devices</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('profile'))}><UserRound aria-hidden="true" />Profile</button>

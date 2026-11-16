@@ -268,7 +268,6 @@ const NAMES: Array<[string, string, string?]> = [
   ['Copy brain for your agent', 'src/renderer/src/knowledge/KnowledgeView.tsx'],
   ['Sign in to PerkOS', 'src/renderer/src/settings/AccountSection.tsx'],
   ['PerkOS account', 'src/renderer/src/settings/AccountSection.tsx'],
-  ['Voice model', 'src/renderer/src/settings/SpeechSetting.tsx', '<h3>Voice model</h3>'],
   ['Voice on', 'src/renderer/src/chat/Conversation.tsx', "'Voice off' : 'Voice on'"],
   ['Voice off', 'src/renderer/src/chat/Conversation.tsx', "'Voice off' : 'Voice on'"],
   ['My business', 'src/main/core/orgs.ts'],
@@ -287,7 +286,7 @@ describe('the names the handbook quotes', () => {
 
   it('names the tabs of Settings and the sections of the sidebar as they are', () => {
     const settings = source('src/renderer/src/settings/SettingsView.tsx')
-    for (const tab of ['Models', 'Usage', 'Health', 'Devices', 'Profile']) expect(settings, tab).toContain(`'${tab}'`)
+    for (const tab of ['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Profile']) expect(settings, tab).toContain(`'${tab}'`)
     const shell = source('src/renderer/src/AppShell.tsx')
     for (const [label, key] of [['Home', '1'], ['Projects', '2'], ['Agents', '3'], ['Nodes', '4'], ['Chat', '5']]) expect(new RegExp(`label: '${label}'[^}]*key: '${key}'`).test(shell), label).toBe(true)
     expect(HANDBOOK_TEXT).toContain('1 Home, 2 Projects, 3 Agents, 4 Nodes, 5 Chat')

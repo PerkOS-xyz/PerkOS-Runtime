@@ -1,7 +1,7 @@
-import { SpeechSetting } from './SpeechSetting'
+import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { Activity, ChartColumn, Cpu, Settings, Smartphone, UserRound } from 'lucide-react'
+import { Activity, ChartColumn, Cpu, Mic, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
@@ -12,17 +12,18 @@ import { FreeProviders } from './FreeProviders'
 import { RuntimeSection } from './RuntimeSection'
 import { UsageSection } from './UsageSection'
 
-export type SettingsTab = 'models' | 'usage' | 'health' | 'devices' | 'profile'
+export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
+  { id: 'voice', label: 'Voice', Icon: Mic },
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'health', label: 'Health', Icon: Activity },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
 
-/** Settings: the models agents think with (on this computer and free online) and the person's profile. */
+/** Settings: the models agents think with (on this computer and free online), the voice, and the person's profile. */
 export function SettingsView({ tab, onTab, runtimes, connections, bots, profile, onProfile, onRunSetup }: {
   tab: SettingsTab
   bots: Bot[]
@@ -71,7 +72,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
       </div>
       <ComputerUpdateSetting />
       <nav className="settings-tabs" aria-label="Settings">
-        {TABS.map(({ id, label, Icon }) => (
+        {TABS.filter(({ id }) => id !== 'voice' || hasVoice()).map(({ id, label, Icon }) => (
           <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>
             <Icon aria-hidden="true" />{label}
           </button>
@@ -81,7 +82,6 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
         {tab === 'models'
           ? (
             <>
-              <SpeechSetting />
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
               <RuntimeSection
                 id="subscriptions"
@@ -92,7 +92,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <SpeechSetting /> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )
