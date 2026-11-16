@@ -1,5 +1,5 @@
 import { agentModel } from '../../shared/model'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
@@ -46,12 +46,15 @@ const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [
 ]
 
 /** Create or edit an agent: name, role, avatar, where it runs, model, daily limit and instructions. */
-export function BotDialog({ bot, runtimes, onClose, onSaved }: {
+export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onSaved }: {
   bot?: Bot
+  computer?: { id: string; name: string }
   runtimes: RuntimeStatus[]
   onClose: () => void
   onSaved: (bot: Bot) => void
 }) {
+  const [remoteRuntimes, setRemoteRuntimes] = useState<RuntimeStatus[]>()
+  const runtimes = computer === undefined ? localRuntimes : remoteRuntimes ?? []
   const [draft, setDraft] = useState<BotDraft>(() => bot ?? {
     name: '',
     role: 'researcher',
@@ -60,6 +63,20 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
     instructions: '',
   })
   const [error, setError] = useState<string | undefined>()
+  const [saving, setSaving] = useState(false)
+  const computerId = computer?.id
+  useEffect(() => {
+    if (computerId === undefined) return
+    let active = true
+    void window.perkos.nodes.call<RuntimeStatus[]>(computerId, 'runtimes.list').then(items => {
+      if (!active) return
+      setRemoteRuntimes(items)
+      setDraft(current => ({ ...current, runtime: items.find(item => item.state === 'ready')?.id ?? items[0]?.id ?? '' }))
+    }, (failure: unknown) => {
+      if (active) setError(failure instanceof Error ? failure.message : String(failure))
+    })
+    return () => { active = false }
+  }, [computerId])
   // Until the person picks a face, a new agent wears its role's; an existing agent keeps its own.
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
@@ -71,14 +88,15 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
   const save = (): void => {
     setError(undefined)
     const fields = { ...draft, avatar }
-    const task = bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
-    task.then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
+    setSaving(true)
+    const task = computer !== undefined ? window.perkos.nodes.call<Bot>(computer.id, 'bots.create', [fields]) : bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
+    task.then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason))).finally(() => setSaving(false))
   }
 
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{computer !== undefined ? `New agent on ${computer.name}` : bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
@@ -172,7 +190,7 @@ export function BotDialog({ bot, runtimes, onClose, onSaved }: {
         </div>
         <div className="dialog-actions">
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          <button type="button" className="primary" onClick={save} disabled={draft.name.trim() === ''}>{bot === undefined ? 'Create agent' : 'Save'}</button>
+          <button type="button" className="primary" onClick={save} disabled={saving || draft.name.trim() === '' || (computer !== undefined && runtimes.length === 0)}>{bot === undefined ? 'Create agent' : 'Save'}</button>
         </div>
       </div>
     </div>

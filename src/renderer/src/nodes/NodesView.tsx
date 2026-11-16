@@ -1,9 +1,10 @@
 import { agentModel } from '../../../shared/model'
 import { computerLabel, useComputer } from './useComputer'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
 import type { Bot, NodeView } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { BotDialog } from '../BotDialog'
 import { ago, type NodeTeam } from './useNodes'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -30,6 +31,20 @@ export function NodesView({ nodes, teams, onChat }: {
 }) {
   const computer = useComputer()
   const [adding, setAdding] = useState(false)
+  const [creating, setCreating] = useState<NodeView>()
+  const [created, setCreated] = useState<Record<string, Bot[]>>({})
+  // Keep the returned agent visible until its computer's event stream catches up.
+  useEffect(() => {
+    setCreated(current => {
+      let changed = false
+      const next = Object.fromEntries(Object.entries(current).map(([nodeId, bots]) => {
+        const pending = bots.filter(bot => !teams[nodeId]?.bots.some(item => item.id === bot.id))
+        if (pending.length !== bots.length) changed = true
+        return [nodeId, pending]
+      }))
+      return changed ? next : current
+    })
+  }, [teams])
   const online = nodes.filter(node => node.state === 'online').length
   return (
     <main className="stage overview nodes">
@@ -70,10 +85,18 @@ export function NodesView({ nodes, teams, onChat }: {
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
             </header>
-            <AgentList node={node} bots={teams[node.id]?.bots ?? []} team={teams[node.id]} onChat={onChat} />
+            <div className="computer-empty">
+              <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setCreating(node)}>Add an agent</button>
+              {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
+            </div>
+            <AgentList node={node} bots={[...(teams[node.id]?.bots ?? []), ...(created[node.id] ?? []).filter(bot => !teams[node.id]?.bots.some(item => item.id === bot.id))]} team={teams[node.id] ?? (created[node.id] ? { bots: [], runtimes: [] } : undefined)} onChat={onChat} />
           </section>
         ))}
       </div>
+      {creating !== undefined && <BotDialog key={creating.id} computer={creating} runtimes={[]} onClose={() => setCreating(undefined)} onSaved={bot => {
+        setCreated(current => ({ ...current, [creating.id]: [...(current[creating.id] ?? []), bot] }))
+        setCreating(undefined)
+      }} />}
     </main>
   )
 }
@@ -81,7 +104,7 @@ export function NodesView({ nodes, teams, onChat }: {
 function AgentList({ node, bots, team, onChat }: { node: NodeView; bots: Bot[]; team: NodeTeam | undefined; onChat: (nodeId: string, botId: string) => void }) {
   if (team === undefined) return <p className="computer-empty">Loading its agents…</p>
   if (bots.length === 0) {
-    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Create them there, in PerkOS Runtime.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
+    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Add an agent here.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
   }
   return (
     <ul className="overview-grid computer-agents">
