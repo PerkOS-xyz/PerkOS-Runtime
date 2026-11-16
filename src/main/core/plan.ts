@@ -1,3 +1,4 @@
+import { beyondAnAgent } from '../../shared/auto-run-check'
 import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
 /**
@@ -117,6 +118,8 @@ export function planPrompt(input: { project: Project; business: string; board: A
     board.length === 0 ? 'The board is empty.' : `Tasks already on the board:\n${board.map(task => `- ${task.code === undefined ? '' : `${task.code} `}${task.name} (${task.status})`).join('\n')}`,
     describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
+    'An agent with the role reviewer gets no task of the plan, since it reviews what the others build.',
+    'The plan holds no task that publishes or releases anything to a server: the person does that after the merge.',
     'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
     'Reply with JSON only, no other text, in this form:',
     '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"after":[],"agent":"agent name","computer":"computer name"}]}',
@@ -142,17 +145,19 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
   }
   const items = field(parsed, 'tasks')
   if (!Array.isArray(items)) throw new Error('Sparky\'s plan could not be read. Ask again, or add tasks by hand.')
-  const ids = new Map<string, string>()
   const ordered = [...roster].sort((a, b) => (a.nodeId === selfId ? -1 : b.nodeId === selfId ? 1 : 0))
   const tasks = items.slice(0, MOST_TASKS).map((item, index) => {
     const id = randomUUID()
-    ids.set(text(field(item, 'key'), 60) || `#${index}`, id)
     const computerName = text(field(item, 'computer'), 200)
     const agentName = text(field(item, 'agent'), 120)
     const computer = computerName === '' ? undefined : ordered.find(node => same(node.name, computerName) || same(short(node.name), computerName))
     const found = (computer === undefined ? ordered : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, agentName)).map(agent => ({ node, agent })))[0]
+    const assigned = found !== undefined && same(found.agent.role, 'reviewer')
+      ? found.node.agents.find(agent => !same(agent.role, 'reviewer'))
+      : found?.agent
     const owner = found?.node ?? computer
     return {
+      key: text(field(item, 'key'), 60) || `#${index}`,
       id,
       name: text(field(item, 'name'), 120),
       prompt: text(field(item, 'prompt'), 8000),
@@ -161,10 +166,12 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
       after: field(item, 'after'),
       files: field(item, 'files'),
       ...(owner === undefined ? {} : { ownerNode: owner.nodeId, ownerName: owner.name }),
-      ...(found === undefined ? {} : { agentId: found.agent.id, agentName: found.agent.name }),
+      ...(assigned === undefined ? {} : { agentId: assigned.id, agentName: assigned.name }),
     }
   })
-  return cleanPlanTasks(tasks.map(({ after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
+  const doable = tasks.filter(task => beyondAnAgent(`${task.name}\n${task.prompt}\n${task.acceptance}`).length === 0)
+  const ids = new Map(doable.map(task => [task.key, task.id]))
+  return cleanPlanTasks(doable.map(({ key: _key, after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
     .map(task => ({ ...task, files: task.files?.filter(file => !same(file, 'path of each file the task changes')) }))
 }
 
