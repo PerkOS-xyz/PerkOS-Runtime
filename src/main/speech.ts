@@ -3,11 +3,14 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
-import type { SpeechApi } from '../shared/speech'
+import { type SpeechApi, type VoiceStep, voiceNote } from '../shared/speech'
 import { downloadVerified } from './core/download'
 import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from './speech-core'
 
-export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean): () => void {
+/**
+ * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
+ */
+export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean, journal?: (step: VoiceStep, detail: Record<string, string | number | boolean>) => void): () => void {
   const dir = join(dataDir, 'speech')
   const bytes = SPEECH_FILES.reduce((sum, file) => sum + file.bytes, 0)
   let progress: number | undefined
@@ -63,6 +66,10 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
       } finally { decoding = false }
     },
     cancel: async id => { if (recording?.id === id) recording = undefined },
+    note: async (step, detail) => {
+      const note = voiceNote(step, detail)
+      if (note !== undefined) journal?.(note.step, note.detail)
+    },
     remove: async () => {
       if (preparing || recording || decoding) throw new Error('Wait for speech to finish before removing the model.')
       recognizer = undefined

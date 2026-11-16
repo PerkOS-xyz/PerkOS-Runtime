@@ -7,6 +7,34 @@ export interface SpeechApi {
   cancel(id: string): Promise<void>
   status(): Promise<{ installed: boolean; bytes: number; progress?: number }>
   remove(): Promise<void>
+  /**
+   * Leave a line in the app's journal about a step of a conversation by voice, so that what went wrong can be read
+   * afterwards. It carries how long something was and how it ended, never the words heard or said.
+   */
+  note(step: string, detail?: Record<string, string | number | boolean>): Promise<void>
+}
+
+/** The steps of a conversation by voice the journal keeps. */
+export const VOICE_STEPS = ['on', 'off', 'heard', 'sent', 'answered', 'speak-start', 'speak-end', 'speak-error', 'speak-left-behind', 'spoken', 'failed'] as const
+export type VoiceStep = typeof VOICE_STEPS[number]
+
+/**
+ * A step as the journal takes it: one of the known steps, with a few short values. Anything else is dropped, so
+ * that a page cannot write what it likes into the journal.
+ * @returns the step and its values, or nothing when the step is not one of them.
+ */
+export function voiceNote(step: unknown, detail: unknown): { step: VoiceStep; detail: Record<string, string | number | boolean> } | undefined {
+  const known = VOICE_STEPS.find(each => each === step)
+  if (known === undefined) return undefined
+  const kept: Record<string, string | number | boolean> = {}
+  if (typeof detail === 'object' && detail !== null && !Array.isArray(detail)) {
+    for (const [key, value] of Object.entries(detail).slice(0, 8)) {
+      if (!/^[a-z][A-Za-z]{0,23}$/.test(key)) continue
+      if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) kept[key] = value
+      else if (typeof value === 'string') kept[key] = value.replace(/\s+/g, ' ').trim().slice(0, 80)
+    }
+  }
+  return { step: known, detail: kept }
 }
 
 /** Keep arbitrary capture chunks aligned to the detector's 512-sample windows. */

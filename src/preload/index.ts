@@ -50,4 +50,5 @@ contextBridge.exposeInMainWorld('runtimeSpeech', {
   cancel: (id: string) => call('speech.cancel', id),
   status: () => call('speech.status'),
   remove: () => call('speech.remove'),
+  note: (step: string, detail?: Record<string, string | number | boolean>) => call('speech.note', step, detail),
 })

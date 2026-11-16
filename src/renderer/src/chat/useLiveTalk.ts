@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage } from '../../../shared/contract'
 import { LIVE_OFF, type LiveEvent, type LiveState, liveStep } from '../../../shared/live-talk'
+import type { VoiceStep } from '../../../shared/speech'
 import { canSpeak, speak } from './speak'
 import { type Dictation, useDictation } from './useDictation'
 
@@ -33,6 +34,14 @@ const readMuted = (): boolean => {
   try { return window.localStorage.getItem(MUTED) === '1' } catch { return false }
 }
 
+/**
+ * Leave a step of the conversation in the app's journal: how it went, never the words. A window with no journal
+ * (a paired phone, an older app) keeps nothing, and a note that cannot be kept stops nothing.
+ */
+const note = (step: VoiceStep, detail: Record<string, string | number | boolean> = {}): void => {
+  try { void Promise.resolve(window.runtimeSpeech?.note?.(step, detail)).catch(() => undefined) } catch { /* The conversation goes on. */ }
+}
+
 /** How long a finished turn may take to show its answer, and an unanswered message to start one. */
 const ANSWER_SHOWS_MS = 3000
 const TURN_STARTS_MS = 20_000
@@ -57,16 +66,25 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   const noticed = useRef<string | undefined>(input.notice)
 
   const dispatch = (event: LiveEvent): void => {
+    const from = now.current.phase
     const step = liveStep(now.current, event, quiet.current || !canSpeak())
     now.current = step.state
     setState(step.state)
+    // What happened, for the journal: a conversation that went wrong can be read afterwards.
+    const to = step.state.phase
+    if (event.type === 'on') note('on', { from, to, muted: quiet.current, voice: canSpeak() })
+    else if (event.type === 'off' || event.type === 'spoken') note(event.type, { from, to })
+    else if (event.type === 'heard') note('heard', { from, to, chars: event.text.trim().length })
+    else if (event.type === 'answered') note('answered', { from, to, chars: event.text.length, says: step.effects.some(effect => effect.kind === 'speak') })
+    else if (event.type === 'failed') note('failed', { from, to, why: event.why })
     for (const effect of step.effects) {
       if (effect.kind === 'listen') dictation.current?.begin()
       else if (effect.kind === 'stop-listening') dictation.current?.cancel()
       else if (effect.kind === 'send') {
         asked.current = { length: latest.current.history.length, began: false }
+        note('sent', { chars: effect.text.length })
         latest.current.onSend(effect.text)
-      } else if (effect.kind === 'speak') hush.current = speak(effect.text, () => { hush.current = undefined; dispatch({ type: 'spoken' }) })
+      } else if (effect.kind === 'speak') hush.current = speak(effect.text, () => { hush.current = undefined; dispatch({ type: 'spoken' }) }, note)
       else { hush.current?.(); hush.current = undefined }
     }
   }

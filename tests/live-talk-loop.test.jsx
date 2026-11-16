@@ -45,6 +45,41 @@ const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
 
+it('leaves each step of the conversation in the journal, with how long things were and never the words', async () => {
+  const kept = []
+  window.runtimeSpeech = { note: vi.fn(async (step, detail) => { kept.push([step, detail]) }) }
+  try {
+    await show([])
+    await press(button('Live conversation'))
+    await hear('What needs me today?')
+    const asked = [{ role: 'user', content: 'What needs me today?', at: 1 }]
+    await show(asked, turn)
+    await show([...asked, { role: 'assistant', content: 'Two tasks wait for your review.', at: 2 }], undefined)
+    await act(async () => { voice.end() })
+    // A journal that cannot keep a note stops nothing, and leaves no failure behind for nobody to catch.
+    const uncaught = vi.fn()
+    process.on('unhandledRejection', uncaught)
+    // A plain function: a spy would itself catch what it throws.
+    let refused = 0
+    window.runtimeSpeech.note = () => { refused += 1; return Promise.reject(new Error('The journal is full.')) }
+    await hear('')
+    expect(line()).toBe('Sparky heard nothing, so he stopped listening.')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    process.off('unhandledRejection', uncaught)
+    expect(refused).toBe(1)
+    expect(uncaught).not.toHaveBeenCalled()
+    expect(kept).toEqual([
+      ['on', { from: 'off', to: 'listening', muted: false, voice: true }],
+      ['heard', { from: 'listening', to: 'answering', chars: 20 }],
+      ['sent', { chars: 20 }],
+      ['answered', { from: 'answering', to: 'speaking', chars: 31, says: true }],
+      ['spoken', { from: 'speaking', to: 'listening' }],
+    ])
+    expect(JSON.stringify(kept)).not.toContain('needs me')
+    expect(JSON.stringify(kept)).not.toContain('review')
+  } finally { delete window.runtimeSpeech }
+})
+
 it('listens, sends what was said, speaks the answer and listens again', async () => {
   await show([])
   expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
