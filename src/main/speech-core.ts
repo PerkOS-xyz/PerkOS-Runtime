@@ -49,27 +49,49 @@ export function microphoneFrame(samples: unknown): Float32Array {
 }
 
 /** A single bounded recording. Silero owns speech cuts, including manual-stop flush. */
+/**
+ * How much of what came before the detector's mark is read with it, in samples: half a second. The detector marks
+ * the start of speech a moment late, so a first word said quickly ("Open", "What") would be left out.
+ */
+export const SPEECH_LEAD = 8000
+
 export class SpeechCut {
   readonly frames = new PcmFrames()
+  /** Every frame the detector was given, in order: what it marks is read back from here, with its lead. */
+  private readonly kept: Float32Array[] = []
   samples = 0
   lastSpeech = 0
   constructor(readonly vad: Vad) {}
+  private hear(frame: Float32Array): void {
+    this.kept.push(frame)
+    this.vad.acceptWaveform(frame)
+  }
   push(pcm: Float32Array): boolean {
     for (const frame of this.frames.push(pcm)) {
-      this.vad.acceptWaveform(frame)
+      this.hear(frame)
       this.samples += frame.length
       if (this.vad.isDetected()) this.lastSpeech = this.samples
     }
     return !this.vad.isEmpty() || this.samples >= 60 * 16000
   }
+  /** @returns each stretch of speech, from a moment before the detector's mark to its end, and never the same audio twice. */
   finish(): Float32Array[] {
-    for (const frame of this.frames.flush()) this.vad.acceptWaveform(frame)
+    for (const frame of this.frames.flush()) this.hear(frame)
     this.vad.flush()
+    const whole = new Float32Array(this.kept.reduce((sum, frame) => sum + frame.length, 0))
+    let at = 0
+    for (const frame of this.kept) { whole.set(frame, at); at += frame.length }
     const segments: Float32Array[] = []
+    // Where the stretch before ended: a lead never reaches back into audio already read.
+    let read = 0
     while (!this.vad.isEmpty()) {
       const segment = this.vad.front(false)
-      this.lastSpeech = segment.start + segment.samples.length
-      segments.push(segment.samples)
+      const end = segment.start + segment.samples.length
+      this.lastSpeech = end
+      const from = Math.max(read, segment.start - SPEECH_LEAD)
+      // A mark that does not fit what was kept is not guessed at: the detector's own stretch is read as it is.
+      segments.push(segment.start >= read && end <= whole.length ? whole.slice(from, end) : segment.samples)
+      read = Math.max(read, end)
       this.vad.pop()
     }
     return segments

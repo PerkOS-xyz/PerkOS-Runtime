@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
 import { execFileSync } from 'node:child_process'
-import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
+import { SPEECH_FILES, SPEECH_LEAD, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
 import { downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -123,6 +123,57 @@ describe('local dictation', () => {
     for (const broken of [undefined, {}, { default: {} }, { OfflineRecognizer: class {}, Vad: class {} }, { default: { OfflineRecognizer: names.OfflineRecognizer } }]) {
       expect(() => speechLibrary(broken)).toThrow('Speech could not start: the speech library is not the one this app was built with.')
     }
+  })
+
+  it('reads each stretch of speech from a moment before the detector marks it, so a first word said quickly is kept', () => {
+    // A detector that marks what it is told to, over audio whose every sample is its own place in the recording.
+    const detector = (marks: Array<[number, number]>) => {
+      const waiting = [...marks]
+      return { acceptWaveform: () => {}, isDetected: () => false, isEmpty: () => waiting.length === 0, flush: () => {}, pop: () => { waiting.shift() }, front: () => ({ start: waiting[0]![0], samples: Float32Array.from({ length: waiting[0]![1] - waiting[0]![0] }, (_, i) => waiting[0]![0] + i) }) }
+    }
+    const recorded = Float32Array.from({ length: 40 * 512 }, (_, i) => i)
+    const cutting = (marks: Array<[number, number]>): Float32Array[] => {
+      const cut = new SpeechCut(detector(marks) as never)
+      for (let i = 0; i < recorded.length; i += 700) cut.push(recorded.slice(i, i + 700))
+      return cut.finish()
+    }
+    const span = (piece: Float32Array): [number, number] => [piece[0]!, piece.at(-1)! + 1]
+    expect(SPEECH_LEAD).toBe(8000)
+    // Marked well into the recording: half a second before the mark comes with it, and it ends where the mark ends.
+    expect(cutting([[12000, 16000]]).map(span)).toEqual([[4000, 16000]])
+    // Marked near the start: everything from the start, and nothing from before it.
+    expect(cutting([[3000, 9000]]).map(span)).toEqual([[0, 9000]])
+    expect(cutting([[0, 5000]]).map(span)).toEqual([[0, 5000]])
+    // Two stretches close together: the second one's lead stops where the first ended, so no audio is read twice.
+    expect(cutting([[2000, 6000], [9000, 15000]]).map(span)).toEqual([[0, 6000], [6000, 15000]])
+    // Every sample of a piece is the recording's own, in order.
+    const piece = cutting([[12000, 16000]])[0]!
+    expect([...piece]).toEqual([...recorded.slice(4000, 16000)])
+    // A mark past what was recorded, or back into a stretch already read, is not guessed at: the detector's own stretch.
+    expect(cutting([[20000, 30000]]).map(span)).toEqual([[20000, 30000]])
+    expect(cutting([[4000, 9000], [7000, 12000]]).map(span)).toEqual([[0, 9000], [7000, 12000]])
+    expect(cutting([])).toEqual([])
+  })
+
+  it('finds the real detector marking where it says it does, so the lead is the audio just before the speech', () => {
+    const model = fileURLToPath(new URL('./fixtures/speech/silero_vad.onnx', import.meta.url))
+    const samples = fixture()
+    // A second and a half of quiet room first, as a microphone gives it, then the speech. Whole frames only, so the
+    // detector alone and the cut are handed the very same audio.
+    const quiet = Float32Array.from({ length: 47 * 512 }, (_, i) => 0.002 * Math.sin(i * 12.9898))
+    const recorded = new Float32Array(quiet.length + samples.length - samples.length % 512)
+    recorded.set(quiet); recorded.set(samples.subarray(0, recorded.length - quiet.length), quiet.length)
+    const plain = new Vad(vadConfig(model), 65)
+    const cut = new SpeechCut(new Vad(vadConfig(model), 65))
+    for (let i = 0; i < recorded.length; i += 512) { plain.acceptWaveform(recorded.slice(i, i + 512)); cut.push(recorded.slice(i, i + 512)) }
+    plain.flush()
+    const marked = plain.front(false)
+    const pieces = cut.finish()
+    expect(marked.start).toBeGreaterThan(SPEECH_LEAD)
+    // The piece is the recording from half a second before the mark to the mark's end, sample for sample.
+    expect(pieces[0]!.length).toBe(marked.samples.length + SPEECH_LEAD)
+    expect(pieces[0]).toEqual(recorded.slice(marked.start - SPEECH_LEAD, marked.start + marked.samples.length))
+    expect(pieces[0]!.slice(SPEECH_LEAD)).toEqual(marked.samples)
   })
 
   it('allows only microphone media in the app window and exact app URL', () => {
