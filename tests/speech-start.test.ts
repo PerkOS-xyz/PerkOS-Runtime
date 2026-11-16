@@ -8,9 +8,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // difference, so the library is stood in for here.
 const library = vi.hoisted(() => {
   const made: object[] = []
+  // Every frame the detector was handed, as it was handed.
+  const heard: Float32Array[] = []
   class Vad {
     constructor(readonly config: object, readonly seconds: number) {}
-    acceptWaveform(): void {}
+    acceptWaveform(frame: Float32Array): void { heard.push(frame) }
     isEmpty(): boolean { return true }
     isDetected(): boolean { return false }
     front(): { start: number; samples: Float32Array } { return { start: 0, samples: new Float32Array() } }
@@ -18,7 +20,7 @@ const library = vi.hoisted(() => {
     flush(): void {}
   }
   const OfflineRecognizer = { createAsync: async (config: object) => { made.push(config); return { createStream: () => ({ acceptWaveform: () => {} }), decodeAsync: async () => ({ text: '' }) } } }
-  return { made, names: { OfflineRecognizer, Vad } }
+  return { made, heard, names: { OfflineRecognizer, Vad } }
 })
 const handlers = vi.hoisted(() => new Map<string, (event: unknown, ...args: unknown[]) => unknown>())
 // A real import has no `OfflineRecognizer` and no `Vad` of its own: reading them gives undefined. The runner refuses
@@ -55,11 +57,16 @@ describe('dictation in the app', () => {
   })
 
   it('goes on recording when a frame is louder than the scale, and refuses only what is not audio', async () => {
+    library.heard.length = 0
     await call('ready')
     const id = await call('start')
     // A loud word, and a sample a driver handed over that is no number: the recording goes on.
     expect(await call('pcm', id, Float32Array.from([0.2, 1.4, -3, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.9]))).toBe(false)
     expect(await call('pcm', id, new Float32Array(512))).toBe(false)
+    // What the detector was handed is the trimmed audio, not the frame as it came: nothing past the scale, no hole.
+    const given = library.heard.flatMap(frame => [...frame])
+    expect(given.slice(0, 7)).toEqual([Math.fround(0.2), 1, -1, 0, 1, -1, Math.fround(-0.9)])
+    expect(given.every(value => value >= -1 && value <= 1)).toBe(true)
     // Not a frame of audio, or longer than any the window sends: that is refused.
     await expect(call('pcm', id, [0.1, 0.2])).rejects.toThrow('Invalid microphone audio.')
     await expect(call('pcm', id, new Float32Array(4097))).rejects.toThrow('Invalid microphone audio.')
