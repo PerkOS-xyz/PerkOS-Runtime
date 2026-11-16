@@ -57,6 +57,14 @@ export class AutoUpdate {
   private lastFetch = -Infinity
   private fetchedTarget = ''
   private failed?: { target: string; at: number }
+  private lastCheckResult?: string
+
+  private logCheck(result: { target?: string; reason?: string }): void {
+    const key = JSON.stringify(result)
+    if (key === this.lastCheckResult) return
+    this.lastCheckResult = key
+    this.options.log?.('update.check', result)
+  }
 
   /** Dispatch checks bypass startup delay and let a failed update yield to work. */
   async beforeWork(): Promise<boolean> {
@@ -76,7 +84,6 @@ export class AutoUpdate {
     if (this.running || !this.status.keepLatest || (!dispatch && (Date.now() - this.started < 120_000 || this.options.busy()))) return
     const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
     if (!fetchDue && !this.status.updatingTo) return
-    this.options.log?.('update.check')
     this.running = true
     const run = this.options.run ?? runUpdateCommand
     const git = (...args: string[]): Promise<string> => run(this.options.root, 'git', args)
@@ -96,8 +103,9 @@ export class AutoUpdate {
         this.fetchedTarget = await git('rev-parse', `refs/remotes/origin/${branch}`)
       }
       target = this.fetchedTarget
-      if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       const before = await git('rev-parse', 'HEAD')
+      this.logCheck(target === before ? {} : { target })
+      if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       if (target === before) return
       this.options.log?.('update.start', { target })
       stage = 'fast-forward pull'
@@ -158,7 +166,8 @@ export class AutoUpdate {
       ready = true
     } catch (error) {
       await rollback?.()
-      this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
+      if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
+      else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
       this.failed = { target, at: Date.now() }
       this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
     } finally {

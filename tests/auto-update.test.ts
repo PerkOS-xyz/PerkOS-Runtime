@@ -57,6 +57,59 @@ async function setup(lockChanged = false) {
 }
 
 describe('idle source updates', () => {
+  it('journals only the first of ten checks that find no update', async () => {
+    const f = await setup()
+    await f.git('reset', '--hard', f.target)
+    for (let check = 0; check < 10; check++) {
+      vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000)
+      await f.updater.check()
+    }
+    expect(f.run.mock.calls.filter(([, , args]) => args[0] === 'fetch')).toHaveLength(10)
+    expect(f.log.mock.calls).toEqual([['update.check', {}]])
+  })
+  it('journals a failed check once per reason and journals recovery once', async () => {
+    const f = await setup()
+    await f.git('reset', '--hard', f.target)
+    const original = f.run.getMockImplementation()!
+    let failure = 'offline\ntry again'
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (args[0] === 'fetch' && failure) throw new Error(failure)
+      return original(cwd, command, args)
+    })
+    await f.updater.check(true, true)
+    expect(f.log.mock.calls).toEqual([['update.check', { reason: 'Error: offline try again' }]])
+    f.log.mockClear()
+    await f.updater.check(true, true)
+    expect(f.log).not.toHaveBeenCalled()
+    failure = 'permission denied'
+    await f.updater.check(true, true)
+    expect(f.log.mock.calls).toEqual([['update.check', { reason: 'Error: permission denied' }]])
+    failure = ''
+    f.log.mockClear()
+    await f.updater.check(true, true)
+    await f.updater.check(true, true)
+    expect(f.log.mock.calls).toEqual([['update.check', {}]])
+  })
+  it('keeps check failure reasons short and on one line', async () => {
+    const f = await setup()
+    f.run.mockRejectedValue(new Error('offline\n' + 'x'.repeat(500)))
+    await f.updater.check()
+    expect(f.log.mock.calls).toEqual([['update.check', { reason: ('Error: offline ' + 'x'.repeat(500)).slice(0, 240) }]])
+  })
+  it('journals a newly available version and suppresses the same target', async () => {
+    const f = await setup()
+    await f.git('reset', '--hard', f.target)
+    await f.updater.check(true, true)
+    await f.git('reset', '--hard', f.old)
+    f.busy()
+    await f.updater.check(true, true)
+    await f.updater.check(true, true)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.check')).toEqual([
+      ['update.check', {}],
+      ['update.check', { target: f.target }],
+    ])
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(2)
+  })
   it('reserves the next dispatch while busy, then updates before work even during startup', async () => {
     const f = await setup()
     vi.mocked(Date.now).mockRestore()
