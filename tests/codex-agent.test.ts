@@ -29,13 +29,14 @@ describe('Codex agent args (CLI 0.164)', () => {
     const { args } = CODEX.agent!({ ...input, access: 'full' })
     expect(args).toEqual(expect.arrayContaining([...ISO_FLAGS, ...FEAT_FLAGS, 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']))
     expect(args).toEqual(expect.arrayContaining(['-m', 'o4-mini']))
+    expect(args.join(' ')).not.toContain('sandbox_workspace_write.')
   })
 
   it('carries both isolation flags and all feature overrides in Ask first agent mode', () => {
     const { args } = CODEX.agent!(input)
     expect(args).toEqual(expect.arrayContaining([...ISO_FLAGS, ...FEAT_FLAGS, 'exec', '--json', '--sandbox', 'workspace-write', '-']))
     expect(args).toEqual(expect.arrayContaining(['-m', 'o4-mini']))
-    expect(args).toEqual(expect.arrayContaining(['-c', 'sandbox_workspace_write.network_access=true', '-c', 'approval_policy="never"']))
+    expect(args).toEqual(expect.arrayContaining(['-c', 'sandbox_workspace_write.network_access=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true', '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'approval_policy="never"']))
   })
 
   it('passes the model explicitly when given, omits -m when empty', () => {
