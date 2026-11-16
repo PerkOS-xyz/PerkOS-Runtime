@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { HEARD_NOTHING, LIVE_OFF, type LiveEvent, type LiveState, SPOKEN_LIMIT, liveLine, liveStep, speakable, spokenLimitMs, spokenPieces } from '../src/shared/live-talk'
+import { HEARD_NOTHING, LIVE_OFF, type LiveEvent, type LiveState, SPOKEN_LIMIT, liveLine, liveStep, speakable, spokenLanguage, spokenLimitMs, spokenPieces } from '../src/shared/live-talk'
 
 /** Run events in order and keep what the window was told to do. */
 function run(events: LiveEvent[], muted = false, from: LiveState = LIVE_OFF) {
@@ -68,6 +68,26 @@ describe('a live conversation', () => {
     expect(liveLine({ phase: 'speaking' }, 'Sparky')).toBe('Sparky is speaking.')
     expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky')).toBe(HEARD_NOTHING)
     expect(liveLine(LIVE_OFF, 'Sparky')).toBe('')
+  })
+})
+
+describe('the language an answer is said in', () => {
+  const mark = (code: number): string => String.fromCharCode(code)
+  it('is Spanish for a Spanish answer, with or without its accents, and English otherwise', () => {
+    // As Sparky answered in the first real conversation by voice.
+    expect(spokenLanguage(`Julio, ${mark(0xbf)}qu${mark(0xe9)} quisiste decir con mis cuchas? ${mark(0xbf)}Quer${mark(0xed)}as saber si te escucho?`)).toBe('es')
+    expect(spokenLanguage('Julio, did you mean the sidebar? What would you like to know about it?')).toBe('en')
+    // Without a single accent or mark, by its words.
+    expect(spokenLanguage('Hola Julio, el proyecto tiene dos tareas en revision y una que se puede empezar ahora')).toBe('es')
+    expect(spokenLanguage(`Hay tres tareas m${mark(0xe1)}s para hoy`)).toBe('es')
+    // Too short for its words to say: its marks do.
+    expect(spokenLanguage(`${mark(0xbf)}Qu${mark(0xe9)}?`)).toBe('es')
+    expect(spokenLanguage(`S${mark(0xed)}.`)).toBe('es')
+    expect(spokenLanguage(`Perfecto, ma${mark(0xf1)}ana continuamos.`)).toBe('es')
+    // An English answer that names things in Spanish stays English, and so does one with nothing to go by.
+    expect(spokenLanguage('The project La Casa de Julio has two tasks in review and one you can start now.')).toBe('en')
+    expect(spokenLanguage('OK.')).toBe('en')
+    expect(spokenLanguage('')).toBe('en')
   })
 })
 

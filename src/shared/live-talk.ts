@@ -99,6 +99,29 @@ export function speakable(answer: string): string {
   return end > SPOKEN_LIMIT / 2 ? head.slice(0, end + 1) : head.slice(0, head.lastIndexOf(' ')).trim()
 }
 
+/** The languages the app hears and says. */
+export type SpokenLanguage = 'en' | 'es'
+
+const SPANISH_MARKS = /[\u00f1\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00bf\u00a1]/gi
+const SPANISH_WORDS = new Set(['el', 'la', 'los', 'las', 'un', 'una', 'que', 'de', 'del', 'y', 'en', 'es', 'por', 'para', 'con', 'se', 'lo', 'como', 'pero', 'su', 'al', 'te', 'tu', 'mi', 'me', 'si', 'ya', 'hay', 'esta', 'este', 'esto', 'puedo', 'puedes', 'quieres', 'tienes', 'hola', 'gracias', 'ahora', 'cuando', 'donde', 'porque', 'muy', 'mas', 'tambien', 'proyecto', 'tarea', 'tareas'])
+const ENGLISH_WORDS = new Set(['the', 'and', 'is', 'are', 'you', 'to', 'of', 'in', 'it', 'that', 'this', 'for', 'with', 'on', 'can', 'what', 'do', 'your', 'have', 'not', 'i', 'we', 'will', 'would', 'here', 'there', 'when', 'how', 'be', 'was', 'or', 'if', 'from', 'by', 'project', 'task', 'tasks'])
+
+/**
+ * The language an answer is written in, so that a voice of that language says it: a Spanish answer in an English
+ * voice cannot be understood. Told from its marks and its most common words; with nothing to go by it is English.
+ */
+export function spokenLanguage(text: string): SpokenLanguage {
+  const marks = (text.match(SPANISH_MARKS) ?? []).length
+  let spanish = marks * 2
+  let english = 0
+  // Without its accents a word is found as it is listed: "mas" for the word with its accent.
+  for (const word of text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z\s']/g, ' ').split(/\s+/)) {
+    if (SPANISH_WORDS.has(word)) spanish += 1
+    else if (ENGLISH_WORDS.has(word)) english += 1
+  }
+  return spanish > english ? 'es' : 'en'
+}
+
 /** The answer in pieces a voice says one after another: whole sentences where they fit, and none longer than `longest`. */
 export function spokenPieces(text: string, longest = 220): string[] {
   const pieces: string[] = []
