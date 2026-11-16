@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Bot } from '../src/shared/contract'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
+import { gitExclude } from '../src/main/core/git'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
 import { CLAUDE_CODE, CODEX, GROK, readLogin, usageLimit, type Vendor } from '../src/main/plugins/runtime-subscriptions/vendors'
@@ -762,15 +764,40 @@ it('reports known CLI context windows and leaves unknown models to the fallback'
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each([CODEX, CLAUDE_CODE])('keeps a leftover $id temporary folder out of git status', async (vendor) => {
+  execFileSync('git', ['init', dir])
+  await gitExclude(dir, '.perkos/')
+  fakeCli('temp-vendor', `cat >/dev/null
+if [ "$1" != "--version" ]; then
+  echo 'unfinished work' > "$TMPDIR/scratch"
+  cp -R "$TMPDIR" "$TMPDIR-leftover"
+  printf '%s' "$TMPDIR-leftover" > "${dir}/leftover-path"
+fi`)
+  const ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
+  try {
+    for await (const _chunk of ctx.runtimes.get(vendor.id)!.chat({
+      bot, model: '', signal: new AbortController().signal,
+      messages: [{ role: 'user', content: 'hi', at: 0 }], workspace: { folder: dir, access: 'ask' },
+    })) { /* Drain the real process adapter. */ }
+    // Preserve a copy of the real turn folder to represent an interrupted turn's leftovers.
+    const leftover = readFileSync(join(dir, 'leftover-path'), 'utf8')
+    expect(readFileSync(join(leftover, 'scratch'), 'utf8')).toBe('unfinished work\n')
+    const status = execFileSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' })
+    expect(status).toContain('leftover-path')
+    expect(status).not.toContain('.perkos')
+    expect(status).not.toContain('scratch')
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each([{ vendor: CODEX, live: false }, { vendor: CLAUDE_CODE, live: false }, { vendor: CLAUDE_CODE, live: true }])('gives each non-Full $vendor.id turn a workspace temp folder (live: $live) and cleans up', async ({ vendor, live }) => {
   fakeCli('temp-vendor', `cat >/dev/null
 printf '%s\\n' "$TMPDIR" "$TMP" "$TEMP" >> "${dir}/temp-env"
 if [ "$1" != "--version" ]; then
   case "$TMPDIR" in
-    "${dir}"/.perkos-*) test -d "$TMPDIR" || exit 2 ;;
+    "${dir}"/.perkos/.perkos-*) test -d "$TMPDIR" || exit 2 ;;
   esac
   case "$TMPDIR" in
-    "${dir}"/.perkos-claude-code-tmp-*) test "$CLAUDE_CODE_TMPDIR" = "$TMPDIR" || exit 3 ;;
+    "${dir}"/.perkos/.perkos-claude-code-tmp-*) test "$CLAUDE_CODE_TMPDIR" = "$TMPDIR" || exit 3 ;;
   esac
   if [ -f "${dir}/fail-turn" ]; then echo 'turn failed' >&2; exit 1; fi
   echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
@@ -788,7 +815,7 @@ fi`)
       if (failing) await expect(run('ask')).rejects.toThrow('turn failed')
       else await run('ask')
     }
-    const paths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n').filter(path => path.startsWith(join(dir, `.perkos-${vendor.id}-tmp-`)))
+    const paths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n').filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))
     expect(paths).toHaveLength(9)
     const turns = [paths.slice(0, 3), paths.slice(3, 6), paths.slice(6, 9)]
     for (const turn of turns) {
@@ -799,6 +826,7 @@ fi`)
     rmSync(join(dir, 'fail-turn'))
     writeFileSync(join(dir, 'temp-env'), '')
     await run('full')
-    expect(readFileSync(join(dir, 'temp-env'), 'utf8')).not.toContain(`.perkos-${vendor.id}-tmp-`)
+    const fullPaths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')
+    expect(fullPaths).not.toContain(expect.stringContaining(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))
   } finally { await ctx.fiber.dispose() }
 })
