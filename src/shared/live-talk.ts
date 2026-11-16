@@ -155,10 +155,14 @@ export function spokenLimitMs(piece: string): number {
   return 6000 + piece.length * 150
 }
 
-/** What the person reads while it is on. */
-export function liveLine(state: LiveState, name: string): string {
-  if (state.phase === 'listening') return `${name} is listening. Speak, then pause.`
-  if (state.phase === 'answering') return `${name} is answering.`
+/**
+ * What the person reads while it is on.
+ * @param muted - his voice is off: the line says so, since an answer nobody hears looks like a voice that failed.
+ */
+export function liveLine(state: LiveState, name: string, muted = false): string {
+  const quiet = muted ? ` Voice off: ${name} answers in text.` : ''
+  if (state.phase === 'listening') return `${name} is listening. Speak, then pause.${quiet}`
+  if (state.phase === 'answering') return `${name} is answering.${quiet}`
   if (state.phase === 'speaking') return `${name} is speaking.`
   return state.note ?? ''
 }

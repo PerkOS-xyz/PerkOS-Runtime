@@ -4,6 +4,7 @@ import { LIVE_OFF, type LiveEvent, type LiveState, liveStep } from '../../../sha
 import type { VoiceStep } from '../../../shared/speech'
 import { canSpeak, speak } from './speak'
 import { type Dictation, useDictation } from './useDictation'
+import { setVoiceMuted, voiceMuted } from './voice-settings'
 
 /** A live conversation in a window: the rules of `live-talk`, with this computer's microphone and voice. */
 export interface LiveTalk {
@@ -29,10 +30,6 @@ const STOPPED = 'Stopped.'
 /** Whether an answer is on its way in this conversation. */
 const answering = (live: unknown): boolean => live !== undefined && live !== null
 
-const MUTED = 'perkos.live-talk.muted'
-const readMuted = (): boolean => {
-  try { return window.localStorage.getItem(MUTED) === '1' } catch { return false }
-}
 
 /**
  * Leave a step of the conversation in the app's journal: how it went, never the words. A window with no journal
@@ -53,7 +50,7 @@ const TURN_STARTS_MS = 20_000
  */
 export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; notice?: string | undefined; onSend: (text: string) => void; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
-  const [muted, setMutedState] = useState(readMuted)
+  const [muted, setMutedState] = useState(voiceMuted)
   const now = useRef<LiveState>(LIVE_OFF)
   const quiet = useRef(muted)
   const hush = useRef<(() => void) | undefined>(undefined)
@@ -157,7 +154,7 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     setMuted: next => {
       quiet.current = next
       setMutedState(next)
-      try { window.localStorage.setItem(MUTED, next ? '1' : '0') } catch { /* The choice then lasts for this window. */ }
+      setVoiceMuted(next)
       if (next && now.current.phase === 'speaking') { hush.current?.(); hush.current = undefined; dispatch({ type: 'spoken' }) }
     },
     asked: () => {

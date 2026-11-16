@@ -148,10 +148,16 @@ it('keeps dictation as it was while no live conversation is on: words land in th
 it('answers in text only when muted, and remembers it', async () => {
   await show([])
   // His voice matters only while the conversation is on: the button comes with it.
-  expect(button('Mute Sparky')).toBeNull()
+  expect(button('Voice on. Press to mute Sparky')).toBeNull()
   await press(button('Live conversation'))
-  await press(button('Mute Sparky'))
-  expect(button('Unmute Sparky').getAttribute('aria-pressed')).toBe('true')
+  // On, and the button says so in words, not only with a picture.
+  expect(button('Voice on. Press to mute Sparky').textContent).toBe('Voice on')
+  expect(line()).toBe('Sparky is listening. Speak, then pause.')
+  await press(button('Voice on. Press to mute Sparky'))
+  // Off: the button says it, and so does the line, since an answer nobody hears looks like a voice that failed.
+  expect(button('Voice off. Press to hear Sparky').textContent).toBe('Voice off')
+  expect(button('Voice off. Press to hear Sparky').dataset.voice).toBe('off')
+  expect(line()).toBe('Sparky is listening. Speak, then pause. Voice off: Sparky answers in text.')
   expect(window.localStorage.getItem('perkos.live-talk.muted')).toBe('1')
   await hear('Hello')
   await show([{ role: 'user', content: 'Hello', at: 1 }], turn)
@@ -170,8 +176,11 @@ it('stops talking and listening the moment it is turned off, muted or left', asy
   expect(line()).toBe('Sparky is speaking.')
 
   // Muted while he speaks: he stops, and listens.
-  await press(button('Mute Sparky'))
+  await press(button('Voice on. Press to mute Sparky'))
   expect(voice.hushed).toBe(1)
+  expect(line()).toBe('Sparky is listening. Speak, then pause. Voice off: Sparky answers in text.')
+  // Turned back on with the same button: the line no longer says it is off.
+  await press(button('Voice off. Press to hear Sparky'))
   expect(line()).toBe('Sparky is listening. Speak, then pause.')
 
   await press(button('Live conversation'))
@@ -337,14 +346,14 @@ it('lets the person write while it is on, and offers nothing where the computer 
   mic.supported = false
   await show([])
   expect(button('Live conversation')).toBeNull()
-  expect(button('Mute Sparky')).toBeNull()
+  expect(button('Voice on. Press to mute Sparky')).toBeNull()
 
   // No voice on this computer: it can still listen, and there is nothing to mute.
   act(() => root.unmount()); root = createRoot(container)
   mic.supported = true; voice.can = false
   await show([])
   expect(button('Live conversation')).not.toBeNull()
-  expect(button('Mute Sparky')).toBeNull()
+  expect(button('Voice on. Press to mute Sparky')).toBeNull()
 })
 
 it('says once why the microphone failed: on the live line when a live conversation stopped, beside the button otherwise', async () => {

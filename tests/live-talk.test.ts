@@ -68,6 +68,11 @@ describe('a live conversation', () => {
     expect(liveLine({ phase: 'speaking' }, 'Sparky')).toBe('Sparky is speaking.')
     expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky')).toBe(HEARD_NOTHING)
     expect(liveLine(LIVE_OFF, 'Sparky')).toBe('')
+    // With his voice off the line says so while he listens and answers, and never after the conversation ended.
+    expect(liveLine({ phase: 'listening' }, 'Sparky', true)).toBe('Sparky is listening. Speak, then pause. Voice off: Sparky answers in text.')
+    expect(liveLine({ phase: 'answering' }, 'Sparky', true)).toBe('Sparky is answering. Voice off: Sparky answers in text.')
+    expect(liveLine({ phase: 'off', note: HEARD_NOTHING }, 'Sparky', true)).toBe(HEARD_NOTHING)
+    expect(liveLine(LIVE_OFF, 'Sparky', true)).toBe('')
   })
 })
 

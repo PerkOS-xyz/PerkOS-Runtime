@@ -157,7 +157,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
   const talk = useLiveTalk({ name: speaker.name, history, live, notice, onSend, onDraft: text => setDraft(previous => previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text) })
   const talking = liveTalk && talk.supported
-  const line = talking ? liveLine(talk.state, speaker.name) : ''
+  const line = talking ? liveLine(talk.state, speaker.name, talk.muted || !talk.voice) : ''
   useEffect(() => { onTalk?.(talk.state.phase) }, [talk.state.phase])
 
   useEffect(() => {
@@ -284,8 +284,9 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
           )}
           {/* His voice matters only while the conversation is on: the button comes with it and the choice is kept. */}
           {talking && talk.voice && talk.on && (
-            <button type="button" className="ghost live-mute" aria-pressed={talk.muted} aria-label={talk.muted ? `Unmute ${speaker.name}` : `Mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only` : `${speaker.name} answers out loud in a live conversation`} onClick={() => talk.setMuted(!talk.muted)}>
+            <button type="button" className="ghost live-mute" data-voice={talk.muted ? 'off' : 'on'} aria-label={talk.muted ? `Voice off. Press to hear ${speaker.name}` : `Voice on. Press to mute ${speaker.name}`} title={talk.muted ? `${speaker.name} answers in text only. Press to hear him.` : `${speaker.name} answers out loud. Press to mute him.`} onClick={() => talk.setMuted(!talk.muted)}>
               {talk.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
+              <span>{talk.muted ? 'Voice off' : 'Voice on'}</span>
             </button>
           )}
           {live !== undefined
