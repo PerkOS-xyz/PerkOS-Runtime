@@ -184,7 +184,7 @@ it('reports each computer and what kept failing on it, what still happens first'
   expect(report.problems).toEqual([expect.objectContaining({
     nodeId: self.id, computer: self.name, over: false, projects: ['Project'],
     text: `${self.name} kept finding no reviewer it could reach, so its tasks waited in Review.`,
-    fix: 'Link it to a computer that has a reviewer agent, or add a reviewer agent on it.',
+    fix: 'Link it to a computer that has a reviewer agent, add a reviewer agent on it, or change what a reviewer there runs on to something that can review.',
   })])
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)
