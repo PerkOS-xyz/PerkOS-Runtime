@@ -335,7 +335,7 @@ export class Work extends Service {
   private shipping = 0
 
   computerBusy(): boolean {
-    return this.shipping > 0 || [...this.runs.values()].some(run => run.state.state === 'working') || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+    return this.shipping > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
   /** @returns the reviewer agents this computer can reach now, as one string to compare. */
@@ -1188,7 +1188,7 @@ export class Work extends Service {
   }
 
   private async startNext(agentId: string): Promise<void> {
-    if (await this.ctx.nodes.updater?.beforeWork()) return
+    if (await this.ctx.nodes.updater?.beforeWork(true)) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')

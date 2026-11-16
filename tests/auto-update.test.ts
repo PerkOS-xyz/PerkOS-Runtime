@@ -3,6 +3,8 @@ import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
+import { Work } from '../src/main/core/work'
 import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 
 const folders: string[] = []
@@ -11,7 +13,7 @@ afterEach(async () => {
   await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true })))
 })
 
-async function setup(lockChanged = false) {
+async function setup(lockChanged = false, computerBusy?: () => boolean) {
   const root = await mkdtemp(join(tmpdir(), 'perkos-updater-test-'))
   folders.push(root)
   const git = (...args: string[]) => runUpdateCommand(root, 'git', args)
@@ -51,7 +53,7 @@ async function setup(lockChanged = false) {
     return ''
   })
   const log = vi.fn()
-  const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => busy, relaunch, changed: vi.fn(), run, log })
+  const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
@@ -108,7 +110,7 @@ describe('idle source updates', () => {
       ['update.check', {}],
       ['update.check', { target: f.target }],
     ])
-    expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(2)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
   })
   it('reserves the next dispatch while busy, then updates before work even during startup', async () => {
     const f = await setup()
@@ -121,6 +123,50 @@ describe('idle source updates', () => {
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.relaunch).toHaveBeenCalledOnce()
     expect(await f.updater.beforeWork()).toBe(true)
+  })
+  it('does no work or journaling across fifty busy dispatch checks, even after a fetch is due', async () => {
+    const f = await setup()
+    f.busy()
+    await f.updater.beforeWork()
+    const calls = f.run.mock.calls.length
+    const logs = f.log.mock.calls.length
+    vi.mocked(Date.now).mockReturnValue(Date.now() + 120_000)
+    for (let check = 0; check < 50; check++) await f.updater.beforeWork()
+    expect(f.run).toHaveBeenCalledTimes(calls)
+    expect(f.log).toHaveBeenCalledTimes(logs)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
+    f.idle()
+    await f.updater.beforeWork()
+    expect(f.relaunch).toHaveBeenCalledOnce()
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
+  })
+  it('waits through a local agent queue, including the gap after its first task finishes', async () => {
+    const ctx = new Context()
+    // Work's reservations exist before startNext awaits the dispatch check.
+    const dataDir = await mkdtemp(join(tmpdir(), 'perkos-queue-test-'))
+    folders.push(dataDir)
+    const work = new Work(ctx, { dataDir })
+    const runs = (work as unknown as { runs: Map<string, { state: { state: string } }> }).runs
+    const f = await setup(false, () => work.computerBusy())
+    try {
+      runs.set('first', { state: { state: 'working' } })
+      runs.set('second', { state: { state: 'queued' } })
+      expect(await f.updater.beforeWork(true)).toBe(false)
+      expect(await f.updater.beforeWork()).toBe(true)
+      runs.delete('first')
+      expect(work.computerBusy()).toBe(true)
+      expect(await f.updater.beforeWork(true)).toBe(false)
+      expect(f.relaunch).not.toHaveBeenCalled()
+      runs.get('second')!.state.state = 'working'
+      expect(await f.updater.beforeWork(true)).toBe(false)
+      expect(f.relaunch).not.toHaveBeenCalled()
+      runs.clear()
+      expect(await f.updater.beforeWork(true)).toBe(true)
+      expect(f.relaunch).toHaveBeenCalledOnce()
+    } finally {
+      runs.clear()
+      await ctx.fiber.dispose()
+    }
   })
   it('allows dispatch after failure without retrying or hiding the failure', async () => {
     const f = await setup()

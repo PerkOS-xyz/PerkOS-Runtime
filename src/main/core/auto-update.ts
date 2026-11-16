@@ -57,6 +57,7 @@ export class AutoUpdate {
   private lastFetch = -Infinity
   private fetchedTarget = ''
   private failed?: { target: string; at: number }
+  private lastStartedTarget?: string
   private lastCheckResult?: string
 
   private logCheck(result: { target?: string; reason?: string }): void {
@@ -66,12 +67,13 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Dispatch checks bypass startup delay and let a failed update yield to work. */
-  async beforeWork(): Promise<boolean> {
+  /** Dispatch checks bypass startup delay; only already queued work may drain a waiting update. */
+  async beforeWork(drainQueue = false): Promise<boolean> {
     if (!this.status.keepLatest) return false
     if (this.checking) await this.checking
     else await this.check(true)
-    return this.updating
+    // Existing reservations must drain before the waiting update can take over.
+    return this.updating && (this.running || !drainQueue || !this.options.busy())
   }
 
   async check(dispatch = false, forceFetch = false): Promise<void> {
@@ -82,6 +84,7 @@ export class AutoUpdate {
 
   private async performCheck(dispatch: boolean, forceFetch: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && (Date.now() - this.started < 120_000 || this.options.busy()))) return
+    if (this.status.updatingTo && this.options.busy()) return
     const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
     if (!fetchDue && !this.status.updatingTo) return
     this.running = true
@@ -107,7 +110,10 @@ export class AutoUpdate {
       this.logCheck(target === before ? {} : { target })
       if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
       if (target === before) return
-      this.options.log?.('update.start', { target })
+      if (this.lastStartedTarget !== target) {
+        this.lastStartedTarget = target
+        this.options.log?.('update.start', { target })
+      }
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
       this.status.updatingTo = target.slice(0, 7)
