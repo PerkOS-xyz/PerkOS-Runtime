@@ -1,5 +1,5 @@
 import { type SpeechModelId, type VoiceStep, SPEECH_MODEL_IDS, voiceNote } from '../shared/speech'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { totalmem } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -8,6 +8,9 @@ import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
 import { downloadFromAny } from './core/download'
 import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from './speech-core'
+
+/** What whoever was waiting for the model is told when the person paused its download. */
+export const DOWNLOAD_PAUSED = 'The voice model download is paused. What arrived is kept, and it goes on from there.'
 
 /**
  * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
@@ -23,9 +26,20 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
   const needs = (model: SpeechModelId): Array<{ file: SpeechFile; at: string }> => [...SPEECH_MODELS[model].files.map(file => ({ file, at: place(model, file.name) })), { file: DETECTOR_FILE, at: join(dir, DETECTOR_FILE.name) }]
   const size = (model: SpeechModelId): number => needs(model).reduce((sum, each) => sum + each.file.bytes, 0)
   const installed = (model: SpeechModelId): boolean => needs(model).every(each => existsSync(each.at))
+  const partial = (at: string): number => { try { return statSync(`${at}.part`).size } catch { return 0 } }
+  /**
+   * The bytes of a model already on the disk: its whole files, and what arrived of one that stopped half-way. Nothing
+   * counts until one of its own files has begun: the detector every model shares is not a download of this one.
+   */
+  const kept = (model: SpeechModelId): number => {
+    const begun = SPEECH_MODELS[model].files.some(file => existsSync(place(model, file.name)) || partial(place(model, file.name)) > 0)
+    return begun ? needs(model).reduce((sum, each) => sum + (existsSync(each.at) ? each.file.bytes : Math.min(each.file.bytes, partial(each.at))), 0) : 0
+  }
   const using = (): SpeechModelId => speechModelFor(memoryGb, chosen(), SPEECH_MODEL_IDS.filter(installed))
   let progress: number | undefined
   let preparing: Promise<void> | undefined
+  /** The download that is running, with its own way to stop: pausing it does not end the service. */
+  let download: AbortController | undefined
   let recognizer: OfflineRecognizer | undefined
   /** The model the recognizer was made from: another one chosen since means it is made again. */
   let loaded: SpeechModelId | undefined
@@ -36,7 +50,7 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     status: async () => {
       const model = using()
       return {
-        installed: installed(model), bytes: size(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()), fits: speechModelThatFits(memoryGb),
+        installed: installed(model), bytes: size(model), kept: kept(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()), fits: speechModelThatFits(memoryGb),
         models: SPEECH_MODEL_IDS.map(id => ({ id, label: SPEECH_MODELS[id].label, about: SPEECH_MODELS[id].about, credit: SPEECH_MODELS[id].credit, bytes: size(id), installed: installed(id) })),
       }
     },
@@ -54,12 +68,20 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
         const model = using()
         const bytes = size(model)
         let complete = 0
+        const mine = new AbortController()
+        const signal = AbortSignal.any([controller.signal, mine.signal])
+        download = mine
         try {
-          for (const { file, at } of needs(model)) {
-            // Our own server first, then the publisher's address: the same bytes, held to the same pin.
-            await downloadFromAny({ urls: [file.ours, file.url], sha256: file.sha256 }, at, done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, controller.signal)
-            complete += file.bytes
-          }
+          try {
+            for (const { file, at } of needs(model)) {
+              // Our own server first, then the publisher's address: the same bytes, held to the same pin.
+              await downloadFromAny({ urls: [file.ours, file.url], sha256: file.sha256 }, at, done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, signal)
+              complete += file.bytes
+            }
+          } catch (failure) {
+            // Paused by the person: said as that, not as a network that failed.
+            throw mine.signal.aborted ? new Error(DOWNLOAD_PAUSED) : failure
+          } finally { download = undefined }
           // The files are here: what is left is loading them, which is not a download.
           progress = undefined
           // Another model was chosen since: the recognizer is made again, but never under a dictation that is using it.
@@ -73,6 +95,7 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
       })()
       return preparing
     },
+    pause: async () => { download?.abort() },
     start: async () => {
       const { Vad } = speechLibrary(await import('sherpa-onnx-node'))
       if (!recognizer || preparing || recording || decoding) throw new Error('Speech is not ready or another dictation is active.')

@@ -44,6 +44,7 @@ contextBridge.exposeInMainWorld('runtimeLifecycle', {
 // Speech deliberately has no remote transport.
 contextBridge.exposeInMainWorld('runtimeSpeech', {
   ready: () => call('speech.ready'),
+  pause: () => call('speech.pause'),
   start: () => call('speech.start'),
   pcm: (id: string, samples: Float32Array) => call('speech.pcm', id, samples),
   stop: (id: string) => call('speech.stop', id),

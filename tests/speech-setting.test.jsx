@@ -16,14 +16,17 @@ const settle = async () => { await act(async () => { await Promise.resolve(); aw
 const show = async () => { await act(async () => { root.render(createElement(SpeechSetting)) }); await settle() }
 const option = name => [...container.querySelectorAll('[role="radio"]')].find(button => button.textContent.startsWith(name))
 const text = () => container.textContent
+const button = name => [...container.querySelectorAll('button')].find(each => each.textContent === name)
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   state = { model: 'large', chosen: false, fits: 'large', installed: [] }
   api = {
-    status: vi.fn(async () => ({ installed: state.installed.includes(state.model), bytes: 1, model: state.model, chosen: state.chosen, fits: state.fits, models: models(state.installed), ...(state.progress === undefined ? {} : { progress: state.progress }) })),
+    status: vi.fn(async () => ({ installed: state.installed.includes(state.model), bytes: state.bytes ?? 1, kept: state.kept ?? 0, model: state.model, chosen: state.chosen, fits: state.fits, models: models(state.installed), ...(state.progress === undefined ? {} : { progress: state.progress }) })),
     choose: vi.fn(async model => { state.model = model; state.chosen = true }),
-    remove: vi.fn(async () => { state.installed = [] }),
+    remove: vi.fn(async () => { state.installed = []; state.kept = 0 }),
+    ready: vi.fn(async () => { state.installed = [...state.installed, state.model] }),
+    pause: vi.fn(async () => {}),
   }
   window.runtimeSpeech = api
   container = document.body.appendChild(document.createElement('div'))
@@ -127,3 +130,81 @@ it('reads again while it is open, so a download started from the microphone show
   } finally { vi.useRealTimers() }
 })
 
+
+it('downloads the model from here without the microphone, shows how far it is, pauses it and goes on', async () => {
+  vi.useFakeTimers()
+  try {
+    state.bytes = 671_220_638
+    let end
+    api.ready = vi.fn(() => new Promise((resolve, reject) => { end = { resolve, reject } }))
+    await show()
+    expect(button('Pause download')).toBeUndefined()
+    await act(async () => { button('Download now').click() })
+    // Asked for and not yet moving: the page says so at once, and the way to stop it is already there.
+    expect(text()).toContain('Starting the download. Made by one')
+    expect(button('Download now')).toBeUndefined()
+    state.progress = 20
+    await act(async () => { await vi.advanceTimersByTimeAsync(450) })
+    expect(text()).toContain('Downloading, 20%.')
+    await act(async () => { button('Pause download').click() })
+    expect(api.pause).toHaveBeenCalledTimes(1)
+    // The download ends early because the person asked: that is not an error on this page.
+    state.progress = undefined; state.kept = 134_244_128
+    await act(async () => { end.reject(new Error('The voice model download is paused. What arrived is kept, and it goes on from there.')); await vi.advanceTimersByTimeAsync(10) })
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(text()).toContain('20% downloaded. The rest downloads the next time you use the microphone. Made by one')
+    expect(button('Pause download')).toBeUndefined()
+    // What arrived can be thrown away, and is named as what it is: there is no whole model to remove.
+    expect(button('Remove what was downloaded')).toBeDefined()
+    expect(button('Remove voice model')).toBeUndefined()
+    await act(async () => { button('Continue download').click() })
+    expect(api.ready).toHaveBeenCalledTimes(2)
+    expect(button('Remove what was downloaded')).toBeUndefined()
+    state.installed = ['large']; state.kept = state.bytes
+    await act(async () => { end.resolve(); await vi.advanceTimersByTimeAsync(10) })
+    expect(text()).toContain('Ready. Made by one')
+    expect(button('Pause download')).toBeUndefined()
+    expect(button('Continue download')).toBeUndefined()
+    expect(button('Download now')).toBeUndefined()
+    expect(button('Remove voice model')).toBeDefined()
+  } finally { vi.useRealTimers() }
+})
+
+it('says why a download asked for here failed, and offers it again', async () => {
+  api.ready = vi.fn(async () => { throw new Error('The download failed with HTTP 503.') })
+  await show()
+  await act(async () => { button('Download now').click() })
+  await settle()
+  expect(container.querySelector('[role="alert"]').textContent).toBe('The download failed with HTTP 503.')
+  expect(button('Download now')).toBeDefined()
+  // Asking again clears what the last try said.
+  api.ready = vi.fn(() => new Promise(() => {}))
+  await act(async () => { button('Download now').click() })
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
+it('pauses from here a download the microphone started, and takes away what a pause left', async () => {
+  state = { model: 'large', chosen: true, fits: 'large', installed: [], progress: 37 }
+  await show()
+  expect(button('Download now')).toBeUndefined()
+  await act(async () => { button('Pause download').click() })
+  await settle()
+  expect(api.pause).toHaveBeenCalledTimes(1)
+  act(() => root.unmount()); root = createRoot(container)
+  state = { model: 'large', chosen: true, fits: 'large', installed: [], bytes: 1000, kept: 370 }
+  await show()
+  expect(text()).toContain('37% downloaded.')
+  await act(async () => { button('Remove what was downloaded').click() })
+  await settle()
+  expect(api.remove).toHaveBeenCalledTimes(1)
+  expect(text()).toContain('Downloads the first time you use the microphone.')
+  expect(button('Download now')).toBeDefined()
+})
+
+it('offers no download for a model that is already here', async () => {
+  state.installed = ['large']
+  await show()
+  expect(button('Download now')).toBeUndefined()
+  expect(button('Continue download')).toBeUndefined()
+  expect(button('Pause download')).toBeUndefined()
+})

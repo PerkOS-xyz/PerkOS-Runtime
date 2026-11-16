@@ -33,19 +33,20 @@ const asked = vi.hoisted(() => [] as Array<{ urls: readonly string[]; sha256: st
 // A download can be held half-way: it has told how far it is, and it goes on when it is let go.
 const held = vi.hoisted(() => ({ at: undefined as number | undefined, go: undefined as (() => void) | undefined }))
 vi.mock('../src/main/core/download', () => ({
-  downloadFromAny: async (file: { urls: readonly string[]; sha256: string }, dest: string, onProgress: (done: number) => void) => {
+  downloadFromAny: async (file: { urls: readonly string[]; sha256: string }, dest: string, onProgress: (done: number) => void, signal?: AbortSignal) => {
     asked.push({ ...file, dest })
     if (held.at !== undefined) {
       onProgress(held.at)
       held.at = undefined
-      await new Promise<void>(resolve => { held.go = resolve })
+      // A held download ends as a real one does when it is told to stop: with the failure, and no file.
+      await new Promise<void>((resolve, reject) => { held.go = resolve; signal?.addEventListener('abort', () => reject(new Error('This operation was aborted'))) })
     }
     mkdirSync(dirname(dest), { recursive: true })
     writeFileSync(dest, '')
   },
 }))
 
-const { connectSpeech } = await import('../src/main/speech')
+const { connectSpeech, DOWNLOAD_PAUSED } = await import('../src/main/speech')
 const { voiceNote } = await import('../src/shared/speech')
 
 describe('dictation in the app', () => {
@@ -228,6 +229,62 @@ describe('dictation in the app', () => {
     const after = await call('status') as { progress?: number; installed: boolean }
     expect(after.installed).toBe(true)
     expect(after.progress).toBeUndefined()
+  })
+
+  it('pauses a download where it is, tells whoever waited that it was paused, and goes on from what arrived', async () => {
+    connect(32)
+    // Nothing of it is here: the detector alone would not count, and there is not even that.
+    expect(await call('status')).toMatchObject({ model: 'large', installed: false, kept: 0 })
+    held.at = 326141147
+    const ready = call('ready') as Promise<void>
+    await vi.waitFor(() => expect(held.go).toBeDefined())
+    // What a download leaves when it stops half-way: the part that arrived, under the name it will have.
+    mkdirSync(dirname(asked[0]!.dest), { recursive: true })
+    writeFileSync(`${asked[0]!.dest}.part`, Buffer.alloc(4096))
+    await call('pause')
+    await expect(ready).rejects.toThrow(DOWNLOAD_PAUSED)
+    const paused = await call('status') as { progress?: number; installed: boolean; kept: number }
+    expect(paused).toMatchObject({ installed: false, kept: 4096 })
+    expect(paused.progress).toBeUndefined()
+    expect(existsSync(asked[0]!.dest)).toBe(false)
+    // Paused is not busy: the model can be changed, and changed back.
+    await call('choose', 'small')
+    expect(await call('status')).toMatchObject({ model: 'small', kept: 0 })
+    await call('choose', 'large')
+    // Asked for again, it starts from the same file and ends with all of them.
+    asked.length = 0
+    await call('ready')
+    expect(asked[0]!.dest.endsWith('encoder.int8.onnx')).toBe(true)
+    expect(asked).toHaveLength(5)
+    expect(await call('status')).toMatchObject({ installed: true, kept: 671220638 })
+    expect(library.made).toHaveLength(1)
+  })
+
+  it('pauses nothing when no download is running, and says a download the app ended as what it was', async () => {
+    connect(32)
+    await call('pause')
+    held.at = 1000
+    const ready = call('ready') as Promise<void>
+    await vi.waitFor(() => expect(held.go).toBeDefined())
+    // The app closing is not the person pausing.
+    stop()
+    await expect(ready).rejects.toThrow('This operation was aborted')
+    connect(32)
+  })
+
+  it('does not count the detector another model brought as a download of this one, and removes what a pause left', async () => {
+    connect(8)
+    await call('ready')
+    await call('choose', 'large')
+    // The small model and the detector are here; of the large one, nothing.
+    expect(await call('status')).toMatchObject({ model: 'large', installed: false, kept: 0 })
+    mkdirSync(join(dir, 'speech', 'large'), { recursive: true })
+    writeFileSync(join(dir, 'speech', 'large', 'encoder.int8.onnx.part'), Buffer.alloc(100))
+    const begun = await call('status') as { kept: number }
+    expect(begun.kept).toBeGreaterThan(100)
+    await call('remove')
+    expect(existsSync(join(dir, 'speech'))).toBe(false)
+    expect(await call('status')).toMatchObject({ kept: 0 })
   })
 
   it('reads the kept choice as it was written, and takes anything else as no choice', async () => {
