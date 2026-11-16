@@ -57,6 +57,11 @@ describe('dictation in the app', () => {
     expect(library.made).toHaveLength(1)
   })
 
+  it('answers only the app window', async () => {
+    const other = { sender: {}, senderFrame: frame }
+    expect(() => handlers.get('perkos:speech.ready')!(other)).toThrow('Speech is available only in this computer')
+  })
+
   it('keeps the steps of a conversation by voice it knows, with short values and never anything else', async () => {
     await call('note', 'speak-error', { code: 'not-allowed', piece: 1, said: true, why: `a  long\nreason ${'x'.repeat(200)}`, nested: { no: 1 }, 'bad key': 1, none: null, much: Number.POSITIVE_INFINITY })
     expect(kept).toHaveLength(1)
@@ -70,10 +75,5 @@ describe('dictation in the app', () => {
     expect(kept[1]![1]).toEqual({})
     // At most eight values of one step are kept.
     expect(Object.keys(voiceNote('heard', Object.fromEntries(Array.from({ length: 12 }, (_, at) => [`k${'abcdefghijkl'[at]}`, at])))!.detail)).toHaveLength(8)
-  })
-
-  it('answers only the app window', async () => {
-    const other = { sender: {}, senderFrame: frame }
-    expect(() => handlers.get('perkos:speech.ready')!(other)).toThrow('Speech is available only in this computer')
   })
 })

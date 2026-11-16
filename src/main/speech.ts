@@ -1,9 +1,10 @@
+import { type VoiceStep, voiceNote } from '../shared/speech'
 import { existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
-import { type SpeechApi, type VoiceStep, voiceNote } from '../shared/speech'
+import type { SpeechApi } from '../shared/speech'
 import { downloadVerified } from './core/download'
 import { SPEECH_FILES, SpeechCut, speechLibrary, vadConfig } from './speech-core'
 
