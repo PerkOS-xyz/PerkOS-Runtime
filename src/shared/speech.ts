@@ -13,12 +13,18 @@ export interface SpeechModelStatus {
   /** What it downloads, with the detector every model uses. */
   bytes: number
   installed: boolean
+  /** How much of it is already on this computer: all of it once installed, a part after a download that stopped. */
+  kept: number
 }
+
+/** What whoever was waiting for the model is told when the person paused its download. */
+export const DOWNLOAD_PAUSED = 'The voice model download is paused. What arrived is kept, and it goes on from there.'
 
 export interface SpeechStatus {
   /** Of the model in use. */
   installed: boolean
   bytes: number
+  /** How far a download is, from the moment it is asked for until its files are here. */
   progress?: number
   /** The model in use: the one chosen, else the one this computer's memory allows. */
   model: SpeechModelId
@@ -31,13 +37,16 @@ export interface SpeechStatus {
 
 /** Desktop only. Audio never enters the API shared with linked computers. */
 export interface SpeechApi {
+  /** Download the model in use where it is missing, going on from what already arrived, and load it. */
   ready(): Promise<void>
+  /** Stop a download that is running. What arrived stays, and the next `ready` goes on from there. */
+  pause(): Promise<void>
   start(): Promise<string>
   pcm(id: string, samples: Float32Array): Promise<boolean>
   stop(id: string): Promise<string>
   cancel(id: string): Promise<void>
   status(): Promise<SpeechStatus>
-  /** Use this model from the next dictation on. Its files download the first time it is used. */
+  /** Use this model from the next dictation on. Its files download the first time it is used, or when Settings asks. */
   choose(model: string): Promise<void>
   remove(): Promise<void>
   /**
