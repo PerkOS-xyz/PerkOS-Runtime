@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 import { DOWNLOAD_PAUSED, type SpeechStatus } from '../../../shared/speech'
 
+/** Whether this window can hear: the app's own window can, a paired phone or browser cannot, and has no Voice tab. */
+export const hasVoice = (): boolean => typeof window !== 'undefined' && window.runtimeSpeech !== undefined
+
 const megabytes = (bytes: number): string => `${Math.round(bytes / 1_000_000)} MB`
 
 /** The model that turns speech into text: which one this computer uses, what it costs, and the way to change it. */

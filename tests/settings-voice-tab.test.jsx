@@ -1,0 +1,74 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+// Only the tabs and the voice section are looked at here: the other sections are stood in for by their names.
+vi.mock('../src/renderer/src/nodes/useComputer', () => ({ useComputer: () => ({}), ComputerUpdateSetting: () => null }))
+vi.mock('../src/renderer/src/settings/AccountSection', () => ({ AccountSection: () => null }))
+vi.mock('../src/renderer/src/settings/RuntimeSection', () => ({ RuntimeSection: ({ title }) => <section><h3>{title}</h3></section> }))
+vi.mock('../src/renderer/src/settings/FreeProviders', () => ({ FreeProviders: () => null }))
+vi.mock('../src/renderer/src/settings/UsageSection', () => ({ UsageSection: () => null }))
+vi.mock('../src/renderer/src/settings/HealthSection', () => ({ HealthSection: () => null }))
+vi.mock('../src/renderer/src/settings/DevicesSection', () => ({ DevicesSection: () => null }))
+const { SettingsView } = await import('../src/renderer/src/settings/SettingsView')
+const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
+
+let container
+let root
+const onTab = vi.fn()
+const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
+const settings = async tab => {
+  await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
+  await settle()
+}
+const tabs = () => [...container.querySelectorAll('.settings-tab')].map(tab => tab.textContent)
+const headings = () => [...container.querySelectorAll('h3')].map(heading => heading.textContent)
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  onTab.mockClear()
+  window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }
+  container = document.body.appendChild(document.createElement('div'))
+  root = createRoot(container)
+})
+afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
+
+it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
+  await settings('models')
+  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Profile'])
+  expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
+  await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
+  expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
+  await settings('voice')
+  // The model that hears, a test of the microphone, and the voice that answers.
+  expect(headings()).toEqual(['Voice model', 'Test the microphone', 'Hear the voice'])
+  expect(container.querySelector('.settings-tab[aria-current="true"]').textContent).toBe('Voice')
+  expect(container.textContent).toContain('Ready. Made by one')
+})
+
+it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
+  delete window.runtimeSpeech
+  await settings('models')
+  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Profile'])
+  // Were it ever opened on that tab, nothing of the voice would show there.
+  await settings('voice')
+  expect(headings()).not.toContain('Voice model')
+  expect(headings()).not.toContain('Test the microphone')
+})
+
+it('opens Settings on Voice from the menu under the person\'s name, at the computer only', async () => {
+  const onSettings = vi.fn()
+  const menu = async () => {
+    await act(async () => { root.render(<UserMenu profile={{ name: 'Ana' }} active={false} onSettings={onSettings} onRunSetup={() => {}} />) })
+    await act(async () => { container.querySelector('.user-row').click() })
+    return [...container.querySelectorAll('[role="menuitem"]')]
+  }
+  const items = await menu()
+  expect(items.map(item => item.textContent)).toEqual(['Models', 'Voice', 'Health', 'Devices', 'Profile', 'Run setup again'])
+  await act(async () => { items[1].click() })
+  expect(onSettings).toHaveBeenCalledExactlyOnceWith('voice')
+  act(() => root.unmount()); root = createRoot(container)
+  delete window.runtimeSpeech
+  expect((await menu()).map(item => item.textContent)).toEqual(['Models', 'Health', 'Devices', 'Profile', 'Run setup again'])
+})

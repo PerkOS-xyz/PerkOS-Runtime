@@ -24,7 +24,7 @@ export function DictationControl({ dictation, quiet = false }: { dictation: Dict
 }
 
 /** The microphone's level and time. It draws itself for each frame, and nothing around it does. */
-function Level({ meter }: { meter: Meter }) {
+export function Level({ meter }: { meter: Meter }) {
   const { level, seconds } = useMeter(meter)
   return <><meter min={0} max={1} value={level} aria-label="Microphone level" /> {seconds.toFixed(1)} s</>
 }

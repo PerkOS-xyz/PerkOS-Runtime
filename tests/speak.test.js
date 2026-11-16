@@ -135,6 +135,14 @@ it('says a Spanish answer in a Spanish voice and an English one in an English vo
   said = []
   speak('OK.', () => {}, step)
   expect(said[0].voice.name).toBe('Samantha')
+
+  // A sample is said in the language it is given, and the talk does not follow it: the next short answer is still English.
+  said = []
+  speak('OK.', () => {}, step, 'es')
+  expect([said[0].voice.name, said[0].lang]).toEqual(['Paulina', 'es-MX'])
+  said = []
+  speak('OK.', () => {}, step)
+  expect(said[0].voice.name).toBe('Samantha')
 })
 
 it('tells the end once, after the last piece, and nothing at all for a saying that was stopped', () => {

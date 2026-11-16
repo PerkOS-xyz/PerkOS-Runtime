@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 5
+export const HANDBOOK_VERSION = 6
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -44,7 +44,7 @@ Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, clo
 - The PerkOS logo at the top left goes to Home.
 - On Projects and Agents the top bar starts with the open business. Pressing its name lists every business, to switch to one, make a new one or rename the open one. The first business is called "My business".
 - Every screen except Home has Ask Sparky at the top right.
-- The person's name at the bottom left opens a menu: Models, Health, Devices, Profile and Run setup again. Each of the first four opens Settings on that tab. Settings has one more tab, Usage.
+- The person's name at the bottom left opens a menu: Models, Voice, Health, Devices, Profile and Run setup again. Each of the first five opens Settings on that tab. Settings has one more tab, Usage.
 - The app's own menu has Settings, with Cmd or Ctrl and the comma key, and Ask Sparky under Help. The menu of the PerkOS icon in the menu bar or system tray has Settings and Help. Both ways to help bring the person to you on Home.
 - Stop, in the top bar, stops the running tasks and reviews on this computer and on every linked computer, once the person confirms with Stop everything. Nothing starts until they press Resume. An answer in a chat is stopped with the square button in the box.
 - Closing the window leaves the app and its tasks running. The PerkOS icon in the menu bar or system tray opens it again. Quit asks first when tasks are running, then stops them, and they go back to Backlog.
@@ -60,7 +60,7 @@ Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, micropho
 - In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.
 - While nothing can answer for you, Home says so under the greeting: what you wait for or how far a model's download is, and, at the computer, the button Choose how I think.
-- The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model. After that, speech becomes text on this computer and the audio stays on it. With 16 GB of memory or more it is a large model, about 671 MB, for English, Spanish and 23 more languages. Otherwise, or where the small one was already downloaded, it is a small one, about 104 MB, that misses more words. Settings, Models, Voice model shows which is in use and changes it.
+- The microphone button is dictation: what the person says becomes text in the box, and they send it. The first use downloads a voice model. After that, speech becomes text on this computer and the audio stays on it. With 16 GB of memory or more it is a large model, about 671 MB, for English, Spanish and 23 more languages. Otherwise, or where the small one was already downloaded, it is a small one, about 104 MB, that misses more words. Settings, Voice shows which is in use, changes it, tests the microphone, plays your voice.
 - On Home, the button beside the microphone starts a live conversation: you listen, answer out loud with the computer's own voice, and listen again. While it is on, a button reading Voice on or Voice off turns your voice on and off.
 - Dictation and the live conversation work in the app's window on the computer itself.
 - The knowledge side of Home opens from Knowledge, the strip at the right edge. When Home has just opened, Map and notes opens it too. Map shows everything on this computer. Notes shows the Global knowledge.
