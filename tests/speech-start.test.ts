@@ -54,6 +54,18 @@ describe('dictation in the app', () => {
     expect(library.made).toHaveLength(1)
   })
 
+  it('goes on recording when a frame is louder than the scale, and refuses only what is not audio', async () => {
+    await call('ready')
+    const id = await call('start')
+    // A loud word, and a sample a driver handed over that is no number: the recording goes on.
+    expect(await call('pcm', id, Float32Array.from([0.2, 1.4, -3, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.9]))).toBe(false)
+    expect(await call('pcm', id, new Float32Array(512))).toBe(false)
+    // Not a frame of audio, or longer than any the window sends: that is refused.
+    await expect(call('pcm', id, [0.1, 0.2])).rejects.toThrow('Invalid microphone audio.')
+    await expect(call('pcm', id, new Float32Array(4097))).rejects.toThrow('Invalid microphone audio.')
+    expect(await call('stop', id)).toBe('')
+  })
+
   it('answers only the app window', async () => {
     const other = { sender: {}, senderFrame: frame }
     expect(() => handlers.get('perkos:speech.ready')!(other)).toThrow('Speech is available only in this computer')
