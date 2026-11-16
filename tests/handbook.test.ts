@@ -269,6 +269,8 @@ const NAMES: Array<[string, string, string?]> = [
   ['Sign in to PerkOS', 'src/renderer/src/settings/AccountSection.tsx'],
   ['PerkOS account', 'src/renderer/src/settings/AccountSection.tsx'],
   ['Voice model', 'src/renderer/src/settings/SpeechSetting.tsx', '<h3>Voice model</h3>'],
+  ['Voice on', 'src/renderer/src/chat/Conversation.tsx', "'Voice off' : 'Voice on'"],
+  ['Voice off', 'src/renderer/src/chat/Conversation.tsx', "'Voice off' : 'Voice on'"],
   ['My business', 'src/main/core/orgs.ts'],
   ['Settings', 'src/main/menu.ts'],
   ['Help', 'src/main/menu.ts'],
