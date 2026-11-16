@@ -14,6 +14,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
+import { waitingForReviewer } from '../../shared/review'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
@@ -263,6 +264,13 @@ export class Projects extends Service {
   setReview(id: string, review: 'person' | 'reviewer'): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { review })
+    if (review === 'person') {
+      for (const task of this.board(id)) {
+        if (task.status === 'Review' && waitingForReviewer(task.reviewNotice)) {
+          this.ctx.oplog.write(projectScope(id), TASK, task.id, { reviewNotice: null })
+        }
+      }
+    }
     return this.project(id)!
   }
 

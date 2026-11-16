@@ -33,6 +33,42 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'researcher', runtime: 'free', model: '', instructions: '' }
 
+it('clears only waiting reviewer notices in Review when the person takes over', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other' })
+    const waiting = [
+      'No reachable reviewer other than the author. Try again later.',
+      'Available reviewers cannot guarantee a review without commands or writes.',
+    ]
+    const notices = [...waiting, 'Review failed.', 'A check failed.', 'Reviewer: please add a test.']
+    const tasks = notices.map(reviewNotice => {
+      const task = ctx.projects.createTask({ projectId: project.id, name: reviewNotice, status: 'Review' })
+      return ctx.projects.record(task.id, { reviewNotice })
+    })
+    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Other task', status: 'Review' })
+    ctx.projects.record(elsewhere.id, { reviewNotice: waiting[0]! })
+    const backlog = ctx.projects.createTask({ projectId: project.id, name: 'Backlog task' })
+    ctx.projects.record(backlog.id, { reviewNotice: waiting[0]! })
+    // Project settings apply to tasks owned by linked computers too.
+    ctx.oplog.write(`project:${project.id}`, 'task', tasks[0]!.id, { ownerNode: 'peer', ownerName: 'Other computer' })
+
+    expect(ctx.projects.setReview(project.id, 'person').review).toBe('person')
+    expect(tasks.map(task => ctx.projects.task(task.id)?.reviewNotice)).toEqual([
+      undefined, undefined, ...notices.slice(2),
+    ])
+    expect(tasks.every(task => ctx.projects.task(task.id)?.status === 'Review')).toBe(true)
+    expect(ctx.projects.task(elsewhere.id)?.reviewNotice).toBe(waiting[0])
+    expect(ctx.projects.task(backlog.id)?.reviewNotice).toBe(waiting[0])
+
+    ctx.projects.setReview(project.id, 'reviewer')
+    expect(tasks.map(task => ctx.projects.task(task.id)?.reviewNotice)).toEqual([
+      undefined, undefined, ...notices.slice(2),
+    ])
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('businesses, projects and boards', () => {
   it('starts with one business, keeps agents in the business that is open, and Sparky in all of them', async () => {
     const ctx = await core()
