@@ -65,7 +65,7 @@ it('records a test sentence with the microphone and shows what the app understoo
 it('says when nothing was heard, shows why a test could not run, and a download as it goes', async () => {
   await show(<MicrophoneTest />)
   await act(async () => { mic.heard('') })
-  expect(text()).toContain('Nothing was heard. Check which microphone the system uses for input, and try again.')
+  expect(text()).toContain('Nothing was heard. If you spoke, check which microphone the system uses for input, and try again.')
   mic.value = { ...mic.value, state: 'Downloading the voice model, 12% of 671 MB' }
   await show(<MicrophoneTest />)
   expect(container.querySelector('[role="status"]').textContent).toBe('Downloading the voice model, 12% of 671 MB')
@@ -84,7 +84,7 @@ it('stops a test by itself when the microphone picks up no sound at all, and lea
     const frame = level => { mic.level = level; for (const listener of mic.watching) listener() }
     mic.value = { ...mic.value, state: 'Recording' }
     await show(<MicrophoneTest />)
-    expect(text()).toContain(`With no sound for ${SILENCE_SECONDS} seconds the test stops.`)
+    expect(text()).toContain(`With no sound in the first ${SILENCE_SECONDS} seconds the test stops.`)
     // A room that is only quiet, or a microphone that is off: frames arrive and none is a sound.
     act(() => { frame(0); frame(0.01) })
     await act(async () => { await vi.advanceTimersByTimeAsync(SILENCE_SECONDS * 1000 - 100) })

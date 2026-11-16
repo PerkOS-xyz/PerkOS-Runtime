@@ -33,7 +33,7 @@ export function MicrophoneTest() {
   if (!dictation.supported) return null
   return <section className="settings-section voice-test" aria-label="Test the microphone">
     <h3>Test the microphone</h3>
-    <p>Say a sentence, then pause, and read what the app understood. It uses the voice model above. With no sound for {SILENCE_SECONDS} seconds the test stops.</p>
+    <p>Say a sentence, then pause, and read what the app understood. It uses the voice model above. With no sound in the first {SILENCE_SECONDS} seconds the test stops.</p>
     <div className="voice-test-row">
       <button type="button" className="ghost" aria-pressed={recording} disabled={state !== '' && !recording} onClick={() => { if (!recording) setHeard(undefined); dictation.toggle() }}>
         <Mic size={16} aria-hidden="true" />{recording ? 'Stop and read' : 'Start the test'}
@@ -41,7 +41,7 @@ export function MicrophoneTest() {
       {recording ? <span className="hint"><Level meter={dictation.meter} /></span> : state !== '' && <span className="hint" role="status">{state}</span>}
     </div>
     {heard !== undefined && state === '' && !error && (heard === ''
-      ? <p className="hint" role="status">Nothing was heard. Check which microphone the system uses for input, and try again.</p>
+      ? <p className="hint" role="status">Nothing was heard. If you spoke, check which microphone the system uses for input, and try again.</p>
       : <p className="voice-heard" role="status"><span className="hint">The app understood:</span> {heard}</p>)}
     {error && <p role="alert">{error}</p>}
   </section>
