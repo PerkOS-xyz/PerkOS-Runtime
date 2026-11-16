@@ -827,6 +827,7 @@ fi`)
     writeFileSync(join(dir, 'temp-env'), '')
     await run('full')
     const fullPaths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')
-    expect(fullPaths).not.toContain(expect.stringContaining(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))
+    // An array has no partial match in toContain: look at each path, so a Full access turn that got a folder fails here.
+    expect(fullPaths.filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))).toEqual([])
   } finally { await ctx.fiber.dispose() }
 })
