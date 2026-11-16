@@ -99,6 +99,38 @@ export function speakable(answer: string): string {
   return end > SPOKEN_LIMIT / 2 ? head.slice(0, end + 1) : head.slice(0, head.lastIndexOf(' ')).trim()
 }
 
+/** The languages the app hears and says. */
+export type SpokenLanguage = 'en' | 'es'
+
+/** Letters only Spanish writes among the two languages, and the marks that open a question or an exclamation in it. */
+const SPANISH_LETTERS = /[\u00f1\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc]/gi
+const SPANISH_OPENERS = /[\u00bf\u00a1]/g
+// The small words of each language, which an answer of any length is made of. Words both languages use ("no", "me",
+// "a") are in neither list.
+const SPANISH_WORDS = new Set(['el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'que', 'de', 'del', 'al', 'y', 'en', 'es', 'son', 'era', 'fue', 'ser', 'estar', 'esta', 'este', 'esto', 'estan', 'estoy', 'eso', 'esa', 'ese', 'por', 'para', 'con', 'sin', 'se', 'lo', 'le', 'les', 'su', 'sus', 'tu', 'tus', 'mi', 'mis', 'te', 'nos', 'si', 'ya', 'hay', 'como', 'pero', 'porque', 'cuando', 'donde', 'cual', 'cuales', 'quien', 'muy', 'mas', 'tambien', 'tengo', 'tiene', 'tienes', 'tienen', 'puedo', 'puedes', 'puede', 'quiero', 'quieres', 'hola', 'gracias', 'ahora', 'hoy', 'aqui', 'uno', 'dos', 'tres', 'listo', 'claro', 'hecho', 'vale', 'bien', 'bueno', 'buenos', 'buenas', 'dime', 'abre', 'entendido', 'proyecto', 'proyectos', 'tarea', 'tareas'])
+const ENGLISH_WORDS = new Set(['the', 'and', 'is', 'are', 'was', 'were', 'be', 'been', 'am', 'you', 'your', 'to', 'of', 'in', 'it', 'its', 'that', 'this', 'these', 'those', 'for', 'with', 'on', 'at', 'by', 'from', 'can', 'could', 'will', 'would', 'should', 'do', 'does', 'did', 'have', 'has', 'had', 'not', 'i', 'we', 'they', 'he', 'she', 'my', 'our', 'an', 'or', 'if', 'so', 'but', 'what', 'when', 'where', 'which', 'who', 'how', 'why', 'here', 'there', 'about', 'as', 'all', 'any', 'more', 'one', 'two', 'three', 'let', 'just', 'yes', 'new', 'open', 'opened', 'added', 'asked', 'named', 'creating', 'done', 'project', 'projects', 'task', 'tasks'])
+
+/**
+ * The language an answer is written in, so that a voice of that language says it: a Spanish answer in an English
+ * voice cannot be understood. Told from its small words above all; a letter only Spanish writes counts as one
+ * word (a name such as Jose with its accent does not make an English answer Spanish), and an opening question or
+ * exclamation mark, which only Spanish has, as two.
+ * @param otherwise - the language when nothing tells, or both tell the same: the one the talk was in.
+ */
+export function spokenLanguage(text: string, otherwise: SpokenLanguage = 'en'): SpokenLanguage {
+  // Whole letters first: an accent written as its own mark is the same letter.
+  const whole = text.normalize('NFC')
+  let spanish = (whole.match(SPANISH_LETTERS) ?? []).length + (whole.match(SPANISH_OPENERS) ?? []).length * 2
+  let english = 0
+  // Without its accents a word is found as it is listed ("mas" for the word with its accent), and a contraction
+  // gives its first word: "I've" is "I".
+  for (const word of whole.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z\s]/g, ' ').split(/\s+/)) {
+    if (SPANISH_WORDS.has(word)) spanish += 1
+    else if (ENGLISH_WORDS.has(word)) english += 1
+  }
+  return spanish === english ? otherwise : spanish > english ? 'es' : 'en'
+}
+
 /** The answer in pieces a voice says one after another: whole sentences where they fit, and none longer than `longest`. */
 export function spokenPieces(text: string, longest = 220): string[] {
   const pieces: string[] = []
