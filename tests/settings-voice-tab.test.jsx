@@ -41,7 +41,8 @@ it('gives the voice its own tab in Settings, beside Models, and keeps it out of 
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
   await settings('voice')
-  expect(headings()).toEqual(['Voice model'])
+  // The model that hears, a test of the microphone, and the voice that answers.
+  expect(headings()).toEqual(['Voice model', 'Test the microphone', 'Hear the voice'])
   expect(container.querySelector('.settings-tab[aria-current="true"]').textContent).toBe('Voice')
   expect(container.textContent).toContain('Ready. Made by one')
 })

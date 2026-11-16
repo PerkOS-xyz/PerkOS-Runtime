@@ -11,6 +11,7 @@ import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection } from './RuntimeSection'
 import { UsageSection } from './UsageSection'
+import { MicrophoneTest, VoiceSample } from './VoiceTests'
 
 export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile'
 
@@ -92,7 +93,7 @@ export function SettingsView({ tab, onTab, runtimes, connections, bots, profile,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'voice' ? <SpeechSetting /> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )
