@@ -47,12 +47,14 @@ export function canSpeak(): boolean {
  * leaves this computer.
  * @param onEnd - called once when the last word was said, or when the voice failed. Not called when it is stopped.
  * @param onStep - told how the saying went (it started, ended, failed and why, or was left behind), for the journal.
+ * @param as - the language to say it in, for words that are not part of a talk, such as a sample: the language is
+ *   not told from the words, and the next short answer of a talk does not follow it.
  * @returns a function that stops it at once.
  */
-export function speak(text: string, onEnd: () => void, onStep?: (step: 'speak-start' | 'speak-end' | 'speak-error' | 'speak-left-behind', detail: Record<string, string | number | boolean>) => void): () => void {
+export function speak(text: string, onEnd: () => void, onStep?: (step: 'speak-start' | 'speak-end' | 'speak-error' | 'speak-left-behind', detail: Record<string, string | number | boolean>) => void, as?: SpokenLanguage): () => void {
   const pieces = spokenPieces(text)
-  const language = spokenLanguage(text, lastSaid)
-  lastSaid = language
+  const language = as ?? spokenLanguage(text, lastSaid)
+  if (as === undefined) lastSaid = language
   const began = Date.now()
   let started = false
   // Telling how it went never stops the saying: a journal that fails is not the voice's problem.

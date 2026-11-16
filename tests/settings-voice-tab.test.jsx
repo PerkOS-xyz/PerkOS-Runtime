@@ -51,6 +51,10 @@ it('has no Voice tab where the window cannot hear, such as a paired phone', asyn
   delete window.runtimeSpeech
   await settings('models')
   expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Profile'])
+  // Were it ever opened on that tab, nothing of the voice would show there.
+  await settings('voice')
+  expect(headings()).not.toContain('Voice model')
+  expect(headings()).not.toContain('Test the microphone')
 })
 
 it('opens Settings on Voice from the menu under the person\'s name, at the computer only', async () => {

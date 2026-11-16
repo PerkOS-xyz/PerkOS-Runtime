@@ -6,6 +6,10 @@ import { canSpeak, speak } from '../chat/speak'
 import { useDictation } from '../chat/useDictation'
 import { voiceMuted } from '../chat/voice-settings'
 
+/** How long a test waits for a first sound before it stops by itself, and how loud counts as one. */
+export const SILENCE_SECONDS = 6
+const SOUND_LEVEL = 0.03
+
 /**
  * Settings, Voice: say something and read what the app understood. It goes the way the microphone button goes, with
  * the same model, so what is read here is what a dictation would have written.
@@ -13,12 +17,23 @@ import { voiceMuted } from '../chat/voice-settings'
 export function MicrophoneTest() {
   const [heard, setHeard] = useState<string>()
   const dictation = useDictation(text => setHeard(text))
-  if (!dictation.supported) return null
-  const { state, error } = dictation
+  const { state, error, meter } = dictation
   const recording = state === 'Recording'
+  const toggle = useRef(dictation.toggle)
+  toggle.current = dictation.toggle
+  // A recording ends by itself once someone spoke and paused. A microphone that picks up nothing would leave the
+  // test waiting, which is the case it is here to show: with no sound at all it is stopped and read, and says so.
+  useEffect(() => {
+    if (!recording) return
+    let loudest = 0
+    const unwatch = meter.subscribe(() => { loudest = Math.max(loudest, meter.get().level) })
+    const timer = window.setTimeout(() => { if (loudest < SOUND_LEVEL) toggle.current() }, SILENCE_SECONDS * 1000)
+    return () => { unwatch(); window.clearTimeout(timer) }
+  }, [recording, meter])
+  if (!dictation.supported) return null
   return <section className="settings-section voice-test" aria-label="Test the microphone">
     <h3>Test the microphone</h3>
-    <p>Say a sentence, then pause, and read what the app understood. It uses the voice model above.</p>
+    <p>Say a sentence, then pause, and read what the app understood. It uses the voice model above. With no sound for {SILENCE_SECONDS} seconds the test stops.</p>
     <div className="voice-test-row">
       <button type="button" className="ghost" aria-pressed={recording} disabled={state !== '' && !recording} onClick={() => { if (!recording) setHeard(undefined); dictation.toggle() }}>
         <Mic size={16} aria-hidden="true" />{recording ? 'Stop and read' : 'Start the test'}
@@ -44,8 +59,12 @@ export function VoiceSample() {
   const [voice, setVoice] = useState('')
   const [error, setError] = useState('')
   const hush = useRef<(() => void) | undefined>(undefined)
-  // Leaving the page stops it.
-  useEffect(() => () => hush.current?.(), [])
+  useEffect(() => {
+    // The system hands over its voices a moment after it is first asked: asked now, they are there at the first press.
+    try { if (canSpeak()) window.speechSynthesis.getVoices?.() } catch { /* The press asks again. */ }
+    // Leaving the page stops it.
+    return () => hush.current?.()
+  }, [])
   const stop = (): void => { hush.current?.(); hush.current = undefined; setPlaying(undefined) }
   const play = (language: SpokenLanguage): void => {
     hush.current?.()
@@ -56,7 +75,7 @@ export function VoiceSample() {
       if (step === 'speak-start') setVoice(String(detail.voice))
       else if (step === 'speak-error') setError(`The voice could not play (${String(detail.code)}).`)
       else if (step === 'speak-left-behind') setError('The voice did not finish, so it was stopped.')
-    })
+    }, language)
   }
   return <section className="settings-section voice-test" aria-label="Hear the voice">
     <h3>Hear the voice</h3>

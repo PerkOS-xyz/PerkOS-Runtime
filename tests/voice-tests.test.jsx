@@ -6,7 +6,7 @@ import { spokenLanguage } from '../src/shared/live-talk'
 
 // The dictation and the voice themselves have their own tests. Here they are stood in for, to look at what the two
 // sections of Settings show for each thing those can say.
-const mic = vi.hoisted(() => ({ value: undefined, heard: undefined }))
+const mic = vi.hoisted(() => ({ value: undefined, heard: undefined, level: 0, watching: new Set() }))
 vi.mock('../src/renderer/src/chat/useDictation', () => ({
   useDictation: onHeard => { mic.heard = onHeard; return mic.value },
   useMeter: () => ({ level: 0.4, seconds: 1.2 }),
@@ -14,9 +14,9 @@ vi.mock('../src/renderer/src/chat/useDictation', () => ({
 const voice = vi.hoisted(() => ({ can: true, calls: [], stops: 0 }))
 vi.mock('../src/renderer/src/chat/speak', () => ({
   canSpeak: () => voice.can,
-  speak: (text, onEnd, onStep) => { voice.calls.push({ text, onEnd, onStep }); return () => { voice.stops += 1 } },
+  speak: (text, onEnd, onStep, as) => { voice.calls.push({ text, onEnd, onStep, as }); return () => { voice.stops += 1 } },
 }))
-const { MicrophoneTest, VoiceSample, VOICE_SAMPLES } = await import('../src/renderer/src/settings/VoiceTests')
+const { MicrophoneTest, VoiceSample, VOICE_SAMPLES, SILENCE_SECONDS } = await import('../src/renderer/src/settings/VoiceTests')
 
 let container
 let root
@@ -27,7 +27,8 @@ const alert = () => container.querySelector('[role="alert"]')
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  mic.value = { supported: true, state: '', error: '', meter: {}, toggle: vi.fn() }
+  mic.level = 0; mic.watching.clear()
+  mic.value = { supported: true, state: '', error: '', meter: { get: () => ({ level: mic.level, seconds: 0 }), subscribe: listener => { mic.watching.add(listener); return () => mic.watching.delete(listener) } }, toggle: vi.fn() }
   voice.can = true; voice.calls.length = 0; voice.stops = 0
   window.localStorage.clear()
   container = document.body.appendChild(document.createElement('div'))
@@ -76,6 +77,34 @@ it('says when nothing was heard, shows why a test could not run, and a download 
   expect(text()).not.toContain('Nothing was heard')
 })
 
+it('stops a test by itself when the microphone picks up no sound at all, and leaves one with sound to its pause', async () => {
+  vi.useFakeTimers()
+  try {
+    /** A frame of the microphone at this level. */
+    const frame = level => { mic.level = level; for (const listener of mic.watching) listener() }
+    mic.value = { ...mic.value, state: 'Recording' }
+    await show(<MicrophoneTest />)
+    expect(text()).toContain(`With no sound for ${SILENCE_SECONDS} seconds the test stops.`)
+    // A room that is only quiet, or a microphone that is off: frames arrive and none is a sound.
+    act(() => { frame(0); frame(0.01) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(SILENCE_SECONDS * 1000 - 100) })
+    expect(mic.value.toggle).not.toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    expect(mic.value.toggle).toHaveBeenCalledTimes(1)
+    // Stopped and read: nothing waits any more.
+    mic.value = { ...mic.value, state: '', toggle: vi.fn() }
+    await show(<MicrophoneTest />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(SILENCE_SECONDS * 2000) })
+    expect(mic.value.toggle).not.toHaveBeenCalled()
+    // Someone speaks: the recording is left to end at their pause, however long they take.
+    mic.value = { ...mic.value, state: 'Recording' }
+    await show(<MicrophoneTest />)
+    act(() => { frame(0.4); frame(0) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(SILENCE_SECONDS * 3000) })
+    expect(mic.value.toggle).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+})
+
 it('shows no microphone test where the window cannot hear', async () => {
   mic.value = { ...mic.value, supported: false }
   await show(<MicrophoneTest />)
@@ -88,9 +117,13 @@ it('plays a sentence in each language the app speaks, names the voice that said 
   expect(spokenLanguage(VOICE_SAMPLES.es.text, 'en')).toBe('es')
   await show(<VoiceSample />)
   expect(container.querySelector('h3').textContent).toBe('Hear the voice')
+  // Live conversations have the voice on: nothing is said about it being off.
+  expect(text()).not.toContain('the voice is off')
   await act(async () => { button('Play in English').click() })
   expect(voice.calls).toHaveLength(1)
   expect(voice.calls[0].text).toBe(VOICE_SAMPLES.en.text)
+  // Said as a sample of that language, so that a talk does not take its language from it.
+  expect(voice.calls[0].as).toBe('en')
   expect(button('Play in English')).toBeUndefined()
   expect(button('Stop').getAttribute('aria-pressed')).toBe('true')
   await act(async () => { voice.calls[0].onStep('speak-start', { language: 'en', voice: 'Samantha', waitedMs: 30 }) })
@@ -99,6 +132,7 @@ it('plays a sentence in each language the app speaks, names the voice that said 
   await act(async () => { button('Play in Spanish').click() })
   expect(voice.stops).toBe(1)
   expect(voice.calls[1].text).toBe(VOICE_SAMPLES.es.text)
+  expect(voice.calls[1].as).toBe('es')
   expect(text()).not.toContain('Samantha')
   await act(async () => { voice.calls[1].onStep('speak-start', { language: 'es', voice: 'the system picks', waitedMs: 30 }) })
   expect(text()).toContain('The system chose the voice.')
