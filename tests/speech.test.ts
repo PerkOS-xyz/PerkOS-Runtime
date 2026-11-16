@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
 import { execFileSync } from 'node:child_process'
-import { SPEECH_FILES, SPEECH_LEAD, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
+import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
 import { downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
@@ -19,6 +19,8 @@ function fixture(): Float32Array {
   const size = wav.readUInt32LE(offset + 4)
   return Float32Array.from({ length: size / 2 }, (_, i) => wav.readInt16LE(offset + 8 + i * 2) / 32768)
 }
+
+import { SPEECH_LEAD } from '../src/main/speech-core'
 
 describe('local dictation', () => {
   it('frames irregular PCM chunks without losing samples, padding only the final frame', () => {
