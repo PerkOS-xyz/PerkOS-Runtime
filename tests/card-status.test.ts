@@ -11,6 +11,8 @@ it('says the cause in plain words and what the app does next', () => {
   // Failed checks keep their names.
   expect(noticeLine('Waiting for you: checks: Tests, Typecheck')).toBe('Checks failed before the merge: Tests, Typecheck. Sparky sends it back to its builder.')
   expect(noticeLine('No reachable reviewer other than the author. The person needs to review this task.')).toBe('No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.')
+  // Reviewers that are there and cannot review where they run: the line says that, not that one is missing.
+  expect(noticeLine('Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')).toBe('No reviewer here runs on something that can review. It looks again by itself; change what a reviewer runs on, or review it yourself: Project settings, Review, Person.')
 })
 
 it('says what the person does when only they can settle it', () => {

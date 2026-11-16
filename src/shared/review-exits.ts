@@ -122,7 +122,9 @@ function sentenceCase(text: string): string {
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
 export function noticeLine(notice: string, sparky = true): string {
-  if (/^No reachable reviewer|^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  // There are reviewers and none can review where it runs: adding one more of the same would change nothing.
+  if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer here runs on something that can review. It looks again by itself; change what a reviewer runs on, or review it yourself: Project settings, Review, Person.'
+  if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
   if (exit.kind === 'person') {

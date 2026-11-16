@@ -49,6 +49,17 @@ export function diffSize(diff: string): string {
  */
 export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)
 
+/**
+ * What the form of an agent says when its role is reviewer and what it runs on cannot review: the choice is the
+ * person's, and its cost is said where it is made, since afterwards every finished task would only wait.
+ * @param label - the name of what it runs on, as the form shows it.
+ * @returns the sentences, or nothing when the agent is no reviewer or can review.
+ */
+export function reviewerModelWarning(role: string, runtime: string, label: string): string | undefined {
+  if (role.trim().toLowerCase() !== 'reviewer' || supportsReview(runtime)) return undefined
+  return `${label} cannot review. A review runs with no commands and no file writes, which ${label} cannot promise. With this choice, finished tasks wait until another reviewer agent takes them, or until you review them yourself: Project settings, Review, Person.`
+}
+
 /** Review turn deadlines by runtime, in milliseconds. */
 export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000, 'claude-code': 300_000, default: 120_000 }
 
