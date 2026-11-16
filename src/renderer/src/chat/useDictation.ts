@@ -16,6 +16,12 @@ export interface Dictation {
   begin(): void
   /** Drop what is being recorded: nothing is read from it. */
   cancel(): void
+  /**
+   * Keep the microphone open between recordings, or stop keeping it. A live conversation keeps it for all its
+   * turns, so that the first words of a turn are not lost while a microphone opens; a single dictation opens it
+   * and closes it. Stopping closes it at once when nothing is recording, else with the recording.
+   */
+  keep(on: boolean): void
 }
 
 export interface Meter {
@@ -45,7 +51,10 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     subscribe: listener => { watching.current.add(listener); return () => { watching.current.delete(listener) } },
   })
   const setMeter = (next: { level: number; seconds: number }): void => { level.current = next; for (const listener of watching.current) listener() }
-  const active = useRef<{ id: string; context: AudioContext; stream: MediaStream; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean } | undefined>(undefined)
+  // The microphone as it is open now, and whether it stays open once a recording ends.
+  const mic = useRef<{ stream: MediaStream; context: AudioContext; node: AudioWorkletNode } | undefined>(undefined)
+  const kept = useRef(false)
+  const active = useRef<{ id: string; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean } | undefined>(undefined)
   // A recording being read: a new one waits for it, since the computer reads one at a time.
   const reading = useRef<Promise<void> | undefined>(undefined)
   const alive = useRef(true)
@@ -56,10 +65,17 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   heard.current = onHeard
   const failed = useRef(onFailed)
   failed.current = onFailed
+  const closeMic = (): void => {
+    const open = mic.current
+    mic.current = undefined
+    if (open) { open.node.port.onmessage = null; open.node.disconnect(); open.stream.getTracks().forEach(track => track.stop()); void open.context.close() }
+  }
   const release = () => {
     const session = active.current
     active.current = undefined
-    if (session) { session.node.port.onmessage = null; session.node.disconnect(); session.stream.getTracks().forEach(track => track.stop()); void session.context.close() }
+    // Its frames go nowhere from here on. The microphone closes with it, unless a live conversation keeps it.
+    if (session) session.node.port.onmessage = null
+    if (!kept.current) closeMic()
     return session
   }
   const fail = (failure: unknown): void => {
@@ -71,7 +87,8 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   }
   useEffect(() => {
     alive.current = true
-    return () => { alive.current = false; const session = release(); if (session) void api?.cancel(session.id).catch(() => {}) }
+    // Leaving closes the microphone whoever kept it.
+    return () => { alive.current = false; kept.current = false; const session = release(); closeMic(); if (session) void api?.cancel(session.id).catch(() => {}) }
   }, [])
   const stop = async () => {
     const session = release()
@@ -111,29 +128,48 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
       await reading.current
       if (!going()) return
     }
+    // What this start opened and has not yet handed over: closed here if it goes no further.
     let stream: MediaStream | undefined
     let context: AudioContext | undefined
     let id: string | undefined
     let preparing = true
     const timer = window.setInterval(() => { void api.status().then(status => { if (going() && preparing) setState(`Getting speech ready, ${status.progress ?? 0}%`) }).catch(() => {}) }, 300)
+    const undo = (): void => { stream?.getTracks().forEach(track => track.stop()); if (context) void context.close(); stream = undefined; context = undefined }
     try {
-      // Permission is requested only after the person clicks. Downloads follow permission.
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true }, video: false })
-      if (!going()) { stream.getTracks().forEach(track => track.stop()); return }
+      // A microphone kept from the turn before is used as it is. One whose device went away is opened again.
+      if (mic.current !== undefined && mic.current.stream.getTracks().some(track => track.readyState === 'ended')) closeMic()
+      let open = mic.current
+      if (open === undefined) {
+        // Permission is requested only after the person clicks. Downloads follow permission.
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000, echoCancellation: true }, video: false })
+        if (!going()) return undo()
+      }
       await api.ready()
       preparing = false
       window.clearInterval(timer)
-      if (!going()) { stream.getTracks().forEach(track => track.stop()); return }
-      context = new AudioContext({ sampleRate: 16000 })
-      await context.audioWorklet.addModule(pcmWorkletUrl)
-      await context.resume()
+      if (!going()) return undo()
+      if (open === undefined && stream !== undefined) {
+        context = new AudioContext({ sampleRate: 16000 })
+        await context.audioWorklet.addModule(pcmWorkletUrl)
+        await context.resume()
+        if (!going()) return undo()
+        const made = new AudioWorkletNode(context, 'microphone-pcm')
+        context.createMediaStreamSource(stream).connect(made)
+        made.connect(context.destination) // The processor outputs silence.
+        open = { stream, context, node: made }
+        mic.current = open
+        // Handed over: from here the microphone is closed as a whole.
+        stream = undefined
+        context = undefined
+      }
       id = await api.start()
-      if (!going()) { await api.cancel(id); stream.getTracks().forEach(track => track.stop()); await context.close(); return }
-      const node = new AudioWorkletNode(context, 'microphone-pcm')
-      const session = { id, stream, context, node, queue: Promise.resolve(), dropped: false }
+      // Dropped meanwhile: whoever dropped it owns the state from here.
+      if (!going() || open === undefined) { await api.cancel(id); if (!kept.current) closeMic(); return }
+      // The microphone it was to record from was closed under it (the conversation ended): nothing is recorded.
+      if (mic.current !== open) { await api.cancel(id); busy.current = false; setState(''); return }
+      const node = open.node
+      const session = { id, node, queue: Promise.resolve(), dropped: false }
       active.current = session
-      context.createMediaStreamSource(stream).connect(node)
-      node.connect(context.destination) // The processor outputs silence.
       setState('Recording')
       let samples = 0
       node.port.onmessage = (event: MessageEvent<Float32Array>) => {
@@ -156,8 +192,9 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
         })
       }
     } catch (failure) {
-      stream?.getTracks().forEach(track => track.stop())
-      if (context) void context.close()
+      undo()
+      // A microphone that could not record is not kept: the next start opens it again.
+      if (run.current === mine && active.current === undefined) closeMic()
       if (id) void api.cancel(id)
       if (run.current === mine) busy.current = false
       if (going()) fail(failure)
@@ -178,5 +215,10 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     toggle: () => void start(),
     begin: () => { if (active.current === undefined && !busy.current) void start() },
     cancel,
+    keep: on => {
+      kept.current = on
+      // Nothing is recording: the microphone has no reason to stay open.
+      if (!on && active.current === undefined) closeMic()
+    },
   }
 }

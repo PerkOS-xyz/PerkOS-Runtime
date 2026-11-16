@@ -114,6 +114,10 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     if (state.phase === 'listening' && held.state === '' && held.error === '') held.begin()
   }, [state.phase, held.state, held.error])
 
+  // One microphone for the whole conversation: it stays open between turns, so the first words of a turn are not
+  // lost while one opens, and it closes when the conversation ends, however it ends.
+  useEffect(() => { held.keep(state.phase !== 'off') }, [state.phase])
+
   // Leaving the conversation ends it: nothing keeps talking. The dictation closes its own microphone.
   useEffect(() => () => { hush.current?.(); hush.current = undefined }, [])
 

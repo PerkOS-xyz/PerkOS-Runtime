@@ -75,11 +75,15 @@ function bridge() {
     remove: vi.fn(async () => {}),
   }
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: trackStop }] })) } })
-  vi.stubGlobal('AudioContext', class { audioWorklet = { addModule: async () => {} }; destination = {}; resume = async () => {}; close = async () => {}; createMediaStreamSource = () => ({ connect: () => {} }) })
+  // Each microphone the window opens: its one track, which a test may end as an unplugged device does.
+  const opened = []
+  const getUserMedia = vi.fn(async () => { const track = { stop: trackStop, readyState: 'live' }; opened.push(track); return { getTracks: () => [track] } })
+  const closed = vi.fn()
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
+  vi.stubGlobal('AudioContext', class { audioWorklet = { addModule: async () => {} }; destination = {}; resume = async () => {}; close = async () => { closed() }; createMediaStreamSource = () => ({ connect: () => {} }) })
   vi.stubGlobal('AudioWorkletNode', class { port = port; connect() {} disconnect() {} })
   window.runtimeSpeech = api
-  return { api, port, waiting, trackStop }
+  return { api, port, waiting, trackStop, getUserMedia, opened, closed }
 }
 
 async function held(run) {
@@ -158,3 +162,96 @@ it('drops a recording, waits for the one being read before the next, and stays q
     expect(api.cancel).toHaveBeenCalledWith('recording-3')
   })
 })
+
+it('keeps one microphone open across the recordings of a live conversation, and closes it when told or left', async () => {
+  const { api, port, waiting, trackStop, getUserMedia, opened, closed } = bridge()
+  await held(async (hold) => {
+    // By itself a dictation opens the microphone and closes it with the recording.
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Recording|')
+    await act(async () => { hold.dictation.cancel() })
+    expect([getUserMedia.mock.calls.length, trackStop.mock.calls.length, closed.mock.calls.length]).toEqual([1, 1, 1])
+
+    // Kept: the first turn opens it, and it stays open when that turn is read.
+    await act(async () => { hold.dictation.keep(true); hold.dictation.begin() })
+    await settle()
+    expect(getUserMedia).toHaveBeenCalledTimes(2)
+    await act(async () => { hold.dictation.toggle() })
+    await settle()
+    await act(async () => { waiting.stop[0]('First turn') })
+    await settle()
+    expect(hold.heard).toHaveBeenCalledExactlyOnceWith('First turn')
+    expect(trackStop).toHaveBeenCalledTimes(1)
+    // Between turns its frames go nowhere.
+    expect(port.onmessage).toBeNull()
+    // The second turn records from the same microphone, with no opening in between.
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Recording|')
+    expect(getUserMedia).toHaveBeenCalledTimes(2)
+    expect(api.start).toHaveBeenCalledTimes(3)
+    await act(async () => { port.onmessage({ data: new Float32Array(512) }) })
+    expect(api.pcm).toHaveBeenLastCalledWith('recording-3', expect.any(Float32Array))
+    await act(async () => { waiting.pcm[0].resolve(false) })
+    // Dropped while kept (he was written to instead): still open.
+    await act(async () => { hold.dictation.cancel() })
+    expect(trackStop).toHaveBeenCalledTimes(1)
+
+    // Its device went away between turns: the next turn opens a microphone again.
+    opened.at(-1).readyState = 'ended'
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(getUserMedia).toHaveBeenCalledTimes(3)
+    expect(trackStop).toHaveBeenCalledTimes(2)
+    expect(hold.shown()).toBe('Recording|')
+
+    // No longer kept while a turn records: it closes with that turn, not under it.
+    await act(async () => { hold.dictation.keep(false) })
+    expect(trackStop).toHaveBeenCalledTimes(2)
+    await act(async () => { hold.dictation.cancel() })
+    expect(trackStop).toHaveBeenCalledTimes(3)
+
+    // No longer kept while nothing records: it closes at once.
+    await act(async () => { hold.dictation.keep(true); hold.dictation.begin() })
+    await settle()
+    await act(async () => { hold.dictation.cancel() })
+    expect(trackStop).toHaveBeenCalledTimes(3)
+    await act(async () => { hold.dictation.keep(false) })
+    expect(trackStop).toHaveBeenCalledTimes(4)
+    expect(closed).toHaveBeenCalledTimes(4)
+
+    // Left while it is kept and idle: closed all the same.
+    await act(async () => { hold.dictation.keep(true); hold.dictation.begin() })
+    await settle()
+    await act(async () => { hold.dictation.cancel() })
+    expect(getUserMedia).toHaveBeenCalledTimes(5)
+    await hold.unmount()
+    expect(trackStop).toHaveBeenCalledTimes(5)
+  })
+})
+
+it('records nothing when the microphone is closed while a turn is still getting ready, and can start again', async () => {
+  const { api, trackStop, getUserMedia } = bridge()
+  await held(async (hold) => {
+    let ready
+    api.start.mockImplementationOnce(() => new Promise(resolve => { ready = resolve }))
+    await act(async () => { hold.dictation.keep(true); hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Getting speech ready|')
+    // The conversation ended meanwhile: its microphone closes, and the turn that was starting records nothing.
+    await act(async () => { hold.dictation.keep(false) })
+    expect(trackStop).toHaveBeenCalledTimes(1)
+    await act(async () => { ready('late') })
+    await settle()
+    expect(api.cancel).toHaveBeenCalledWith('late')
+    expect(hold.shown()).toBe('|')
+    expect(hold.failed).not.toHaveBeenCalled()
+    // Not stuck: the next dictation opens a microphone of its own.
+    await act(async () => { hold.dictation.begin() })
+    await settle()
+    expect(hold.shown()).toBe('Recording|')
+    expect(getUserMedia).toHaveBeenCalledTimes(2)
+  })
+})
+
