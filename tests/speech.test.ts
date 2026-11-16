@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,8 +7,8 @@ import { createHash } from 'node:crypto'
 import { Vad } from 'sherpa-onnx-node'
 import { PcmFrames, allowsMicrophone } from '../src/shared/speech'
 import { execFileSync } from 'node:child_process'
-import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from '../src/main/speech-core'
-import { downloadVerified } from '../src/main/core/download'
+import { DETECTOR_FILE, LARGE_SPEECH_FILES, SPEECH_FILES, SPEECH_MODELS, SpeechCut, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, vadConfig } from '../src/main/speech-core'
+import { downloadFromAny, downloadVerified } from '../src/main/core/download'
 
 // A mono PCM16 WAV from the model publisher. No microphone or network in tests.
 function fixture(): Float32Array {
@@ -83,9 +83,121 @@ describe('local dictation', () => {
     const detector = readFileSync(new URL('./fixtures/speech/silero_vad.onnx', import.meta.url))
     expect(createHash('sha256').update(detector).digest('hex')).toBe(SPEECH_FILES[3].sha256)
     expect(detector.length).toBe(SPEECH_FILES[3].bytes)
+    expect(DETECTOR_FILE).toBe(SPEECH_FILES[3])
   })
 
-  it.each(SPEECH_FILES)('refuses corrupt bytes from the actual $name pin', async file => {
+  it('keeps the large model pinned to the same reviewed bytes, wherever they come from', () => {
+    expect(LARGE_SPEECH_FILES.map(file => [file.name, file.sha256, file.bytes])).toEqual([
+      ['encoder.int8.onnx', '1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479', 652282294],
+      ['decoder.int8.onnx', '0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5', 11845274],
+      ['joiner.int8.onnx', 'cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98', 6355277],
+      ['tokens.txt', 'd58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d', 93939],
+    ])
+    for (const file of LARGE_SPEECH_FILES) {
+      expect(file.url).toBe(`https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/${file.name}`)
+      expect(file.ours).toBe(`https://api.perkos.xyz/downloads/voice/parakeet-tdt-0.6b-v3-int8/${file.name}`)
+    }
+    // Every file has its place on our own server, under the folder of its set.
+    expect(SPEECH_FILES.map(file => file.ours)).toEqual([
+      'https://api.perkos.xyz/downloads/voice/whisper-tiny-int8/tiny-encoder.int8.onnx',
+      'https://api.perkos.xyz/downloads/voice/whisper-tiny-int8/tiny-decoder.int8.onnx',
+      'https://api.perkos.xyz/downloads/voice/whisper-tiny-int8/tiny-tokens.txt',
+      'https://api.perkos.xyz/downloads/voice/silero-vad/silero_vad.onnx',
+    ])
+    // The small model keeps its files where every earlier version put them: nothing is downloaded twice.
+    expect(SPEECH_MODELS.small.folder).toBe('')
+    expect(SPEECH_MODELS.small.files).toEqual(SPEECH_FILES.slice(0, 3))
+    expect(SPEECH_MODELS.large.files).toBe(LARGE_SPEECH_FILES)
+    // The large one's license asks that its maker is credited where it is offered.
+    expect(SPEECH_MODELS.large.credit).toContain('NVIDIA')
+    expect(SPEECH_MODELS.large.credit).toContain('CC BY 4.0')
+  })
+
+  it('starts with the large model only where the computer has the memory, and the person can choose either', () => {
+    expect(speechModelFor(16)).toBe('large')
+    expect(speechModelFor(64)).toBe('large')
+    // A computer sold with 16 GB that reports a little less still counts; one with 8 or 12 does not.
+    expect(speechModelFor(15.6)).toBe('large')
+    expect(speechModelFor(15.4)).toBe('small')
+    expect(speechModelFor(8)).toBe('small')
+    expect(speechModelFor(8, 'large')).toBe('large')
+    expect(speechModelFor(64, 'small')).toBe('small')
+    // What was kept is not one of the models: the memory decides.
+    for (const kept of [undefined, '', 'huge', 'LARGE', 3, null, {}]) expect(speechModelFor(64, kept)).toBe('large')
+  })
+
+  it('hands each kind of model to the speech library its own way', () => {
+    const file = (name: string): string => `/models/${name}`
+    expect(recognizerConfig('large', file)).toEqual({
+      featConfig: { sampleRate: 16000, featureDim: 80 },
+      modelConfig: { transducer: { encoder: '/models/encoder.int8.onnx', decoder: '/models/decoder.int8.onnx', joiner: '/models/joiner.int8.onnx' }, tokens: '/models/tokens.txt', modelType: 'nemo_transducer', numThreads: 4, provider: 'cpu' },
+    })
+    expect(recognizerConfig('small', file)).toEqual({
+      featConfig: { sampleRate: 16000, featureDim: 80 },
+      modelConfig: { whisper: { encoder: '/models/tiny-encoder.int8.onnx', decoder: '/models/tiny-decoder.int8.onnx', language: '', task: 'transcribe' }, tokens: '/models/tiny-tokens.txt', numThreads: 2, provider: 'cpu' },
+    })
+  })
+
+  describe('a file that more than one place serves', () => {
+    const bytes = Buffer.from('the whole file, as its publisher made it')
+    const pin = createHash('sha256').update(bytes).digest('hex')
+    const places = ['https://ours.test/file', 'https://publisher.test/file']
+    const withFetch = async (answers: Record<string, (init: RequestInit) => Response | Promise<Response>>, work: (dest: string, asked: Array<[string, RequestInit]>) => Promise<void>): Promise<void> => {
+      const dir = mkdtempSync(join(tmpdir(), 'perkos-mirror-'))
+      const asked: Array<[string, RequestInit]> = []
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { asked.push([url, init]); return answers[url]!(init) })
+      try { await work(join(dir, 'file'), asked) } finally { vi.unstubAllGlobals(); rmSync(dir, { recursive: true, force: true }) }
+    }
+
+    it('comes from the first place when that one has it, and the second is not asked', async () => {
+      await withFetch({ [places[0]!]: () => new Response(bytes) }, async (dest, asked) => {
+        await downloadFromAny({ urls: places, sha256: pin }, dest)
+        expect(readFileSync(dest)).toEqual(bytes)
+        expect(asked.map(each => each[0])).toEqual([places[0]])
+      })
+    })
+
+    it('comes from the next place when the first does not answer, answers with an error, or sends other bytes', async () => {
+      const failures: Array<() => Response | Promise<Response>> = [() => Promise.reject(new TypeError('fetch failed')), () => new Response('gone', { status: 503 }), () => new Response('other bytes')]
+      for (const first of failures) {
+        await withFetch({ [places[0]!]: first, [places[1]!]: () => new Response(bytes) }, async (dest, asked) => {
+          await downloadFromAny({ urls: places, sha256: pin }, dest)
+          expect(readFileSync(dest)).toEqual(bytes)
+          expect(asked.map(each => each[0])).toEqual(places)
+        })
+      }
+    })
+
+    it('goes on at the next place from the bytes already kept, instead of starting over', async () => {
+      await withFetch({ [places[0]!]: () => new Response('gone', { status: 503 }), [places[1]!]: () => new Response(bytes.subarray(17), { status: 206 }) }, async (dest, asked) => {
+        // What an earlier try left behind, whichever place sent it.
+        writeFileSync(`${dest}.part`, bytes.subarray(0, 17))
+        await downloadFromAny({ urls: places, sha256: pin }, dest)
+        expect(readFileSync(dest)).toEqual(bytes)
+        expect(asked).toEqual(places.map(place => [place, { headers: { Range: 'bytes=17-' } }]))
+      })
+    })
+
+    it('says what the last place said when none has it, and leaves no file behind', async () => {
+      await withFetch({ [places[0]!]: () => new Response('gone', { status: 503 }), [places[1]!]: () => new Response('missing', { status: 404 }) }, async (dest, asked) => {
+        await expect(downloadFromAny({ urls: places, sha256: pin }, dest)).rejects.toThrow('The download failed with HTTP 404.')
+        expect(asked).toHaveLength(2)
+        expect(existsSync(dest)).toBe(false)
+      })
+      await expect(downloadFromAny({ urls: [], sha256: pin }, '/nowhere/file')).rejects.toThrow('This download has nowhere to come from.')
+    })
+
+    it('does not try the next place once the download was stopped', async () => {
+      const stop = new AbortController()
+      await withFetch({ [places[0]!]: () => { stop.abort(); return Promise.reject(new DOMException('This operation was aborted', 'AbortError')) }, [places[1]!]: () => new Response(bytes) }, async (dest, asked) => {
+        await expect(downloadFromAny({ urls: places, sha256: pin }, dest, () => {}, stop.signal)).rejects.toThrow('aborted')
+        expect(asked.map(each => each[0])).toEqual([places[0]])
+        expect(existsSync(dest)).toBe(false)
+      })
+    })
+  })
+
+  it.each([...SPEECH_FILES, ...LARGE_SPEECH_FILES])('refuses corrupt bytes from the actual $name pin', async file => {
     const dir = mkdtempSync(join(tmpdir(), 'perkos-speech-'))
     const fetch = vi.fn(async () => new Response('wrong bytes'))
     vi.stubGlobal('fetch', fetch)

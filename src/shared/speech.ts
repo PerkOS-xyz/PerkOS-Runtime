@@ -1,3 +1,32 @@
+/** The speech models a person can choose between: the large one hears much better and needs the memory for it. */
+export const SPEECH_MODEL_IDS = ['large', 'small'] as const
+export type SpeechModelId = (typeof SPEECH_MODEL_IDS)[number]
+
+/** One speech model as Settings shows it. */
+export interface SpeechModelStatus {
+  id: SpeechModelId
+  label: string
+  /** One sentence a person reads to choose. */
+  about: string
+  /** Who made it and under which license, shown beside it. */
+  credit: string
+  /** What it downloads, with the detector every model uses. */
+  bytes: number
+  installed: boolean
+}
+
+export interface SpeechStatus {
+  /** Of the model in use. */
+  installed: boolean
+  bytes: number
+  progress?: number
+  /** The model in use: the one chosen, else the one this computer's memory allows. */
+  model: SpeechModelId
+  /** The person chose it; otherwise the computer's memory did. */
+  chosen: boolean
+  models: SpeechModelStatus[]
+}
+
 /** Desktop only. Audio never enters the API shared with linked computers. */
 export interface SpeechApi {
   ready(): Promise<void>
@@ -5,7 +34,9 @@ export interface SpeechApi {
   pcm(id: string, samples: Float32Array): Promise<boolean>
   stop(id: string): Promise<string>
   cancel(id: string): Promise<void>
-  status(): Promise<{ installed: boolean; bytes: number; progress?: number }>
+  status(): Promise<SpeechStatus>
+  /** Use this model from the next dictation on. Its files download the first time it is used. */
+  choose(model: string): Promise<void>
   remove(): Promise<void>
   /**
    * Leave a line in the app's journal about a step of a conversation by voice, so that what went wrong can be read

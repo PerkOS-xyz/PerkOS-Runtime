@@ -1,13 +1,71 @@
 import type { OfflineRecognizer, Vad } from 'sherpa-onnx-node'
-import { PcmFrames } from '../shared/speech'
+import { PcmFrames, SPEECH_MODEL_IDS, type SpeechModelId } from '../shared/speech'
+
+/** Where PerkOS serves these files itself. Each file is asked for here first, then at its publisher's own address. */
+export const OUR_VOICE_FILES = 'https://api.perkos.xyz/downloads/voice'
 
 const base = 'https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c'
+/** The small model and the detector that tells when someone speaks. The detector is the last of them. */
 export const SPEECH_FILES = [
-  { name: 'tiny-encoder.int8.onnx', url: `${base}/tiny-encoder.int8.onnx`, sha256: 'd24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434', bytes: 12937772 },
-  { name: 'tiny-decoder.int8.onnx', url: `${base}/tiny-decoder.int8.onnx`, sha256: 'd2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925', bytes: 89855401 },
-  { name: 'tiny-tokens.txt', url: `${base}/tiny-tokens.txt`, sha256: 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126', bytes: 816730 },
-  { name: 'silero_vad.onnx', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', sha256: '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6', bytes: 643854 },
+  { name: 'tiny-encoder.int8.onnx', url: `${base}/tiny-encoder.int8.onnx`, ours: `${OUR_VOICE_FILES}/whisper-tiny-int8/tiny-encoder.int8.onnx`, sha256: 'd24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434', bytes: 12937772 },
+  { name: 'tiny-decoder.int8.onnx', url: `${base}/tiny-decoder.int8.onnx`, ours: `${OUR_VOICE_FILES}/whisper-tiny-int8/tiny-decoder.int8.onnx`, sha256: 'd2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925', bytes: 89855401 },
+  { name: 'tiny-tokens.txt', url: `${base}/tiny-tokens.txt`, ours: `${OUR_VOICE_FILES}/whisper-tiny-int8/tiny-tokens.txt`, sha256: 'b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126', bytes: 816730 },
+  { name: 'silero_vad.onnx', url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx', ours: `${OUR_VOICE_FILES}/silero-vad/silero_vad.onnx`, sha256: '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6', bytes: 643854 },
 ] as const
+
+const large = 'https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8'
+/** The large model: made only to turn speech into text, in 25 European languages, and it tells which one by itself. */
+export const LARGE_SPEECH_FILES = [
+  { name: 'encoder.int8.onnx', url: `${large}/encoder.int8.onnx`, ours: `${OUR_VOICE_FILES}/parakeet-tdt-0.6b-v3-int8/encoder.int8.onnx`, sha256: '1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479', bytes: 652282294 },
+  { name: 'decoder.int8.onnx', url: `${large}/decoder.int8.onnx`, ours: `${OUR_VOICE_FILES}/parakeet-tdt-0.6b-v3-int8/decoder.int8.onnx`, sha256: '0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5', bytes: 11845274 },
+  { name: 'joiner.int8.onnx', url: `${large}/joiner.int8.onnx`, ours: `${OUR_VOICE_FILES}/parakeet-tdt-0.6b-v3-int8/joiner.int8.onnx`, sha256: 'cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98', bytes: 6355277 },
+  { name: 'tokens.txt', url: `${large}/tokens.txt`, ours: `${OUR_VOICE_FILES}/parakeet-tdt-0.6b-v3-int8/tokens.txt`, sha256: 'd58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d', bytes: 93939 },
+] as const
+
+/** One file of a speech model, with the two places that serve it. */
+export type SpeechFile = (typeof SPEECH_FILES)[number] | (typeof LARGE_SPEECH_FILES)[number]
+
+/** The memory a computer needs before the large model is the one it starts with: it holds about 1 GB while it listens. */
+export const LARGE_MODEL_MEMORY_GB = 16
+
+export interface SpeechModel {
+  id: SpeechModelId
+  label: string
+  /** One sentence a person reads to choose. */
+  about: string
+  /** Who made it and under which license: the large one's license asks for the credit. */
+  credit: string
+  /** The folder, under the speech folder, its files are kept in; empty for the folder itself. */
+  folder: string
+  files: readonly SpeechFile[]
+}
+
+/** The detector, used with every model. */
+export const DETECTOR_FILE = SPEECH_FILES[3]
+
+export const SPEECH_MODELS: Readonly<Record<SpeechModelId, SpeechModel>> = {
+  large: { id: 'large', label: 'Large', about: 'Understands much better, in English, Spanish and 23 more languages, and tells which one is spoken. Uses about 1 GB of memory while it listens.', credit: 'Parakeet TDT 0.6b v3 by NVIDIA, CC BY 4.0', folder: 'large', files: LARGE_SPEECH_FILES },
+  // Its files stay where every earlier version of the app put them, so nothing is downloaded twice.
+  small: { id: 'small', label: 'Small', about: 'For a computer with little memory. It misses words, most of all in short sentences.', credit: 'Whisper tiny by OpenAI, MIT', folder: '', files: SPEECH_FILES.slice(0, 3) },
+}
+
+/**
+ * The speech model a computer uses: the one the person chose, else the large one where there is memory for it.
+ * @param memoryGb - the computer's memory.
+ * @param chosen - what the person chose in Settings, as it was kept; anything else counts as no choice.
+ */
+export function speechModelFor(memoryGb: number, chosen?: unknown): SpeechModelId {
+  const picked = SPEECH_MODEL_IDS.find(id => id === chosen)
+  // Rounded: a computer sold with 16 GB often reports a little less, the rest being held by its hardware.
+  return picked ?? (Math.round(memoryGb) >= LARGE_MODEL_MEMORY_GB ? 'large' : 'small')
+}
+
+/** @returns how a model's files are handed to the speech library, each kind of model its own way. */
+export function recognizerConfig(model: SpeechModelId, file: (name: string) => string): Record<string, unknown> {
+  const shared = { numThreads: 2, provider: 'cpu' }
+  if (model === 'large') return { featConfig: { sampleRate: 16000, featureDim: 80 }, modelConfig: { transducer: { encoder: file('encoder.int8.onnx'), decoder: file('decoder.int8.onnx'), joiner: file('joiner.int8.onnx') }, tokens: file('tokens.txt'), modelType: 'nemo_transducer', ...shared, numThreads: 4 } }
+  return { featConfig: { sampleRate: 16000, featureDim: 80 }, modelConfig: { whisper: { encoder: file('tiny-encoder.int8.onnx'), decoder: file('tiny-decoder.int8.onnx'), language: '', task: 'transcribe' }, tokens: file('tiny-tokens.txt'), ...shared } }
+}
 
 /** What this app uses of the speech library. */
 export interface SpeechLibrary {

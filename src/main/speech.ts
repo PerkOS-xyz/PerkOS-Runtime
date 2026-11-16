@@ -1,38 +1,68 @@
-import { type VoiceStep, voiceNote } from '../shared/speech'
-import { existsSync, rmSync } from 'node:fs'
+import { type SpeechModelId, type VoiceStep, SPEECH_MODEL_IDS, voiceNote } from '../shared/speech'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { totalmem } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { ipcMain, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
-import { downloadVerified } from './core/download'
-import { SPEECH_FILES, SpeechCut, microphoneFrame, speechLibrary, vadConfig } from './speech-core'
+import { downloadFromAny } from './core/download'
+import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, vadConfig } from './speech-core'
 
 /**
  * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
+ * @param memoryGb - this computer's memory, which decides the speech model until the person chooses one.
  */
-export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean, journal?: (step: VoiceStep, detail: Record<string, string | number | boolean>) => void): () => void {
+export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean, journal?: (step: VoiceStep, detail: Record<string, string | number | boolean>) => void, memoryGb = totalmem() / 2 ** 30): () => void {
   const dir = join(dataDir, 'speech')
-  const bytes = SPEECH_FILES.reduce((sum, file) => sum + file.bytes, 0)
+  // What the person chose is kept beside the models, not among them: removing the models does not forget it.
+  const choice = join(dataDir, 'speech-model')
+  const chosen = (): string | undefined => { try { return readFileSync(choice, 'utf8').trim() } catch { return undefined } }
+  const using = (): SpeechModelId => speechModelFor(memoryGb, chosen())
+  const place = (model: SpeechModelId, name: string): string => join(dir, SPEECH_MODELS[model].folder, name)
+  /** Every file a model needs, each with where it is kept: its own, then the detector all of them use. */
+  const needs = (model: SpeechModelId): Array<{ file: SpeechFile; at: string }> => [...SPEECH_MODELS[model].files.map(file => ({ file, at: place(model, file.name) })), { file: DETECTOR_FILE, at: join(dir, DETECTOR_FILE.name) }]
+  const size = (model: SpeechModelId): number => needs(model).reduce((sum, each) => sum + each.file.bytes, 0)
+  const installed = (model: SpeechModelId): boolean => needs(model).every(each => existsSync(each.at))
   let progress: number | undefined
   let preparing: Promise<void> | undefined
   let recognizer: OfflineRecognizer | undefined
+  /** The model the recognizer was made from: another one chosen since means it is made again. */
+  let loaded: SpeechModelId | undefined
   let recording: { id: string; cut: SpeechCut; started: number } | undefined
   let decoding = false
   const controller = new AbortController()
   const api: SpeechApi = {
-    status: async () => ({ installed: SPEECH_FILES.every(file => existsSync(join(dir, file.name))), bytes, ...(progress === undefined ? {} : { progress }) }),
+    status: async () => {
+      const model = using()
+      return {
+        installed: installed(model), bytes: size(model), ...(progress === undefined ? {} : { progress }), model, chosen: SPEECH_MODEL_IDS.some(id => id === chosen()),
+        models: SPEECH_MODEL_IDS.map(id => ({ id, label: SPEECH_MODELS[id].label, about: SPEECH_MODELS[id].about, credit: SPEECH_MODELS[id].credit, bytes: size(id), installed: installed(id) })),
+      }
+    },
+    choose: async model => {
+      const id = SPEECH_MODEL_IDS.find(each => each === model)
+      if (id === undefined) throw new Error('That is not a speech model this app has.')
+      if (preparing || recording || decoding) throw new Error('Wait for speech to finish before changing the model.')
+      mkdirSync(dataDir, { recursive: true })
+      writeFileSync(choice, id)
+    },
     ready: async () => {
       if (preparing) return preparing
       preparing = (async () => {
+        const model = using()
+        const bytes = size(model)
         let complete = 0
         try {
-          for (const file of SPEECH_FILES) {
-            await downloadVerified(file, join(dir, file.name), done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, controller.signal)
+          for (const { file, at } of needs(model)) {
+            // Our own server first, then the publisher's address: the same bytes, held to the same pin.
+            await downloadFromAny({ urls: [file.ours, file.url], sha256: file.sha256 }, at, done => { progress = Math.min(99, Math.floor(100 * (complete + done) / bytes)) }, controller.signal)
             complete += file.bytes
           }
+          if (loaded !== model) recognizer = undefined
           const native = speechLibrary(await import('sherpa-onnx-node'))
-          recognizer ??= await native.OfflineRecognizer.createAsync({ featConfig: { sampleRate: 16000, featureDim: 80 }, modelConfig: { whisper: { encoder: join(dir, SPEECH_FILES[0].name), decoder: join(dir, SPEECH_FILES[1].name), language: '', task: 'transcribe' }, tokens: join(dir, 'tiny-tokens.txt'), numThreads: 2, provider: 'cpu' } })
+          recognizer ??= await native.OfflineRecognizer.createAsync(recognizerConfig(model, name => place(model, name)))
+          loaded = model
         } finally { progress = undefined; preparing = undefined }
       })()
       return preparing
@@ -41,7 +71,7 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
       const { Vad } = speechLibrary(await import('sherpa-onnx-node'))
       if (!recognizer || preparing || recording || decoding) throw new Error('Speech is not ready or another dictation is active.')
       const id = randomUUID()
-      recording = { id, cut: new SpeechCut(new Vad(vadConfig(join(dir, 'silero_vad.onnx')), 65)), started: performance.now() }
+      recording = { id, cut: new SpeechCut(new Vad(vadConfig(join(dir, DETECTOR_FILE.name)), 65)), started: performance.now() }
       return id
     },
     pcm: async (id, samples) => {
@@ -73,6 +103,7 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     remove: async () => {
       if (preparing || recording || decoding) throw new Error('Wait for speech to finish before removing the model.')
       recognizer = undefined
+      loaded = undefined
       rmSync(dir, { recursive: true, force: true })
     },
   }

@@ -18,6 +18,12 @@ export interface PinnedFile {
   readonly sha256: string
 }
 
+/** One file that more than one place serves, byte for byte the same: the places are asked in order. */
+export interface MirroredFile {
+  readonly urls: readonly string[]
+  readonly sha256: string
+}
+
 /** Bytes received so far and the total when the server reports it. */
 export type DownloadProgress = (done: number, total: number | undefined) => void
 
@@ -85,3 +91,24 @@ export async function downloadVerified(file: PinnedFile, dest: string, onProgres
   }
   renameSync(part, dest)
 }
+
+/**
+ * Download a file that several places serve, asking them in order until one gives the whole file. Whichever
+ * answers, the file is accepted only when it matches the pin, so it does not matter which place it came from. What
+ * one place already sent is kept, and the next place goes on from there.
+ * @throws what the last place said, when none of them gave the file. An aborted download is not tried elsewhere.
+ */
+export async function downloadFromAny(file: MirroredFile, dest: string, onProgress: DownloadProgress = () => {}, signal?: AbortSignal): Promise<void> {
+  if (file.urls.length === 0) throw new Error('This download has nowhere to come from.')
+  let last: unknown
+  for (const url of file.urls) {
+    try {
+      return await downloadVerified({ url, sha256: file.sha256 }, dest, onProgress, signal)
+    } catch (failure) {
+      if (signal?.aborted === true) throw failure
+      last = failure
+    }
+  }
+  throw last
+}
+
