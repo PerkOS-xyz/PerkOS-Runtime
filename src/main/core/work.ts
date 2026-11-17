@@ -214,7 +214,7 @@ export class Work extends Service {
   private readonly merging = new Set<string>()
   /** Merges on this computer, one after another: two at once move the default branch under each other. */
   private mergeLine: Promise<unknown> = Promise.resolve()
-  private readonly github: typeof hostGithub
+  readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
   private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()

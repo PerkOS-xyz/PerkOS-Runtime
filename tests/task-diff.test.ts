@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -157,10 +157,11 @@ describe('saved task versions', () => {
 let repo: string
 let task: Task
 let head: string
+let reader: typeof import('../src/main/core/git').hostGithub
+const versions = (value: Task, folder?: string) => gitTaskVersions(value, folder, reader)
 const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
 const github = (sha: string) => {
-  writeFileSync(cli.gh, `#!/bin/sh\necho '${JSON.stringify({ state: 'MERGED', headRefOid: sha })}'\n`)
-  chmodSync(cli.gh, 0o755)
+  reader = async () => JSON.stringify({ merged: true, head: { sha } })
 }
 beforeEach(() => {
   repo = mkdtempSync(join(tmpdir(), 'task-diff-'))
@@ -182,7 +183,7 @@ beforeEach(() => {
 afterEach(() => rmSync(repo, { recursive: true, force: true }))
 
 it('shows reviewed and merged trees as the same after folder removal', async () => {
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   expect(result.reviewedAndMerged).toBe('same')
   for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
     const version = result.versions.find(version => version.name === name)!
@@ -197,7 +198,7 @@ it('compares the reviewed tree directly with changed merged work', async () => {
   writeFileSync(join(repo, 'file.txt'), 'merged later\n')
   git('add', 'file.txt'); git('commit', '-qm', 'Later change')
   github(git('rev-parse', 'HEAD'))
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   expect(result.reviewedAndMerged).toBe('different')
   const comparison = result.versions.find(version => version.name === 'Compare reviewed with merged')!
   expect(comparison.comparedWith).toBe('What the reviewer saw')
@@ -207,7 +208,7 @@ it('compares the reviewed tree directly with changed merged work', async () => {
 
 it('gives a missing commit its own reason and still offers other versions', async () => {
   task.approvedHead = 'f'.repeat(40)
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   expect(result.versions.find(version => version.name === 'What was approved')?.reason).toContain('no longer available')
   expect(result.reviewedAndMerged).toBe('same')
 })
@@ -215,23 +216,22 @@ it('gives a missing commit its own reason and still offers other versions', asyn
 it('distinguishes a task that never had a folder', async () => {
   delete task.worktree
   delete task.branch
-  expect((await gitTaskVersions(task, repo)).versions.at(-1)?.reason).toBe('This task has no folder yet.')
+  expect((await versions(task, repo)).versions.at(-1)?.reason).toBe('This task has no folder yet.')
 })
 
 it('keeps local versions available when GitHub cannot be reached', async () => {
-  writeFileSync(cli.gh, '#!/bin/sh\necho "GitHub is offline" >&2\nexit 1\n')
-  const result = await gitTaskVersions(task, repo)
+  reader = async () => { throw new Error('GitHub is offline') }
+  const result = await versions(task, repo)
   expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub is offline')
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
 })
 
 it('bounds a stalled GitHub read and still returns saved versions', async () => {
-  // Ignore the ordinary execFile timeout signal and leave a child holding
-  // stdout open: returning must depend on aborting the read, not process exit.
-  writeFileSync(cli.gh, '#!/bin/sh\ntrap "" TERM\nsleep 3 &\nwait\n')
-  const started = Date.now()
-  const result = await gitTaskVersions(task, repo)
-  expect(Date.now() - started).toBeLessThan(3_000)
+  reader = () => new Promise(() => {})
+  // Time only the network read; local git work can take longer under load.
+  const timeout = vi.spyOn(globalThis, 'setTimeout')
+  const result = await versions(task, repo)
+  expect(timeout).toHaveBeenCalledWith(expect.any(Function), 1_500)
   expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub could not read the merged version')
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
   expect(result.versions.find(version => version.name === 'What was approved')?.files[0]?.diff).toContain('+reviewed')
@@ -239,13 +239,13 @@ it('bounds a stalled GitHub read and still returns saved versions', async () => 
 
 it('recognizes a cleaned-up folder when the task no longer carries its path', async () => {
   delete task.worktree
-  expect((await gitTaskVersions(task, repo)).versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+  expect((await versions(task, repo)).versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
 })
 
 it('keeps the immutable starting commit when the base branch moves', async () => {
   git('config', 'branch.task.perkos-start', git('rev-parse', 'HEAD~1'))
   git('config', 'branch.task.perkos-base', 'HEAD')
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
 })
 
@@ -253,20 +253,20 @@ it('offers the current folder including uncommitted and new files', async () => 
   task.worktree = repo
   writeFileSync(join(repo, 'file.txt'), 'current work\n')
   writeFileSync(join(repo, 'new.txt'), 'new work\n')
-  const current = (await gitTaskVersions(task, repo)).versions.at(-1)!
+  const current = (await versions(task, repo)).versions.at(-1)!
   expect(current.reason).toBeUndefined()
   expect(current.files.find(file => file.path === 'file.txt')?.diff).toContain('+current work')
   expect(current.files.find(file => file.path === 'new.txt')?.diff).toContain('+new work')
 })
 
 it('gives a folder-less project the never-started sentence', async () => {
-  const result = await gitTaskVersions({ id: 'new', projectId: 'plain', status: 'Done' } as Task)
+  const result = await versions({ id: 'new', projectId: 'plain', status: 'Done' } as Task)
   expect(result.versions.at(-1)?.reason).toBe('This task has no folder yet.')
 })
 
 it('reads the reviewed tree in Review before the task is approved', async () => {
   delete task.approvedHead
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   expect(result.versions[0]?.reason).toBeUndefined()
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
   expect(result.versions.find(version => version.name === 'What was approved')?.reason).toContain('not recorded')
@@ -284,7 +284,7 @@ it('uses the immutable start when a later squash repeats the reviewed tree and o
   writeFileSync(join(repo, 'later.txt'), 'unrelated main work\n')
   git('add', 'later.txt'); git('commit', '-qm', 'Later main work')
   git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
-  const result = await gitTaskVersions(task, repo)
+  const result = await versions(task, repo)
   for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
     const version = result.versions.find(item => item.name === name)!
     expect(version.reason).toBeUndefined()
@@ -293,4 +293,26 @@ it('uses the immutable start when a later squash repeats the reviewed tree and o
     expect(version.comparedWith).toContain(base.slice(0, 12))
   }
 })
+})
+
+it('excludes main work merged into the task before review', async () => {
+  const start = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task')
+  git(repo, 'config', 'branch.task.perkos-start', start)
+  git(repo, 'config', 'branch.task.perkos-base', 'main')
+  write('task.txt', 'task work\n')
+  git(repo, 'add', 'task.txt'); git(repo, 'commit', '-qm', 'Task')
+  git(repo, 'switch', '-q', 'main')
+  write('other.txt', 'main work\n')
+  git(repo, 'add', 'other.txt'); git(repo, 'commit', '-qm', 'Main')
+  git(repo, 'switch', '-q', 'task')
+  git(repo, 'merge', '--no-edit', 'main')
+  const head = git(repo, 'rev-parse', 'HEAD')
+  const value = { ...task(), branch: 'task', approvedHead: head, pr: 'https://github.com/test/repo/pull/1',
+    reviews: [{ state: 'approved', tree: git(repo, 'rev-parse', 'HEAD^{tree}') }] } as Task
+  const result = await gitTaskVersions(value, repo, async () => JSON.stringify({ merged: true, head: { sha: head } }))
+  for (const version of result.versions) {
+    expect(version.reason).toBeUndefined()
+    expect(version.files.map(file => file.path)).toEqual(['task.txt'])
+  }
 })

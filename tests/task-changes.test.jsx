@@ -99,3 +99,14 @@ it('starts with the current files while work is in progress', async () => {
   expect(container.querySelector('select').selectedOptions[0].textContent).toBe('Now in the folder')
   expect(container.querySelector('pre').textContent).toContain('+first')
 })
+
+it('shows the no-folder sentence even when saved versions are offered', async () => {
+  diff.mockResolvedValueOnce({ ...answer, files: [], reason: 'no-folder', message: 'This task has no folder yet.',
+    versions: [
+      { name: 'What the reviewer saw', comparedWith: 'Unavailable', files: [], omitted: [], reason: 'The repository folder is unavailable on this computer.' },
+      { name: 'Now in the folder', comparedWith: 'Unavailable', files: [], omitted: [], reason: 'This task has no folder yet.' },
+    ] })
+  await act(async () => root.render(<TaskChanges taskId="new-task" />))
+  await click('Show the changes')
+  expect([...container.querySelectorAll('[role="status"]')].some(node => node.textContent === 'This task has no folder yet.')).toBe(true)
+})

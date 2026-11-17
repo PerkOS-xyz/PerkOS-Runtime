@@ -193,7 +193,8 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
         {diff.versions.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
       </select></label>}
       {version && <p className="field-hint">Compared with: {version.comparedWith}</p>}
-      {version ? <p role="status">{version.reason ? version.name + ': ' + version.reason : version.files.length === 0 ? 'No file changed.' : ''}</p> : diff.message && <p role="status">{diff.message}</p>}
+      {diff.message && <p role="status">{diff.message}</p>}
+      {version ? <p role="status">{version.reason ? version.name + ': ' + version.reason : version.files.length === 0 ? 'No file changed.' : ''}</p> : null}
       {files.length > 0 && <div className="changes-browser">
         <nav aria-label="Changed files">{files.map(each => <button type="button" key={each.path} aria-pressed={file?.path === each.path} onClick={() => setSelected(each.path)}>
           <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
