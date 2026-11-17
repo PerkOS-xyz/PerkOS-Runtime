@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, readFile, writeFile, rm, chmod } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { Work } from '../src/main/core/work'
@@ -13,9 +13,8 @@ afterEach(async () => {
   await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true })))
 })
 
-async function setup(lockChanged = false, computerBusy?: () => boolean) {
+async function repository(lockChanged: boolean) {
   const root = await mkdtemp(join(tmpdir(), 'perkos-updater-test-'))
-  folders.push(root)
   const git = (...args: string[]) => runUpdateCommand(root, 'git', args)
   await git('init', '-b', 'main')
   await git('config', 'user.email', 'test@example.com')
@@ -39,6 +38,27 @@ async function setup(lockChanged = false, computerBusy?: () => boolean) {
   await mkdir(join(root, 'out'))
   await writeFile(join(root, 'out/version'), 'old')
   await mkdir(join(root, 'node_modules'))
+  return { root, old, target }
+}
+
+const repositories = new Map<boolean, Awaited<ReturnType<typeof repository>>>()
+beforeAll(async () => {
+  // Prepare immutable origins once, avoiding 15 setup commands per test.
+  // Each test still exercises real Git in its own private checkout.
+  for (const changed of [false, true]) repositories.set(changed, await repository(changed))
+})
+afterAll(async () => {
+  await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
+})
+
+async function setup(lockChanged = false, computerBusy?: () => boolean) {
+  const source = repositories.get(lockChanged)!
+  const root = await mkdtemp(join(tmpdir(), 'perkos-updater-test-'))
+  folders.push(root)
+  await cp(source.root, root, { recursive: true })
+  // origin points to the immutable template's bare repo; local state is private.
+  const { old, target } = source
+  const git = (...args: string[]) => runUpdateCommand(root, 'git', args)
   let busy = false
   let failBuild = false
   const relaunch = vi.fn()
@@ -173,6 +193,8 @@ describe('idle source updates', () => {
     expect(f.log.mock.calls.filter(([event]) => event === 'update.start')).toHaveLength(1)
   })
   it('waits through a local agent queue, including the gap after its first task finishes', async () => {
+    // Catch a clock leaking from a preceding policy test before Work starts.
+    expect(vi.isMockFunction(Date.now)).toBe(false)
     const ctx = new Context()
     // Work's reservations exist before startNext awaits the dispatch check.
     const dataDir = await mkdtemp(join(tmpdir(), 'perkos-queue-test-'))
@@ -197,6 +219,7 @@ describe('idle source updates', () => {
       expect(f.relaunch).toHaveBeenCalledOnce()
     } finally {
       runs.clear()
+      vi.mocked(Date.now).mockRestore()
       await ctx.fiber.dispose()
     }
   })
