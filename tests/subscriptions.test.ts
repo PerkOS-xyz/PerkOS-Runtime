@@ -120,6 +120,29 @@ it('checks every fifteen minutes and polls quickly only during a requested login
   }
 })
 
+it('does not retry an account probe that finishes after disposal', async () => {
+  fakeCli('closing-account', 'exit 0')
+  const signedIn = { signedIn: true, detail: '', models: [], defaultModel: '' }
+  let resolveProbe!: (account: typeof signedIn) => void
+  const pending = new Promise<typeof signedIn>(resolve => { resolveProbe = resolve })
+  const account = vi.fn().mockResolvedValue(signedIn)
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'closing-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    account.mockReturnValueOnce(pending)
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    expect(account).toHaveBeenCalledTimes(2)
+    await ctx.fiber.dispose()
+    resolveProbe({ ...signedIn, signedIn: false })
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(account).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
 async function answer(ctx: Context, id: string, model = ''): Promise<string> {
   let text = ''
   const chunks: AsyncIterable<RuntimeChunk> = ctx.runtimes.get(id)?.chat({

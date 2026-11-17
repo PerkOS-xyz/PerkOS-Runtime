@@ -188,6 +188,7 @@ const TEST_TIMEOUT_MS = 90_000
 class SubscriptionRuntime implements BotRuntime {
   readonly id: string
   readonly worksInFolders: boolean
+  private stopped = false
   private cached: { at: number; account: Account } | undefined
   private modelCatalog: RuntimeModel[] = []
   private catalogReading: Promise<void> | undefined
@@ -282,7 +283,9 @@ class SubscriptionRuntime implements BotRuntime {
     if (this.vendor.modelCatalog === undefined) return
     void this.refreshCatalog()
     this.catalogTimer = setInterval(() => {
-      void this.refreshCatalog().then(this.onChange)
+      void this.refreshCatalog().then(() => {
+        if (!this.stopped) this.onChange()
+      }).catch(console.error)
     }, MODEL_CATALOG_INTERVAL_MS).unref()
   }
 
@@ -291,7 +294,7 @@ class SubscriptionRuntime implements BotRuntime {
     this.accountTimer = setInterval(() => {
       const binary = findCli(this.vendor.binary)
       if (binary !== undefined && this.login === undefined && !this.updating) {
-        void this.account(binary, true).then(this.onChange)
+        void this.recheckAccount(binary)
       } else {
         this.onChange()
       }
@@ -324,7 +327,19 @@ class SubscriptionRuntime implements BotRuntime {
     return windows !== undefined && Object.hasOwn(windows, model) ? windows[model] : undefined
   }
 
+  private async recheckAccount(binary: string): Promise<void> {
+    const round = this.switched
+    try {
+      await this.account(binary, true)
+      if (!this.stopped && round === this.switched) this.onChange()
+    } catch (error) {
+      console.error(error)
+    }
+  }
+
   private async account(binary: string, force = false): Promise<Account> {
+    const unavailable = { signedIn: false, detail: '', models: [], defaultModel: '' }
+    if (this.stopped) return this.cached?.account ?? unavailable
     // Model views explicitly request fresh checks; background readers reuse the account.
     if (!force && this.cached !== undefined && Date.now() - this.cached.at < ACCOUNT_TTL_MS) return this.cached.account
     // Which sign-in this read is of. One that ends after the person moved the agents to the other sign-in says
@@ -333,7 +348,7 @@ class SubscriptionRuntime implements BotRuntime {
     const reading = this.accountReading ?? (this.accountReading = (async () => {
       const previous = this.cached?.account
       const keep = (account: Account): Account => {
-        if (round === this.switched) {
+        if (!this.stopped && round === this.switched) {
           this.cached = { at: Date.now(), account }
           if (this.accountTimer !== undefined) this.scheduleAccountCheck()
         }
@@ -341,21 +356,22 @@ class SubscriptionRuntime implements BotRuntime {
       }
       try {
         let account = await this.vendor.account(binary, this.env(), false)
-        if (previous?.signedIn && !account.signedIn) {
+        if (!this.stopped && previous?.signedIn && !account.signedIn) {
           for (let retry = 0; retry < 2 && !account.signedIn && round === this.switched; retry++) {
             await new Promise(resolve => setTimeout(resolve, 2_000))
+            if (this.stopped || round !== this.switched) break
             account = await this.vendor.account(binary, this.env(), false)
           }
         }
         return keep(account)
       } catch {
         // A failed probe says nothing about whether the person is signed in.
-        return keep(previous ?? { signedIn: false, detail: '', models: [], defaultModel: '' })
+        return keep(previous ?? unavailable)
       }
     })())
     let account: Account
     try { account = await reading } finally { if (this.accountReading === reading) this.accountReading = undefined }
-    return round === this.switched ? account : this.account(binary)
+    return this.stopped || round === this.switched ? account : this.account(binary)
   }
 
   /** The card, with what a console with no window needs to say: installed, signed in, connected, and how to sign in. */
@@ -551,11 +567,12 @@ class SubscriptionRuntime implements BotRuntime {
     this.login = child
     // Fast checks belong only to a login the person started, and stop with it.
     this.loginTimer = setInterval(() => {
-      void this.account(binary, true).then(this.onChange)
+      void this.recheckAccount(binary)
     }, 5_000).unref()
     let output = ''
     let opened = false
     const read = (chunk: Buffer): void => {
+      if (this.login !== child) return
       output = (output + chunk.toString('utf8')).slice(-8000)
       const prompt = readLogin(output, this.vendor.loginHosts)
       if (prompt.url === this.prompt.url && prompt.code === this.prompt.code) return
@@ -615,12 +632,15 @@ class SubscriptionRuntime implements BotRuntime {
 
   /** Stop scheduled refreshes, rest notices, and pending sign-in when the plugin unloads. */
   stop(): void {
+    this.stopped = true
     clearInterval(this.loginTimer)
     clearInterval(this.accountTimer)
     this.accountTimer = undefined
     clearInterval(this.catalogTimer)
     clearTimeout(this.rested)
-    this.login?.kill()
+    const child = this.login
+    this.login = undefined
+    child?.kill()
   }
 
   /**
@@ -707,7 +727,7 @@ class SubscriptionRuntime implements BotRuntime {
       if (signedOut(message)) {
         if (round === this.switched) {
           this.lapsed = true
-          void this.account(binary, true).then(this.onChange)
+          void this.recheckAccount(binary)
         }
         throw new Error(`${this.vendor.label} on ${this.here()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
       }
@@ -841,7 +861,7 @@ export function apply(ctx: Context, config: Config): void {
   for (const vendor of vendors) {
     let active = true
     const runtime = new SubscriptionRuntime(vendor, workspace, () => {
-      if (active) void ctx.runtimes.refresh(vendor.id)
+      if (active) void ctx.runtimes.refresh(vendor.id).catch(console.error)
     }, config.openUrl, connected, join(config.dataDir, 'accounts'), () => ctx.get('nodes')?.self().name ?? computerName())
     ctx.effect(() => {
       runtime.start()
