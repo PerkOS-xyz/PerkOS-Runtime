@@ -506,7 +506,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       Object.assign(context, saved)
       try {
         if (!task.worktree || statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
-          return { ...context, reason: task.worktree || task.branch ? 'missing-folder' : 'no-folder', message: task.worktree || task.branch ? 'The task’s folder no longer exists.' : 'This task has no folder yet.' } satisfies TaskDiff
+          return { ...context, reason: task.worktree || task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'missing-folder' : 'no-folder', message: task.worktree || task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'The task’s folder no longer exists.' : 'This task has no folder yet.' } satisfies TaskDiff
         }
         const result = current
         if (!result) throw new Error(versions.versions.at(-1)?.reason ?? 'The task folder could not be read.')

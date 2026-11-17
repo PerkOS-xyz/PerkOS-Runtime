@@ -262,6 +262,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  diffStart?: string
+  diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
   /** Runs in a row that failed. */

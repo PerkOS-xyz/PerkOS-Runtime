@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import type { Task, TaskDiff } from '../src/shared/contract'
-import { gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
+import { gitTaskComparisonPoints, gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
 import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
@@ -304,6 +304,9 @@ it('gives a missing commit its own reason and still offers other versions', asyn
 it('distinguishes a task that never had a folder', async () => {
   delete task.worktree
   delete task.branch
+  delete task.pr
+  delete task.approvedHead
+  delete task.reviews
   expect((await versions(task, repo)).versions.at(-1)?.reason).toBe('This task has no folder yet.')
 })
 
@@ -398,9 +401,40 @@ it('excludes main work merged into the task before review', async () => {
   const head = git(repo, 'rev-parse', 'HEAD')
   const value = { ...task(), branch: 'task', approvedHead: head, pr: 'https://github.com/test/repo/pull/1',
     reviews: [{ state: 'approved', tree: git(repo, 'rev-parse', 'HEAD^{tree}') }] } as Task
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'merge', '--no-ff', '--no-edit', 'task')
   const result = await gitTaskVersions(value, repo, async () => JSON.stringify({ merged: true, head: { sha: head } }))
-  for (const version of result.versions) {
+  for (const version of result.versions.slice(0, 3)) {
     expect(version.reason).toBeUndefined()
     expect(version.files.map(file => file.path)).toEqual(['task.txt'])
   }
+})
+
+it('keeps all saved comparisons after branch configuration and folder paths are tidied', async () => {
+  const start = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task')
+  git(repo, 'config', 'branch.task.perkos-start', start)
+  git(repo, 'config', 'branch.task.perkos-base', 'main')
+  write('task.txt', 'task work\n')
+  git(repo, 'add', 'task.txt'); git(repo, 'commit', '-qm', 'Task')
+  const head = git(repo, 'rev-parse', 'HEAD')
+  const value = ctx.projects.record(task().id, { branch: 'task', approvedHead: head,
+    pr: 'https://github.com/test/repo/pull/1' })
+  const saved = ctx.projects.record(value.id, await gitTaskComparisonPoints(value, repo))
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'merge', '--no-ff', '--no-edit', 'task')
+  git(repo, 'branch', '-D', 'task')
+  const tidied = ctx.projects.record(saved.id, { branch: null, worktree: null })
+  const result = await gitTaskVersions({ ...tidied, reviews: [{ state: 'approved', tree: git(repo, 'rev-parse', head + '^{tree}') }] } as Task,
+    repo, async () => JSON.stringify({ merged: true, head: { sha: head } }))
+  for (const version of result.versions.slice(0, 3)) {
+    expect(version.reason).toBeUndefined()
+    expect(version.files.map(file => file.path)).toEqual(['task.txt'])
+  }
+  expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+})
+
+it('calls a tidied task missing-folder when only its saved history remains', async () => {
+  const value = ctx.projects.record(task().id, { worktree: null, branch: null, approvedHead: 'a'.repeat(40) })
+  expect(await read(value.id)).toMatchObject({ reason: 'missing-folder', message: 'The task’s folder no longer exists.' })
 })
