@@ -2631,3 +2631,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 @media (min-width: 721px) {
   .app[data-rail-minimized='true'] .rail-team-badge { display: block; position: absolute; top: 0; right: 0; padding: 0 3px; border-radius: 6px; background: var(--surface); color: var(--ember-soft); font-size: 9px; }
 }
+
+.board-card-open { background: none; border: 0; padding: 0; color: inherit; text-align: left; cursor: pointer; border-radius: 0; }
+.board-card-footer { display: flex; align-items: center; gap: 8px; }
+.board-card-footer > .board-card-foot { flex: 1; min-width: 0; }
+.board-card-approve { flex: none; margin-left: auto; padding: 5px; display: inline-flex; }
