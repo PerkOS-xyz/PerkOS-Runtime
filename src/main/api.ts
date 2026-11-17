@@ -431,6 +431,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
+    'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
     'tasks.sendBack': (id, note) => {
       ctx.projects.decide(text(id, 'task'), {})
       return onOwner(id, 'tasks.sendBack', [text(note, 'note')], taskId => ctx.work.sendBack(taskId, text(note, 'note'), 'person', by))
