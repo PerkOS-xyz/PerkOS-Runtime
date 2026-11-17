@@ -1,3 +1,4 @@
+import { checkLine } from './check-line'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
  * planning them. A started task goes to In progress, its agent works on it
@@ -374,10 +375,18 @@ export class Work extends Service {
     return run
   }
 
-  /** What a merge reports as it goes: each try that gave way to another, and what a failed check printed. */
+  private readonly mergeCheckStops = new Map<string, AbortController>()
+
+  /** What a merge reports while waiting, running checks, or retrying. */
   private mergeOptions(task: Task): MergeOptions {
+    const controller = new AbortController()
     const about = { taskId: task.id, taskCode: task.code, projectId: task.projectId }
     return {
+      checkTurn: {
+        code: task.code ?? task.id, signal: controller.signal, log: this.ctx.get('log'), fields: about,
+        waiting: code => { this.mergeCheckStops.set(task.id, controller); this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` }) },
+        ready: () => { this.mergeCheckStops.delete(task.id); this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' }) },
+      },
       retried: (reason, attempt) => this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } }),
       failed: checks => {
         const output = checks.map(check => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(check.note ?? '').slice(-2_000)}`).join('\n\n').slice(-4_000)
@@ -429,6 +438,8 @@ export class Work extends Service {
    * @param by - who stops it, for the journal.
    */
   stop(taskId: string, by?: Initiator): void {
+    this.mergeCheckStops.get(taskId)?.abort()
+    this.mergeCheckStops.delete(taskId)
     const subject = this.ctx.projects.task(taskId)
     if (subject?.reviewAttempt !== undefined) {
       this.ctx.projects.decide(taskId, {})
@@ -1319,24 +1330,31 @@ export class Work extends Service {
   private async check(run: Run, worktree: string, project: Project): Promise<TaskProof[]> {
     const task = this.ctx.projects.task(run.state.taskId)
     const onFinished = checkJournal(this.ctx.get('log'), { taskId: run.state.taskId, taskCode: task?.code })
-    let proof: TaskProof[]
-    try {
-      proof = await runChecks({
-        folder: worktree,
-        onFinished,
-        ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
-        full: (project.access ?? 'ask') === 'full',
-        signal: run.controller.signal,
-        onCheck: check => {
-          this.movement(run, describeActivity({ name: 'check', title: check.command, state: 'running' }))
-          this.push(true)
-        },
-      })
-    } catch (error) {
-      if (run.controller.signal.aborted) throw error
-      proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
-    }
-    return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
+    return checkLine.run({
+      code: task?.code ?? run.state.taskId, signal: run.controller.signal,
+      log: this.ctx.get('log'), fields: { taskId: run.state.taskId, taskCode: task?.code },
+      waiting: code => { this.movement(run, `Waiting for checks on ${code}`); this.push(true) },
+      ready: () => { this.movement(run, 'Checking work'); this.push(true) },
+    }, async () => {
+      let proof: TaskProof[]
+      try {
+        proof = await runChecks({
+          folder: worktree,
+          onFinished,
+          ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
+          full: (project.access ?? 'ask') === 'full',
+          signal: run.controller.signal,
+          onCheck: check => {
+            this.movement(run, describeActivity({ name: 'check', title: check.command, state: 'running' }))
+            this.push(true)
+          },
+        })
+      } catch (error) {
+        if (run.controller.signal.aborted) throw error
+        proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
+      }
+      return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
+    })
   }
 
   /**

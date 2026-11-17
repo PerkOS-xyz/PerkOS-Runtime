@@ -1,3 +1,4 @@
+import { checkLine, type CheckTurn } from './check-line'
 import { REVIEW_DIFF_LIMIT, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { execFile } from 'node:child_process'
@@ -40,6 +41,7 @@ export async function reviewedTree(folder: string): Promise<string> {
 }
 
 export interface MergeOptions {
+  checkTurn?: CheckTurn
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
   /** The most tries of one merge, the first included. */
@@ -152,9 +154,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
     const merged = await git(temporary, ['merge', '--no-commit', '--no-ff', head])
     if (merged.code !== 0) manual('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
-    const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
-    if (setup === 'skipped') wait('checks: dependency setup needs permission')
-    const checks = await runChecks({ folder: temporary, checks: checksToRun, full: project.access === 'full' })
+    const checks = await checkLine.run(options.checkTurn ?? { code: task.code ?? task.id }, async () => {
+      if (!stillApproved()) wait('task or project changed during checks')
+      const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
+      if (setup === 'skipped') wait('checks: dependency setup needs permission')
+      return runChecks({ folder: temporary!, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal })
+    })
     const failed = checks.filter(check => check.status !== 'passed')
     if (failed.length > 0) {
       options.failed?.(failed)
