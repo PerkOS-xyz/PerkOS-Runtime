@@ -357,6 +357,8 @@ button { cursor: pointer; }
 
 .task-dialog-header-actions { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
 
+.task-dialog-header[data-failed='true'] .task-summary-checks { color: var(--danger); }
+
 .task-dialog-shipping { font-size: 13.5px; color: var(--warn); }
 
 .task-dialog form { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -382,11 +384,12 @@ button { cursor: pointer; }
 .review-round-folded > summary { cursor: pointer; color: var(--text-muted); font-size: 13.5px; list-style: revert; padding: 4px 0; }
 
 @media (max-width: 900px) {
-  .task-dialog { width: calc(100vw - 24px); display: block; overflow-y: auto; overflow-x: hidden; }
-  .task-dialog form { display: block; }
-  .task-dialog-body { display: block; }
+  .task-dialog { width: calc(100vw - 24px); height: calc(100vh - 24px); max-height: calc(100vh - 24px); }
+  .task-dialog-body { display: block; overflow-y: auto; overflow-x: hidden; }
   .task-dialog-main, .task-dialog-side { overflow-y: visible; padding: 16px 20px; }
   .task-dialog-side { border-left: none; border-top: 1px solid var(--line); }
+  .task-dialog-header { flex-wrap: wrap; }
+  .task-dialog-header-actions { flex: 1 1 100%; }
 }
 
 /* ── connections ──────────────────────────────────────────────────── */

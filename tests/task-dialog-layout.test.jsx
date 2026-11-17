@@ -124,3 +124,37 @@ it('task name and prompt inputs are in the main column', async () => {
   expect(main.querySelector('#task-name')).not.toBeNull()
   expect(main.querySelector('#task-prompt')).not.toBeNull()
 })
+
+it('header has data-failed="true" when a check failed', async () => {
+  const task = {
+    id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1',
+    proof: [
+      { label: 'typecheck', command: 'npm run typecheck', status: 'failed' },
+      { label: 'tests', command: 'npm test', status: 'passed' },
+    ],
+  }
+  await mount(task)
+  const header = node.querySelector('.task-dialog-header')
+  expect(header.getAttribute('data-failed')).toBe('true')
+})
+
+it('Done task opens with Task and What to do folded under Edit the task', async () => {
+  const task = { id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Done', result: 'done', projectId: 'p1' }
+  await mount(task)
+  const main = node.querySelector('.task-dialog-main')
+  const details = main.querySelector('details.task-edit')
+  expect(details).not.toBeNull()
+  expect(details.open).toBe(false)
+  expect(details.querySelector('#task-name')).not.toBeNull()
+  expect(details.querySelector('#task-prompt')).not.toBeNull()
+})
+
+it('header and footer are outside the scrolling body regardless of viewport', async () => {
+  const task = { id: 't1', code: 'TASK-1', name: 'Fix', status: 'Backlog', projectId: 'p1' }
+  await mount(task)
+  const body = node.querySelector('.task-dialog-body')
+  const header = node.querySelector('.task-dialog-header')
+  const footer = node.querySelector('.task-dialog-footer')
+  expect(body.contains(header)).toBe(false)
+  expect(body.contains(footer)).toBe(false)
+})

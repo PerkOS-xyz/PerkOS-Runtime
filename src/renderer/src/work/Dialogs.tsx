@@ -326,7 +326,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
       onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="task-dialog" role="dialog" aria-modal="true" aria-labelledby="work-dialog-title">
 
-        <div className="task-dialog-header">
+        <div className="task-dialog-header" data-failed={summary?.failed === true ? 'true' : undefined}>
           <div className="task-dialog-title-block">
             <h2 id="work-dialog-title">
               {task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'}
@@ -368,15 +368,17 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
           <div className="task-dialog-body">
             <div className="task-dialog-main">
-              <div className="field">
-                <label htmlFor="task-name">Task</label>
-                <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
-              </div>
-              <div className="field">
-                <label htmlFor="task-prompt">What to do</label>
-                <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
-                <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
-              </div>
+              <EditFields folded={task?.status === 'Done'}>
+                <div className="field">
+                  <label htmlFor="task-name">Task</label>
+                  <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
+                </div>
+                <div className="field">
+                  <label htmlFor="task-prompt">What to do</label>
+                  <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
+                  <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
+                </div>
+              </EditFields>
 
               {run !== undefined && (
                 <div className="work-box" data-live="true">
