@@ -131,7 +131,7 @@ class BuiltinRuntime implements BotRuntime {
         appleSilicon,
         memoryGb,
         budgetGb: memoryGb * MEMORY_SHARE,
-        ...(computer.freeDisk === undefined ? {} : { freeDiskGb: computer.freeDisk / GB }),
+        ...(computer.freeDisk === undefined ? {} : { freeDiskGb: Math.round(computer.freeDisk / GB) }),
         ...(blocked === undefined ? {} : { blocked }),
       },
       busy: this.install !== undefined,
