@@ -94,7 +94,7 @@ export function workContext(input: { project: Project; business: string; task: T
     `You are working on a task in the project "${project.name}" for ${business}.`,
     project.goal === '' ? '' : `Project goal: ${project.goal}`,
     `Your task: ${task.name}`,
-    task.prompt === '' ? '' : `What to do: ${task.prompt}`,
+    task.prompt === '' && task.splitFrom === undefined ? '' : `What to do: ${task.prompt}${task.splitFrom === undefined ? '' : `\n\nPart of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`}`,
     // The reviewer judges the work against this, so the builder reads it too.
     task.acceptance === undefined || task.acceptance.trim() === '' ? '' : `Done when: ${task.acceptance}`,
     task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
@@ -1646,6 +1646,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const budget = diffBudget(contextWindow)
   const evidence = {
     name: task.name, prompt: task.prompt, acceptance: task.acceptance,
+    ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     result: task.result?.slice(0, 12_000),
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image }) => ({ status, label, command, note, at, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
     diff: diff.slice(0, budget),
@@ -1658,6 +1659,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   let proofEntriesOmitted = 0
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
+    ...(task.splitFrom === undefined ? [] : [`Part of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`, 'Judge the current part. Work already in the folder that belongs to the whole task is not a reason to send it back.']),
     PROOF_IS_THE_APPS,
     CHECK_PROOF_INSTRUCTIONS,
     ...(third ? [A_LOOK_IS_THE_PERSONS] : []),

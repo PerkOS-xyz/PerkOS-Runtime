@@ -1,0 +1,105 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, expect, it, vi } from 'vitest'
+import { beyondAnAgent } from '../src/shared/auto-run-check'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
+import { Runtimes } from '../src/main/core/runtimes'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { workContext, reviewPrompt, Work } from '../src/main/core/work'
+import * as mergePolicy from '../src/main/core/reviewer-merge'
+import { sharedData } from './shared-data'
+
+const machines: Array<{ ctx: Context; dir: string }> = []
+let verdict = 'Add the missing test.\nVERDICT: send back'
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  verdict = 'Add the missing test.\nVERDICT: send back'
+})
+
+async function machine(): Promise<Context> {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
+  vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
+  const ctx = new Context()
+  machines.push({ ctx, dir })
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  for (const id of ['ollama', 'builtin']) {
+    const runtime: BotRuntime = {
+      id,
+      status: async () => ({ id, label: id, where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat(request) { yield { type: 'text', delta: request.reviewOnly ? verdict : 'Author result' } },
+    }
+    ctx.effect(() => ctx.runtimes.add(runtime))
+  }
+  return ctx
+}
+
+function board(ctx: Context) {
+  ctx.bots.create({ name: 'Sparky', role: 'coordinator', runtime: 'builtin', model: '', instructions: '' })
+  const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+  ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', acceptance: 'Screenshots at three widths and tests pass', agentId: author.id, ownerNode: ctx.nodes.self().id })
+  return { project, task, author }
+}
+
+
+it('drops git and PR parts and continues with the note when only one part remains', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
+    { name: 'Commit and Create PR', prompt: 'Run git commit and gh pr create', acceptance: 'PR opened' },
+  ], note: 'Fix the test first.' }))
+  const back = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(true)
+  expect(ctx.projects.board(project.id)).toHaveLength(1)
+  expect(ctx.projects.task(task.id)).toMatchObject({ name: task.name, prompt: task.prompt })
+  expect(back.mock.calls[0]![1]).toContain('Fix the test.')
+  expect(consult.mock.calls[0]![0]).toContain('A failing test caused by the change itself, missing proof, or a request to open a pull request is never a reason to split; choose "continue".')
+})
+
+it('preserves the whole task in storage and prompts and makes waiters wait for the last part', async () => {
+  const ctx = await machine(); const { project, task, author } = board(ctx)
+  const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', parents: [task.id] })
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First part', prompt: 'First change', acceptance: 'Tests pass' },
+    { name: 'Second part', prompt: 'Second change', acceptance: 'Tests pass' },
+  ], note: 'Two changes.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  await ctx.coordinator.rethink(task.id, 'Too big.')
+  const first = ctx.projects.task(task.id)!
+  expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt })
+  const second = ctx.projects.board(project.id).find(each => each.name === 'Second part')!
+  expect(second.parents).toEqual([task.id])
+  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, second.id])
+  for (const prompt of [workContext({ project, business: 'Business', task: first, agent: author }).map(each => each.text).join('\n'), reviewPrompt(first, 'diff')]) {
+    expect(prompt).toContain('Part of:')
+    expect(prompt).toContain(task.prompt)
+  }
+  expect(reviewPrompt(first, 'diff')).toContain('Judge the current part.')
+  // The executing reviewer rebuilds the prompt from the queued JSON evidence.
+  const evidence = JSON.parse(reviewPrompt(first, 'diff').split('\n\n').find(part => part.startsWith('{'))!)
+  expect(reviewPrompt(evidence, evidence.diff)).toContain(`Part of: ${task.name}. The whole task was: ${task.prompt}`)
+})
+
+it.each(['git status', 'gh pr create', 'gh pr edit', 'Commit and Create PR', 'Push the branch', 'Open a pull request', 'Update the PR'])('recognizes git or PR work in %s', text => {
+  expect(beyondAnAgent(text).some(problem => problem.what === 'git commands')).toBe(true)
+})

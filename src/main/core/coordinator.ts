@@ -19,6 +19,7 @@ import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, Ros
 import { settledBy } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
+import { beyondAnAgent } from '../../shared/auto-run-check'
 import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
@@ -349,6 +350,7 @@ export class Coordinator extends Service {
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
       ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      'A failing test caused by the change itself, missing proof, or a request to open a pull request is never a reason to split; choose "continue".',
       'Do not split or rewrite because the result gives other test numbers than the proof: the proof is the app\'s own run, so pick "continue".',
       '- "reassign": another agent on an online computer that is not too busy is a better fit.',
       '- "ask": only the person can unblock it (a key, an account, a decision).',
@@ -379,7 +381,12 @@ export class Coordinator extends Service {
     if (decision.action === 'split') {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
-      const [first, ...rest] = decision.tasks as [typeof decision.tasks[number], ...typeof decision.tasks]
+      const parts = decision.tasks.filter(each => !beyondAnAgent(`${each.name}\n${each.prompt}`).some(problem => problem.what === 'git commands'))
+      if (parts.length < 2) {
+        back(`${note}\n\nSparky continues the task: ${decision.note}`)
+        return true
+      }
+      const [first, ...rest] = parts as [typeof decision.tasks[number], ...typeof decision.tasks]
       // What waited for the whole task waits for its last part too.
       const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
       let previous = task.id
@@ -394,7 +401,7 @@ export class Coordinator extends Service {
       // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
       this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
       // A smaller task is a new start for the reviewer.
-      this.ctx.projects.record(task.id, { reviewRounds: null })
+      this.ctx.projects.record(task.id, { reviewRounds: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
       told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${decision.note}`)
       this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes, keeps: first.name } })
       back(`${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.`)
