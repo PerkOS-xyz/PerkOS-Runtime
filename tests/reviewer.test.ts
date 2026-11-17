@@ -827,6 +827,7 @@ it('reads legacy records and retains their last start when resumed', async () =>
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ startedAt: 100, prompt: 'Review' })
   expect(ctx.projects.reviews(t.projectId)[0]?.tree).toBeUndefined()
   expect(ctx.projects.reviews(t.projectId)[0]?.deadlineMs).toBeUndefined()
+  expect(ctx.projects.reviews(t.projectId)[0]?.starts).toBeUndefined()
   ctx.projects.recordReview(record, { startedAt: 200 })
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ starts: [100, 200], startedAt: 200 })
 })
@@ -1065,6 +1066,9 @@ it('records the owner captured tree in the review request', async () => {
   expect(ctx.projects.task(t.id)?.reviewTree).toBe('review-tree')
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
   expect(ctx.projects.reviews(t.projectId)[0]?.source).toBe(reviewSource(ctx.projects.task(t.id)!))
+  // Later task updates must not rewrite the evidence captured by this attempt.
+  ctx.projects.record(t.id, { reviewTree: 'later-tree' })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
 })
 it('reviewer shipping without an origin keeps the branch in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
