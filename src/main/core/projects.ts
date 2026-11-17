@@ -795,6 +795,11 @@ export class Projects extends Service {
     this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data, by })
   }
 
+  /** Approval without a pull request is a decision separate from closing. */
+  recordApproval(task: Task, by?: Initiator): void {
+    this.step(task, 'task.approved', by)
+  }
+
   /** Record GitHub's merge once, even for work already closed by hand. */
   recordPullRequestMerged(task: Task, pr: { url: string; mergedAt?: string | null; mergedBy?: string | null }): void {
     const scope = projectScope(task.projectId)
