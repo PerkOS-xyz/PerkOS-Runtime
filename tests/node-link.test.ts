@@ -1,7 +1,9 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
+import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
+import type { CoreEvent } from '../src/shared/contract'
 import { NodeLink } from '../src/main/core/node-link'
 
 interface Seen { tickets: string[]; sockets: string[] }
@@ -11,7 +13,7 @@ interface Seen { tickets: string[]; sockets: string[] }
  * @param tickets - whether it hands out tickets, as this version does; an older one answers 405.
  * @param known - the token it knows.
  */
-async function otherComputer(tickets: boolean, known: string): Promise<{ url: string; seen: Seen; close(): Promise<void> }> {
+async function otherComputer(tickets: boolean, known: string): Promise<{ url: string; seen: Seen; send(event: CoreEvent, seq: number): void; close(): Promise<void> }> {
   const seen: Seen = { tickets: [], sockets: [] }
   const sockets = new WebSocketServer({ noServer: true })
   const server: Server = createServer((request, response) => {
@@ -36,6 +38,9 @@ async function otherComputer(tickets: boolean, known: string): Promise<{ url: st
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     seen,
+    send: (event, seq) => {
+      for (const client of sockets.clients) client.send(JSON.stringify({ event, seq }))
+    },
     close: async () => {
       for (const client of sockets.clients) client.terminate()
       await new Promise(done => server.close(done))
@@ -67,7 +72,7 @@ describe('the link to another computer', () => {
     closing.push(other.close)
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
     expect(other.seen.tickets).toEqual(['Bearer secret-token'])
-    expect(other.seen.sockets).toEqual(['/ws?ticket=one-use'])
+    expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&ticket=one-use`])
   })
 
   it('is told it is unpaired when the other computer no longer knows its token', async () => {
@@ -81,6 +86,28 @@ describe('the link to another computer', () => {
     const other = await otherComputer(false, 'secret-token')
     closing.push(other.close)
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
-    expect(other.seen.sockets).toEqual(['/ws?token=secret-token'])
+    expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&token=secret-token`])
+  })
+
+  it('keeps a full board when a linked computer sends a delta', async () => {
+    const other = await otherComputer(true, 'secret-token')
+    closing.push(other.close)
+    const event = vi.fn()
+    const link = new NodeLink(other.url, 'secret-token', {
+      state: () => undefined, event, reset: () => undefined, unpaired: () => undefined,
+    })
+    closing.push(() => link.stop())
+    link.start()
+    await vi.waitFor(() => expect(link.open).toBe(true))
+
+    const initial: BoardSnapshot = { type: 'tasks', projectId: 'p', version: BOARD_VERSION, revision: 1, tasks: [] }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: 'p', version: BOARD_VERSION, revision: 2, added: [], removed: [], changed: [],
+    }
+    other.send(initial, 1)
+    other.send(delta, 2)
+    const updated = { ...initial, revision: 2 }
+    await vi.waitFor(() => expect(event).toHaveBeenLastCalledWith(delta, updated))
+    expect([...link.boardSnapshots()]).toEqual([updated])
   })
 })

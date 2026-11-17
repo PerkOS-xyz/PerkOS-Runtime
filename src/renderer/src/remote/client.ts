@@ -4,6 +4,7 @@
  * once with the computer's one-time code and keeps its token here.
  */
 import { buildApi } from '../../../shared/client'
+import { BOARD_VERSION } from '../../../shared/board-events'
 import type { CoreEvent, PerkosApi } from '../../../shared/contract'
 
 const TOKEN_KEY = 'perkos-device-token'
@@ -59,7 +60,7 @@ const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 
 function socketUrl(ticket: string, since: number, boot: string | undefined): string {
-  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`
+  const base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}&boardVersion=${BOARD_VERSION}`
   return since > 0 ? `${base}&since=${since}${boot === undefined ? '' : `&boot=${encodeURIComponent(boot)}`}` : base
 }
 

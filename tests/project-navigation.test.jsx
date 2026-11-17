@@ -22,7 +22,7 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks }) => <div data-board={project.id} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
 // The Projects page, as the app hands it its business and the projects that live only on other computers.
 vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
@@ -71,7 +71,7 @@ async function start(saved, unknown = false, overrides = {}) {
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved(ownProjects), chat: { history: resolved([]) } },
-    tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
+    tasks: { work: resolved([]), snapshot: async projectId => ({ type: 'tasks', projectId, tasks: [] }) }, checks: { list: resolved([]) },
     chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
@@ -84,6 +84,29 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('patches the open board and requests a full snapshot after a revision gap', async () => {
+  await start()
+  const original = { id: 'task', projectId: 'p', name: 'Draft', createdAt: 1 }
+  const snapshot = (revision, task) => ({ type: 'tasks', version: 1, projectId: 'p', revision, tasks: [task] })
+  const read = vi.fn(async () => snapshot(1, original))
+  window.perkos.tasks.snapshot = read
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
+  const board = () => container.querySelector('[data-board="p"]').dataset.tasks
+  expect(board()).toBe('Draft')
+
+  const publish = revision => act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, projectId: 'p', revision, added: [], removed: [], changed: [{ id: 'task', fields: { name: 'Renamed' }, unset: [] }] }))
+  })
+  await publish(2)
+  expect(board()).toBe('Renamed')
+  expect(read).toHaveBeenCalledTimes(1)
+
+  read.mockResolvedValueOnce(snapshot(4, { ...original, name: 'Caught up' }))
+  await publish(4)
+  expect(board()).toBe('Caught up')
+  expect(read).toHaveBeenCalledTimes(2)
+})
+
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()

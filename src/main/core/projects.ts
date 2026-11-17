@@ -8,6 +8,8 @@ import type {} from './log'
  * business.
  */
 import { cycleId } from '../../shared/cycles'
+import { isDeepStrictEqual } from 'node:util'
+import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
@@ -35,6 +37,7 @@ declare module '@deepseek-ai/cordis' {
     'projects/changed'(projects: Project[]): void
     /** A project's board changed, here or on a linked computer. */
     'tasks/changed'(projectId: string, tasks: Task[]): void
+    'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
   }
 }
 
@@ -129,17 +132,22 @@ export class Projects extends Service {
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
 
+  private readonly boardTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly published = new Map<string, BoardSnapshot>()
+  private readonly boards = new Map<string, { generation: number; tasks: Task[] }>()
+
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
     this.importTasks(join(config.dataDir, 'tasks.json'))
-    // A board changes here or arrives from a linked computer: the window and the summary follow.
+    // Internal consumers see transitions immediately. Clients receive the settled board once per interval.
     ctx.on('oplog/changed', scope => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       this.ensureCodes(projectId)
+      this.scheduleBoard(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.desk(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
@@ -147,7 +155,52 @@ export class Projects extends Service {
         ctx.emit('projects/changed', this.list())
       }
     })
-    for (const project of this.items) this.ensureCodes(project.id)
+    for (const project of this.items) {
+      this.ensureCodes(project.id)
+      this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
+    }
+    ctx.effect(() => () => {
+      for (const timer of this.boardTimers.values()) clearTimeout(timer)
+    })
+  }
+
+  /** The full board at the latest published revision, also used to start a delta stream. */
+  publishedBoard(projectId: string): BoardSnapshot {
+    return this.published.get(projectId) ?? { type: 'tasks', projectId, tasks: [], version: BOARD_VERSION, revision: 0 }
+  }
+
+  private scheduleBoard(projectId: string): void {
+    if (this.boardTimers.has(projectId)) return
+    this.boardTimers.set(projectId, setTimeout(() => {
+      this.boardTimers.delete(projectId)
+      const before = this.publishedBoard(projectId)
+      const tasks = this.board(projectId)
+      const previous = new Map(before.tasks.map(task => [task.id, task]))
+      const revision = (before.revision ?? 0) + 1
+      const delta: BoardDelta = { type: 'tasks/delta', projectId, version: BOARD_VERSION, revision, added: [], removed: [], changed: [] }
+      for (const task of tasks) {
+        const old = previous.get(task.id)
+        if (old === undefined) {
+          delta.added.push(task)
+          continue
+        }
+        previous.delete(task.id)
+        const keys = new Set([...Object.keys(old), ...Object.keys(task)] as Array<keyof Task>)
+        const fields: Partial<Task> = {}
+        const unset: Array<keyof Task> = []
+        for (const key of keys) {
+          if (isDeepStrictEqual(old[key], task[key])) continue
+          if (task[key] === undefined) unset.push(key)
+          else Object.assign(fields, { [key]: task[key] })
+        }
+        if (unset.length > 0 || Object.keys(fields).length > 0) delta.changed.push({ id: task.id, fields, unset })
+      }
+      delta.removed = [...previous.keys()]
+      if (delta.added.length + delta.changed.length + delta.removed.length === 0) return
+      const snapshot: BoardSnapshot = { ...before, revision, tasks }
+      this.published.set(projectId, snapshot)
+      this.ctx.emit('tasks/published', delta, snapshot)
+    }, 250).unref())
   }
 
   /**
@@ -463,6 +516,15 @@ export class Projects extends Service {
    */
   board(projectId: string): Task[] {
     const scope = projectScope(projectId)
+    const generation = this.ctx.oplog.scopeGeneration?.(scope)
+    const kept = this.boards.get(projectId)
+    if (kept !== undefined && kept.generation === generation) return kept.tasks
+    const tasks = this.readBoard(projectId, scope)
+    if (generation !== undefined) this.boards.set(projectId, { generation, tasks })
+    return tasks
+  }
+
+  private readBoard(projectId: string, scope: string): Task[] {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope)
     const reviews = this.taskReviews(projectId)
