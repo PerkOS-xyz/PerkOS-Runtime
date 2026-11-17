@@ -83,8 +83,12 @@ it('wires polite status, measured middle cut and reduced motion in real card sou
   expect(card).toContain('cardActivity('); expect(card).toContain('activityDisplay(state, budget)')
   expect(card).toContain('ResizeObserver'); expect(card).not.toContain('title=')
   expect(app).toContain('activityStore.handle(event)')
-  expect(css).toMatch(/prefers-reduced-motion: reduce[^}]+board-card-current[^}]+animation: none/s)
-  expect(css).toContain(':has(.board-card-current[data-quiet="true"]) { animation: none; }')
+  expect(css).toMatch(/prefers-reduced-motion: reduce[^}]+board-card-current[^}]+animation: none; will-change: auto/s)
+  expect(css).toContain('.board-card:has(.board-card-current[data-moving="true"])::after')
+  expect(css).not.toMatch(/work-pulse|card-activity-shimmer|step-now/)
+  const effect = css.match(/@keyframes card-working \{(.+)/)?.[1]
+  expect(effect).toBeDefined()
+  expect(effect?.match(/[a-z-]+(?=:)/g)).toEqual(['opacity', 'opacity'])
   for (const width of [144, 230]) {
     const text = cutMiddle('Reading src/renderer/src/work/ProjectBoard.tsx', Math.floor(width / 6.9) * 2 - 3)
     expect(text).toContain('ProjectBoard.tsx')
