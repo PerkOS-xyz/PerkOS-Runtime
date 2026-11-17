@@ -177,7 +177,7 @@ describe('a board that runs on its own', () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: claude.id })
     ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: 'Waiting for you.' })
-    ctx.nodes.updater = { updating: true } as never
+    ctx.nodes.updater = { updating: true, applying: true, beforeWork: async () => true } as never
     expect(() => ctx.work.sendBack(task.id, 'Add the prices.')).toThrow('This computer is updating')
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', reviewNotice: 'Waiting for you.' })
     expect(ctx.projects.task(task.id)?.feedback).toBeUndefined()
