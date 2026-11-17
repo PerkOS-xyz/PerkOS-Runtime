@@ -38,26 +38,22 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
 
   if (pending.size > 0 && ctx.nodes.list().length > 0) {
     const signal = AbortSignal.timeout(10_000)
-    // Node links start asynchronously. Give them time to open before deciding
-    // the changes are unavailable, with a deadline even for a silent peer.
-    const expired = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
-    const pull = async (): Promise<void> => {
-      let peers = ctx.nodes.list()
-      for (let attempt = 0; attempt < 15 && peers.some(peer => peer.state !== 'online'); attempt++) {
-        await wait(200)
-        if (signal.aborted) return
-        peers = ctx.nodes.list()
-      }
-      await Promise.all(peers.filter(peer => peer.state === 'online').map(async peer => {
-        const call = (method: string, args: unknown[]): Promise<unknown> => ctx.nodes.call(peer.id, method, args, BY_ITSELF)
-        for (const [scope, rows] of pending) {
-          const own = new Map(rows.map(row => [row.id, row.seq]))
-          await pullOps(scope, call, () => ctx.oplog.vector(scope), ops => ctx.oplog.recover(scope, ops, own), signal)
-            .catch(() => undefined)
-        }
-      }))
+    // Node links start asynchronously. Limit time spent starting reads,
+    // then let any outstanding RPC finish under the link's own timeout.
+    let peers = ctx.nodes.list()
+    for (let attempt = 0; attempt < 15 && peers.some(peer => peer.state !== 'online'); attempt++) {
+      await wait(200)
+      peers = ctx.nodes.list()
     }
-    await Promise.race([expired, pull()])
+    await Promise.all(peers.filter(peer => peer.state === 'online').map(async peer => {
+      const call = (method: string, args: unknown[]): Promise<unknown> => ctx.nodes.call(peer.id, method, args, BY_ITSELF)
+      for (const [scope, rows] of pending) {
+        if (signal.aborted) break
+        const own = new Map(rows.map(row => [row.id, row.seq]))
+        await pullOps(scope, call, () => ctx.oplog.vector(scope), ops => ctx.oplog.recover(scope, ops, own), signal)
+          .catch(() => undefined)
+      }
+    }))
   }
   const lost = ctx.oplog.reserveLost([...pending.values()].flat(), recovery)
   const msg = lost === 0 ? 'The update rolled back and restored the database.'

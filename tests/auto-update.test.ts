@@ -365,13 +365,15 @@ it('rejects skipped install scripts before activation', async () => {
   expect(f.relaunch).not.toHaveBeenCalled()
 })
 
-it('fetches the Electron binary after a fresh install, before the build, and keeps the current build when that fails', async () => {
+it('fetches the Electron binary after a fresh install and before the build', async () => {
   const f = await setup(true)
   await f.updater.check()
   const steps = f.run.mock.calls.filter(call => call[1] !== 'git').map(call => `${call[1]} ${call[2].join(' ').slice(0, 40)}`)
   expect(steps.slice(0, 3)).toEqual(['npm install', 'node node_modules/electron/install.js', 'npm run build'])
   expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+})
 
+it('keeps the current build when the Electron download fails', async () => {
   const g = await setup(true)
   const original = g.run.getMockImplementation()!
   g.run.mockImplementation(async (cwd, command, args) => {

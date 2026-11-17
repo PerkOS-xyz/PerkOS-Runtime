@@ -65,7 +65,9 @@ export async function pullOps(
   const total = none()
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
     const ops = await call('oplog.since', [scope, vector(), MAX_BATCH])
-    if (signal?.aborted || !Array.isArray(ops)) break
+    // Finish an in-flight read even after the deadline. Recovery must apply
+    // its result before reserving sequence numbers for missing changes.
+    if (!Array.isArray(ops)) break
     const taken = apply(ops)
     add(total, taken)
     if (ops.length < MAX_BATCH || taken.applied === 0) break

@@ -132,7 +132,21 @@ describe('shared data between two nodes', () => {
     expect(existsSync(discarded + '-wal')).toBe(true)
     expect(() => openDatabase(discarded)).toThrow(/newer PerkOS Runtime/)
 
-    const restored = await machine(false, laptop.dataDir)
+    const deadline = new AbortController()
+    const timeout = AbortSignal.timeout
+    const call = Nodes.prototype.call
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 10_000 ? deadline.signal : timeout(ms))
+    const link = vi.spyOn(Nodes.prototype, 'call').mockImplementation(async function (this: Nodes, ...args) {
+      const result = await call.apply(this, args)
+      // The read is already in flight when the startup deadline expires.
+      if (args[1] === 'oplog.since' && args[2][0] === scope) deadline.abort()
+      return result
+    })
+    const restored = await machine(false, laptop.dataDir).finally(() => {
+      link.mockRestore()
+      clock.mockRestore()
+    })
+    expect(deadline.signal.aborted).toBe(online)
     expect(restored.ctx.db.database.prepare('PRAGMA user_version').get()).toEqual({ user_version: oldSchema })
     expect(restored.ctx.projects.board(project.id)).toEqual(expect.arrayContaining([expect.objectContaining({ id: task.id, name: 'Keep this task' })]))
     expect(restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance).toBe(online ? 'A peer holds this' : undefined)
