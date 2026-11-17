@@ -84,6 +84,10 @@ describe('knowledge scopes', () => {
     expect(parts.find(part => part.name === 'Knowledge')?.text).toContain('Rollback restores the project snapshot.')
     expect(knowledge).toContain('Rollback requires approval.')
     expect(knowledge.indexOf('Local procedure')).toBeLessThan(knowledge.indexOf('Company procedure'))
+    expect(ctx.knowledge.relevant('quasar', project.id)).toBe([
+      ctx.knowledge.brief(`project:${project.id}`, 'What the team already knows in this project (its knowledge notes):'),
+      ctx.knowledge.brief('global', 'What you know across every business (the global knowledge notes):'),
+    ].join('\n\n'))
     const fitted = buildContext([
       { name: 'Instructions', priority: 0, required: true, text: agent.instructions },
       { name: 'Request', priority: 1, required: true, text: task.prompt },
