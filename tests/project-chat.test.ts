@@ -208,3 +208,15 @@ it('shows what Sparky says about the work on every linked computer, and a repeat
   await ctx.fiber.dispose()
 })
 
+
+
+it('Sparky says it will bring main for a conflicting pull request', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Conflict', goal: '' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Update' })
+    ctx.projectChat.manualMerge({ ...task, pr: 'https://github.com/a/b/pull/280' }, 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch')
+    expect(ctx.projectChat.history(project.id)[0]?.content).toContain('Its pull request conflicts with main. Sparky brings the latest main next.')
+    expect(ctx.projectChat.history(project.id)[0]?.content).not.toContain('Needs a manual merge on GitHub')
+  } finally { await ctx.fiber.dispose() }
+})

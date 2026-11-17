@@ -23,6 +23,8 @@ export interface ReviewExit {
   reason: string
   /** For a send back: what the builder is asked to do. */
   note?: string
+  /** Delay before repair acts; defaults to 15 minutes. */
+  waitMs?: number
 }
 
 interface Rule extends ReviewExit { match: RegExp }
@@ -31,6 +33,8 @@ interface Rule extends ReviewExit { match: RegExp }
 export function mergeMainNote(files: readonly string[] = []): string {
   return `Merge the latest main into this branch yourself: run \`git fetch origin main\` and \`git merge origin/main\` in this folder, resolve the conflicts${files.length === 0 ? '' : ` in ${files.join(', ')}`} without changing behavior, run the tests, and commit the merge. Do not copy files from main and do not leave changes uncommitted.`
 }
+
+export const REVIEW_EXIT_WAIT_MS = 15 * 60_000
 
 const REBASE = mergeMainNote()
 
@@ -66,7 +70,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
-  { match: /The pull request has conflicts|conflict with the default branch|^Needs a manual merge on GitHub: the pull request has conflicts/i, kind: 'send back', reason: 'the pull request has conflicts', note: REBASE },
+  { match: /The pull request has conflicts|conflicts? with the default branch|^Needs a manual merge on GitHub: the pull request has conflicts/i, kind: 'send back', reason: 'the pull request has conflicts', waitMs: 0, note: REBASE },
   { match: /checks changed tracked files/, kind: 'send back', reason: 'the checks changed tracked files', note: 'The project checks changed tracked files. Commit what they generate, or fix the check, without changing behavior.' },
   { match: /^Waiting for you: checks: (?!no project checks|dependency setup)/, kind: 'send back', reason: 'checks failed', note: 'These checks failed before the merge. Fix them without changing behavior.' },
   // Only the person.
@@ -89,7 +93,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   // Failed checks name which ones failed, so the builder knows where to look.
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
   const note = rule.note === undefined ? undefined : checks !== undefined && rule.reason === 'checks failed' ? `${rule.note} Failed: ${checks}.` : rule.note
-  return { kind: rule.kind, reason: rule.reason, ...(note === undefined ? {} : { note }) }
+  return { kind: rule.kind, reason: rule.reason, ...(rule.waitMs === undefined ? {} : { waitMs: rule.waitMs }), ...(note === undefined ? {} : { note }) }
 }
 
 /** What the app does next for each way out, as the card says it. */
@@ -141,6 +145,7 @@ export function noticeLine(notice: string, sparky = true): string {
     return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
   }
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
+  if (exit.reason === 'the pull request has conflicts') return `Its pull request conflicts with main. ${sparky ? 'Sparky brings the latest main next.' : 'Needs you: review it yourself or send it back.'}`
   const cause = checks === undefined ? sentenceCase(exit.reason) : `Checks failed before the merge: ${checks}`
   return `${cause}. ${sparky ? NEXT[exit.kind] : 'Needs you: review it yourself or send it back.'}`
 }

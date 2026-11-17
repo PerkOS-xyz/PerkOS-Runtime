@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { noticeLine } from './review-exits'
+import { noticeLine, reviewExit } from './review-exits'
 import type { Project, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
@@ -75,7 +75,7 @@ export function changedLineCount(diff: string): number {
 /** The same refusal line on the board, in the dialog and in project chat. */
 export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'>): string | undefined {
   const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
-  return line?.startsWith('Needs a manual merge on GitHub:') ? line : undefined
+  return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line) : line) : undefined
 }
 
 /**
