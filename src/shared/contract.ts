@@ -892,6 +892,8 @@ export interface DeviceView {
   name: string
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
+  manageAgents?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -1368,6 +1370,8 @@ export interface PerkosApi {
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
+    /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
+    setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }

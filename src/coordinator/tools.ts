@@ -1,9 +1,10 @@
-import type { Bot, Task, Project, CoordinationMessage } from '../shared/contract'
+import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
 import { Coordinator } from './client'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
-const taskFields = { name: string, prompt: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
+const agentFields = { name: string, role: string, runtime: string, model: string, daily_limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, instructions: string }
+const taskFields ={ name: string, prompt: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
 function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
@@ -19,6 +20,9 @@ export const tools = [
   tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
   tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
+  tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
+  tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
+  tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
   tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
@@ -27,9 +31,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (!spec) throw new Error('Unknown tool. Use tools/list to choose a coordinator tool.')
   for (const key of spec.inputSchema.required) if (typeof input[key] !== 'string' || !String(input[key]).trim()) throw new Error(`Provide ${key}.`)
   for (const [key, value] of Object.entries(input)) {
-    const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[] } | undefined
+    const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[]; minimum?: number; maximum?: number } | undefined
     if (!schema) throw new Error(`Remove unknown field ${key}.`)
-    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 600000)) throw new Error(`Provide a valid ${key}.`)
+    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > (schema.maximum ?? 600000))) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
@@ -42,6 +46,24 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     const agents = await client.call<Bot[]>(remote ? 'nodes.call' : 'bots.list', remote ? [input.computer, 'bots.list', []] : [])
     const computers = await client.call<{ id: string; name: string }[]>('nodes.list')
     return { computer: input.computer ?? self.id, agents: agents.map(a => ({ id: a.id, name: a.name })), computers: [self, ...computers.map(n => ({ id: n.id, name: n.name }))] }
+  }
+  if (name === 'list_runtimes' || name === 'agent_create' || name === 'agent_update') {
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const computer = (input.computer as string | undefined) ?? self.id
+    // Another computer is reached through this one, which says who asks.
+    const on = <T>(method: string, args: unknown[]): Promise<T> => (computer === self.id ? client.call<T>(method, args) : client.call<T>('nodes.call', [computer, method, args]))
+    if (name === 'list_runtimes') {
+      const runtimes = await on<RuntimeStatus[]>('runtimes.list', [])
+      return { computer, runtimes: runtimes.map(r => ({ id: r.id, label: r.label, state: r.state, models: [...new Set([...r.models, ...(r.modelCatalog ?? []).map(m => m.slug)])], default_model: r.defaultModel })) }
+    }
+    const fields = Object.fromEntries(Object.entries({ name: input.name, role: input.role, runtime: input.runtime, model: input.model, dailyTokens: input.daily_limit, instructions: input.instructions }).filter(([, v]) => v !== undefined))
+    const brief = (a: Bot) => ({ id: a.id, name: a.name, role: a.role, runtime: a.runtime, model: a.model || 'default', daily_limit: a.dailyTokens, computer })
+    if (name === 'agent_create') return brief(await on<Bot>('bots.create', [fields]))
+    if (Object.keys(fields).length === 0) throw new Error('Provide at least one of name, role, runtime, model, daily_limit, instructions.')
+    const agents = await on<Bot[]>('bots.list', [])
+    const agent = agents.find(a => a.id === input.agent) ?? agents.find(a => a.name === input.agent)
+    if (!agent) throw new Error(`Agent ${s('agent')} was not found on that computer. Use list_agents for its ID.`)
+    return brief(await on<Bot>('bots.update', [agent.id, fields]))
   }
   if (name === 'sparky_questions') {
     const data = await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [input.project])

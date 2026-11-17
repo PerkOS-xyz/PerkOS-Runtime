@@ -1,0 +1,235 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WebSocket } from 'ws'
+import { type ApiHost, COORDINATOR_NO_AGENTS, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Log } from '../src/main/core/log'
+import { Orgs } from '../src/main/core/orgs'
+import type { BotRuntime } from '../src/main/core/runtime'
+import { Runtimes } from '../src/main/core/runtimes'
+import { RemoteAccess } from '../src/main/remote'
+import type { Bot, NodeView } from '../src/shared/contract'
+import { askingOf, type Asking } from '../src/shared/initiator'
+import { callTool } from '../src/coordinator/tools'
+import type { Coordinator } from '../src/coordinator/client'
+import { freePort } from './free-port'
+import { sharedData } from './shared-data'
+
+const codex: BotRuntime = {
+  id: 'codex',
+  status: async () => ({ id: 'codex', label: 'Codex', where: 'In the test', local: false, state: 'ready', detail: 'Ready.', models: ['gpt-5.4', 'gpt-5.5'], defaultModel: 'gpt-5.4', actions: [] }),
+  // eslint-disable-next-line require-yield
+  async *chat() { throw new Error('Not used') },
+}
+
+const remote = { pickFolder: async () => undefined, openExternal: async () => undefined }
+const helper = (manageAgents: boolean): ApiHost => ({ local: false, scope: 'coordinate', device: 'Helper', ...(manageAgents ? { manageAgents } : {}), ...remote })
+
+async function computer(dir: string): Promise<Context> {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Log, { dataDir: dir })
+  ctx.effect(() => ctx.runtimes.add(codex))
+  return ctx
+}
+
+let here: Context
+let studio: Context
+let dirs: string[] = []
+
+/** The journal's agent lines, as `event by computer fields`. */
+const journal = (ctx: Context): string[] => ctx.log.query({ eventPrefix: 'agent.' }).map(entry => {
+  const data = entry.data as { computer: string; fields: string[] }
+  return `${entry.event} ${String(entry.by)} ${data.computer} ${data.fields.join(',')}`
+})
+
+/** The agents a computer has besides Sparky, which every computer has. */
+const names = (ctx: Context): string[] => ctx.bots.list().map(bot => bot.name).filter(name => name !== 'Sparky')
+
+const call = async (ctx: Context, host: ApiHost, name: string, ...args: unknown[]): Promise<unknown> => {
+  const handler = createApi(ctx, host).handlers[name]
+  if (handler === undefined) throw new Error(`No handler ${name}`)
+  return await handler(...args)
+}
+
+beforeEach(async () => {
+  dirs = [mkdtempSync(join(tmpdir(), 'perkos-agents-here-')), mkdtempSync(join(tmpdir(), 'perkos-agents-studio-'))]
+  here = await computer(dirs[0]!)
+  studio = await computer(dirs[1]!)
+  const self = here.nodes.self().id
+  // The linked computer, as the link carries a call: what is said of who asks crosses as JSON and is read there.
+  vi.spyOn(here.nodes, 'list').mockReturnValue([{ id: 'node-studio', name: 'Studio', state: 'online' } as NodeView])
+  vi.spyOn(here.nodes, 'call').mockImplementation(async (nodeId: string, method: string, args: unknown[], asking?: Asking) => {
+    expect(nodeId).toBe('node-studio')
+    const said = askingOf(JSON.parse(JSON.stringify(asking)))
+    if (said === undefined) throw new Error('Not said')
+    const handler = createApi(studio, { local: false, peer: self, asking: said, ...remote }).handlers[method]
+    if (handler === undefined) throw new Error(`Unknown call ${method}.`)
+    return JSON.parse(JSON.stringify(await handler(...args) ?? null))
+  })
+})
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  await here.fiber.dispose()
+  await studio.fiber.dispose()
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('a coordinator creating and editing agents', () => {
+  it('is refused while the switch is off, here and on a linked computer', async () => {
+    const cook = here.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: '', instructions: '' })
+    await expect(call(here, helper(false), 'bots.create', { name: 'Builder', role: 'builder', runtime: 'codex' })).rejects.toThrow(COORDINATOR_NO_AGENTS)
+    await expect(call(here, helper(false), 'bots.update', cook.id, { model: 'gpt-5.5' })).rejects.toThrow(COORDINATOR_NO_AGENTS)
+    await expect(call(here, helper(false), 'nodes.call', 'node-studio', 'bots.create', [{ name: 'Builder', role: 'builder', runtime: 'codex' }])).rejects.toThrow(COORDINATOR_NO_AGENTS)
+    // The linked computer refuses it too, when it is not told the person allowed it.
+    const asking: Asking = { for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' }
+    await expect(call(studio, { local: false, peer: 'node-here', asking, ...remote }, 'bots.create', { name: 'Builder', role: 'builder', runtime: 'codex' })).rejects.toThrow(COORDINATOR_NO_AGENTS)
+    expect(names(here)).toEqual(['Cook'])
+    expect(names(studio)).toEqual([])
+    expect(here.bots.get(cook.id)?.model).toBe('')
+  })
+
+  it('creates an agent here and on a linked computer, updates its model, and the journals keep who did it', async () => {
+    const host = helper(true)
+    const builder = await call(here, host, 'bots.create', { name: 'Builder', role: 'builder', runtime: 'codex', dailyTokens: 50_000 }) as Bot
+    expect(here.bots.get(builder.id)).toMatchObject({ name: 'Builder', role: 'builder', runtime: 'codex', model: '', dailyTokens: 50_000 })
+    const updated = await call(here, host, 'bots.update', builder.id, { model: 'gpt-5.5', name: 'Builder' }) as Bot
+    expect(updated.model).toBe('gpt-5.5')
+    const self = here.nodes.self().name
+
+    const remoteBuilder = await call(here, host, 'nodes.call', 'node-studio', 'bots.create', [{ name: 'Studio builder', role: 'builder', runtime: 'codex' }]) as Bot
+    expect(studio.bots.get(remoteBuilder.id)).toMatchObject({ name: 'Studio builder', runtime: 'codex', model: '' })
+    await call(here, host, 'nodes.call', 'node-studio', 'bots.update', [remoteBuilder.id, { model: 'gpt-5.5' }])
+    expect(studio.bots.get(remoteBuilder.id)?.model).toBe('gpt-5.5')
+    expect(names(here)).toEqual(['Builder'])
+
+    expect(journal(here)).toEqual([
+      `agent.created coordinator:Helper ${self} name,role,runtime,daily_limit`,
+      // The name was sent as it was: only the model changed.
+      `agent.updated coordinator:Helper ${self} model`,
+      'agent.created coordinator:Helper Studio name,role,runtime',
+      'agent.updated coordinator:Helper Studio model',
+    ])
+    const hereId = here.nodes.self().id
+    const studioName = studio.nodes.self().name
+    expect(journal(studio)).toEqual([
+      `agent.created computer:${hereId}/coordinator:Helper ${studioName} name,role,runtime`,
+      `agent.updated computer:${hereId}/coordinator:Helper ${studioName} model`,
+    ])
+  })
+
+  it('refuses other fields and a model not in the computer\'s list, with the list', async () => {
+    const host = helper(true)
+    const cook = here.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: '', instructions: '' })
+    for (const field of ['avatar', 'id', 'orgId', 'access', 'review']) {
+      await expect(call(here, host, 'bots.update', cook.id, { [field]: 'x' })).rejects.toThrow(`A coordinator cannot set ${field}.`)
+      await expect(call(here, host, 'bots.create', { name: 'Builder', role: '', runtime: 'codex', [field]: 'x' })).rejects.toThrow(`A coordinator cannot set ${field}.`)
+    }
+    await expect(call(here, host, 'bots.update', cook.id, { model: 'gpt-9' })).rejects.toThrow('Codex on this computer has no model gpt-9. Choose one of: gpt-5.4, gpt-5.5')
+    await expect(call(here, host, 'nodes.call', 'node-studio', 'bots.create', [{ name: 'B', role: '', runtime: 'codex', model: 'gpt-9' }])).rejects.toThrow('Choose one of: gpt-5.4, gpt-5.5')
+    await expect(call(here, host, 'bots.create', { name: 'B', role: '', runtime: 'claude' })).rejects.toThrow('This computer has no runtime claude. Choose one of: codex.')
+    expect(names(here)).toEqual(['Cook'])
+    expect(names(studio)).toEqual([])
+    expect(journal(here)).toEqual([])
+  })
+
+  it('keeps every other device out, and removing agents, access, folders and Git for every device', async () => {
+    const cook = here.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: '', instructions: '' })
+    const view: ApiHost = { local: false, scope: 'view', device: 'Phone', manageAgents: true, ...remote }
+    const act: ApiHost = { local: false, scope: 'act', device: 'Tablet', manageAgents: true, ...remote }
+    await expect(call(here, view, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).rejects.toThrow(VIEW_ONLY)
+    await expect(call(here, view, 'bots.update', cook.id, { model: 'gpt-5.5' })).rejects.toThrow(VIEW_ONLY)
+    await expect(call(here, act, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(here, act, 'bots.update', cook.id, { model: 'gpt-5.5' })).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(here, act, 'nodes.call', 'node-studio', 'bots.create', [{ name: 'B', role: '', runtime: 'codex' }])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    const host = helper(true)
+    await expect(call(here, host, 'bots.remove', cook.id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(here, host, 'nodes.call', 'node-studio', 'bots.remove', ['x'])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    for (const method of ['chats.setAccess', 'projects.setAccess', 'projects.setAllowed', 'chats.setFolderPath', 'projects.setFolderPath', 'projects.git.commit', 'projects.git.push']) {
+      await expect(call(here, host, method, 'id', 'x')).rejects.toThrow(NOT_FROM_A_DEVICE)
+    }
+    // A linked computer does not take the word of one that says an act device may manage agents.
+    expect(askingOf({ for: { kind: 'person', device: 'Tablet' }, scope: 'act', agents: true })).toBeUndefined()
+    expect(names(here)).toEqual(['Cook'])
+  })
+
+  it('offers the tools: list_runtimes, agent_create and agent_update, here and on a linked computer', async () => {
+    const calls: Array<[string, unknown[]]> = []
+    const api = createApi(here, helper(true)).handlers
+    const client = { call: async (method: string, args: unknown[] = []) => { calls.push([method, args]); return api[method]!(...args) } } as unknown as Coordinator
+    expect(await callTool(client, 'list_runtimes', {})).toMatchObject({ runtimes: [{ id: 'codex', models: ['gpt-5.4', 'gpt-5.5'], default_model: 'gpt-5.4' }] })
+    expect(await callTool(client, 'list_runtimes', { computer: 'node-studio' })).toMatchObject({ computer: 'node-studio', runtimes: [{ id: 'codex' }] })
+    const made = await callTool(client, 'agent_create', { computer: 'node-studio', name: 'Builder', role: 'builder', runtime: 'codex', daily_limit: 80_000 }) as { id: string }
+    expect(studio.bots.get(made.id)).toMatchObject({ name: 'Builder', dailyTokens: 80_000 })
+    expect(await callTool(client, 'agent_update', { computer: 'node-studio', agent: 'Builder', model: 'gpt-5.5' })).toMatchObject({ id: made.id, model: 'gpt-5.5' })
+    const local = await callTool(client, 'agent_create', { name: 'Cook', role: 'cook', runtime: 'codex' }) as { id: string }
+    expect(here.bots.get(local.id)?.name).toBe('Cook')
+    await expect(callTool(client, 'agent_update', { agent: 'Cook', avatar: 'x' })).rejects.toThrow('Remove unknown field avatar.')
+    expect(calls.filter(([method]) => method === 'nodes.call').map(([, args]) => args[1])).toEqual(['runtimes.list', 'bots.create', 'bots.list', 'bots.update'])
+  })
+})
+
+describe('the switch in Settings, Devices', () => {
+  let ctx: Context
+  let access: RemoteAccess
+  let dataDir: string
+  let base = ''
+
+  beforeEach(async () => {
+    const port = await freePort()
+    base = `http://127.0.0.1:${port}`
+    dataDir = mkdtempSync(join(tmpdir(), 'perkos-agents-switch-'))
+    ctx = await computer(dataDir)
+    access = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await access.enable()
+  })
+
+  afterEach(async () => {
+    await access.stop()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  const ask = async (token: string, method: string, ...args: unknown[]): Promise<{ result?: unknown; error?: string }> => {
+    const ticket = await fetch(`${base}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
+    const socket = new WebSocket(`${base.replace('http', 'ws')}/ws?ticket=${(await ticket.json() as { ticket: string }).ticket}`)
+    await new Promise(resolve => socket.once('open', resolve))
+    const answer = new Promise<{ result?: unknown; error?: string }>(resolve => socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; result?: unknown; error?: string }
+      if (message.id === 1) resolve(message)
+    }))
+    socket.send(JSON.stringify({ id: 1, method, args }))
+    const result = await answer
+    socket.close()
+    return result
+  }
+
+  it('is off by default, lets a coordinating device create agents once on, and goes with the scope', async () => {
+    const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: access.pair().pairing?.code, name: 'Helper', scope: 'coordinate' }) })
+    const { token } = await response.json() as { token: string }
+    const device = access.status().devices[0]!
+    expect(device.manageAgents).toBeUndefined()
+    expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).error).toBe(COORDINATOR_NO_AGENTS)
+
+    expect(access.setManageAgents(device.id, true).devices[0]).toMatchObject({ scope: 'coordinate', manageAgents: true })
+    expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).result).toMatchObject({ name: 'B' })
+    expect(ctx.log.query({ eventPrefix: 'agent.' })[0]?.by).toBe('coordinator:Helper')
+
+    // Another scope ends it; coordinating again does not bring it back by itself.
+    access.setScope(device.id, 'act')
+    expect(access.status().devices[0]?.manageAgents).toBeUndefined()
+    access.setScope(device.id, 'coordinate')
+    expect(access.status().devices[0]?.manageAgents).toBeUndefined()
+    access.setScope(device.id, 'view')
+    expect(() => access.setManageAgents(device.id, true)).toThrow('Only a device that coordinates')
+    // Only this computer's window turns it on.
+    expect((await ask(token, 'remote.setManageAgents', device.id, true)).error).toBeDefined()
+  })
+})
