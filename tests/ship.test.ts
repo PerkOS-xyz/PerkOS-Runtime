@@ -357,7 +357,9 @@ describe('approving work done in a repository', () => {
       },
       async view(_folder, ref) {
         const state = states.get(ref)
-        return state === undefined ? undefined : { number: Number(ref.split('/').pop()), url: ref, state, title: '' }
+        const folder = opened[Number(ref.split('/').pop()) - 1]?.folder
+        const headRefOid = state === 'MERGED' && folder ? git(folder, 'rev-parse', 'HEAD') : undefined
+        return state === undefined ? undefined : { number: Number(ref.split('/').pop()), url: ref, state, title: '', headRefOid }
       },
     }
     const prompts: string[] = []

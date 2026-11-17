@@ -79,7 +79,7 @@ console.log(JSON.stringify(value));
   git(worktree, 'push', '-qu', 'origin', 'task')
   const readPr = async () => {
     const pr = JSON.parse(await hostGithub(['api', 'repos/a/b/pulls/1']))
-    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN' }
+    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha }
   }
   ctx = new Context()
   await ctx.plugin(Runtimes)

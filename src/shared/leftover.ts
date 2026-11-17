@@ -33,6 +33,7 @@ export function wasMerged(task: Partial<Pick<Task, 'proof' | 'mergeRequest' | 'r
  */
 export function leftover(task: Left | undefined, now: number, folderChangedAt = 0): Leftover {
   if (task === undefined) return now - folderChangedAt >= LEFTOVER_GRACE_MS ? 'folder' : 'keep'
+  if (task.proof?.some(line => line.label === 'Work kept')) return 'keep'
   if (task.status !== 'Done' || now - task.updatedAt < LEFTOVER_GRACE_MS) return 'keep'
   return wasMerged(task) ? 'folder and branch' : 'folder'
 }
