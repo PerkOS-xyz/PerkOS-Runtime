@@ -763,12 +763,12 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? '')): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
     const deadline = new AbortController()
-    const timer = setTimeout(() => deadline.abort(), reviewTimeout(agent.runtime, changedLines))
+    const timer = setTimeout(() => deadline.abort(), deadlineMs ?? reviewTimeout(agent.runtime, changedLines))
     timer.unref()
     const signal = AbortSignal.any([stop, deadline.signal])
     if (signal.aborted) { clearTimeout(timer); throw new Error('Review stopped.') }
@@ -1029,7 +1029,7 @@ export class Work extends Service {
       attempt = id
       if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
       this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
-      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, changedLines: changedLineCount(diff), diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+      this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, tree, deadlineMs: reviewTimeout(chosen.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
     } catch (error) {
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
@@ -1042,7 +1042,7 @@ export class Work extends Service {
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
     this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } }, REVIEWER)
     try {
-      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines)
+      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs)
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -1059,7 +1059,7 @@ export class Work extends Service {
       const note = error instanceof Error ? error.message : String(error)
       const changedLines = record.changedLines ?? changedLineCount(record.diff ?? '')
       const runtime = this.ctx.bots.get(record.agentId)?.runtime ?? ''
-      const reason = /timed out/i.test(note) ? `${note} Deadline: ${reviewTimeout(runtime, changedLines) / 60_000} minutes; ${changedLines} changed lines.` : note
+      const reason = /timed out/i.test(note) ? `${note} Deadline: ${(record.deadlineMs ?? reviewTimeout(runtime, changedLines)) / 60_000} minutes; ${changedLines} changed lines.` : note
       this.ctx.projects.recordReview(record, { state: 'failed', note: reason, finishedAt: Date.now() })
     }
   }

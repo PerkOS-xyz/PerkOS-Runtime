@@ -593,7 +593,7 @@ export class Projects extends Service {
       const request = this.ctx.oplog.authored(scope, 'review', each.id, owner)
       if (request.taskId !== taskId || typeof request.nodeId !== 'string') return []
       const progress = this.ctx.oplog.authored(scope, 'review', each.id, request.nodeId)
-      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
+      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
     }).sort((a, b) => a.createdAt - b.createdAt || a.round - b.round)
   }
 
@@ -601,7 +601,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.get(projectScope(record.projectId), 'review', record.id) !== undefined) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
-    const { state: _state, note: _note, startedAt: _start, finishedAt: _finish, ...request } = record
+    const { state: _state, note: _note, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
@@ -612,7 +612,12 @@ export class Projects extends Service {
    */
   recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
-    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, patch)
+    const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId)
+    const starts = patch.startedAt === undefined ? undefined : [
+      ...(Array.isArray(progress.starts) ? progress.starts : typeof progress.startedAt === 'number' ? [progress.startedAt] : []),
+      patch.startedAt,
+    ]
+    this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...patch, ...(starts === undefined ? {} : { starts }) })
     const task = this.task(record.taskId)
     if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : patch.state === 'queued' ? 'review.resumed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId, by)
   }
