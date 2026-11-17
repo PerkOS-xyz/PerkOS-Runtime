@@ -596,16 +596,23 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     const { task } = setup(ctx)
     const menu = task('Write the menu')
-    const seen: WorkState[][] = []
-    ctx.on('work/changed', work => {
-      seen.push(work)
+    const seen: Array<{ work: WorkState[]; assignmentsChanged: boolean }> = []
+    const answer = reply
+    reply = async function* (request) {
+      await new Promise(resolve => setTimeout(resolve, 410))
+      yield* answer(request)
+    }
+    ctx.on('work/changed', (work, assignmentsChanged) => {
+      seen.push({ work, assignmentsChanged })
     })
 
     ctx.work.start(menu.id)
     expect(ctx.projects.task(menu.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(menu.id)?.status === 'Review')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
-    expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
+    expect(seen.some(({ work, assignmentsChanged }) => assignmentsChanged && work[0]?.state === 'working')).toBe(true)
+    expect(seen.some(({ work, assignmentsChanged }) => !assignmentsChanged && work[0]?.text.startsWith('Done:'))).toBe(true)
+    expect(seen.at(-1)).toEqual({ work: [], assignmentsChanged: true })
     expect(ctx.work.states()).toEqual([])
 
     expect((await ctx.work.approve(menu.id)).status).toBe('Done')

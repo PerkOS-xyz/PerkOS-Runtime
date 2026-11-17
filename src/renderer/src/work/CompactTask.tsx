@@ -5,7 +5,7 @@ import { pullNumber } from '../../../shared/proof'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
-export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], asked = false): { kind: string; label: string } {
+export function compactTaskState(project: Pick<Project, 'selfRepair'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], asked = false): { kind: string; label: string } {
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
   const merge = task.mergeRequest?.state

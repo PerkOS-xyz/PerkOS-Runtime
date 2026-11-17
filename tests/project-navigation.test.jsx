@@ -22,16 +22,17 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project }) => <div data-board={project.id}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
-vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, chat }) => { boardRender(); return <div data-board={project.id}>{project.name}{chat}</div> }, readChatHidden: () => true, saveChatHidden: () => null }))
+vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ live }) => <span data-live-project>{live?.text}</span> }))
 // The Projects page, as the app hands it its business and the projects that live only on other computers.
 vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
 vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null }))
 vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: ({ bot }) => <div data-node-chat={bot.id} /> }))
 vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: linked.nodes, teams: linked.teams }) }))
-vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: () => null }))
+vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: ({ live }) => <span data-live-project>{live?.text}</span> }))
 vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: false, ...joined.overrides }], localName: 'Mac' }) }))
 
+const boardRender = vi.hoisted(() => vi.fn())
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */
 const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
@@ -502,4 +503,32 @@ it('opens a local board using local ownership when the joined business and nodes
   await act(async () => { container.querySelector('[data-home-open="stale"]').click() })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+})
+
+it('keeps the board out of ten seconds of streamed chat and progress from three runs', async () => {
+  await start({ id: 'p', orgId: 'perkos' })
+  const emit = event => listeners.forEach(listener => listener(event))
+  const chat = { chatId: 'project-p', botId: 'mia', turnId: 'current' }
+  let runs = ['one', 'two', 'three'].map(taskId => ({ taskId, projectId: 'p', agentId: taskId, state: 'working', text: '' }))
+  await act(async () => {
+    emit({ ...chat, type: 'turn/start', source: 'test' })
+    emit({ type: 'work', work: runs, assignmentsChanged: true })
+    await vi.advanceTimersByTimeAsync(400)
+  })
+  boardRender.mockClear()
+  for (let tick = 0; tick < 25; tick++) {
+    runs = runs.map((run, index) => index === tick % runs.length ? { ...run, text: run.text + 'progress ' } : run)
+    await act(async () => {
+      emit({ ...chat, type: 'turn/text', delta: 'word ' })
+      emit({ type: 'work', work: runs.map(run => ({ ...run })), assignmentsChanged: false })
+      await vi.advanceTimersByTimeAsync(400)
+    })
+  }
+  await act(async () => emit({ ...chat, type: 'turn/text', turnId: 'old', delta: 'stale' }))
+  expect(container.querySelector('[data-live-project]').textContent).toBe('word '.repeat(25))
+  expect(boardRender).not.toHaveBeenCalled()
+  await act(async () => {
+    emit({ ...chat, type: 'turn/done', message: { role: 'assistant', content: 'The agent answered.', at: 1 } })
+    emit({ type: 'work', work: [], assignmentsChanged: true })
+  })
 })

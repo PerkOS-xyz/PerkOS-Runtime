@@ -1,3 +1,4 @@
+import { type RunAssignment, runAssignments, sameAssignments } from '../../shared/work-assignments'
 import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { checkLine } from './check-line'
 import { waitingFor } from '../../shared/tasks'
@@ -44,7 +45,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A task was queued, started, progressed or finished. */
-    'work/changed'(work: WorkState[]): void
+    'work/changed'(work: WorkState[], assignmentsChanged: boolean): void
     'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
@@ -223,6 +224,7 @@ export class Work extends Service {
   private readonly started = Date.now()
   private readonly runtimeGraceMs: number
   private lastPush = 0
+  private lastAssignments: RunAssignment[] = []
   private checking: Promise<number> | undefined
 
   constructor(ctx: Context, config: WorkConfig) {
@@ -1582,7 +1584,11 @@ export class Work extends Service {
   private push(now: boolean): void {
     if (!now && Date.now() - this.lastPush < PROGRESS_MS) return
     this.lastPush = Date.now()
-    this.ctx.emit('work/changed', this.states())
+    const states = this.states()
+    const assignments = runAssignments(states)
+    const assignmentsChanged = !sameAssignments(this.lastAssignments, assignments)
+    this.lastAssignments = assignments
+    this.ctx.emit('work/changed', states, assignmentsChanged)
   }
 }
 

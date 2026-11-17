@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
-vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: () => <span>Working</span> }))
-vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: ({ task }) => <div role="dialog">{task.name}</div> }))
+const renderActivity = vi.hoisted(() => vi.fn())
+vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: ({ taskId, run }) => {
+  renderActivity(taskId)
+  return <span>{run?.activity ?? 'Working'}</span>
+} }))
+vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: ({ task, run }) => <div role="dialog">{task.name}{run?.activity}</div> }))
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
@@ -154,4 +159,68 @@ it('shows each merge waiting for the person with the same line as its full card'
     expect(card.dataset.needsYou).toBe('true')
     expect(card.querySelector('.board-card-review')).toBeNull()
   }
+})
+
+it('renders only the affected card and dialog for each progress event across three runs', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  const tasks = ['one', 'two', 'three'].map(id => ({ ...task, id, name: id, status: 'In progress', agentId: 'a' }))
+  let runs = tasks.map(({ id }) => ({ taskId: id, projectId: 'p', agentId: 'a', state: 'working', text: '' }))
+  workStore.replace(runs)
+  const profile = vi.fn()
+  const render = next => act(async () => root.render(
+    <Profiler id="board" onRender={profile}>
+      <ProjectBoard project={project} tasks={next} crews={crews} agents={[]} work={workStore.assignments} liveWork onEdit={() => {}} />
+    </Profiler>
+  ))
+  await render(tasks)
+  renderActivity.mockClear()
+  await render(tasks.map(task => ({ ...task, acceptance: 'Only shown in the dialog' })))
+  expect(renderActivity).not.toHaveBeenCalled()
+  await render(tasks.map(task => task.id === 'two' ? { ...task, name: 'Renamed' } : { ...task }))
+  expect(renderActivity.mock.calls).toEqual([['two']])
+  await act(async () => host.querySelector('.board-card-open').click())
+
+  // Twenty-five work snapshots at the producer's 400 ms interval.
+  for (let tick = 0; tick < 25; tick++) {
+    const index = tick % runs.length
+    const taskId = runs[index].taskId
+    const activity = `Progress ${tick}`
+    runs = runs.map((run, offset) => offset === index ? { ...run, activity } : { ...run })
+    renderActivity.mockClear()
+    profile.mockClear()
+    await act(async () => expect(workStore.replace(runs)).toBe(false))
+    expect(renderActivity.mock.calls).toEqual([[taskId]])
+    expect(profile).toHaveBeenCalledTimes(1)
+    if (index === 0) expect(host.querySelector('[role="dialog"]').textContent).toContain(activity)
+  }
+
+  renderActivity.mockClear()
+  await act(async () => workStore.replace(runs.map(run => ({ ...run }))))
+  expect(renderActivity).not.toHaveBeenCalled()
+  await act(async () => workStore.replace([]))
+})
+
+it('mounts more Done cards when the end of the current batch approaches the viewport', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const callbacks = new Map()
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(callback, options) { this.callback = callback; this.root = options.root }
+    observe() { callbacks.set(this.root, this.callback) }
+    disconnect() { callbacks.delete(this.root) }
+  })
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  root = createRoot(host)
+  const tasks = Array.from({ length: 33 }, (_, i) => ({ ...task, id: `done-${i}`, status: 'Done' }))
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const list = host.querySelector('[aria-label="Done, 33 tasks"] .board-cards')
+  expect(list.querySelectorAll('.board-card')).toHaveLength(10)
+  await act(async () => callbacks.get(list)([{ isIntersecting: false }]))
+  expect(list.querySelectorAll('.board-card')).toHaveLength(10)
+  await act(async () => callbacks.get(list)([{ isIntersecting: true }]))
+  expect(list.querySelectorAll('.board-card')).toHaveLength(20)
 })

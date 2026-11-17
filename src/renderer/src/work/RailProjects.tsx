@@ -1,3 +1,4 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
@@ -5,7 +6,7 @@ import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortN
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
-import type { Task, WorkState } from '../../../shared/contract'
+import type { Task } from '../../../shared/contract'
 import type { Crew } from './crews'
 import { projectComputers } from '../../../shared/project-computers'
 import { ProjectComputers, computerCounts, teamTotals } from './ProjectComputers'
@@ -46,7 +47,7 @@ function Chip({ chip }: { chip: NodeChip }) {
  */
 export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
   tasks?: readonly Task[]
-  work?: readonly WorkState[]
+  work?: readonly RunAssignment[]
   crews?: readonly Crew[]
   openProjectId?: string
   onAllProjects: () => void
@@ -96,7 +97,7 @@ export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs
 /** One project, with its chips and (when open) its threads. */
 function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
   tasks: readonly Task[]
-  work: readonly WorkState[]
+  work: readonly RunAssignment[]
   crews: readonly Crew[]
   /** The project's business, named when the person has more than one. */
   business?: string

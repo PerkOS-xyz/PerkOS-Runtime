@@ -2,9 +2,9 @@ import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
-import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
@@ -12,7 +12,7 @@ import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { AgentOrb } from './avatars/AgentOrb'
-import { Conversation, type LiveTurn } from './chat/Conversation'
+import { Conversation } from './chat/Conversation'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
@@ -42,9 +42,27 @@ import { RemoteProjectChat } from './work/RemoteProjectChat'
 import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
 import { type JoinedProject, shortNodeName } from '../../shared/projects-across-nodes'
 import type { Crew } from './work/crews'
+import { liveStore, useLiveTurn } from './chat/live-store'
+import { sameSnapshot } from './snapshots'
+import { workStore } from './work/work-store'
+import type { RunAssignment } from '../../shared/work-assignments'
 
-/** An answer streaming in some conversation, and the agent giving it. */
-type LiveAnswer = LiveTurn & { botId: string }
+function retainTasks(previous: Task[], next: Task[]): Task[] {
+  const byId = new Map(previous.map(task => [task.id, task]))
+  const retained = next.map(task => {
+    const before = byId.get(task.id)
+    return before !== undefined && sameSnapshot(before, task) ? before : task
+  })
+  return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
+}
+
+function LiveHome({ chatId, ...props }: Omit<ComponentProps<typeof HomeView>, 'live'> & { chatId?: string }) {
+  return <HomeView {...props} live={useLiveTurn(chatId)} />
+}
+
+function LiveProjectChat({ chatId, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live'> & { chatId: string }) {
+  return <ProjectChat {...props} live={useLiveTurn(chatId)} />
+}
 
 type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
@@ -60,8 +78,8 @@ export function App() {
   const [history, setHistory] = useState<ChatMessage[]>([])
   // Whose messages `history` holds: an agent's conversation shows them only when they are its own.
   const [historyOf, setHistoryOf] = useState<string | undefined>()
-  // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
-  const [live, setLive] = useState<Record<string, LiveAnswer>>({})
+  // Only the busy indicators need to know which agents are answering.
+  const [answeringChats, setAnsweringChats] = useState<Record<string, string>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; version: number }>>({})
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
@@ -94,7 +112,7 @@ export function App() {
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
   const [chatHidden, setChatHidden] = useState(readChatHidden)
-  const [work, setWork] = useState<WorkState[]>([])
+  const [work, setWork] = useState<RunAssignment[]>(() => workStore.assignments)
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
@@ -154,6 +172,13 @@ export function App() {
 
   useEffect(() => {
     let localProjects: Project[] = []
+    let active = true
+    let receivedWork = false
+    const seenChats = new Set<string>()
+    let seeding = true
+    const updateWork = (runs: Parameters<typeof workStore.replace>[0]): void => {
+      if (workStore.replace(runs)) setWork(workStore.assignments)
+    }
     void Promise.all([
       window.perkos.bots.list().then(list => {
         setBots(list)
@@ -167,17 +192,21 @@ export function App() {
         setActiveOrgId(result.activeOrgId)
       }),
       window.perkos.projects.list().then(list => { localProjects = list; setProjects(list) }),
-      window.perkos.tasks.work().then(setWork),
+      window.perkos.tasks.work().then(runs => { if (active && !receivedWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
-      window.perkos.chats.live().then(turns => setLive(current => {
-        const seeded: Record<string, LiveAnswer> = {}
-        for (const turn of turns) {
-          seeded[turn.chatId] = { botId: turn.botId, turnId: turn.turnId, source: turn.source, text: turn.text, tools: turn.tools, approvals: turn.approvals, ...(turn.status === undefined ? {} : { status: turn.status }) }
+      window.perkos.chats.live().then(turns => {
+        if (!active) return
+        const seeded: Record<string, string> = {}
+        for (const { chatId, ...turn } of turns) {
+          if (seenChats.has(chatId)) continue
+          liveStore.set(chatId, turn)
+          seeded[chatId] = turn.botId
         }
-        return { ...seeded, ...current }
-      })).catch(() => undefined),
+        setAnsweringChats(current => ({ ...seeded, ...current }))
+      }).catch(() => undefined).finally(() => { seeding = false; seenChats.clear() }),
     ]).finally(async () => {
+      if (!active) return
       try {
         const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
         const last = localProjects.find(item => item.id === saved?.id)
@@ -222,67 +251,50 @@ export function App() {
           setProjects(event.projects)
           return
         case 'tasks':
-          if (event.projectId === projectRef.current) setTasks(event.tasks)
+          if (event.projectId === projectRef.current) setTasks(previous => retainTasks(previous, event.tasks))
           return
         case 'work':
-          setWork(event.work)
+          receivedWork = true
+          updateWork(event.work)
           return
         case 'checks':
           setChecks(event.checks)
           return
         case 'turn/start':
-          // A new answer replaces an earlier turn's error in that conversation.
+          if (seeding) seenChats.add(event.chatId)
+          liveStore.handle(event)
           setNotice(current => (current?.chatId === event.chatId ? undefined : current))
-          setLive(turns => ({ ...turns, [event.chatId]: { botId: event.botId, turnId: event.turnId, source: event.source, text: '' } }))
+          setAnsweringChats(current => current[event.chatId] === event.botId ? current : { ...current, [event.chatId]: event.botId })
           return
         case 'turn/text':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, text: turn.text + event.delta } }
-          })
-          return
         case 'turn/status':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, status: event.text } }
-          })
-          return
         case 'turn/tool':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            if (turn === undefined) return turns
-            const tools = turn.tools ?? []
-            const known = tools.some(tool => tool.id === event.tool.id)
-            return { ...turns, [event.chatId]: { ...turn, tools: known ? tools.map(tool => (tool.id === event.tool.id ? event.tool : tool)) : [...tools, event.tool] } }
-          })
-          return
         case 'turn/approval':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            if (turn === undefined) return turns
-            const approvals = turn.approvals ?? []
-            const known = approvals.some(approval => approval.id === event.approval.id)
-            return { ...turns, [event.chatId]: { ...turn, approvals: known ? approvals.map(approval => (approval.id === event.approval.id ? event.approval : approval)) : [...approvals, event.approval] } }
-          })
+          liveStore.handle(event)
           return
         case 'turn/done':
-          if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
-          if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
-          setLive(turns => {
-            const { [event.chatId]: _finished, ...rest } = turns
-            return rest
+        case 'turn/error': {
+          if (seeding) seenChats.add(event.chatId)
+          const running = liveStore.get(event.chatId)
+          if (running !== undefined && running.turnId !== event.turnId) return
+          liveStore.handle(event)
+          setAnsweringChats(current => {
+            if (!Object.hasOwn(current, event.chatId)) return current
+            const next = { ...current }
+            delete next[event.chatId]
+            return next
           })
+          if (event.type === 'turn/error') setNotice({ chatId: event.chatId, text: event.error })
+          else {
+            if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
+            if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
+          }
           return
-        case 'turn/error':
-          setNotice({ chatId: event.chatId, text: event.error })
-          setLive(turns => {
-            const { [event.chatId]: _failed, ...rest } = turns
-            return rest
-          })
-          return
+        }
       }
     })
     return () => {
+      active = false
       off()
       window.removeEventListener('focus', refresh)
     }
@@ -320,7 +332,7 @@ export function App() {
       setTasks([])
       return
     }
-    void window.perkos.tasks.list(projectId).then(setTasks)
+    void window.perkos.tasks.list(projectId).then(next => { if (projectRef.current === projectId) setTasks(previous => retainTasks(previous, next)) })
   }, [projectId])
 
   const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
@@ -508,7 +520,7 @@ export function App() {
 
   const bot = agents.find(item => item.id === selectedId)
   // Every agent to talk to, in one list that does not depend on the open business.
-  const chatList = useMemo(() => chatGroups({ bots, orgs, recent: summary?.chats ?? [], answering: new Set(Object.values(live).map(turn => turn.botId)), nodes, teams }), [bots, orgs, summary, live, nodes, teams])
+  const chatList = useMemo(() => chatGroups({ bots, orgs, recent: summary?.chats ?? [], answering: new Set(Object.values(answeringChats)), nodes, teams }), [bots, orgs, summary, answeringChats, nodes, teams])
   const chatRow = findChat(chatList, chatKey)
   const pickChat = (row: ChatRow): void => {
     setChatKey(row.key)
@@ -527,7 +539,7 @@ export function App() {
   }, [view, chatRow?.key, chatList, selectedId, nodes])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
-    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
@@ -537,7 +549,7 @@ export function App() {
   const remoteChatNode = nodes.find(item => item.id === remoteChat?.nodeId)
   const remoteChatBot = remoteChat?.botId === undefined || remoteChat === undefined ? undefined : teams[remoteChat.nodeId]?.bots.find(item => item.id === remoteChat.botId)
   const remoteChatProjectName = remoteChat === undefined ? '' : allProjects.find(project => project.projectId === remoteChat.projectId)?.name ?? 'Project'
-  const answering = (botId: string): boolean => Object.values(live).some(turn => turn.botId === botId)
+  const answering = (botId: string): boolean => Object.values(answeringChats).includes(botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
     const chatId = projectChatId(project.id, projectSpeaker)
@@ -760,7 +772,7 @@ export function App() {
 
       {view === 'home'
         ? (
-          <HomeView
+          <LiveHome
             key={homeVisit}
             profile={profile}
             sparky={sparky}
@@ -775,7 +787,7 @@ export function App() {
               window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
             history={sparky !== undefined && historyOf === sparky.id ? history : []}
-            live={sparky === undefined ? undefined : live[sparky.id]}
+            chatId={sparky?.id}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
@@ -793,7 +805,7 @@ export function App() {
           />
         )
         : view === 'agents'
-        ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(live).map(turn => turn.botId))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
+        ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(answeringChats))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
         : view === 'projects'
         ? (
           <ProjectsView
@@ -822,6 +834,7 @@ export function App() {
             agents={agents}
             crews={crews}
             work={work.filter(run => run.projectId === project.id)}
+            liveWork
             onEdit={() => setProjectDialog({ project })}
             chatHidden={chatHidden}
             knowledge={projectKnowledge}
@@ -831,7 +844,7 @@ export function App() {
               saveChatHidden(!chatHidden)
             }}
             chat={(
-              <ProjectChat
+              <LiveProjectChat
                 project={project}
                 sparky={sparky}
                 team={agents.filter(item => item.id !== sparky?.id)}
@@ -840,7 +853,7 @@ export function App() {
                 speaker={projectSpeaker}
                 answering={answering}
                 history={projectHistory}
-                live={live[projectChatId(project.id, projectSpeaker)]}
+                chatId={projectChatId(project.id, projectSpeaker)}
                 notice={notice?.chatId === projectChatId(project.id, projectSpeaker) ? notice.text : undefined}
                 onSpeaker={talkInProject}
                 onSend={sendInProject}
@@ -888,11 +901,10 @@ export function App() {
   )
 }
 
-function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotice, onSent }: {
+function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {
   bot: Bot
   runtime: RuntimeStatus | undefined
   history: ChatMessage[]
-  live: LiveTurn | undefined
   notice: string | undefined
   onEdit: () => void
   onCleared: () => void
@@ -946,6 +958,7 @@ function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotic
   // By his face, as the core does when it tells him to write them: an agent that is only called Sparky keeps its words.
   const proposes = bot.avatar === SPARKY_AVATAR
   const shown = useMemo(() => [...withoutActions(proposes, history)], [proposes, history])
+  const live = useLiveTurn(bot.id)
   const arriving = proposes && live !== undefined ? { ...live, text: withoutAction(live.text) } : live
   return (
     <main className="stage">

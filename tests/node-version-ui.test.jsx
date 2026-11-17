@@ -9,8 +9,10 @@ import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcro
 
 let root
 let listeners
+const renderChip = vi.fn()
 const initial = { id: 'mini', name: 'Mac mini', url: 'http://mini:3170', state: 'online', linkedAt: 1, queued: [], version: '4f60a52', updatingTo: '66d3146', updateError: 'old failure' }
 function Chip() {
+  renderChip()
   const { nodes, teams } = useNodes()
   const { projects } = useProjectsAcrossNodes(nodes)
   return <>
@@ -78,4 +80,52 @@ it('reloads the linked version when its event stream resets after restart', asyn
   window.perkos.nodes.list.mockResolvedValue([{ ...initial, version: '66d3146', updatingTo: undefined, updateError: undefined }])
   await act(async () => listener({ type: 'node/reset', nodeId: 'mini' }))
   expectVersion(container, '66d3146')
+})
+
+it('refreshes local and linked overviews for assignment changes, skips progress and equal replies', async () => {
+  await mount()
+  const local = window.perkos.projects.overview
+  const remote = window.perkos.nodes.call
+  const advance = () => act(async () => { await vi.advanceTimersByTimeAsync(400) })
+  const work = (nodeId, assignmentsChanged, runs = []) => {
+    const event = { type: 'work', work: runs, assignmentsChanged }
+    listener(nodeId === undefined ? event : { type: 'node/event', nodeId, event })
+  }
+  vi.useFakeTimers()
+  try {
+    const run = { taskId: 'task', projectId: 'project', agentId: 'agent', state: 'working', text: '' }
+    remote.mockClear()
+    local.mockClear()
+    act(() => {
+      work(undefined, false, [run])
+      work('mini', false, [run])
+      work('mini', undefined, [run])
+      listener({ type: 'turn/text', chatId: 'chat', delta: 'text' })
+    })
+    await advance()
+    expect(local).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+
+    renderChip.mockClear()
+    act(() => {
+      work(undefined, true, [run])
+      work('mini', undefined, [{ ...run, taskId: 'next' }])
+    })
+    await advance()
+    expect(local).toHaveBeenCalledOnce()
+    expect(remote.mock.calls).toEqual([['mini', 'projects.overview']])
+    expect(renderChip).not.toHaveBeenCalled()
+
+    remote.mockClear()
+    local.mockClear()
+    act(() => {
+      work(undefined, false, [{ ...run, text: 'progress' }])
+      work('mini', undefined, [{ ...run, taskId: 'next', text: 'progress' }])
+    })
+    await advance()
+    expect(local).not.toHaveBeenCalled()
+    expect(remote).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
 })

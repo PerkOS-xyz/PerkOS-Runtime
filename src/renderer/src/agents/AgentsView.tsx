@@ -1,9 +1,12 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { agentModel } from '../../../shared/model'
 import { MessageSquare, Plus, Users } from 'lucide-react'
-import type { AgentLoad, Bot, Org, RuntimeStatus, WorkState } from '../../../shared/contract'
+import type { AgentLoad, Bot, Org, RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
+import { useEntry } from '../snapshots'
+import { workStore } from '../work/work-store'
 
 const STAGES: Array<{ key: keyof Omit<AgentLoad, 'botId' | 'current'>; label: string }> = [
   { key: 'backlog', label: 'Backlog' },
@@ -22,7 +25,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
   org: Org | undefined
   runtimes: RuntimeStatus[]
   loads: AgentLoad[] | undefined
-  work: WorkState[]
+  work: RunAssignment[]
   /** Agents answering in a chat now. */
   live: Set<string>
   onChat: (botId: string) => void
@@ -51,8 +54,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
             const run = work.find(item => item.agentId === agent.id && item.state === 'working')
             const busy = run !== undefined || live.has(agent.id)
             const model = agentModel(agent)
-            const doing = run !== undefined
-              ? run.activity?.startsWith('Reviewing ') === true ? run.activity : `Working on ${load?.current ?? 'a task'}`
+            const doing = run !== undefined ? `Working on ${load?.current ?? 'a task'}`
               : live.has(agent.id) ? 'Answering in a chat'
               : load?.current !== undefined ? `In progress: ${load.current}`
               : (load?.review ?? 0) > 0 ? `${load?.review} waiting for your review`
@@ -68,7 +70,7 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
                       <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
                     </span>
                   </button>
-                  <p className="agent-card-doing" data-busy={busy}>{doing}</p>
+                  <AgentDoing taskId={run?.taskId} busy={busy} fallback={doing} />
                   <dl className="agent-card-load">
                     {STAGES.map(stage => (
                       <div key={stage.key} data-stage={stage.key}>
@@ -96,4 +98,9 @@ export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, o
       </div>
     </main>
   )
+}
+
+function AgentDoing({ taskId, busy, fallback }: { taskId?: string; busy: boolean; fallback: string }) {
+  const activity = useEntry(workStore, taskId)?.activity
+  return <p className="agent-card-doing" data-busy={busy}>{activity?.startsWith('Reviewing ') ? activity : fallback}</p>
 }

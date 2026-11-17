@@ -50,7 +50,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
     ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
     ctx.on('work/activity', (taskId, text, ageMs) => send({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })),
-    ctx.on('work/changed', work => send({ type: 'work', work })),
+    ctx.on('work/changed', (work, assignmentsChanged) => send({ type: 'work', work, assignmentsChanged })),
     ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
     ctx.on('turn/event', event => send(event)),
     ctx.on('remote/changed', remote => send({ type: 'remote', remote })),
