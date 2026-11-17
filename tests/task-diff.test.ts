@@ -421,6 +421,7 @@ it('keeps all saved comparisons after branch configuration and folder paths are 
   const value = ctx.projects.record(task().id, { branch: 'task', approvedHead: head,
     pr: 'https://github.com/test/repo/pull/1' })
   const saved = ctx.projects.record(value.id, await gitTaskComparisonPoints(value, repo))
+  expect(ctx.projects.task(saved.id)).toMatchObject({ diffStart: start, diffBase: start })
   git(repo, 'switch', '-q', 'main')
   git(repo, 'merge', '--no-ff', '--no-edit', 'task')
   git(repo, 'branch', '-D', 'task')
@@ -432,6 +433,9 @@ it('keeps all saved comparisons after branch configuration and folder paths are 
     expect(version.files.map(file => file.path)).toEqual(['task.txt'])
   }
   expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+  expect(await read(tidied.id)).toMatchObject({ reason: 'missing-folder', message: 'The task’s folder no longer exists.' })
+  const unstarted = ctx.projects.createTask({ projectId: tidied.projectId, name: 'Not started' })
+  expect(await read(unstarted.id)).toMatchObject({ reason: 'no-folder', message: 'This task has no folder yet.' })
 })
 
 it('calls a tidied task missing-folder when only its saved history remains', async () => {
