@@ -3,7 +3,7 @@ import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
-import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
 import { waitersOf } from '../../../shared/tasks'
@@ -155,29 +155,44 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-function TaskChanges({ taskId }: { taskId: string }) {
-  const [diff, setDiff] = useState<string | undefined>()
+export function TaskChanges({ taskId, working = false }: { taskId: string; working?: boolean }) {
+  const [diff, setDiff] = useState<TaskDiff | undefined>()
+  const [selected, setSelected] = useState('')
   const [failed, setFailed] = useState<string | undefined>()
+  const [loading, setLoading] = useState(false)
   const show = (): void => {
     setFailed(undefined)
-    window.perkos.tasks.diff(taskId).then(setDiff, (failure: unknown) => setFailed(reason(failure)))
+    setLoading(true)
+    window.perkos.tasks.diff(taskId).then(value => {
+      setDiff(value)
+      setSelected(previous => value.files.some(file => file.path === previous) ? previous : value.files[0]?.path ?? '')
+    }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
-  if (diff === undefined) {
-    return (
-      <div className="task-changes">
-        <button type="button" className="ghost" onClick={show}>Show the changes</button>
-        {failed !== undefined && <span className="error-line">{failed}</span>}
-      </div>
-    )
-  }
-  if (diff.trim() === '') return <p className="field-hint task-changes">No file changed.</p>
-  return (
-    <pre className="git-diff task-diff" aria-label="The changes">
-      {diff.split('\n').map((line, index) => (
-        <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
-      ))}
-    </pre>
-  )
+  const file = diff?.files.find(each => each.path === selected)
+  return <section className="task-changes" aria-label="Task changes">
+    <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
+    {working && <span className="field-hint">Work in progress</span>}
+    {failed && <p role="alert" className="error-line">{failed}</p>}
+    {diff && <>
+      <header className="changes-context">
+        <strong>{diff.computer.name}</strong> · {diff.agent?.name ?? 'No agent'} · Branch: {diff.branch ?? 'Unavailable'}
+        <div>Base: {diff.base ?? 'Unavailable'} · HEAD: {diff.head ?? 'Unavailable'}</div>
+        <div>Read: {new Date(diff.readAt).toLocaleString()} · {diff.uncommitted === undefined ? 'Working copy not read' : diff.uncommitted ? 'Uncommitted work' : 'All work committed'}</div>
+        {diff.pr && <a href={diff.pr} onClick={event => { event.preventDefault(); void window.perkos.openExternal(diff.pr!) }}>Pull request</a>}
+      </header>
+      {diff.message && <p role="status">{diff.message}</p>}
+      {diff.files.length > 0 && <div className="changes-browser">
+        <nav aria-label="Changed files">{diff.files.map(each => <button type="button" key={each.path} aria-pressed={selected === each.path} onClick={() => setSelected(each.path)}>
+          <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
+        </button>)}</nav>
+        {file && <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>
+          {file.diff === '' ? 'No textual diff available.' : file.diff.split('\n').map((line, index) => (
+            <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
+          ))}
+        </pre>}
+      </div>}
+    </>}
+  </section>
 }
 
 /** One choice of the agent picker: a computer and one of its agents. */
@@ -426,7 +441,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           </div>)}
         </section>}
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-        {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
+        {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
         {task && <ManualMerge task={task} sparky={sparky} />}
         {(inReview || merging !== undefined) && task !== undefined && (note === undefined
