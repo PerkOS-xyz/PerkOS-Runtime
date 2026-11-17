@@ -65,6 +65,47 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it('keeps the agent and wait in Backlog until every parent is Done', async () => {
+  const ctx = await core()
+  try {
+    const { task } = setup(ctx)
+    const parent = task('First')
+    const child = task('After')
+    const other = task('Also first')
+    ctx.projects.record(parent.id, { status: 'In progress' })
+    ctx.projects.record(other.id, { status: 'Review' })
+    ctx.projects.updateTask(child.id, { parents: [parent.id, other.id] })
+    await expect(ctx.work.assignAndStart(child.id)).rejects.toThrow(`Waits for ${parent.code}, ${other.code}; it starts when those are Done.`)
+    expect(ctx.work.states()).toEqual([])
+    expect(ctx.projects.task(child.id)).toMatchObject({ status: 'Backlog', agentId: child.agentId, parents: [parent.id, other.id] })
+    ctx.projects.record(other.id, { status: 'Done' })
+    expect(() => ctx.work.start(child.id)).toThrow(`Waits for ${parent.code}; it starts when that one is Done.`)
+    ctx.projects.record(parent.id, { status: 'Done' })
+    ctx.work.start(child.id)
+    expect(ctx.projects.task(child.id)?.status).toBe('In progress')
+    await until(() => ctx.projects.task(child.id)?.status === 'Review')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('starts immediately after the person drops an unfinished wait', async () => {
+  const ctx = await core()
+  try {
+    const { task } = setup(ctx)
+    const parent = task('First')
+    const child = task('After')
+    ctx.projects.updateTask(child.id, { parents: [parent.id] })
+    expect(() => ctx.work.start(child.id)).toThrow('Waits for')
+    ctx.projects.updateTask(child.id, { parents: [] })
+    ctx.work.start(child.id)
+    expect(ctx.projects.task(child.id)?.status).toBe('In progress')
+    await until(() => ctx.projects.task(child.id)?.status === 'Review')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('agents working their tasks', () => {
   it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
