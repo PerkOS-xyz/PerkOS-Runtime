@@ -1019,8 +1019,19 @@ export class Work extends Service {
       const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
+      const activeReviews = this.ctx.projects.reviews(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
+      const activeCount = new Map<string, number>()
+      for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
+      const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
       const candidates = nodes.flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
-        .sort((a, b) => Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime))
+        .sort((a, b) => {
+          const ownA = a.node.nodeId === self.id ? 1 : 0
+          const ownB = b.node.nodeId === self.id ? 1 : 0
+          if (ownA !== ownB) return ownA - ownB
+          const load = waitingFor(a) - waitingFor(b)
+          if (load !== 0) return load
+          return Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime)
+        })
       const previous = task.reviewRetry
       // Sparky asked for another reviewer: the one that could not judge it goes last.
       const avoid = task.repair?.avoid
@@ -1070,7 +1081,7 @@ export class Work extends Service {
         throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; largest window ${largest} tokens). Split the task or review it yourself.`)
       }
       chosen = selected.candidate
-      this.ctx.get('log')?.write('info', 'reviewer.chosen', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen.agent.id, data: { reviewerNode: chosen.node.nodeId } })
+      this.ctx.get('log')?.write('info', 'reviewer.chosen', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: chosen.agent.id, data: { reviewerNode: chosen.node.nodeId, chosenWaiting: waitingFor(chosen), skipped: candidates.filter(c => c !== chosen && supportsReview(c.agent.runtime ?? '')).map(c => ({ nodeId: c.node.nodeId, agentId: c.agent.id, waiting: waitingFor(c) })) } })
       const { picked, window, prompt } = selected
       const version = this.ctx.nodes.self().version ?? 'unknown'
       const identity = `${chosen.node.nodeId}:${chosen.agent.id}`
