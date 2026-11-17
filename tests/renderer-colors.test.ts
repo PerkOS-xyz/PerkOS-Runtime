@@ -33,4 +33,13 @@ describe('renderer color tokens', () => {
     })
     expect(violations).toEqual([])
   })
+
+  it('defines every stylesheet custom property used without a fallback', () => {
+    const css = readFileSync(join(renderer, 'styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const defined = new Set(Array.from(css.matchAll(/(?:^|[;{])\s*(--[\w-]+)\s*:/g), match => match[1]))
+    const componentStyleProps = new Set(['--tile-hue', '--tile-hue-end', '--preset-hue', '--project-more-anchor'])
+    const used = new Set(Array.from(css.matchAll(/\bvar\(\s*(--[\w-]+)\s*\)/g), match => match[1]))
+    const missing = [...used].filter(name => name !== undefined && !defined.has(name) && !componentStyleProps.has(name))
+    expect(missing.sort()).toEqual([])
+  })
 })

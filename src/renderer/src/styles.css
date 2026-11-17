@@ -30,6 +30,8 @@
   --white-rgb: 255, 255, 255;
   --white: rgb(var(--white-rgb));
   --line-ink-rgb: 255, 196, 160;
+  --line: rgba(var(--line-ink-rgb), 0.09);
+  --line-strong: rgba(var(--line-ink-rgb), 0.18);
   --sparky-rgb: 236, 27, 105;
   --sparky: rgb(var(--sparky-rgb));
   --info-rgb: 56, 189, 248;
