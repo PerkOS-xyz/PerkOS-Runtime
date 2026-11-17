@@ -41,6 +41,34 @@ describe('the database', () => {
     expect(() => openDatabase(file)).toThrow(/newer PerkOS Runtime/)
   })
 
+  it('upgrades a database made with steps 1-2 to step 3 and keeps its data', () => {
+    const file = join(tempDir(), 'perkos.db')
+    const old = openDatabase(file, MIGRATIONS.slice(0, 2))
+    new OpLog(old, 'node-a', transactor(old)).write('global', 'setting', 'theme', { value: 'dark' })
+    expect((old.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(2)
+    old.close()
+    const upgraded = openDatabase(file, MIGRATIONS)
+    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(3)
+    expect(upgraded.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'ops_entity'").all()).toHaveLength(1)
+    expect(new OpLog(upgraded, 'node-a', transactor(upgraded)).get('global', 'setting', 'theme')).toEqual({ value: 'dark' })
+    upgraded.close()
+  })
+
+  it("reads one node's fields of an entity through ops_entity, later writes winning", () => {
+    const database = openDatabase(':memory:')
+    const oplog = new OpLog(database, 'node-a', transactor(database))
+    const other = new OpLog(database, 'node-b', transactor(database))
+    const plan = database.prepare('EXPLAIN QUERY PLAN SELECT * FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ORDER BY seq')
+      .all('p', 'review', 'r1', 'node-a').map(row => String((row as { detail: string }).detail)).join('\n')
+    expect(plan).toContain('ops_entity')
+    oplog.write('p', 'review', 'r1', { state: 'open', note: 'first' })
+    for (let i = 0; i < 2000; i++) oplog.write('p', 'task', `t${i}`, { name: `n${i}` })
+    other.write('p', 'review', 'r1', { state: 'other', extra: 'x' })
+    oplog.write('p', 'review', 'r1', { state: 'done' })
+    expect(oplog.authored('p', 'review', 'r1', 'node-a')).toEqual({ state: 'done', note: 'first' })
+    expect(oplog.authored('p', 'review', 'r1', 'node-b')).toEqual({ state: 'other', extra: 'x' })
+  })
+
   it('keeps nothing from a transaction that fails, also inside another one', () => {
     const database = openDatabase(':memory:')
     const transaction = transactor(database)
