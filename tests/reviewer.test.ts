@@ -10,7 +10,7 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
@@ -532,6 +532,8 @@ it('review approvals are not reviewed again', async () => {
 
 it('bounds the diff and tells the reviewer in words when cut', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
+  expect(REVIEW_INSTRUCTIONS).toContain("do not send a task back only because the builder’s own logs or screenshots are missing")
+  expect(reviewPrompt(t, "diff")).toContain("send back for a defect, a failing own test, or a missing part of the task")
   const plain = reviewPrompt(t, 'x'.repeat(40_000))
   expect(JSON.parse(plain.split('\n\n').find(line => line.startsWith('{'))!).diff.length).toBe(30_000)
   const prompt = reviewPrompt(t, '"\\\n'.repeat(100_000))
@@ -1204,15 +1206,15 @@ it('uses singular line for one changed line', () => {
 it.each([false, true])('reviewer computer trims evidence and blocks only an oversized diff (%s)', async oversized => {
   const a = await machine(); const b = await machine()
   const { task: t, project } = task(a); reviewer(b)
-  b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 2048, maxTokens: 1000 })
+  b.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 2560, maxTokens: 1000 })
   b.projects.adopt(project)
   await b.roster.announce()
   a.oplog.apply('global', b.oplog.since('global', {}))
   vi.spyOn(a.nodes, 'list').mockReturnValue([{ id: b.nodes.self().id, state: 'online' }] as ReturnType<typeof a.nodes.list>)
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1100 : 100))
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1800 : 100))
   a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000), worktree: machines.at(-2)!.dir })
   if (oversized) {
-    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('largest window 2048 tokens')
+    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('largest window 2560 tokens')
     expect(a.projects.reviews(project.id)).toHaveLength(0)
     return
   }

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { checkJournal, runChecks } from '../src/main/core/proof'
 import type { Log } from '../src/main/core/log'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { git } from '../src/main/core/git'
@@ -9,6 +9,7 @@ import { runShell } from '../src/main/core/shell'
 
 vi.mock('../src/main/core/git', () => ({ git: vi.fn() }))
 vi.mock('../src/main/core/shell', () => ({ runShell: vi.fn() }))
+vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof import('node:fs')>(), existsSync: vi.fn(() => false) }))
 afterEach(() => vi.resetAllMocks())
 
 function setup(output: string, changed = '', added = '') {
@@ -31,7 +32,7 @@ it('retries untouched failures alone once, keeps their names and reports a pass'
 
 it.each(['changed', 'added'])('keeps failures in %s task files failed and names them first', async kind => {
   setup('FAIL tests/own.test.ts > fails', kind === 'changed' ? 'tests/own.test.ts\0' : '', kind === 'added' ? 'tests/own.test.ts\0' : '')
-  expect((await run())[0]).toMatchObject({ status: 'failed', note: expect.stringMatching(/^Task’s own failed files: tests\/own.test.ts.\nUntouched failed files: none/) })
+  expect((await run())[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: none') })
   expect(runShell).toHaveBeenCalledTimes(1)
 })
 
@@ -39,9 +40,55 @@ it('names both lists for a mixed failure without retrying', async () => {
   setup('FAIL tests/own.test.ts\nFAIL tests/quiet.test.ts', 'tests/own.test.ts\0')
   const write = vi.fn()
   const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: checkJournal({ write } as unknown as Log, { taskId: 'task' }) })
-  expect(proof[0]).toMatchObject({ status: 'failed', note: expect.stringMatching(/^Task’s own failed files: tests\/own.test.ts.\nUntouched failed files: tests\/quiet.test.ts/) })
+  expect(proof[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: tests/quiet.test.ts') })
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({ data: expect.objectContaining({ ownFailedFiles: ['tests/own.test.ts'], untouchedFailedFiles: ['tests/quiet.test.ts'] }) }))
   expect(runShell).toHaveBeenCalledTimes(1)
+})
+
+it('puts added test results before long suite output and preserves the suite summary after an untouched retry', async () => {
+  setup('FAIL tests/quiet.test.ts\n' + 'long output '.repeat(400) + '\nTest Files 1 failed | 20 passed', '', 'tests/x.test.ts\0')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/quiet.test.ts (2 tests)' })
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/x.test.ts (12 tests)\n' + 'noise\n'.repeat(30) })
+  const proof = await run()
+  expect(proof[0]?.note).toMatch(/^Task's own test files: tests\/x.test.ts \(12 passed\)\n/)
+  expect(proof[0]?.note).toContain('Test Files 1 failed | 20 passed')
+  expect(proof[0]?.note).toContain('Failed first, passed alone: tests/quiet.test.ts')
+  expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npx vitest run './tests/x.test.ts'" }))
+})
+
+it('names a failing own test and fails the check when its isolated run fails', async () => {
+  setup('✓ tests/x.test.ts (1 test)', 'tests/x.test.ts\0')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell).mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: '❯ tests/x.test.ts (1 test | 1 failed)\nFAIL tests/x.test.ts > rejects invalid input' })
+  expect((await run())[0]).toMatchObject({ status: 'failed', note: expect.stringMatching(/^Task's own test files: tests\/x.test.ts \(1 failed: rejects invalid input\)/) })
+})
+
+it('names the absence of changed tests first', async () => {
+  setup('Test Files 1 passed')
+  expect((await run())[0]?.note).toMatch(/^Task's own test files: none changed\n/)
+})
+
+it.each(['changed', 'added'])('reports a passing %s test file before the capped suite output', async kind => {
+  setup('', kind === 'changed' ? 'tests/x.test.ts\0' : '', kind === 'added' ? 'tests/x.test.ts\0' : '')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell).mockReset()
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/x.test.ts (12 tests)\n' + 'noise\n'.repeat(30) + 'z'.repeat(2500) + '\nTest Files 20 passed' })
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/x.test.ts (12 tests)' })
+  expect((await run())[0]).toMatchObject({ status: 'passed', note: expect.stringMatching(/^Task's own test files: tests\/x.test.ts \(12 passed\)\n/) })
+  expect(runShell).toHaveBeenCalledTimes(2)
+})
+
+it('runs each own test file once and keeps its separate count', async () => {
+  setup('Test Files 20 passed', 'tests/a.test.ts\0tests/b.test.tsx\0')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/a.test.ts (12 tests)' })
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/b.test.tsx (4 tests)' })
+  expect((await run())[0]?.note).toMatch(/^Task's own test files: tests\/a.test.ts \(12 passed\), tests\/b.test.tsx \(4 passed\)\n/)
+  expect(runShell).toHaveBeenCalledTimes(3)
 })
 
 it('keeps commands that cannot accept filenames failed without retrying', async () => {
