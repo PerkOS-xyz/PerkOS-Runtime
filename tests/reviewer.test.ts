@@ -1167,15 +1167,15 @@ it('runs merges on one computer one after another, and does not count a failed c
   const ctx = await machine(); const { task: t } = task(ctx)
   const order: string[] = []
   let release!: () => void
-  const first = (ctx.work as unknown as { inMergeLine<T>(job: () => Promise<T>): Promise<T> }).inMergeLine(async () => { order.push('first starts'); await new Promise<void>(resolve => { release = resolve }); order.push('first ends'); return 1 })
-  const second = (ctx.work as unknown as { inMergeLine<T>(job: () => Promise<T>): Promise<T> }).inMergeLine(async () => { order.push('second starts'); return 2 })
+  const first = (ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: () => Promise<T>): Promise<T> }).inMergeLine(t, async () => { order.push('first starts'); await new Promise<void>(resolve => { release = resolve }); order.push('first ends'); return 1 })
+  const second = (ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: () => Promise<T>): Promise<T> }).inMergeLine(t, async () => { order.push('second starts'); return 2 })
   await expect.poll(() => order).toEqual(['first starts'])
   release()
   expect(await Promise.all([first, second])).toEqual([1, 2])
   expect(order).toEqual(['first starts', 'first ends', 'second starts'])
   // A merge that fails does not hold up the next one.
-  await expect((ctx.work as unknown as { inMergeLine<T>(job: () => Promise<T>): Promise<T> }).inMergeLine(async () => { throw new Error('stopped') })).rejects.toThrow('stopped')
-  expect(await (ctx.work as unknown as { inMergeLine<T>(job: () => Promise<T>): Promise<T> }).inMergeLine(async () => 3)).toBe(3)
+  await expect((ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: () => Promise<T>): Promise<T> }).inMergeLine(t, async () => { throw new Error('stopped') })).rejects.toThrow('stopped')
+  expect(await (ctx.work as unknown as { inMergeLine<T>(task: typeof t, job: () => Promise<T>): Promise<T> }).inMergeLine(t, async () => 3)).toBe(3)
 
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   const before = reviewSource(ctx.projects.task(t.id)!)
