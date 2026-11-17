@@ -699,3 +699,69 @@ describe('agents working their tasks', () => {
     await ctx.fiber.dispose()
   })
 })
+
+it('queues a mid-run subscription note and includes it in the next send back', async () => {
+  const ctx = await core()
+  let release!: () => void
+  let entered = false
+  let nextPrompt = ''
+  reply = async function* () {
+    entered = true
+    await new Promise<void>(resolve => { release = resolve })
+    yield 'First result'
+  }
+  try {
+    const item = setup(ctx).task('Subscription work')
+    ctx.work.start(item.id)
+    await until(() => entered)
+    await ctx.work.addNote(item.id, 'Use the blue version')
+    expect(ctx.projects.task(item.id)?.notes?.[0]).toMatchObject({ text: 'Use the blue version', state: 'queued' })
+    expect(ctx.projects.task(item.id)?.notes?.[0]?.author).toBeTruthy()
+    release()
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    await ctx.work.addNote(item.id, 'Also keep the title')
+    reply = async function* (request) {
+      nextPrompt = request.messages[0]!.content
+      yield 'Updated result'
+    }
+    ctx.work.sendBack(item.id, 'Apply my notes', 'person')
+    await until(() => nextPrompt !== '')
+    expect(nextPrompt).toContain('Notes from the person while you worked')
+    expect(nextPrompt).toContain('Use the blue version')
+    expect(nextPrompt).toContain('Also keep the title')
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(ctx.projects.task(item.id)?.notes?.every(note => note.state === 'delivered')).toBe(true)
+  } finally {
+    release?.()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('stops a run and restarts it with the queued note', async () => {
+  const ctx = await core()
+  let entered = false
+  let nextPrompt = ''
+  let attempts = 0
+  reply = async function* (request) {
+    attempts++
+    if (attempts === 1) {
+      entered = true
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return
+    }
+    nextPrompt = request.messages[0]!.content
+    yield 'Restarted result'
+  }
+  try {
+    const item = setup(ctx).task('Restart work')
+    ctx.work.start(item.id)
+    await until(() => entered)
+    await ctx.work.addNote(item.id, 'Use the new plan', { kind: 'person' }, true)
+    await until(() => nextPrompt !== '')
+    expect(nextPrompt).toContain('Notes from the person while you worked')
+    expect(nextPrompt).toContain('Use the new plan')
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

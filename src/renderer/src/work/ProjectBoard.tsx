@@ -332,6 +332,8 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
                       const steps = taskSteps(project.review, task, pendingReview)
+                      const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
+                      const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
                       const foot = (
                         <span className="board-card-foot">
                           <span className="priority" data-priority={task.priority}>{task.priority}</span>
@@ -371,7 +373,7 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={status} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
                       }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
@@ -402,6 +404,7 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
                               </span>
                             )}
                             {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+                            {noteStatus}
                             {task.proof?.filter(line => line.label === 'Work kept').map(line => {
                               const files = line.note?.match(/\((\d+) files?\)/)?.[1]
                               return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
