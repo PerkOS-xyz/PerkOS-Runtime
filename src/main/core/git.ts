@@ -10,7 +10,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
+import type { GitFile, GitPullRequest, GitStatus, TaskDiffFile } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
@@ -741,6 +741,54 @@ async function workBase(folder: string): Promise<string | undefined> {
 export async function gitWorkDiff(folder: string): Promise<string> {
   ensureFolder(folder)
   return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+}
+
+// Read without changing the index. NUL records preserve unusual filenames.
+export async function gitTaskDiff(folder: string, limit = MOST_DIFF): Promise<{
+  branch: string; base: string; head: string; uncommitted: boolean; files: TaskDiffFile[]; omitted: string[]
+}> {
+  const checked = async (args: string[]): Promise<string> => {
+    const result = await git(folder, args)
+    if (result.code !== 0) throw failure(result, 'Git could not read the changes.')
+    return result.stdout
+  }
+  const root = (await checked(['rev-parse', '--show-toplevel'])).trim()
+  if (realpathSync(root) !== realpathSync(folder)) throw new Error('The task folder is no longer a repository root.')
+  const head = (await checked(['rev-parse', 'HEAD'])).trim()
+  const base = (await workBase(folder)) ?? head
+  const branch = (await checked(['branch', '--show-current'])).trim()
+  const status = await checked(['status', '--porcelain=v1', '-z'])
+  const conflicts = new Set<string>()
+  const records = status.split('\0')
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!
+    if (/^(UU|AA|DD|AU|UA|DU|UD)/.test(record)) conflicts.add(record.slice(3))
+    if (/^[RC]|^.[RC]/.test(record)) i++
+  }
+  const names = (await checked(['diff', '--name-status', '-z', '--find-renames', base, '--'])).split('\0')
+  const entries: Array<Omit<TaskDiffFile, 'diff'>> = []
+  for (let i = 0; i < names.length && names[i];) {
+    const code = names[i++]!
+    const first = names[i++]!
+    const renamed = code.startsWith('R') || code.startsWith('C')
+    const path = renamed ? names[i++]! : first
+    entries.push({ path, ...(renamed ? { oldPath: first } : {}), state: conflicts.has(path) ? 'in conflict' : renamed ? 'renamed' : code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'changed' })
+  }
+  const untracked = (await checked(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+  for (const path of untracked) if (!entries.some(file => file.path === path)) entries.push({ path, state: 'added' })
+  const files: TaskDiffFile[] = []
+  const omitted: string[] = []
+  let used = 0
+  for (const entry of entries) {
+    const result = await git(folder, untracked.includes(entry.path)
+      ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
+      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])
+    if (used + result.stdout.length > limit) { omitted.push(entry.path); continue }
+    if (result.code !== 0 && !(untracked.includes(entry.path) && result.code === 1)) throw failure(result, 'Git could not read a file diff.')
+    used += result.stdout.length
+    files.push({ ...entry, diff: result.stdout })
+  }
+  return { branch, base, head, uncommitted: status.length > 0, files, omitted }
 }
 
 /** Files that must not be sent to a model: lockfiles, binaries, .env*, keys and certificates. */

@@ -411,10 +411,10 @@ describe('approving work done in a repository', () => {
       const menu = await run('Write the menu')
       const worktree = ctx.projects.task(menu)?.worktree ?? ''
       const diff = await window['tasks.diff']?.(menu)
-      expect(diff).toContain('+Soup, $8')
+      expect(JSON.stringify(diff)).toContain('+Soup, $8')
       // The setup ran, and its notes are not part of the work.
       expect(existsSync(join(worktree, '.perkos', 'setup-done'))).toBe(true)
-      expect(diff).not.toContain('.perkos')
+      expect(JSON.stringify(diff)).not.toContain('.perkos')
       const approved = await ctx.work.approve(menu)
       expect(approved).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/perkos-test/cafe/pull/1' })
       expect(approved.approvedHead).toBe(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim())
@@ -437,7 +437,7 @@ describe('approving work done in a repository', () => {
       expect(git(origin, 'show', '--name-only', '--format=', branch)).toBe('.env.production\nmenu.txt\npackage-lock.json')
       expect(existsSync(join(worktree, '.perkos'))).toBe(true)
       // Committed, the branch's changes still show.
-      expect(await window['tasks.diff']?.(menu)).toContain('+Soup, $8')
+      expect(JSON.stringify(await window['tasks.diff']?.(menu))).toContain('+Soup, $8')
 
       // Sent back and approved again: a new commit on the same branch, the same pull request.
       write = 'Soup, $8\nBread, $4'
