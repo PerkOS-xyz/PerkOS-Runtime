@@ -1,3 +1,4 @@
+import { readTheme, hexColor } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
@@ -38,7 +39,8 @@ export function DevicesSection() {
       setQr(undefined)
       return
     }
-    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: '#0d0a09', light: '#f4ebe4' } }).then(setQr)
+    const color = readTheme()
+    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(setQr)
   }, [link])
   useEffect(() => {
     if (status?.pairing === undefined) return
