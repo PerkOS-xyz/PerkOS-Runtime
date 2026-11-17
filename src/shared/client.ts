@@ -46,6 +46,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       create: input => call('desks.create', input),
     },
     projects: {
+      exportAudit: id => call('projects.exportAudit', id),
       list: () => call('projects.list'),
       create: draft => call('projects.create', draft),
       update: (id, patch) => call('projects.update', id, patch),

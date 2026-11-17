@@ -1103,6 +1103,7 @@ export interface PerkosApi {
     create(input: { deskId: string; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
   }
   projects: {
+    exportAudit(id: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
     update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key'>>): Promise<Project>

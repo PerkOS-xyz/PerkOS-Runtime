@@ -30,6 +30,14 @@ async function change(element, value, blur = false) {
 }
 async function click(text) { await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === text).click()) }
 
+it('exports the project audit and reports a saved file', async () => {
+  api.exportAudit = vi.fn().mockResolvedValue(true)
+  await render()
+  await click('Export audit trail')
+  expect(api.exportAudit).toHaveBeenCalledWith('p')
+  expect(container.textContent).toContain('Audit trail saved.')
+})
+
 it.each([
   ['person', false, 'Agents work, you review, Codex on Mac Studio asks you to merge.'],
   ['person', true, 'Agents work, you review, Codex on Mac Studio merges on its own.'],
@@ -41,7 +49,7 @@ it.each([
 })
 it('groups controls, shows every sensitive glob and removes versions from the merger', async () => {
   await render()
-  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Workspace', 'Review and merge', 'Board', 'How this cycle is going'])
+  expect([...container.querySelectorAll('h2')].map(item => item.textContent)).toEqual(['Audit', 'Workspace', 'Review and merge', 'Board', 'How this cycle is going'])
   expect(field('Sensitive paths').rows).toBe(5)
   expect(field('Who merges').textContent).toContain('Codex on Mac Studio')
   expect(field('Who merges').textContent).not.toContain('fba0101')

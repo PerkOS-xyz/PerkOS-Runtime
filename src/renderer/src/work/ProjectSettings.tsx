@@ -45,6 +45,8 @@ function Setting({ label, hint, children }: { label: string; hint: string; child
 }
 
 export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; readOnly: boolean; onCloseCycle: () => void }) {
+  const [auditMessage, setAuditMessage] = useState('')
+  const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
   // A paired phone or browser sees the folder; it is chosen at a computer.
   const onDevice = useOnDevice()
@@ -55,6 +57,15 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
   const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
   return <>
+    {!onDevice && <section className="project-settings-section"><h2>Audit</h2>
+      <button type="button" className="ghost" disabled={exporting} onClick={async () => {
+        setExporting(true); setAuditMessage('')
+        try { if (await window.perkos.projects.exportAudit(project.id)) setAuditMessage('Audit trail saved.') }
+        catch (error) { setAuditMessage(error instanceof Error ? error.message : String(error)) }
+        finally { setExporting(false) }
+      }}>Export audit trail</button>
+      {auditMessage && <p role="status">{auditMessage}</p>}
+    </section>}
     <section className="project-settings-section"><h2>Workspace</h2>
       <Setting label="Folder" hint={onDevice ? 'Agents work in this folder on the computer. Choose it there.' : 'Agents work in this folder on this computer.'}>{(save, id) => typing !== undefined
         ? <FolderPathField example={typing} current={project.folder} onChoose={path => save(async () => { await window.perkos.projects.setFolderPath(project.id, path); setTyping(undefined) })} onCancel={() => setTyping(undefined)} />
