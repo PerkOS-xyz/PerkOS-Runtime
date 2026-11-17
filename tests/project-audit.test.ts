@@ -18,7 +18,7 @@ function fixture() {
     projects: {
       project: () => ({ id: 'p', name: 'Project' }),
       board: () => [{ id: 't', code: 'P-1', name: 'Task', ownerNode: 'remote', prompt: 'excluded prompt' }],
-      reviews: () => [1, 2].map(n => ({ id: `r${n}`, taskId: 't', nodeId: 'local', agentName: 'Reviewer', createdAt: 2100 + n * 100, starts: [2200 + n, 2300 + n], finishedAt: 2500 + n, state: n === 1 ? 'sent back' : 'approved', note: 'reason', tree: 'tree', deadlineMs: 90000, prompt: 'excluded prompt', diff: 'excluded diff' })),
+      reviewSummaries: () => [1, 2].map(n => ({ id: `r${n}`, taskId: 't', nodeId: 'local', agentName: 'Reviewer', createdAt: 2100 + n * 100, starts: [2200 + n, 2300 + n], finishedAt: 2500 + n, state: n === 1 ? 'sent back' : 'approved', note: 'reason', tree: 'tree', deadlineMs: 90000, prompt: 'excluded prompt', diff: 'excluded diff' })),
     },
     oplog: { since: (_scope: string, vector: Record<string, number>) => vector.local ? [] : ops },
     get: (key: string) => key === 'log' ? log : undefined,
