@@ -34,6 +34,7 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
 
 export class Roster extends Service {
   static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
+  private lastPublished = ''
 
 
   constructor(ctx: Context) {
@@ -54,15 +55,27 @@ export class Roster extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const bots = this.ctx.bots.list()
     const publish = (agents: RosterNode['agents']): void => {
-      this.ctx.oplog.write('global', NODE, self.id, { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length })
+      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length }
+      const serialized = JSON.stringify(fields)
+      if (serialized === this.lastPublished) return
+      this.ctx.oplog.write('global', NODE, self.id, fields)
+      this.lastPublished = serialized
     }
     const cached = new Map(this.list().find(node => node.nodeId === self.id)?.agents.map(agent => [agent.id, agent.contextWindow]))
-    publish(bots.map(bot => ({ id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}), contextWindow: cached.get(bot.id) })))
+    const agent = (bot: typeof bots[number], contextWindow: number | undefined): RosterNode['agents'][number] => ({
+      id: bot.id,
+      name: bot.name,
+      role: bot.role,
+      runtime: bot.runtime,
+      business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId),
+      contextWindow,
+      ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}),
+    })
+    publish(bots.map(bot => agent(bot, cached.get(bot.id))))
     const agents = await Promise.all(bots.map(async bot => {
       const picked = bot.role.trim().toLowerCase() === 'reviewer' ? await this.ctx.chats.pick(bot).catch(() => undefined) : undefined
       const contextWindow = picked && !('error' in picked) ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model).catch(() => undefined))?.contextWindow : undefined
-      const business = bot.orgId === undefined ? undefined : orgs.get(bot.orgId)
-      return { id: bot.id, name: bot.name, role: bot.role, runtime: bot.runtime, ...(contextWindow === undefined ? {} : { contextWindow }), ...(business === undefined ? {} : { business }), ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}) }
+      return agent(bot, contextWindow)
     }))
     if (JSON.stringify(bots) !== JSON.stringify(this.ctx.bots.list())) return
     publish(agents)

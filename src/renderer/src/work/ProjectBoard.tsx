@@ -1,6 +1,6 @@
+import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
-import { ProjectComputers } from './ProjectComputers'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
@@ -79,6 +79,11 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   onToggleKnowledge?: () => void
   onEdit: () => void
 }) {
+  const [viewChoice, setViewChoice] = useState<{ project: string; compact: boolean }>()
+  let savedCompact = false
+  try { savedCompact = localStorage.getItem(`perkos.projectBoard.compact.${project.id}`) === 'true' } catch { /* Optional persistence. */ }
+  const compact = viewChoice?.project === project.id ? viewChoice.compact : savedCompact
+  const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
   const chatRef = useRef<HTMLDivElement>(null)
@@ -198,7 +203,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> · {done} of {visible.length} done{readOnly && ' · Read only'}</span>,
-    task: <button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button>,
+    task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
+      setViewChoice({ project: project.id, compact: !compact })
+      try { localStorage.setItem(`perkos.projectBoard.compact.${project.id}`, String(!compact)) } catch { /* Optional persistence. */ }
+    }}>{compact ? 'Full' : 'Compact'}</button></>,
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" />Runs on its own<span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
@@ -240,16 +248,22 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {!gitOpen && !knowledge && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
-          {!gitOpen && !knowledge && <ProjectComputers key={`computers:${project.id}`} project={project} tasks={tasks} work={work} crews={crews} />}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : knowledge
             ? <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
             : (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
-          <div className="board-columns">
+          <div className="board-columns" data-compact={compact}>
             {STATUSES.map(status => {
               const column = visible.filter(task => task.status === status)
+              const states = new Map(column.map(task => [task.id, compactTaskState(project, task, crews, work.find(item => item.taskId === task.id), waiting.get(task.id), questions.some(question => question.taskId === task.id))]))
+              const breakdown = ['working', 'queued', 'waiting', 'reviewing', 'merging', 'attention'].flatMap(kind => {
+                const count = [...states.values()].filter(state => state.kind === kind).length
+                return count ? [`${count} ${kind === 'attention' ? 'needs you' : kind}`] : []
+              }).join(' · ')
+              const doneKey = `${project.id}:${shown}`
+              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, allDone === doneKey ? undefined : 10) : column
               return (
                 <section
                   key={status}
@@ -265,10 +279,12 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                     <i aria-hidden="true" />
                     <span>{status}</span>
                     <span className="board-count">{column.length}</span>
+                    {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <ul className="board-cards">
-                    {column.map((task, index) => {
+                    {rows.map((task, index) => {
+                      if (compact) return <li key={task.id}><CompactTask task={task} state={states.get(task.id)!} onOpen={() => setDialog({ task })} /></li>
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
                       const repairNote = repairLine(task, questions)
                       const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
@@ -352,7 +368,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       )
                     })}
                   </ul>
-                  <button type="button" className="board-add" onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
+                  {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
+                  <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
               )
             })}

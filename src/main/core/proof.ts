@@ -137,6 +137,12 @@ async function failedTestFiles(folder: string, output: string): Promise<FailedFi
     return match ? [match[1]!.replace(/^\.\//, '')] : []
   }))]
   if (!files.length) return undefined
+  const changed = await changedFiles(folder)
+  if (!changed) return undefined
+  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+}
+
+async function changedFiles(folder: string): Promise<Set<string> | undefined> {
   const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
   const base = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
   if (!base) return undefined
@@ -146,7 +152,33 @@ async function failedTestFiles(folder: string, output: string): Promise<FailedFi
   const added = await git(folder, ['ls-files', '--others', '--exclude-standard', '-z'])
   if (diff.code !== 0 || added.code !== 0) return undefined
   const changed = new Set((diff.stdout + added.stdout).split('\0'))
-  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+  return changed
+}
+
+function ownFileResult(file: string, output: string, isolated = false): string {
+  const clean = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  if (isolated && /no test (?:files|suites) found/i.test(clean)) return 'not run by the test runner'
+  const path = new RegExp(`(?:^|\\s|\\./)${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|:|$)`)
+  const lines = clean.split('\n').filter(line => path.test(line))
+  const summary = lines.find(line => /\(\d+ tests?/.test(line))
+  const total = /\((\d+) tests?/.exec(summary ?? '')
+  const failed = /(\d+) failed/.exec(summary ?? '')
+  const skipped = /(\d+) skipped/.exec(summary ?? '')
+  const names = (isolated ? clean.split('\n') : lines).flatMap(line => {
+    const match = /^\s*(?:FAIL(?:ED)?|[×✕❯])\s+.*? > (.+)/.exec(line)
+      ?? /^\s*FAILED\s+\S+?::(.+?)(?:\s+-\s+.*)?$/.exec(line)
+      ?? (isolated ? /^\s*●\s+(.+)/.exec(line) : null)
+    return match ? [match[1]!.trim()] : []
+  })
+  if (failed || names.length) return `${failed?.[1] ?? names.length} failed: ${names.join(', ') || 'test name unavailable'}`
+  if (lines.some(line => /^\s*(?:FAIL(?:ED)?|[×✕❯])\s/.test(line))) return 'failed: test name unavailable'
+  if (total) return `${Number(total[1]) - Number(skipped?.[1] ?? 0)} passed`
+  if (isolated) {
+    const passed = /(?:Tests\s*:?[ \t]+|=+\s*)(\d+) passed/.exec(clean)
+      ?? /\b(\d+) passed\b/.exec(clean)
+    if (passed) return `${passed[1]} passed`
+  }
+  return 'result unavailable'
 }
 
 /**
@@ -178,6 +210,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     }
     let failedFiles: FailedFiles | undefined
     let prefix = ''
+    const suiteNote = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
     if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
       failedFiles = await failedTestFiles(folder, result.output)
       if (failedFiles) {
@@ -194,7 +227,27 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         }
       }
     }
-    const note = prefix + (result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output))
+    if (check.label.toLowerCase() === 'tests') {
+      const changed = await changedFiles(folder)
+      const own = [...changed ?? []].filter(file => /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py)$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && existsSync(join(folder, file)))
+      let ownLine = "Task's own test files: none changed"
+      if (own.length) {
+        const command = await fileCommand(folder, check.command)
+        const results: string[] = []
+        for (const file of own) {
+          let output = result.output
+          if (command) {
+            const quoted = `'./${file.replace(/'/g, "'\\''")}'`
+            const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+            output = isolated.output
+          }
+          results.push(`${file} (${ownFileResult(file, output, command !== undefined)})`)
+        }
+        ownLine = "Task's own test files: " + results.join(', ')
+      }
+      prefix = ownLine + '\n' + prefix
+    }
+    const note = prefix + suiteNote
     proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
     options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
   }
@@ -268,10 +321,10 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
       const label = `Screenshot ${index + 1}`
       let command = 'npm run shot'
       try {
-        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat))) throw new Error('Invalid shot options')
+        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat)) || (raw.team !== undefined && !['open', 'closed', 'minimized'].includes(raw.team)) || (raw.density !== undefined && !['full', 'compact'].includes(raw.density))) throw new Error('Invalid shot options')
         if (buildError) throw new Error(buildError)
         const name = `.perkos/proof/shot-${randomUUID()}.png`
-        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''} --out ${name}`
+        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''}${raw.team ? ` --team ${raw.team}` : ''}${raw.density ? ` --density ${raw.density}` : ''} --out ${name}`
         const result = await run(command)
         if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
         names.push(name)

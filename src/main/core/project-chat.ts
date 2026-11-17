@@ -250,7 +250,7 @@ export class ProjectChat extends Service {
       return this.ctx.chats.converse({
         id: projectChatId(projectId, botId),
         botId: agent.id,
-        brief: () => this.brief(projectId, agent.id, 'own'),
+        brief: () => this.brief(projectId, agent.id, 'own', text),
         folder: () => this.ctx.projects.project(projectId)?.folder,
         access: () => this.ctx.projects.project(projectId)?.access ?? 'ask',
         allow: () => this.ctx.projects.project(projectId)?.allow,
@@ -261,7 +261,7 @@ export class ProjectChat extends Service {
       id: projectChatId(projectId),
       botId: sparky.id,
       shared: true,
-      brief: speaker => this.brief(projectId, speaker, 'team'),
+      brief: speaker => this.brief(projectId, speaker, 'team', text),
       next: ({ message, answer }) => mentioned(this.team(project).filter(bot => bot.id !== sparky.id), [message, answer]),
     }, text)
   }
@@ -282,7 +282,7 @@ export class ProjectChat extends Service {
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 
-  private brief(projectId: string, speaker: string, where: 'team' | 'own'): string {
+  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string): string {
     const project = this.ctx.projects.project(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     const agent = this.ctx.bots.get(speaker)
@@ -294,7 +294,7 @@ export class ProjectChat extends Service {
       tasks: this.ctx.projects.board(projectId),
       sparky,
     }
-    const known = this.ctx.get('knowledge')?.brief(`project:${projectId}`, 'What this project knows (its knowledge notes):') ?? ''
+    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):') ?? ''
     const brief = where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
     return known === '' ? brief : `${brief}\n\n${known}`
   }

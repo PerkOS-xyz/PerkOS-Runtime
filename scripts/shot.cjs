@@ -6,7 +6,7 @@ const args = process.argv.slice(2)
 const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 if (!size || !option('--out') || option('--view') !== 'board' || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error('Usage: npm run shot -- --size 1024x700 --view board [--chat open|closed] --out file.png'); app.exit(1)
+  console.error('Usage: npm run shot -- --size 1024x700 --view board [--chat open|closed] [--density full|compact] --out file.png'); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {
@@ -23,7 +23,7 @@ if (!size || !option('--out') || option('--view') !== 'board' || (option('--chat
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: 'board', chat: option('--chat') || 'open' } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: 'board', chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}) } })
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (rendererErrors.length) throw new Error(`Board renderer errors: ${rendererErrors.join('\n')}`)
       if (option('--chat') !== 'closed') {

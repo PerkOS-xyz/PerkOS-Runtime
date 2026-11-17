@@ -3,11 +3,13 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
-it('renders the screenshot board without console errors', async () => {
-  history.replaceState({}, '', '/?shot=board')
+it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact']])('renders screenshot board with team %s and density %s', async (team, density) => {
+  history.replaceState({}, '', `/?shot=board${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   vi.stubGlobal('matchMedia', vi.fn(query => ({
     matches: false, media: query, onchange: null,
     addListener: vi.fn(), removeListener: vi.fn(),
@@ -20,13 +22,35 @@ it('renders the screenshot board without console errors', async () => {
   document.body.append(host)
   const root = createRoot(host)
   try {
+    vi.resetModules()
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
-    expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe('false')
+    expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
-    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
+    expect(host.querySelector('.room .project-computers')).toBeNull()
+    expect(host.querySelector('.app').dataset.railMinimized).toBe(team === 'minimized' ? 'true' : undefined)
+    const section = host.querySelector('.project-computers')
+    const total = '1 working · 1 waiting · 0 reviewing · 2 free'
+    if (!density) expect(section.querySelector('[role="status"]').textContent).toBe(total)
+    expect(section.querySelectorAll('button')).toHaveLength(2)
+    expect(section.querySelectorAll('.rail-team-agents')).toHaveLength(team === 'open' ? 2 : 0)
+    if (team === 'open') {
+      const offline = section.querySelector('[data-offline="true"]')
+      expect(offline.textContent).toContain('Offline')
+      expect(offline.querySelector('.rail-team-agents li').title).toBe('Codex with a long agent name: free')
+    }
+    expect(host.querySelector('.rail-team-badge').textContent).toBe('1')
+    if (!density) expect(host.querySelector('.rail-project-head').title).toContain(total)
+    expect(host.querySelector('[aria-label="Compact view"]').getAttribute('aria-pressed')).toBe(String(density === 'compact'))
+    if (density) {
+      expect(host.querySelector('.board-progress').textContent).toContain('of 45 done')
+      expect(host.querySelectorAll('.board-compact-task')).toHaveLength(density === 'compact' ? 34 : 0)
+      if (density === 'compact') expect(host.querySelector('.board-columns').textContent).toContain('Show all 21')
+    }
     // Use the real Conversation: its fragment must leave these as direct siblings.
     const conversation = host.querySelector('.room-conversation')
     const transcript = conversation.querySelector(':scope > .transcript')
@@ -41,6 +65,8 @@ it('renders the screenshot board without console errors', async () => {
     const consoleErrors = [...errors.mock.calls]
     host.remove()
     errors.mockRestore()
+    canvas.mockRestore()
+    localStorage.clear()
     vi.unstubAllGlobals()
     window.perkos = previousApi
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment

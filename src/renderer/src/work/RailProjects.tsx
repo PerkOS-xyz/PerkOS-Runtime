@@ -5,6 +5,10 @@ import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortN
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
+import type { Task, WorkState } from '../../../shared/contract'
+import type { Crew } from './crews'
+import { projectComputers } from '../../../shared/project-computers'
+import { ProjectComputers, computerCounts, teamTotals } from './ProjectComputers'
 import { railProjects } from './rail-projects'
 
 /** How many threads a row shows before "Show more". */
@@ -40,7 +44,10 @@ function Chip({ chip }: { chip: NodeChip }) {
  * every computer it lives on, newest first, and where its agents work on each.
  * With no project open the sidebar lists none: they are on the Projects page.
  */
-export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+  tasks?: readonly Task[]
+  work?: readonly WorkState[]
+  crews?: readonly Crew[]
   openProjectId?: string
   onAllProjects: () => void
   onBoard: (project: JoinedProject) => void
@@ -70,6 +77,7 @@ export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRe
           <Row
             key={project.projectId}
             project={project}
+            tasks={tasks} work={work} crews={crews}
             {...(orgs.length > 1 ? { business: orgs.find(org => org.id === project.orgId)?.name ?? project.orgId } : {})}
             focused={openProjectId === project.projectId}
             onBoard={onBoard}
@@ -86,7 +94,10 @@ export function RailProjects({ projects, orgs = [], nodes, onOpenLocal, onOpenRe
 }
 
 /** One project, with its chips and (when open) its threads. */
-function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+  tasks: readonly Task[]
+  work: readonly WorkState[]
+  crews: readonly Crew[]
   /** The project's business, named when the person has more than one. */
   business?: string
   focused: boolean
@@ -100,6 +111,8 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
 }) {
   // Only the open project is listed, and it always shows what is in it.
   const open = focused
+  const teamProject = { id: project.projectId, orgId: project.orgId }
+  const totals = teamTotals(projectComputers(teamProject, tasks, work, crews))
   const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
@@ -134,7 +147,7 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
         <button
           type="button"
           className="rail-project-head"
-          title={label}
+          title={`${label} · ${computerCounts(totals)}`}
           aria-label={label}
           aria-current={focused ? 'page' : undefined}
           onClick={() => onBoard(project)}
@@ -142,6 +155,7 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
           <span aria-hidden="true" />
           <span className="project-mark" aria-hidden="true" />
           <FolderOpen className="rail-project-icon" aria-hidden="true" />
+          <span className="rail-team-badge" aria-label={`${totals.working} working`}>{totals.working}</span>
           <span className="rail-project-name" title={label}>{label}</span>
           {/* Which computers it lives on, when there is more than this one: alone, the chip only repeated the computer's name. */}
           {project.nodes.some(chip => chip.nodeId !== undefined) && (
@@ -202,6 +216,8 @@ function Row({ project, business, focused, onBoard, nodes, here, onOpenLocal, on
                 )}
               </ul>
             )}
+
+          <ProjectComputers key={project.projectId} project={teamProject} tasks={tasks} work={work} crews={crews} />
 
           <Folders project={project} nodes={nodes} here={here} editing={editing} onEdit={setEditing} />
 
