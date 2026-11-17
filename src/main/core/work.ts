@@ -26,7 +26,7 @@ import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, T
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { mergeMainNote, resolveConflictsNote } from '../../shared/review-exits'
@@ -214,7 +214,7 @@ export class Work extends Service {
   private readonly merging = new Set<string>()
   /** Merges on this computer, one after another: two at once move the default branch under each other. */
   private mergeLine: Promise<unknown> = Promise.resolve()
-  private readonly github: typeof hostGithub
+  readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
   /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
   private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()
@@ -301,6 +301,7 @@ export class Work extends Service {
         if (what === 'keep') continue
         const branch = what === 'folder and branch' && !moved ? task?.branch : undefined
         try {
+          if (task && !moved) this.ctx.projects.record(task.id, await gitTaskComparisonPoints(task, repoPath))
           await worktreeRemove({ repoPath, worktreePath, ...(branch === undefined ? {} : { branch, deleteBranch: true }) })
           if (task !== undefined && !moved) this.ctx.projects.record(task.id, { worktree: null, ...(branch === undefined ? {} : { branch: null }) })
           gone += 1
@@ -312,6 +313,7 @@ export class Work extends Service {
       // Merged tasks whose folder went at the merge still have their local branch.
       for (const task of this.ctx.projects.board(project.id)) {
         if (task.branch === undefined || task.worktree !== undefined || busy(task.id) || !this.ctx.projects.owns(task) || leftover(task, now) !== 'folder and branch') continue
+        this.ctx.projects.record(task.id, await gitTaskComparisonPoints(task, repoPath))
         // A branch already gone is the same as one deleted now.
         await git(repoPath, ['branch', '-D', task.branch]).catch(() => undefined)
         this.ctx.projects.record(task.id, { branch: null })
@@ -539,6 +541,7 @@ export class Work extends Service {
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
       return this.ctx.projects.record(taskId, {
+        ...await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree),
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       }, by)
@@ -716,6 +719,7 @@ export class Work extends Service {
           this.ctx.get('log')?.write('info', 'task.work_kept', { taskId: task.id, taskCode: task.code, projectId: project.id, by: LOOKING, msg: kept.note, data: { files: files ?? null, folder: current.worktree } })
         }
       }
+      if (project.folder) this.ctx.projects.record(task.id, await gitTaskComparisonPoints(current, project.folder))
       this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
@@ -1050,6 +1054,7 @@ export class Work extends Service {
           return
         }
       }
+      if (task.worktree) this.ctx.projects.record(task.id, await gitTaskComparisonPoints({ ...task, diffBase: undefined }, task.worktree))
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
@@ -1365,7 +1370,7 @@ export class Work extends Service {
           folder = task.worktree
         } else {
           const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8), name: task.name, ...(task.branch === undefined ? {} : { branch: task.branch }) })
-          this.ctx.projects.record(taskId, { branch: added.branch, worktree: added.worktreePath, pushRepo: (await gitStatus(folder)).github })
+          this.ctx.projects.record(taskId, { ...await gitTaskComparisonPoints({ ...task, branch: added.branch, diffBase: undefined }, added.worktreePath), branch: added.branch, worktree: added.worktreePath, pushRepo: (await gitStatus(folder)).github })
           folder = added.worktreePath
         }
         // The app's notes in the worktree (its setup's log) and the agents' proof files never show as the work's changes.

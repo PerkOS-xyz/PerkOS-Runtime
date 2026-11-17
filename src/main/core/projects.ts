@@ -89,6 +89,8 @@ export type WorkRecord = Partial<{
   /** Who had the task started (see `initiatorText`); null when nobody is known. */
   startedBy: string | null
   approvedHead: string | null
+  diffStart: string | null
+  diffBase: string | null
   mergeCheckOutput: string | null
   pr: string | null
   dispatchState: DispatchState | null
@@ -695,7 +697,7 @@ export class Projects extends Service {
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined) fields['status'] = record.status
-    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
+    for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }

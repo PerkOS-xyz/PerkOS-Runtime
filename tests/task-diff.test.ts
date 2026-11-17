@@ -3,14 +3,21 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
-import { gitTaskDiff } from '../src/main/core/git'
+import type { Task, TaskDiff } from '../src/shared/contract'
+import { gitTaskComparisonPoints, gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
 import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
 import type { TaskFolderEntry } from '../src/shared/contract'
+
+const cli = vi.hoisted(() => ({ gh: '' }))
+vi.mock('../src/main/core/cli', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/core/cli')>()
+  return { ...actual, findCli: (name: string, env?: NodeJS.ProcessEnv) => name === 'gh' ? cli.gh : actual.findCli(name, env) }
+})
 
 let dir: string
 let repo: string
@@ -225,3 +232,213 @@ it('marks conflicts and returns comparison and task context', async () => {
   })
 })
 
+
+it('gives a task that never had a folder its own API sentence', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'No repository' })
+  const value = ctx.projects.createTask({ projectId: project.id, name: 'Not started' })
+  const result = await read(value.id) as TaskDiff
+  expect(result).toMatchObject({ reason: 'no-folder', message: 'This task has no folder yet.' })
+  expect(result.versions?.find(version => version.name === 'Now in the folder')?.reason).toBe('This task has no folder yet.')
+})
+
+describe('saved task versions', () => {
+let repo: string
+let task: Task
+let head: string
+let reader: typeof import('../src/main/core/git').hostGithub
+const versions = (value: Task, folder?: string) => gitTaskVersions(value, folder, reader)
+const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+const github = (sha: string) => {
+  reader = async () => JSON.stringify({ merged: true, head: { sha } })
+}
+beforeEach(() => {
+  repo = mkdtempSync(join(tmpdir(), 'task-diff-'))
+  cli.gh = join(repo, 'gh-fixture')
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Fixture')
+  git('config', 'user.email', 'fixture@example.com')
+  writeFileSync(join(repo, 'file.txt'), 'base\n')
+  git('add', 'file.txt'); git('commit', '-qm', 'Base')
+  git('config', 'branch.task.perkos-base', git('rev-parse', 'HEAD'))
+  git('config', 'branch.task.perkos-start', git('rev-parse', 'HEAD'))
+  writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
+  git('add', 'file.txt'); git('commit', '-qm', 'Reviewed')
+  head = git('rev-parse', 'HEAD')
+  task = { id: 'task', projectId: 'project', branch: 'task', worktree: join(repo, 'removed'), approvedHead: head,
+    pr: 'https://github.com/test/repo/pull/1', reviews: [{ state: 'approved', tree: git('rev-parse', 'HEAD^{tree}') }] } as Task
+  github(head)
+})
+afterEach(() => rmSync(repo, { recursive: true, force: true }))
+
+it('shows reviewed and merged trees as the same after folder removal', async () => {
+  const result = await versions(task, repo)
+  expect(result.reviewedAndMerged).toBe('same')
+  for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
+    const version = result.versions.find(version => version.name === name)!
+    expect(version.reason).toBeUndefined()
+    expect(version.files[0]).toMatchObject({ path: 'file.txt' })
+    expect(version.files[0]?.diff).toContain('+reviewed')
+  }
+  expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+})
+
+it('compares the reviewed tree directly with changed merged work', async () => {
+  writeFileSync(join(repo, 'file.txt'), 'merged later\n')
+  git('add', 'file.txt'); git('commit', '-qm', 'Later change')
+  github(git('rev-parse', 'HEAD'))
+  const result = await versions(task, repo)
+  expect(result.reviewedAndMerged).toBe('different')
+  const comparison = result.versions.find(version => version.name === 'Compare reviewed with merged')!
+  expect(comparison.comparedWith).toBe('What the reviewer saw')
+  expect(comparison.files[0]?.diff).toContain('-reviewed')
+  expect(comparison.files[0]?.diff).toContain('+merged later')
+})
+
+it('gives a missing commit its own reason and still offers other versions', async () => {
+  task.approvedHead = 'f'.repeat(40)
+  const result = await versions(task, repo)
+  expect(result.versions.find(version => version.name === 'What was approved')?.reason).toContain('no longer available')
+  expect(result.reviewedAndMerged).toBe('same')
+})
+
+it('distinguishes a task that never had a folder', async () => {
+  delete task.worktree
+  delete task.branch
+  delete task.pr
+  delete task.approvedHead
+  delete task.reviews
+  expect((await versions(task, repo)).versions.at(-1)?.reason).toBe('This task has no folder yet.')
+})
+
+it('keeps local versions available when GitHub cannot be reached', async () => {
+  reader = async () => { throw new Error('GitHub is offline') }
+  const result = await versions(task, repo)
+  expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub is offline')
+  expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
+})
+
+it('bounds a stalled GitHub read and still returns saved versions', async () => {
+  reader = () => new Promise(() => {})
+  // Time only the network read; local git work can take longer under load.
+  const timeout = vi.spyOn(globalThis, 'setTimeout')
+  const result = await versions(task, repo)
+  expect(timeout).toHaveBeenCalledWith(expect.any(Function), 1_500)
+  expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub could not read the merged version')
+  expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
+  expect(result.versions.find(version => version.name === 'What was approved')?.files[0]?.diff).toContain('+reviewed')
+})
+
+it('recognizes a cleaned-up folder when the task no longer carries its path', async () => {
+  delete task.worktree
+  expect((await versions(task, repo)).versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+})
+
+it('keeps the immutable starting commit when the base branch moves', async () => {
+  git('config', 'branch.task.perkos-start', git('rev-parse', 'HEAD~1'))
+  git('config', 'branch.task.perkos-base', 'HEAD')
+  const result = await versions(task, repo)
+  expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
+})
+
+it('offers the current folder including uncommitted and new files', async () => {
+  task.worktree = repo
+  writeFileSync(join(repo, 'file.txt'), 'current work\n')
+  writeFileSync(join(repo, 'new.txt'), 'new work\n')
+  const current = (await versions(task, repo)).versions.at(-1)!
+  expect(current.reason).toBeUndefined()
+  expect(current.files.find(file => file.path === 'file.txt')?.diff).toContain('+current work')
+  expect(current.files.find(file => file.path === 'new.txt')?.diff).toContain('+new work')
+})
+
+it('gives a folder-less project the never-started sentence', async () => {
+  const result = await versions({ id: 'new', projectId: 'plain', status: 'Done' } as Task)
+  expect(result.versions.at(-1)?.reason).toBe('This task has no folder yet.')
+})
+
+it('reads the reviewed tree in Review before the task is approved', async () => {
+  delete task.approvedHead
+  const result = await versions(task, repo)
+  expect(result.versions[0]?.reason).toBeUndefined()
+  expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
+  expect(result.versions.find(version => version.name === 'What was approved')?.reason).toContain('not recorded')
+})
+
+it('uses the immutable start when a later squash repeats the reviewed tree and origin/main moves', async () => {
+  const base = git('rev-parse', 'HEAD~1')
+  git('branch', 'task')
+  git('config', 'branch.task.perkos-base', 'origin/main')
+  git('switch', '-q', 'main')
+  git('reset', '--hard', base)
+  writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
+  git('add', 'file.txt'); git('commit', '-qm', 'Squash task')
+  github(git('rev-parse', 'HEAD'))
+  writeFileSync(join(repo, 'later.txt'), 'unrelated main work\n')
+  git('add', 'later.txt'); git('commit', '-qm', 'Later main work')
+  git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))
+  const result = await versions(task, repo)
+  for (const name of ['What the reviewer saw', 'What was approved', 'What was merged']) {
+    const version = result.versions.find(item => item.name === name)!
+    expect(version.reason).toBeUndefined()
+    expect(version.files.map(file => file.path)).toEqual(['file.txt'])
+    expect(version.files[0]?.diff).toContain('+reviewed')
+    expect(version.comparedWith).toContain(base.slice(0, 12))
+  }
+})
+})
+
+it('excludes main work merged into the task before review', async () => {
+  const start = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task')
+  git(repo, 'config', 'branch.task.perkos-start', start)
+  git(repo, 'config', 'branch.task.perkos-base', 'main')
+  write('task.txt', 'task work\n')
+  git(repo, 'add', 'task.txt'); git(repo, 'commit', '-qm', 'Task')
+  git(repo, 'switch', '-q', 'main')
+  write('other.txt', 'main work\n')
+  git(repo, 'add', 'other.txt'); git(repo, 'commit', '-qm', 'Main')
+  git(repo, 'switch', '-q', 'task')
+  git(repo, 'merge', '--no-edit', 'main')
+  const head = git(repo, 'rev-parse', 'HEAD')
+  const value = { ...task(), branch: 'task', approvedHead: head, pr: 'https://github.com/test/repo/pull/1',
+    reviews: [{ state: 'approved', tree: git(repo, 'rev-parse', 'HEAD^{tree}') }] } as Task
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'merge', '--no-ff', '--no-edit', 'task')
+  const result = await gitTaskVersions(value, repo, async () => JSON.stringify({ merged: true, head: { sha: head } }))
+  for (const version of result.versions.slice(0, 3)) {
+    expect(version.reason).toBeUndefined()
+    expect(version.files.map(file => file.path)).toEqual(['task.txt'])
+  }
+})
+
+it('keeps all saved comparisons after branch configuration and folder paths are tidied', async () => {
+  const start = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task')
+  git(repo, 'config', 'branch.task.perkos-start', start)
+  git(repo, 'config', 'branch.task.perkos-base', 'main')
+  write('task.txt', 'task work\n')
+  git(repo, 'add', 'task.txt'); git(repo, 'commit', '-qm', 'Task')
+  const head = git(repo, 'rev-parse', 'HEAD')
+  const value = ctx.projects.record(task().id, { branch: 'task', approvedHead: head,
+    pr: 'https://github.com/test/repo/pull/1' })
+  const saved = ctx.projects.record(value.id, await gitTaskComparisonPoints(value, repo))
+  expect(ctx.projects.task(saved.id)).toMatchObject({ diffStart: start, diffBase: start })
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'merge', '--no-ff', '--no-edit', 'task')
+  git(repo, 'branch', '-D', 'task')
+  const tidied = ctx.projects.record(saved.id, { branch: null, worktree: null })
+  const result = await gitTaskVersions({ ...tidied, reviews: [{ state: 'approved', tree: git(repo, 'rev-parse', head + '^{tree}') }] } as Task,
+    repo, async () => JSON.stringify({ merged: true, head: { sha: head } }))
+  for (const version of result.versions.slice(0, 3)) {
+    expect(version.reason).toBeUndefined()
+    expect(version.files.map(file => file.path)).toEqual(['task.txt'])
+  }
+  expect(result.versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
+  expect(await read(tidied.id)).toMatchObject({ reason: 'missing-folder', message: 'The task’s folder no longer exists.' })
+  const unstarted = ctx.projects.createTask({ projectId: tidied.projectId, name: 'Not started' })
+  expect(await read(unstarted.id)).toMatchObject({ reason: 'no-folder', message: 'This task has no folder yet.' })
+})
+
+it('calls a tidied task missing-folder when only its saved history remains', async () => {
+  const value = ctx.projects.record(task().id, { worktree: null, branch: null, approvedHead: 'a'.repeat(40) })
+  expect(await read(value.id)).toMatchObject({ reason: 'missing-folder', message: 'The task’s folder no longer exists.' })
+})

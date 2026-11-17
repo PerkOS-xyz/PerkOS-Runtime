@@ -83,7 +83,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
+  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }

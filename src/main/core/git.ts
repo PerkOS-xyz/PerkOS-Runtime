@@ -10,7 +10,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import type { GitFile, GitPullRequest, GitStatus, TaskDiffFile } from '../../shared/contract'
+import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
@@ -744,7 +744,7 @@ export async function gitWorkDiff(folder: string): Promise<string> {
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
-export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string): Promise<{
+export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string, version?: { base: string; head: string }): Promise<{
   branch: string; base: string; head: string; uncommitted: boolean; files: TaskDiffFile[]; omitted: string[]
 }> {
   const checked = async (args: string[]): Promise<string> => {
@@ -755,9 +755,9 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnl
   const root = (await checked(['rev-parse', '--show-toplevel'])).trim()
   if (realpathSync(root) !== realpathSync(folder)) throw new Error('The task folder is no longer a repository root.')
   const head = (await checked(['rev-parse', 'HEAD'])).trim()
-  const base = (await workBase(folder)) ?? head
+  const base = version?.base ?? (await workBase(folder)) ?? head
   const branch = (await checked(['branch', '--show-current'])).trim()
-  const status = await checked(['status', '--porcelain=v1', '-z'])
+  const status = version ? '' : await checked(['status', '--porcelain=v1', '-z'])
   const conflicts = new Set<string>()
   const records = status.split('\0')
   for (let i = 0; i < records.length; i++) {
@@ -765,7 +765,7 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnl
     if (/^(UU|AA|DD|AU|UA|DU|UD)/.test(record)) conflicts.add(record.slice(3))
     if (/^[RC]|^.[RC]/.test(record)) i++
   }
-  const names = (await checked(['diff', '--name-status', '-z', '--find-renames', base, '--'])).split('\0')
+  const names = (await checked(['diff', '--name-status', '-z', '--find-renames', base, ...(version ? [version.head] : []), '--'])).split('\0')
   const entries: Array<Omit<TaskDiffFile, 'diff'>> = []
   for (let i = 0; i < names.length && names[i];) {
     const code = names[i++]!
@@ -774,7 +774,7 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnl
     const path = renamed ? names[i++]! : first
     entries.push({ path, ...(renamed ? { oldPath: first } : {}), state: conflicts.has(path) ? 'in conflict' : renamed ? 'renamed' : code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'changed' })
   }
-  const untracked = (await checked(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+  const untracked = version ? [] : (await checked(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
   for (const path of untracked) if (!entries.some(file => file.path === path)) entries.push({ path, state: 'added' })
   const files: TaskDiffFile[] = []
   const omitted: string[] = []
@@ -784,7 +784,7 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnl
     if (metadataOnly) { files.push({ ...entry, diff: '' }); continue }
     const result = await git(folder, untracked.includes(entry.path)
       ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
-      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])
+      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])
     if (used + result.stdout.length > limit) { omitted.push(entry.path); continue }
     if (result.code !== 0 && !(untracked.includes(entry.path) && result.code === 1)) throw failure(result, 'Git could not read a file diff.')
     used += result.stdout.length
@@ -998,6 +998,12 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
         throw failure(added, 'Git could not create the worktree.')
       }
     }
+    // Keep an immutable comparison for Done: origin/main and HEAD can move after merge.
+    const start = await git(repoPath, ['config', '--get', `branch.${branch}.perkos-start`])
+    if (start.stdout.trim() === '') {
+      const commit = await git(repoPath, ['rev-parse', '--verify', `${baseRef}^{commit}`])
+      if (commit.code === 0) await git(repoPath, ['config', `branch.${branch}.perkos-start`, commit.stdout.trim()])
+    }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
   })
@@ -1040,3 +1046,90 @@ export async function hostGithub(args: string[], runner = (command: string[]) =>
   if (result.code !== 0) throw new Error('GitHub could not ' + operation + ': ' + failure(result, 'request failed').message)
   return result.stdout
 }
+
+/** Keep immutable comparison commits before branch cleanup; no code is stored. */
+export async function gitTaskComparisonPoints(task: Task, folder: string): Promise<{ diffStart?: string; diffBase?: string }> {
+  const start = task.diffStart ?? (task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : '')
+  if (task.diffBase) return { diffStart: start || undefined, diffBase: task.diffBase }
+  const stored = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-base`])).stdout.trim() : ''
+  const head = task.approvedHead ?? task.branch
+  // Main's first-parent history excludes the task merge. Find the latest
+  // main commit already incorporated into the task before it was merged.
+  if (stored && head) {
+    const history = await git(folder, ['rev-list', '--first-parent', stored])
+    if (history.code === 0) for (const commit of history.stdout.trim().split('\n').filter(Boolean)) {
+      if ((await git(folder, ['merge-base', '--is-ancestor', head, commit])).code === 0) continue
+      if ((await git(folder, ['merge-base', '--is-ancestor', commit, head])).code === 0) return { diffStart: start || undefined, diffBase: commit }
+    }
+  }
+  return { diffStart: start || undefined, diffBase: start || undefined }
+}
+
+/** Read on demand on the owner computer; no code is saved to audit records. */
+export async function gitTaskVersions(task: Task, projectFolder?: string, github: typeof hostGithub = hostGithub): Promise<{ current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' }> {
+  const answer: { current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' } = { versions: [] }
+  const folder = projectFolder && existsSync(projectFolder) ? projectFolder : task.worktree
+  const read = async (name: string, ref?: string, comparison?: string): Promise<TaskDiffVersion> => {
+    const version: TaskDiffVersion = { name, comparedWith: 'The task’s starting commit', files: [], omitted: [] }
+    answer.versions.push(version)
+    try {
+      if (!folder || !existsSync(folder)) throw new Error('The repository folder is unavailable on this computer.')
+      if (!ref) throw new Error('This version was not recorded.')
+      const tree = await git(folder, ['rev-parse', '--verify', `${ref}^{tree}`])
+      if (tree.code !== 0) throw new Error('The recorded commit or tree is no longer available in this repository.')
+      version.tree = tree.stdout.trim()
+      const points = await gitTaskComparisonPoints(task, folder)
+      const base = comparison ?? points.diffBase ?? points.diffStart
+      if (!base || (await git(folder, ['rev-parse', '--verify', base + '^{tree}'])).code !== 0) throw new Error('The comparison commit is no longer available in this repository.')
+      version.comparedWith = comparison ? 'What the reviewer saw' : `Task base ${base.slice(0, 12)}`
+      const result = await gitTaskDiff(folder, MOST_DIFF, false, undefined, { base, head: ref })
+      version.files = result.files
+      version.omitted = result.omitted
+      if (result.omitted.length) version.reason = 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ')
+
+    } catch (error) { version.reason = error instanceof Error ? error.message : String(error) }
+    return version
+  }
+  const review = [...(task.reviews ?? [])].reverse().find(review => review.state === 'approved')
+  const reviewed = await read('What the reviewer saw', review?.tree)
+  await read('What was approved', task.approvedHead)
+  let merged: TaskDiffVersion
+  try {
+    if (!task.pr) throw new Error('This task has no pull request yet.')
+    const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9][0-9]*)$/.exec(task.pr)
+    if (!match) throw new Error('The pull request address is unavailable.')
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const payload = await Promise.race([
+      github(['api', `repos/${match[1]}/pulls/${match[2]}`]),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('GitHub could not read the merged version: The request timed out.')), 1_500) }),
+    ]).finally(() => clearTimeout(timer))
+    const value = JSON.parse(payload) as { merged?: boolean; head?: { sha: string } }
+    const pr = { state: value.merged ? 'MERGED' : 'OPEN', headRefOid: value.head?.sha }
+    if (pr.state !== 'MERGED') throw new Error('The pull request has not been merged yet.')
+    merged = await read('What was merged', pr.headRefOid)
+  } catch (error) {
+    merged = { name: 'What was merged', comparedWith: 'The task’s starting commit', files: [], omitted: [], reason: error instanceof Error ? error.message : String(error) }
+    answer.versions.push(merged)
+  }
+  if (reviewed.tree && merged.tree) {
+    answer.reviewedAndMerged = reviewed.tree === merged.tree ? 'same' : 'different'
+    if (answer.reviewedAndMerged === 'different') await read('Compare reviewed with merged', merged.tree, reviewed.tree)
+  }
+  const current: TaskDiffVersion = { name: 'Now in the folder', comparedWith: 'The task’s starting commit', files: [], omitted: [] }
+  answer.versions.push(current)
+  if (!task.worktree) current.reason = task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'The task’s folder no longer exists.' : 'This task has no folder yet.'
+  else if (!existsSync(task.worktree)) current.reason = 'The task’s folder no longer exists.'
+  else {
+    try {
+      const result = await gitTaskDiff(task.worktree)
+      answer.current = result
+      current.comparedWith = `Task base ${result.base}`
+      current.files = result.files
+      current.omitted = result.omitted
+      if (result.omitted.length) current.reason = 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ')
+
+    } catch (error) { current.reason = error instanceof Error ? error.message : String(error) }
+  }
+  return answer
+}
+

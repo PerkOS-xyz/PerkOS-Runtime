@@ -16,7 +16,7 @@ import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
-import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskDiff } from './core/git'
+import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
@@ -494,13 +494,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const context: TaskDiff = { computer, agent, branch: task.branch, pr: task.pr, readAt: Date.now(), files: [], omitted: [] }
       if (remote) {
         try { return await onOwner(taskId, 'tasks.diff', [], () => { throw new Error('Task owner changed.') }) }
-        catch (error) { return { ...context, reason: 'unreachable', message: 'The task’s computer cannot be reached. ' + (error instanceof Error ? error.message : String(error)) } satisfies TaskDiff }
+        catch (error) {
+          const message = 'The task’s computer cannot be reached. ' + (error instanceof Error ? error.message : String(error))
+          return { ...context, reason: 'unreachable', message, versions: ['What the reviewer saw', 'What was approved', 'What was merged', 'Now in the folder'].map(name => ({
+            name, comparedWith: 'Unavailable while the computer cannot be reached', reason: message, files: [], omitted: [],
+          })) } satisfies TaskDiff
+        }
       }
+      const versions = await gitTaskVersions(task, ctx.projects.project(task.projectId)?.folder, ctx.work?.github)
+      const { current, ...saved } = versions
+      Object.assign(context, saved)
       try {
         if (!task.worktree || statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
-          return { ...context, reason: 'missing-folder', message: 'The task’s folder no longer exists.' } satisfies TaskDiff
+          return { ...context, reason: task.worktree || task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'missing-folder' : 'no-folder', message: task.worktree || task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'The task’s folder no longer exists.' : 'This task has no folder yet.' } satisfies TaskDiff
         }
-        const result = await gitTaskDiff(task.worktree)
+        const result = current
+        if (!result) throw new Error(versions.versions.at(-1)?.reason ?? 'The task folder could not be read.')
         return { ...context, ...result, readAt: Date.now(),
           ...(result.omitted.length ? { reason: 'size-limit' as const, message: 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ') }
             : result.files.length === 0 ? { reason: 'empty' as const, message: 'No file changed.' } : {}) } satisfies TaskDiff

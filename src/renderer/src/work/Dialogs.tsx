@@ -162,15 +162,23 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
   const [selected, setSelected] = useState('')
   const [failed, setFailed] = useState<string | undefined>()
   const [loading, setLoading] = useState(false)
+  const [versionIndex, setVersionIndex] = useState(0)
   const show = (): void => {
+    setVersionIndex(0)
     setFailed(undefined)
     setLoading(true)
     window.perkos.tasks.diff(taskId).then(value => {
       setDiff(value)
-      setSelected(previous => value.files.some(file => file.path === previous) ? previous : value.files[0]?.path ?? '')
+      const currentIndex = value.versions?.findIndex(item => item.name === 'Now in the folder') ?? -1
+      const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
+      setVersionIndex(initialIndex)
+      const files = value.versions?.[initialIndex]?.files ?? value.files
+      setSelected(previous => files.some(file => file.path === previous) ? previous : files[0]?.path ?? '')
     }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
-  const file = diff?.files.find(each => each.path === selected)
+  const version = diff?.versions?.[versionIndex]
+  const files = version?.files ?? diff?.files ?? []
+  const file = files.find(each => each.path === selected) ?? files[0]
   return <section className="task-changes" aria-label="Task changes">
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
@@ -185,9 +193,15 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
         <div>Read: {new Date(diff.readAt).toLocaleString()} · {diff.uncommitted === undefined ? 'Working copy not read' : diff.uncommitted ? 'Uncommitted work' : 'All work committed'}</div>
         {diff.pr && <a href={diff.pr} onClick={event => { event.preventDefault(); void window.perkos.openExternal(diff.pr!) }}>Pull request</a>}
       </header>
+      {diff.reviewedAndMerged && <p>What the reviewer saw and what was merged are {diff.reviewedAndMerged === 'same' ? 'the same' : 'different'}.</p>}
+      {diff.versions && <label>Version <select value={versionIndex} onChange={event => { setVersionIndex(Number(event.target.value)); setSelected('') }}>
+        {diff.versions.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
+      </select></label>}
+      {version && <p className="field-hint">Compared with: {version.comparedWith}</p>}
       {diff.message && <p role="status">{diff.message}</p>}
-      {diff.files.length > 0 && <div className="changes-browser">
-        <nav aria-label="Changed files">{diff.files.map(each => <button type="button" key={each.path} aria-pressed={selected === each.path} onClick={() => setSelected(each.path)}>
+      {version ? <p role="status">{version.reason ? version.name + ': ' + version.reason : version.files.length === 0 ? 'No file changed.' : ''}</p> : null}
+      {files.length > 0 && <div className="changes-browser">
+        <nav aria-label="Changed files">{files.map(each => <button type="button" key={each.path} aria-pressed={file?.path === each.path} onClick={() => setSelected(each.path)}>
           <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
         </button>)}</nav>
         {file && <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>

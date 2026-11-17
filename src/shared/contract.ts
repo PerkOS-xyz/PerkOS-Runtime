@@ -136,6 +136,16 @@ export interface ReviewRecord {
   diff?: string
 }
 
+/** Read on demand only; never saved in audit records. */
+export interface TaskDiffVersion {
+  name: string
+  comparedWith: string
+  tree?: string
+  reason?: string
+  files: TaskDiffFile[]
+  omitted: string[]
+}
+
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 
 export type TaskPriority = 'High' | 'Medium' | 'Low'
@@ -197,6 +207,8 @@ export interface TaskFileRead {
 }
 
 export interface TaskDiff {
+  versions?: TaskDiffVersion[]
+  reviewedAndMerged?: 'same' | 'different'
   computer: { id: string; name: string }
   agent?: { id: string; name: string }
   branch?: string
@@ -207,7 +219,7 @@ export interface TaskDiff {
   readAt: number
   pr?: string
   files: TaskDiffFile[]
-  reason?: 'empty' | 'missing-folder' | 'unreachable' | 'failed' | 'size-limit'
+  reason?: 'empty' | 'no-folder' | 'missing-folder' | 'unreachable' | 'failed' | 'size-limit'
   message?: string
   omitted: string[]
 }
@@ -250,6 +262,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  diffStart?: string
+  diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
   mergeCheckOutput?: string
   /** Runs in a row that failed. */
