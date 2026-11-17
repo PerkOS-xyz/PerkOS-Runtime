@@ -1,3 +1,4 @@
+import { readTheme } from '../theme'
 import { useEffect, useRef, useState } from 'react'
 import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
@@ -5,28 +6,31 @@ import '@xterm/xterm/css/xterm.css'
 import { X } from 'lucide-react'
 import type { CoreEvent } from '../../../shared/contract'
 
-const THEME = {
-  background: '#0f0b0a',
-  foreground: '#f4ebe4',
-  cursor: '#ff6a2b',
-  cursorAccent: '#0f0b0a',
-  selectionBackground: 'rgba(255, 106, 43, 0.28)',
-  black: '#1b1512',
-  red: '#ff7a6b',
-  green: '#7fd6a3',
-  yellow: '#f2c063',
-  blue: '#8ab4ff',
-  magenta: '#e39cff',
-  cyan: '#7fd6d6',
-  white: '#f4ebe4',
-  brightBlack: '#6f6158',
-  brightRed: '#ff9a8d',
-  brightGreen: '#a5e8c1',
-  brightYellow: '#ffd98e',
-  brightBlue: '#b0ccff',
-  brightMagenta: '#efc0ff',
-  brightCyan: '#a8eaea',
-  brightWhite: '#ffffff',
+function terminalTheme(element: HTMLElement) {
+  const color = readTheme(element)
+  return {
+    background: color('--terminal-bg'),
+    foreground: color('--text'),
+    cursor: color('--ember'),
+    cursorAccent: color('--terminal-bg'),
+    selectionBackground: color('--ember-28'),
+    black: color('--surface'),
+    red: color('--danger'),
+    green: color('--ok'),
+    yellow: color('--warn'),
+    blue: color('--terminal-blue'),
+    magenta: color('--terminal-magenta'),
+    cyan: color('--terminal-cyan'),
+    white: color('--text'),
+    brightBlack: color('--text-faint'),
+    brightRed: color('--terminal-bright-red'),
+    brightGreen: color('--terminal-bright-green'),
+    brightYellow: color('--terminal-bright-yellow'),
+    brightBlue: color('--terminal-bright-blue'),
+    brightMagenta: color('--terminal-bright-magenta'),
+    brightCyan: color('--terminal-bright-cyan'),
+    brightWhite: color('--white'),
+  }
 }
 
 /** Whose folder a terminal opens in: an agent's chat, or a project. */
@@ -57,7 +61,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
       fontSize: 12.5,
       lineHeight: 1.25,
       cursorBlink: true,
-      theme: THEME,
+      theme: terminalTheme(element),
       scrollback: 5000,
       allowProposedApi: false,
     })
