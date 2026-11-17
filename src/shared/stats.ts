@@ -72,6 +72,8 @@ export interface StatFacts {
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
   dayMs?: number
+  /** The longest time a whole day's file took to read from its first byte, in milliseconds. */
+  coldDayMs?: number
 }
 
 export interface StatSpread { median: number; p90: number }
@@ -237,7 +239,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
       })
     }
     const source = mergedLine ?? pr!
-    merged.set(taskId, { at: mergedAt ?? source.step.at, node: source.node, project: source.step.projectId, app })
+    merged.set(taskId, { at: source.step.at, node: source.node, project: source.step.projectId, app })
   }
   const mergeSamples = (app: boolean): Sample[] => [...merged].filter(([, merge]) => merge.app === app && inRange(merge.at)).map(([taskId, merge]) => ({ project: merge.project, node: merge.node, v: 1, key: taskId }))
   countRow('mergedByApp', 'Merged by the app', mergeSamples(true))

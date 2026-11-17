@@ -59,6 +59,8 @@ export function stepOf(line: string): StatStep | undefined {
 export class Stats extends Service {
   private readonly dir: string
   private readonly kept = new Map<string, Kept>()
+  /** The longest time a whole file took to read from its first byte, in milliseconds. */
+  private coldMs = 0
 
   constructor(ctx: Context, config: { dataDir: string }) {
     super(ctx, 'stats')
@@ -82,17 +84,15 @@ export class Stats extends Service {
     // A check line carries no project: take it from the task's other lines, or from the board.
     const projectOf = new Map<string, string>()
     for (const step of steps) if (step.projectId !== '') projectOf.set(step.taskId, step.projectId)
+    const onBoard = new Map<string, string | undefined>()
     const resolved: StatStep[] = []
     for (const step of steps) {
       if (step.projectId === '') {
-        let id = projectOf.get(step.taskId)
-        if (id === undefined) {
-          id = this.ctx.projects.task(step.taskId)?.projectId
-          if (id !== undefined) projectOf.set(step.taskId, id)
-        }
-        // The board no longer has the task: the check belongs to nothing the table can show.
-        if (id === undefined) continue
-        resolved.push({ ...step, projectId: id })
+        if (!onBoard.has(step.taskId)) onBoard.set(step.taskId, this.ctx.projects.task(step.taskId)?.projectId)
+        // The board no longer has the task: the check is left out, even when other lines of the task remain.
+        const board = onBoard.get(step.taskId)
+        if (board === undefined) continue
+        resolved.push({ ...step, projectId: projectOf.get(step.taskId) ?? board })
       } else resolved.push(step)
     }
 
@@ -131,7 +131,7 @@ export class Stats extends Service {
       projects: projects.map(project => ({ id: project.id, name: project.name })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
       steps: own, reviews, tasks,
-      readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100,
+      readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100, coldDayMs: Math.round(this.coldMs * 100) / 100,
     }
   }
 
@@ -146,7 +146,12 @@ export class Stats extends Service {
     let slowest = 0
     for (const name of names) {
       const began = performance.now()
-      if (this.read(name)) slowest = Math.max(slowest, performance.now() - began)
+      const fresh = !this.kept.has(name)
+      if (this.read(name)) {
+        const took = performance.now() - began
+        slowest = Math.max(slowest, took)
+        if (fresh) this.coldMs = Math.max(this.coldMs, took)
+      }
     }
     return slowest
   }

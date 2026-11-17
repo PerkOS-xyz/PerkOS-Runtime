@@ -50,6 +50,13 @@ it('tells a merge by the app from one by hand, once per task', () => {
   expect(row(table, 'mergedByHand').combined).toBe(2)
 })
 
+it('puts a merge in the range of the line that recorded it, not of mergedAt', () => {
+  const inside = step('task.pr_merged', 100, { taskId: 't1', mergedAt: from - DAY })
+  const outside = { ...step('task.pr_merged', 0, { taskId: 't2', mergedAt: from + 100 }), at: from - 5 * DAY }
+  const table = statsTable([facts('a', { steps: [inside, outside] })], { by: 'computer' })
+  expect(row(table, 'mergedByHand').combined).toBe(1)
+})
+
 it('pairs an end with the latest earlier start from any computer, and counts it in the column that logged the end', () => {
   const a = facts('a', { steps: [step('task.created', 0), step('task.started', 1000, { agentId: 'a1' }), step('task.run_finished', 5000, { ms: 4000, agentId: 'a1' })] })
   const b = facts('b', { steps: [step('task.finished', 6000), step('task.approved', 7000), step('task.done', 9000)] })
