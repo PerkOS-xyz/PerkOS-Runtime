@@ -1,0 +1,106 @@
+// The app's one code view. Everything CodeMirror lives here and is only imported by CodeView, on demand, so it builds as its own chunk.
+import { css } from '@codemirror/lang-css'
+import { html } from '@codemirror/lang-html'
+import { javascript } from '@codemirror/lang-javascript'
+import { json } from '@codemirror/lang-json'
+import { markdown } from '@codemirror/lang-markdown'
+import { python } from '@codemirror/lang-python'
+import { HighlightStyle, syntaxHighlighting, type LanguageSupport } from '@codemirror/language'
+import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
+import { EditorState, RangeSetBuilder, type Extension } from '@codemirror/state'
+import { Decoration, EditorView, drawSelection, keymap, lineNumbers } from '@codemirror/view'
+import { tags } from '@lezer/highlight'
+import { useEffect, useRef } from 'react'
+import { LONG_LINE, lineMarks, type CodeMark } from './code-marks'
+
+/** The language of a file by its extension, if the view knows it. */
+export function languageFor(path: string): LanguageSupport | undefined {
+  const extension = /\.([^./\\]+)$/.exec(path)?.[1]?.toLowerCase()
+  switch (extension) {
+    case 'ts': case 'mts': case 'cts': return javascript({ typescript: true })
+    case 'tsx': return javascript({ typescript: true, jsx: true })
+    case 'js': case 'mjs': case 'cjs': return javascript()
+    case 'jsx': return javascript({ jsx: true })
+    case 'json': case 'jsonc': return json()
+    case 'md': case 'markdown': return markdown()
+    case 'css': return css()
+    case 'html': case 'htm': return html()
+    case 'py': return python()
+    default: return undefined
+  }
+}
+
+const colors = HighlightStyle.define([
+  { tag: [tags.keyword, tags.modifier, tags.operatorKeyword, tags.controlKeyword], color: 'var(--code-keyword, #c9a7ff)' },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: 'var(--code-string, #9be3b8)' },
+  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: 'var(--code-number, #ffc27a)' },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: 'var(--text-faint)', fontStyle: 'italic' },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.propertyName, tags.attributeName], color: 'var(--code-name, #8fc4ff)' },
+  { tag: [tags.typeName, tags.className, tags.tagName, tags.namespace], color: 'var(--code-type, #ffd479)' },
+  { tag: [tags.heading, tags.strong], color: 'var(--text)', fontWeight: '600' },
+  { tag: [tags.link, tags.url], color: 'var(--code-name, #8fc4ff)', textDecoration: 'underline' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+])
+
+// The add, remove and hunk colors the diffs have always had.
+const theme = EditorView.theme({
+  '&': { color: 'var(--text-muted)', backgroundColor: 'var(--bg)', fontSize: '11.5px', maxHeight: '100%' },
+  '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.55', overflow: 'auto' },
+  '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--text-faint)', border: 'none' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'transparent' },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--line-strong)' },
+  '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)', borderColor: 'var(--line)' },
+  '.cm-panels input, .cm-panels button': { font: 'inherit', color: 'var(--text)' },
+  '.cm-searchMatch': { backgroundColor: 'rgba(255, 196, 80, 0.3)' },
+  '.cm-line[data-line="add"]': { color: '#9be3b8', backgroundColor: 'rgba(127, 214, 163, 0.07)' },
+  '.cm-line[data-line="remove"]': { color: '#ffaba0', backgroundColor: 'rgba(255, 122, 107, 0.07)' },
+  '.cm-line[data-line="hunk"]': { color: '#c9a7ff' },
+  '.cm-line[data-line="file"]': { color: 'var(--text)', fontWeight: '600' },
+})
+
+function marked(marksByLine: CodeMark[]): Extension {
+  return EditorView.decorations.of(view => {
+    const builder = new RangeSetBuilder<Decoration>()
+    for (let number = 1; number <= view.state.doc.lines && number <= marksByLine.length; number++) {
+      const mark = marksByLine[number - 1]
+      if (mark) builder.add(view.state.doc.line(number).from, view.state.doc.line(number).from, Decoration.line({ attributes: { 'data-line': mark } }))
+    }
+    return builder.finish()
+  })
+}
+
+export interface CodeEditorProps {
+  text: string
+  /** The file name, for its language. */
+  path: string
+  /** Whether the text is a unified diff (lines marked by their first character) rather than a file. */
+  diff?: boolean
+  /** Lines of a file to mark as changed, counted from 1. */
+  changedLines?: number[]
+  label: string
+}
+
+/** A read only CodeMirror view of a file or a diff. */
+export default function CodeEditor({ text, path, diff, changedLines, label }: CodeEditorProps) {
+  const host = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!host.current) return
+    // A very long line (a minified file) is shown plain, so the view stays smooth.
+    const plain = text.split('\n').some(line => line.length > LONG_LINE)
+    const language = plain || diff ? undefined : languageFor(path)
+    const view = new EditorView({
+      parent: host.current,
+      state: EditorState.create({
+        doc: text,
+        extensions: [
+          EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }),
+          lineNumbers(), drawSelection(), search({ top: true }), highlightSelectionMatches(), keymap.of(searchKeymap),
+          theme, syntaxHighlighting(colors), marked(lineMarks(text, diff ?? false, changedLines)),
+          ...(language ? [language] : []),
+        ],
+      }),
+    })
+    return () => view.destroy()
+  }, [text, path, diff, changedLines])
+  return <div ref={host} className="code-view" role="region" aria-label={label} />
+}
