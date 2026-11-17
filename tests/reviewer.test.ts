@@ -1067,6 +1067,22 @@ it('the owner ships an approved review once and keeps merge watching after a gat
   expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/a/b/pull/1' })
 })
 
+it('handles reviewer shipping failure after Work is disposed', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  let rejectShip: ((error: Error) => void) | undefined
+  vi.spyOn(shipping, 'shipTask').mockImplementation(() => new Promise((_resolve, reject) => { rejectShip = reject }))
+  const projects = ctx.projects
+  projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
+  await expect.poll(() => rejectShip).toBeDefined()
+  const record = vi.spyOn(projects, 'record')
+  await ctx.fiber.dispose()
+  rejectShip!(new Error('Shipping failed during shutdown'))
+  // Let the detached merge job finish before Vitest checks for unhandled rejections.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(record).not.toHaveBeenCalled()
+})
+
 it('reviewed branch without GitHub destination stays in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
