@@ -353,6 +353,7 @@ export function App() {
     { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
+      orgId: chip.orgId,
       short: chip.short,
       name: chip.name,
       local: false,

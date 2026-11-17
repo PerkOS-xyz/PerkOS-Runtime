@@ -4,6 +4,8 @@ import { shortNodeName } from '../../../shared/projects-across-nodes'
 
 /** The agents of one computer that works on a project, who can take its tasks. */
 export interface Crew {
+  /** The project's business on this computer. */
+  orgId?: string
   nodeId: string
   /** "Mac Studio" from "zkNexus's Mac Studio". */
   short: string
