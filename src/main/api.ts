@@ -1,3 +1,4 @@
+import { taskFolder, taskFile } from './core/task-files'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -122,7 +123,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'proof.image', 'checks.list',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
@@ -469,6 +470,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       await writeFile(path, png)
       return png.toString('base64')
     },
+    'tasks.folder': (id, path) => onOwner(id, 'tasks.folder', [path], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      return taskFolder(task.worktree, path)
+    }),
+    'tasks.file': (id, path) => onOwner(id, 'tasks.file', [path], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      return taskFile(task.worktree, path)
+    }),
     'tasks.diff': async id => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
