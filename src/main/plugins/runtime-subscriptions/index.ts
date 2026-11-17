@@ -192,6 +192,12 @@ class SubscriptionRuntime implements BotRuntime {
   readonly worksInFolders: boolean
   private cached: { at: number; account: Account } | undefined
   private modelCatalog: RuntimeModel[] = []
+  private cliVersion: string | undefined
+  private stopped = false
+  private active = 0
+  private aliases: Record<string, string> = {}
+  private aliasVersion: string | undefined
+  private probeAbort: AbortController | undefined
   private catalogReading: Promise<void> | undefined
   private catalogTimer: NodeJS.Timeout | undefined
   private accountReading: Promise<Account> | undefined
@@ -215,7 +221,7 @@ class SubscriptionRuntime implements BotRuntime {
   constructor(
     private readonly vendor: Vendor,
     private readonly workspace: string,
-    private readonly onChange: () => void,
+    private readonly changed: () => void,
     private readonly openUrl: ((url: string) => void) | undefined,
     private readonly connected: Connected,
     /** The folder that holds a home of its own for each subscription that has one. */
@@ -277,9 +283,12 @@ class SubscriptionRuntime implements BotRuntime {
       : [{ id: 'own-home', label: 'Separate sign-in for agents' }]
   }
 
+  private onChange = (): void => {
+    if (!this.stopped) this.changed()
+  }
+
   start(): void {
-    if (this.vendor.modelCatalog === undefined) return
-    void this.refreshCatalog()
+    void this.refreshCatalog().then(this.onChange)
     this.catalogTimer = setInterval(() => {
       void this.refreshCatalog().then(this.onChange)
     }, MODEL_CATALOG_INTERVAL_MS).unref()
@@ -288,13 +297,42 @@ class SubscriptionRuntime implements BotRuntime {
   private async refreshCatalog(): Promise<void> {
     if (this.catalogReading !== undefined) return this.catalogReading
     const read = this.vendor.modelCatalog
-    if (read === undefined) return
     const round = this.switched
     const reading = (async () => {
       let catalog: RuntimeModel[] = []
       try {
         const binary = findCli(this.vendor.binary)
-        if (binary !== undefined) catalog = await read(binary, this.env())
+        this.cliVersion = undefined
+        if (binary !== undefined) {
+          const version = await runCli(binary, ["--version"], 10_000, this.env()).catch(() => undefined)
+          this.cliVersion = version?.code === 0 ? /\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version.stdout)?.[0] : undefined
+          if (read !== undefined) catalog = await read(binary, this.env())
+          if (this.vendor.id === CLAUDE_CODE.id && this.cliVersion !== undefined) {
+            const saved = readJson(join(this.homes, "claude-models.json"), {}) as Record<string, Record<string, string>>
+            if (this.aliasVersion !== this.cliVersion) {
+              this.aliasVersion = this.cliVersion
+              this.aliases = { ...saved[this.cliVersion] }
+            }
+            for (const alias of ["sonnet", "opus", "haiku"]) {
+              if (this.stopped || this.active > 0 || this.aliases[alias] !== undefined) continue
+              const abort = new AbortController()
+              this.probeAbort = abort
+              const timer = setTimeout(() => abort.abort(), 60_000)
+              try {
+                let detected: string | undefined
+                for await (const line of this.lines(binary, ["-p", "--model", alias, "--output-format", "json", "Reply with the single word ok"], { cwd: this.workspace, signal: abort.signal })) {
+                  const result = typeof line === "object" && line !== null ? line as Record<string, unknown> : {}
+                  if (result.is_error === true) throw new Error("Claude model probe failed.")
+                  const usage = result.modelUsage
+                  const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
+                  if (models.length === 1 && models[0] !== "" ) detected = models[0]
+                }
+                if (detected !== undefined && !abort.signal.aborted) this.remember(alias, detected)
+              } catch { /* Retry on the next catalog read. */ }
+              finally { clearTimeout(timer); this.probeAbort = undefined }
+            }
+          }
+        }
       } catch { /* The catalog is optional, even when the sign-in works. */ }
       if (this.switched === round) this.modelCatalog = catalog
     })()
@@ -302,6 +340,18 @@ class SubscriptionRuntime implements BotRuntime {
     try { await reading } finally {
       if (this.catalogReading === reading) this.catalogReading = undefined
     }
+  }
+
+  private remember(alias: string, model: string): void {
+    if (!["sonnet", "opus", "haiku"].includes(alias) || model === "" || ["sonnet", "opus", "haiku"].includes(model)) return
+    if (this.aliases[alias] === model) return
+    this.aliases[alias] = model
+    if (this.aliasVersion !== undefined) {
+      const file = join(this.homes, "claude-models.json")
+      const versions = readJson(file, {}) as Record<string, Record<string, string>>
+      writeJson(file, { ...versions, [this.aliasVersion]: this.aliases })
+    }
+    this.onChange()
   }
 
   contextWindow(model: string): number | undefined {
@@ -349,7 +399,7 @@ class SubscriptionRuntime implements BotRuntime {
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
     const login = this.loginCommand()
-    return { ...status, cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
+    return { ...status, ...(this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
   }
 
   /** What the subscription's card in Settings shows. */
@@ -363,7 +413,7 @@ class SubscriptionRuntime implements BotRuntime {
       models: catalog.map(model => model.slug), defaultModel: catalog[0]?.slug ?? '',
       ...(catalog.length === 0 ? {} : { modelCatalog: catalog }),
     }
-    const check = vendor.modelCatalog === undefined ? [] : [{ id: 'check', label: 'Check again' }]
+    const check = [{ id: 'check', label: 'Check again' }]
     if (binary === undefined) {
       const actions: RuntimeAction[] = [
         { id: 'check', label: 'Check again' },
@@ -591,6 +641,8 @@ class SubscriptionRuntime implements BotRuntime {
 
   /** Stop scheduled refreshes, rest notices, and pending sign-in when the plugin unloads. */
   stop(): void {
+    this.stopped = true
+    this.probeAbort?.abort()
     clearInterval(this.catalogTimer)
     clearTimeout(this.rested)
     this.login?.kill()
@@ -613,6 +665,13 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
+    this.active += 1
+    this.probeAbort?.abort()
+    await this.catalogReading
+    try { yield* this.runChat(request) } finally { this.active -= 1 }
+  }
+
+  private async *runChat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     if (!this.connected.has(this.vendor.id)) throw new Error(`${this.vendor.label} is not connected. Connect it in Settings, under Models, on the computer it runs on.`)
     // The vendor said its limit was reached: asking again before it is over only fails again.
     const resting = this.resting()
@@ -704,6 +763,7 @@ class SubscriptionRuntime implements BotRuntime {
       if (failure !== undefined && failure !== message) throw new Error(failure)
       throw error
     } finally {
+      if (this.vendor.id === CLAUDE_CODE.id && state.model !== undefined && round === this.switched) this.remember(request.model || "sonnet", state.model)
       if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true })
       await github?.stop()
       await approvals?.server.stop()

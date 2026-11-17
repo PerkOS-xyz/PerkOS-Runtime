@@ -1,3 +1,6 @@
+import { useNodes } from "../nodes/useNodes"
+import { useComputer } from "../nodes/useComputer"
+import { olderCliNotice } from "../../../shared/cli-version"
 import { useState } from 'react'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { BuiltinModels } from './BuiltinModels'
@@ -38,6 +41,9 @@ function SetupSteps({ steps }: { steps: NonNullable<RuntimeStatus['steps']> }) {
 
 /** Settings, Models: one group of runtimes, what each can do now and the one next step. */
 export function RuntimeSection({ id, title, lead, runtimes }: { id: string; title: string; lead: string; runtimes: RuntimeStatus[] }) {
+  const { nodes, teams } = useNodes()
+  const computer = useComputer()
+  const peers = nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] }))
   const [error, setError] = useState<string | undefined>()
 
   const run = (runtime: RuntimeStatus, action: RuntimeAction): void => {
@@ -72,6 +78,8 @@ export function RuntimeSection({ id, title, lead, runtimes }: { id: string; titl
             {runtime.builtin !== undefined ? <BuiltinModels view={runtime.builtin} onAct={actionId => act(runtime, actionId)} onCheck={() => window.perkos.runtimes.refresh()} /> : (
               <>
                 <p>{runtime.detail}</p>
+                {runtime.cliVersion && <p>{runtime.label} {runtime.cliVersion}</p>}
+                {olderCliNotice(runtime, computer.name ?? "this computer", peers) && <p>{olderCliNotice(runtime, computer.name ?? "this computer", peers)}</p>}
                 {runtime.steps !== undefined && runtime.steps.length > 0 && <SetupSteps steps={runtime.steps} />}
                 {runtime.progress !== undefined && (
                   <>
