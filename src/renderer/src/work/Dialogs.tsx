@@ -18,6 +18,8 @@ function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string
   const [error, setError] = useState<string>()
   useEffect(() => {
     if (!open) return
+    setEvidence(undefined)
+    setError(undefined)
     let active = true
     window.perkos.tasks.reviewEvidence(taskId, reviewId).then(
       value => { if (active) setEvidence(value) },
@@ -28,8 +30,6 @@ function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string
   return (
     <details onToggle={event => {
       setOpen(event.currentTarget.open)
-      setEvidence(undefined)
-      setError(undefined)
     }}>
       <summary>Review evidence</summary>
       {open && (error !== undefined ? <p role="alert">{error}</p> : evidence === undefined ? <p>Loading review evidence…</p> : (
