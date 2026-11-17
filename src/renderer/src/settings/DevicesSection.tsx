@@ -12,7 +12,7 @@ function ago(at: number | undefined): string {
 }
 
 /** What a paired phone or browser may do, as the person chooses it. */
-const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], ['view', 'Only look']]
+const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], ['view', 'Only look'], ['coordinate', 'Coordinate (no approvals)']]
 
 /**
  * Settings, Devices: let the person's phone or another computer reach the
@@ -97,7 +97,7 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
-          <p className="devices-warning">Anyone holding a paired device can talk to your agents and approve their work. Pair only your own devices, and set one you share to Only look.</p>
+          <p className="devices-warning">New devices can talk to your agents and approve their work. Choose Coordinate (no approvals) for a coordinator program, or Only look for a device that should just watch.</p>
         </>
       )}
 

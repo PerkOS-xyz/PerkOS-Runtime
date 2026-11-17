@@ -85,3 +85,9 @@ it('keeps sent-back notes from their own journal events and includes stopped eve
   ])
   expect(exported.at(-3)?.note).toHaveLength(200)
 })
+
+it('preserves coordinator names in the audit journal', () => {
+  const { ctx, entries } = fixture()
+  entries[0]!.by = 'coordinator:Helper'
+  expect(projectAudit(ctx, 'p').tasks[0]!.entries.find(entry => entry.source === 'journal' && entry.event === 'approved')?.by).toBe('coordinator:Helper')
+})

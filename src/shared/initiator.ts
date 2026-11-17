@@ -2,6 +2,7 @@
  * Who set a step of the work going. It is passed along by whoever knows it and never guessed: a step with nobody
  * known behind it carries none.
  * - `person`: someone at this computer's own window, or holding a paired phone or browser (then with its name).
+ * - `coordinator`: a paired program running the board without approval rights, under its own name.
  * - `computer`: a linked computer asked for it, with who was behind it there when that computer said so.
  * - `agent`: an agent, in the run of its task.
  * - `reviewer`: the reviewer agent's verdict.
@@ -12,6 +13,7 @@ export type Initiator = Behind | { kind: 'computer'; nodeId: string; for?: Behin
 /** Who is behind a step at the computer where it began. Never a computer: a call does not hop through one to the next. */
 export type Behind =
   | { kind: 'person'; device?: string }
+  | { kind: 'coordinator'; name: string }
   | { kind: 'agent'; agentId: string }
   | { kind: 'reviewer' }
   | { kind: 'sparky' }
@@ -23,8 +25,8 @@ export type Behind =
  */
 export interface Asking {
   for: Behind
-  /** Only for a paired phone or browser (a person with a device): whether it may act or only look. */
-  scope?: 'view' | 'act'
+  /** A paired device always carries its scope, including a coordinator without approval rights. */
+  scope?: 'view' | 'act' | 'coordinate'
 }
 
 /** The person at the computer's own window asking. */
@@ -57,9 +59,10 @@ export function askingOf(value: unknown): Asking | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
   const { for: behind, scope } = value as { for?: unknown; scope?: unknown }
   if (typeof behind !== 'object' || behind === null || Array.isArray(behind)) return undefined
-  const { kind, device, agentId } = behind as { kind?: unknown; device?: unknown; agentId?: unknown }
+  const { kind, device, agentId, name: coordinatorName } = behind as { kind?: unknown; device?: unknown; agentId?: unknown; name?: unknown }
   // A name is one line: it is written in the journal as it is, after the computer and the kind.
   const name = (text: unknown): text is string => typeof text === 'string' && text !== '' && text === sayable(text)
+  if (kind === 'coordinator') return name(coordinatorName) && scope === 'coordinate' ? { for: { kind, name: coordinatorName }, scope } : undefined
   if (kind === 'person') {
     if (device === undefined) return scope === undefined ? { for: { kind } } : undefined
     // A device always says what it may do: one that does not is not taken for one that may act.
@@ -80,6 +83,7 @@ export function askingOf(value: unknown): Asking | undefined {
  * person's own words and comes last: whatever follows `person:` is the name, a `/` in it included.
  */
 export function initiatorText(by: Initiator): string {
+  if (by.kind === 'coordinator') return `coordinator:${by.name}`
   if (by.kind === 'person') return by.device === undefined ? 'person:window' : `person:${by.device}`
   if (by.kind === 'computer') return by.for === undefined ? `computer:${by.nodeId}` : `computer:${by.nodeId}/${initiatorText(by.for)}`
   if (by.kind === 'agent') return `agent:${by.agentId}`
