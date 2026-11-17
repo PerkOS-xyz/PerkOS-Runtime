@@ -1,0 +1,42 @@
+import type { Project, Task, WorkState } from '../../../shared/contract'
+import { canRepairTask, reviewExit } from '../../../shared/review-exits'
+import { pullNumber } from '../../../shared/proof'
+import { agentOf, crewOf, type Crew } from './crews'
+
+/** Shared state vocabulary for compact rows and column counts. */
+export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], asked = false): { kind: string; label: string } {
+  const pr = task.pr ?? task.mergeRequest?.pr
+  if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
+  const merge = task.mergeRequest?.state
+  if (asked || task.conflicts || task.dispatchState === 'failed' || merge === 'ready' || merge === 'blocked' || merge === 'dismissed') return { kind: 'attention', label: 'needs you' }
+  if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
+    const queued = (run?.state ?? task.dispatchState) === 'queued'
+    const agent = (agentOf(crews, task)?.name ?? task.agentName ?? 'Agent').match(/^\S+(?:\s+\d+)?/)?.[0] ?? 'Agent'
+    const computer = crewOf(crews, task)?.short ?? task.ownerName ?? 'This computer'
+    return { kind: queued ? 'queued' : 'working', label: queued ? `queued · ${agent}` : `${agent} · ${computer}` }
+  }
+  if (blockers.length) return { kind: 'waiting', label: `waiting ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
+  if (task.status === 'Review') {
+    const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
+    if (pending) return { kind: 'reviewing', label: pending.state === 'queued' ? 'review queued' : 'reviewing' }
+    if (merge === 'merging' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }
+    if (task.reviewNotice && reviewExit(task.reviewNotice).kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair)) return { kind: 'reviewing', label: 'reviewing' }
+    return { kind: 'attention', label: 'needs you' }
+  }
+  return { kind: task.status === 'In progress' ? 'queued' : 'ready', label: task.status === 'In progress' ? 'queued' : 'ready' }
+}
+
+export function CompactTask({ task, state, onOpen }: { task: Task; state: { kind: string; label: string }; onOpen: () => void }) {
+  return <button type="button" className="board-compact-task" data-needs-you={state.kind === 'attention'} onClick={onOpen} onKeyDown={event => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const rows = Array.from(event.currentTarget.closest('ul')!.querySelectorAll<HTMLButtonElement>('.board-compact-task'))
+    const next = rows[rows.indexOf(event.currentTarget) + (event.key === 'ArrowDown' ? 1 : -1)]
+    event.preventDefault()
+    next?.focus()
+  }}>
+    <i className="compact-status" data-priority={task.priority} aria-label={`${task.priority} priority`} />
+    {task.code && <span className="compact-code">{task.code}</span>}
+    <span className="compact-title" title={task.name}>{task.name}</span>
+    <span className="compact-state" title={state.label}>{state.label}</span>
+  </button>
+}
