@@ -32,6 +32,7 @@ import { ChatsView } from './chat/ChatsView'
 import { type ChatRow, chatGroups, findChat, isLocalKey, localKey, nodeKey } from '../../shared/chat-list'
 import { NamesStep } from './welcome/NamesStep'
 import { ProjectBoard, readChatHidden, saveChatHidden } from './work/ProjectBoard'
+import { useBoardMaximized } from './work/useBoardMaximized'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
 import { NodesView } from './nodes/NodesView'
@@ -80,11 +81,7 @@ export function App() {
     setRailMinimized(minimized)
     try { window.localStorage.setItem('perkos.rail.minimized', minimized ? '1' : '0') } catch { /* The choice then lasts for this window. */ }
   }
-  useEffect(() => {
-    const close = (event: KeyboardEvent): void => { if (event.key === 'Escape') setRailExpanded(false) }
-    window.addEventListener('keydown', close)
-    return () => window.removeEventListener('keydown', close)
-  }, [])
+  const [boardMaximized, setBoardMaximized] = useBoardMaximized()
   const [summary, setSummary] = useState<HomeSummary | undefined>()
   const [orgs, setOrgs] = useState<Org[]>([])
   const [activeOrgId, setActiveOrgId] = useState('')
@@ -578,6 +575,15 @@ export function App() {
     }
   }
   const inProject = view === 'project' && project !== undefined
+  const maximizeProject = inProject && boardMaximized
+  useEffect(() => {
+    if (maximizeProject) return
+    const close = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !event.repeat) setRailExpanded(false)
+    }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [maximizeProject])
   /** Switch business and stay in the section; a project or an agent of the other business is left behind. */
   const switchBusiness = (orgId: string): void => {
     if (orgId === activeOrgId) return
@@ -659,6 +665,7 @@ export function App() {
 
   return (
     <AppShell
+      boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
       tab={tab} onNavigate={to => { if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) }} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
@@ -847,6 +854,8 @@ export function App() {
             crews={crews}
             work={work.filter(run => run.projectId === project.id)}
             onEdit={() => setProjectDialog({ project })}
+            maximized={boardMaximized}
+            onMaximized={setBoardMaximized}
             chatHidden={chatHidden}
             knowledge={projectKnowledge}
             onToggleKnowledge={() => setProjectKnowledge(open => !open)}
