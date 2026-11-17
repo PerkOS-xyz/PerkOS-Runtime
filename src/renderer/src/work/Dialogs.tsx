@@ -11,6 +11,7 @@ import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
+import { CodeView } from './CodeView'
 
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -204,11 +205,9 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
         <nav aria-label="Changed files">{files.map(each => <button type="button" key={each.path} aria-pressed={file?.path === each.path} onClick={() => setSelected(each.path)}>
           <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
         </button>)}</nav>
-        {file && <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>
-          {file.diff === '' ? 'No textual diff available.' : file.diff.split('\n').map((line, index) => (
-            <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
-          ))}
-        </pre>}
+        {file && (file.diff === ''
+          ? <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>No textual diff available.</pre>
+          : <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path} />)}
       </div>}
     </>}
     </>}
