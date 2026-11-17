@@ -67,6 +67,8 @@ describe('what a paired device may do', () => {
     const saved = JSON.parse(readFileSync(join(dataDir, 'devices.json'), 'utf8')) as Array<{ scope?: string }>
     expect(saved[0]?.scope).toBe('view')
     expect(new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: 1 }).status().devices[0]?.scope).toBe('view')
+    expect(remote.setScope(phone?.id ?? '', 'coordinate').devices[0]?.scope).toBe('coordinate')
+    expect(new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: 1 }).status().devices[0]?.scope).toBe('coordinate')
     expect(remote.setScope(phone?.id ?? '', 'act').devices[0]?.scope).toBe('act')
   })
 
@@ -123,4 +125,20 @@ describe('what a paired device may do', () => {
     expect(() => remote.setScope(studio?.id ?? '', 'view')).toThrow('A linked computer is not limited this way.')
     expect(() => remote.setScope('gone', 'view')).toThrow('That device is no longer paired.')
   })
+  it('reconnects a coordinator with its scope and refuses approvals over the socket', async () => {
+    const token = await pair({ name: 'Helper' })
+    remote.setScope(remote.status().devices[0]!.id, 'coordinate')
+    const connection = await connect(token)
+    try {
+      expect((await connection.ask('remote.me')).result).toEqual({ scope: 'coordinate' })
+      expect(remote.someoneMayAct()).toBe(false)
+      for (const method of ['tasks.approve', 'tasks.mergeDecision', 'plans.approve']) {
+        expect((await connection.ask(method, 'task', 'request', true)).error).toBe('A coordinator cannot approve: the person approves.')
+      }
+      expect((await connection.ask('orgs.create', 'Cafe')).error).toBeUndefined()
+    } finally {
+      connection.socket.terminate()
+    }
+  })
+
 })
