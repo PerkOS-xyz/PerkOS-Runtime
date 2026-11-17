@@ -121,7 +121,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
+  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
@@ -136,6 +136,9 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
 
 /** What a device that may only look is told when it asks for anything else. */
 export const VIEW_ONLY = 'This device can only look. To act from it, change what it may do in PerkOS Runtime on the computer, in Settings, under Devices.'
+
+/** The longest range one statistics call covers. */
+const STATS_MAX_RANGE_MS = 31 * 86_400_000
 
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} must be text.`)
@@ -601,6 +604,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    'stats.get': range => {
+      const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
+      const { from, to, projectId } = asked
+      if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
+      if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
+      return ctx.stats.facts({ from, to, ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+    },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
     'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),

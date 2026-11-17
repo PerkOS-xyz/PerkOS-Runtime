@@ -159,6 +159,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    stats: {
+      get: range => call('stats.get', range),
+    },
     health: {
       report: () => call('health.report'),
     },
