@@ -68,6 +68,8 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
 it('sends task_create and task_send_back using the existing calls and resolved waits', async () => {
   await client.pair('123456')
   await callTool(client, 'task_create', { project: 'project', name: 'Next', prompt: 'Do it', agent: 'agent', computer: 'computer', priority: 'High', waits: ['TASK-1'] })
+  await callTool(client, 'task_note', { project: 'project', task: 'TASK-1', note: 'Use blue' })
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.note', args: ['task-id', 'Use blue'] }))
   await callTool(client, 'task_send_back', { project: 'project', task: 'TASK-1', note: 'Fix it' })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['task-id'] }] }))
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))

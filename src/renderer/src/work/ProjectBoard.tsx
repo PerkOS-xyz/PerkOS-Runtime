@@ -19,7 +19,7 @@ import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Check, LoaderCircle, BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { Check, LoaderCircle, BookOpen, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -65,7 +65,7 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHidden = false, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
@@ -75,8 +75,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   work: WorkState[]
   chat?: ReactNode
   chatHidden?: boolean
+  maximized?: boolean
+  onMaximized?: (maximized: boolean) => void
   onToggleChat?: () => void
-  /** Show the project's knowledge instead of its columns. */
+  /** Show the project's knowledge. */
   knowledge?: boolean
   onToggleKnowledge?: () => void
   onEdit: () => void
@@ -102,7 +104,28 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   }
   const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
-  const showChat = chat !== undefined && !chatHidden
+  const showChat = chat !== undefined && !chatHidden && !maximized
+  const maximizeRef = useRef<HTMLButtonElement>(null)
+  const toggleMaximized = useCallback((): void => {
+    onMaximized?.(!maximized)
+    maximizeRef.current?.focus()
+  }, [maximized, onMaximized])
+  const mac = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac')
+  useEffect(() => {
+    if (onMaximized === undefined) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const shortcut = event.key.toLowerCase() === 'm' && event.shiftKey && !event.altKey &&
+        (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+      if (event.defaultPrevented || event.repeat || event.isComposing ||
+        (!shortcut && !(maximized && event.key === 'Escape'))) return
+      if (document.querySelector('dialog[open], [role="dialog"], [role="menu"], .scrim') ||
+        (window.CSS?.supports?.('selector(:popover-open)') && document.querySelector(':popover-open'))) return
+      event.preventDefault()
+      toggleMaximized()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [mac, maximized, onMaximized, toggleMaximized])
   const chatRef = useRef<HTMLDivElement>(null)
   const chatToggleRef = useRef<HTMLButtonElement>(null)
   const toggleChatRef = useRef(onToggleChat)
@@ -119,7 +142,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
       toggleChatRef.current?.()
       chatToggleRef.current?.focus()
     }
-    focusDrawer()
+    if (document.activeElement !== maximizeRef.current) focusDrawer()
     narrow.addEventListener('change', focusDrawer)
     window.addEventListener('keydown', onKeyDown)
     return () => {
@@ -137,7 +160,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const settingsId = useId()
   const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsRef = useRef<HTMLElement>(null)
-  const closeSettings = (): void => settingsRef.current?.hidePopover()
+  const closeSettings = (): void => {
+    settingsRef.current?.hidePopover?.()
+    moreRef.current?.hidePopover?.()
+  }
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
   useEffect(() => {
@@ -216,10 +242,13 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     window.perkos.tasks.update(taskId, { status }).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
 
-  const layout = projectHeaderLayout({ chat: chat !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun, terminal: !onDevice })
+  const layout = projectHeaderLayout({ chat: chat !== undefined, maximize: onMaximized !== undefined, knowledge: onToggleKnowledge !== undefined, repository: git?.repo === true, startReady: ready.length > 0 && !autoRun, terminal: !onDevice })
+  const panelControls = layout.row2.filter(control => control === 'knowledge' || control === 'terminal' || control === 'changes')
+  const maximizeLabel = maximized ? 'Restore' : 'Maximize'
+  const shortcut = mac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M'
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
-    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> · {done} of {visible.length} done{readOnly && ' · Read only'}</span>,
+    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}</span>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })
       try { localStorage.setItem(`perkos.projectBoard.compact.${project.id}`, String(!compact)) } catch { /* Optional persistence. */ }
@@ -228,6 +257,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
     autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" />Runs on its own<span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
     chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
+    maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
     settings: <button type="button" className="ghost" style={{ anchorName: settingsAnchor }} popoverTarget={settingsId}>Project settings</button>,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { closeSettings(); if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
     checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
@@ -241,15 +271,17 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
   return (
-    <main className="stage board">
+    <main className="stage board" data-maximized={maximized || undefined}>
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
-        <div className="project-head-row project-head-primary">{renderControls(layout.row1)}</div>
-        <div className="project-head-row project-head-secondary">{renderControls(layout.row2)}
-          <div className="project-control project-control-more"><button type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId}>More</button></div>
+        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'task', 'plan'] : layout.row1)}</div>
+        <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : layout.row2)}
+          {(!maximized || panelControls.length > 0) && <div className="project-control project-control-more"><button type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>}
         </div>
         <section ref={moreRef} id={moreId} popover="auto" className="project-settings project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">
-          <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => { moreRef.current?.hidePopover(); setPlanning(true) }}><Sparkles aria-hidden="true" />Plan with Sparky</button>
-          <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
+          {maximized ? renderControls(panelControls) : <>
+            <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => { moreRef.current?.hidePopover(); setPlanning(true) }}><Sparkles aria-hidden="true" />Plan with Sparky</button>
+            <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
+          </>}
         </section>
         <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
@@ -264,14 +296,12 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         </div>}
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
-          {!gitOpen && !knowledge && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
+          {!gitOpen && (!knowledge || maximized) && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
-            : knowledge
-            ? <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
-            : (
+            : (!knowledge || maximized) && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
-          <div className="board-columns" data-compact={compact}>
+          <div className="board-columns" data-compact={compact} inert={maximized && knowledge}>
             {STATUSES.map(status => {
               const column = visible.filter(task => task.status === status)
               const states = new Map(column.map(task => [task.id, compactTaskState(project, task, crews, work.find(item => item.taskId === task.id), waiting.get(task.id), questions.some(question => question.taskId === task.id))]))
@@ -319,6 +349,8 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
                       const steps = taskSteps(project.review, task, pendingReview)
+                      const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
+                      const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
                       const foot = (
                         <span className="board-card-foot">
                           <span className="priority" data-priority={task.priority}>{task.priority}</span>
@@ -359,7 +391,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention'} steps={steps !== undefined && <TaskSteps steps={steps} />} status={status} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention'} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
                       }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
@@ -390,6 +422,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             )}
                             {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
                             {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+                            {noteStatus}
                             {task.proof?.filter(line => line.label === 'Work kept').map(line => {
                               const files = line.note?.match(/\((\d+) files?\)/)?.[1]
                               return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
@@ -434,6 +467,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           </div>
           </BoardMotion>
             )}
+          {knowledge && <section className="project-knowledge" aria-label="Project knowledge">
+            {maximized && <button type="button" className="ghost project-knowledge-close" onClick={onToggleKnowledge} aria-label="Close project knowledge"><X size={16} aria-hidden="true" /></button>}
+            <KnowledgeView scope={{ id: `project:${project.id}`, kind: 'project', label: project.name }} />
+          </section>}
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
       </div>
