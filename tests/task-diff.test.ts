@@ -226,10 +226,12 @@ it('keeps local versions available when GitHub cannot be reached', async () => {
 })
 
 it('bounds a stalled GitHub read and still returns saved versions', async () => {
-  writeFileSync(cli.gh, '#!/bin/sh\nexec sleep 30\n')
+  // Ignore the ordinary execFile timeout signal and leave a child holding
+  // stdout open: returning must depend on aborting the read, not process exit.
+  writeFileSync(cli.gh, '#!/bin/sh\ntrap "" TERM\nsleep 3 &\nwait\n')
   const started = Date.now()
   const result = await gitTaskVersions(task, repo)
-  expect(Date.now() - started).toBeLessThan(4_500)
+  expect(Date.now() - started).toBeLessThan(3_000)
   expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub could not read the merged version')
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
   expect(result.versions.find(version => version.name === 'What was approved')?.files[0]?.diff).toContain('+reviewed')

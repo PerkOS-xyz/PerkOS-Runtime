@@ -1083,7 +1083,9 @@ export async function gitTaskVersions(task: Task, projectFolder?: string): Promi
   let merged: TaskDiffVersion
   try {
     if (!task.pr) throw new Error('This task has no pull request yet.')
-    const result = await run(ghBinary(), ['pr', 'view', task.pr, '--json', 'state,headRefOid'], tmpdir(), 1_500)
+    // execFile's timeout only sends a signal and can keep waiting for the
+    // process (or inherited output pipes). Aborting also ends the read itself.
+    const result = await run(ghBinary(), ['pr', 'view', task.pr, '--json', 'state,headRefOid'], tmpdir(), 1_500, undefined, AbortSignal.timeout(1_500))
     if (result.code !== 0) throw new Error('GitHub could not read the merged version: ' + failure(result, 'The request timed out or GitHub is unavailable.').message)
     const pr = JSON.parse(result.stdout) as { state: string; headRefOid: string }
     if (pr.state !== 'MERGED') throw new Error('The pull request has not been merged yet.')
