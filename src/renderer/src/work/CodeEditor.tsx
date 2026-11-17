@@ -44,17 +44,17 @@ const colors = HighlightStyle.define([
 
 // The add, remove and hunk colors the diffs have always had.
 const theme = EditorView.theme({
-  '&': { color: 'var(--text-muted)', backgroundColor: 'var(--bg)', fontSize: '11.5px', maxHeight: '100%' },
+  '&': { color: 'var(--text-muted)', backgroundColor: 'var(--diff-bg)', fontSize: '11.5px', maxHeight: '100%' },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.55', overflow: 'auto' },
-  '.cm-gutters': { backgroundColor: 'var(--bg)', color: 'var(--text-faint)', border: 'none' },
-  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'transparent' },
+  '.cm-gutters': { backgroundColor: 'var(--diff-bg)', color: 'var(--text-faint)', border: 'none' },
+  '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--transparent)' },
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--line-strong)' },
   '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)', borderColor: 'var(--line)' },
   '.cm-panels input, .cm-panels button': { font: 'inherit', color: 'var(--text)' },
   '.cm-searchMatch': { backgroundColor: 'var(--code-search-match)' },
-  '.cm-line[data-line="add"]': { color: 'var(--diff-add)', backgroundColor: 'var(--diff-add-bg)' },
-  '.cm-line[data-line="remove"]': { color: 'var(--diff-remove)', backgroundColor: 'var(--diff-remove-bg)' },
-  '.cm-line[data-line="hunk"]': { color: 'var(--diff-hunk)' },
+  '.cm-line[data-line="add"]': { color: 'var(--diff-add-text)', backgroundColor: 'var(--diff-add-bg)' },
+  '.cm-line[data-line="remove"]': { color: 'var(--diff-remove-text)', backgroundColor: 'var(--diff-remove-bg)' },
+  '.cm-line[data-line="hunk"]': { color: 'var(--lavender)' },
   '.cm-line[data-line="file"]': { color: 'var(--text)', fontWeight: '600' },
 })
 
