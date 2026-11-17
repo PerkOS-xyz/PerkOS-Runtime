@@ -117,9 +117,15 @@ export interface ReviewRecord {
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
+  /** Every execution start, oldest first; absent on older records. */
+  starts?: number[]
   finishedAt?: number
   /** Fingerprint of source task fields; a changed task invalidates the verdict. */
   source: string
+  /** Work tree captured when review was requested; absent on older or folder-less reviews. */
+  tree?: string
+  /** Allowed duration in milliseconds; absent on older records. */
+  deadlineMs?: number
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
