@@ -412,8 +412,9 @@ export class Oplog extends Service {
 
   private readonly log: OpLog
   private changes = 0
+  private readonly scopeChanges = new Map<string, number>()
   /** Reads that every board look repeats, kept until the log changes. */
-  private readonly kept = new Map<string, unknown>()
+  private readonly kept = new Map<string, Map<string, unknown>>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
@@ -425,15 +426,26 @@ export class Oplog extends Service {
     return this.changes
   }
 
+  /** The generation of this scope only. */
+  scopeGeneration(scope: string): number {
+    return this.scopeChanges.get(scope) ?? 0
+  }
+
   private changed(scope: string): void {
     this.changes += 1
-    this.kept.clear()
+    this.scopeChanges.set(scope, this.scopeGeneration(scope) + 1)
+    this.kept.delete(scope)
     this.ctx.emit('oplog/changed', scope)
   }
 
-  private keep<T>(key: string, read: () => T): T {
-    if (!this.kept.has(key)) this.kept.set(key, read())
-    return this.kept.get(key) as T
+  private keep<T>(scope: string, key: string, read: () => T): T {
+    let kept = this.kept.get(scope)
+    if (kept === undefined) {
+      kept = new Map()
+      this.kept.set(scope, kept)
+    }
+    if (!kept.has(key)) kept.set(key, read())
+    return kept.get(key) as T
   }
 
   /** See `OpLog.write`. */
@@ -475,7 +487,7 @@ export class Oplog extends Service {
   }
 
   conflicts(scope: string): ConflictView[] {
-    return [...this.keep(`conflicts\0${scope}`, () => this.log.conflicts(scope))]
+    return [...this.keep(scope, `conflicts\0${scope}`, () => this.log.conflicts(scope))]
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
@@ -483,7 +495,7 @@ export class Oplog extends Service {
   }
 
   changedAt(scope: string, entity: string, field?: string): Map<string, string> {
-    return new Map(this.keep(`changedAt ${scope} ${entity} ${field ?? ''}`, () => this.log.changedAt(scope, entity, field)))
+    return new Map(this.keep(scope, `changedAt ${scope} ${entity} ${field ?? ''}`, () => this.log.changedAt(scope, entity, field)))
   }
 
   /** See `OpLog.forget`. */

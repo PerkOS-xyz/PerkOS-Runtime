@@ -564,16 +564,17 @@ export class Projects extends Service {
 
   /** Review records are separate entities, never runnable task cards. */
   reviews(projectId: string): ReviewRecord[] {
-    // Every board look reads every task's reviews: read them once until the log changes.
-    const generation = this.ctx.oplog.generation
-    if (typeof generation !== 'number') return this.readReviews(projectId)
-    if (this.reviewsRead?.generation !== generation) this.reviewsRead = { generation, byProject: new Map() }
-    const kept = this.reviewsRead.byProject.get(projectId) ?? this.readReviews(projectId)
-    this.reviewsRead.byProject.set(projectId, kept)
-    return kept.map(record => ({ ...record }))
+    const generation = this.ctx.oplog.scopeGeneration?.(projectScope(projectId))
+    if (generation === undefined) return this.readReviews(projectId)
+    let kept = this.reviewsRead.get(projectId)
+    if (kept?.generation !== generation) {
+      kept = { generation, records: this.readReviews(projectId) }
+      this.reviewsRead.set(projectId, kept)
+    }
+    return kept.records.map(record => ({ ...record }))
   }
 
-  private reviewsRead: { generation: number; byProject: Map<string, ReviewRecord[]> } | undefined
+  private readonly reviewsRead = new Map<string, { generation: number; records: ReviewRecord[] }>()
 
   /**
    * The reviews as tasks carry them: every board snapshot goes to the window, to phones and to linked computers on
