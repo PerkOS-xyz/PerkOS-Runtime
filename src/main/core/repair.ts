@@ -152,7 +152,10 @@ export class Repair extends Service {
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
       return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
     }
-    if (exit.kind === 'send back' && await this.ctx.work.reconcilePullRequest(task) !== 'OPEN') return
+    const prState = await this.ctx.work.reconcilePullRequest(task)
+    if (prState === 'MERGED' || prState === 'CLOSED') return
+    // Sending work back already waits until GitHub confirms the PR is open.
+    if (exit.kind === 'send back' && prState !== 'OPEN') return
     if (repair.count >= PER_TASK || budget.today >= PER_DAY) {
       const why = repair.count >= PER_TASK ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
