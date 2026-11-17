@@ -77,6 +77,12 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
+/** Approval decisions belong to the person, including internal merge forwarding. */
+export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
+  'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+])
+export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
+
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
 
@@ -199,7 +205,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const paired = !host.local && host.peer === undefined
   // A paired phone or browser, here or at the linked computer that asks for it: through that computer it does no
   // more than it could do at this one.
-  const device = paired || (behind?.for.kind === 'person' && behind.for.device !== undefined)
+  const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
+  const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
   const agent = behind?.for.kind === 'agent' || behind?.for.kind === 'reviewer'
@@ -212,7 +219,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     ? { kind: 'person' }
     : host.peer !== undefined
       ? { kind: 'computer', nodeId: host.peer, ...(behind === undefined ? {} : { for: behind.for }) }
-      : { kind: 'person', device: host.device ?? 'a paired device' }
+      : coordinate ? { kind: 'coordinator', name: host.device ?? 'a paired device' }
+        : { kind: 'person', device: host.device ?? 'a paired device' }
   /**
    * What this computer says to a linked one when it carries this client's call there: the person at the window,
    * or the paired device with what it may do. A linked computer's own call is never carried on.
@@ -220,7 +228,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const through = (): Asking => {
     if (host.peer !== undefined) throw new Error(NO_CHAINS)
     if (host.local) return AT_THE_WINDOW
-    return { for: { kind: 'person', device: sayable(host.device ?? '') || 'a paired device' }, scope: host.scope ?? 'act' }
+    const name = sayable(host.device ?? '') || 'a paired device'
+    return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate' }
+      : { for: { kind: 'person', device: name }, scope: host.scope ?? 'act' }
   }
   const linkedOnly = (): void => {
     if (device) throw new Error('Only linked computers sync knowledge.')
@@ -637,6 +647,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       // A paired device cannot do through another computer what it cannot do on this one.
       if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
@@ -659,7 +670,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.pair': () => remoteOf(host).pair(),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {
-      if (scope !== 'view' && scope !== 'act') throw new Error('A device can look, or look and act.')
+      if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')
       return remoteOf(host).setScope(text(deviceId, 'device'), scope)
     },
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
@@ -673,6 +684,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
+  if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {

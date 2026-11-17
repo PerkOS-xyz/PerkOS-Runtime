@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -15,7 +15,7 @@ import { RemoteAccess } from '../src/main/remote'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { initiatorText } from '../src/shared/initiator'
+import { askingOf, initiatorText } from '../src/shared/initiator'
 import type { Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
 import { freePort } from './free-port'
@@ -236,4 +236,52 @@ it('leaves a folder-less task open when a reviewer approves it', async () => {
   expect(ctx.projects.task(task.id)?.status).toBe('Review')
   expect(steps(task).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
   expect(ctx.health.report().day?.approved).toBe(0)
+})
+
+it.each([false, true])('lets a coordinator run tasks and keeps its identity (linked: %s)', async linked => {
+  const asking = { for: { kind: 'coordinator' as const, name: 'Helper' }, scope: 'coordinate' as const }
+  expect(askingOf(asking)).toEqual(asking)
+  expect(askingOf({ ...asking, scope: 'act' })).toBeUndefined()
+  const host: ApiHost = linked ? { ...studio, asking } : { ...tablet, scope: 'coordinate', device: 'Helper' }
+  const actor = linked ? 'computer:node-studio/coordinator:Helper' : 'coordinator:Helper'
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const task = await call(host, 'tasks.create', { projectId: project.id, name: 'Menu', agentId: cook.id }) as Task
+  await call(host, 'tasks.update', task.id, { name: 'New menu' })
+  hold = new Promise(resolve => { release = resolve })
+  await call(host, 'tasks.start', task.id)
+  await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
+  await call(host, 'tasks.stop', task.id)
+  await expect.poll(() => ctx.work.states().length).toBe(0)
+  release()
+  hold = undefined
+  await call(host, 'tasks.start', task.id)
+  await inReview(task)
+  await call(host, 'tasks.sendBack', task.id, 'Add prices')
+  await inReview(task)
+  expect(ctx.projects.task(task.id)).toMatchObject({ name: 'New menu', createdBy: actor, startedBy: actor })
+  expect(steps(task)).toContain('task.created ' + actor)
+  expect(steps(task)).toContain('task.stopped ' + actor)
+  expect(steps(task)).toContain('task.sent_back ' + actor)
+  for (const method of ['tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve']) {
+    await expect(call(host, method, task.id, 'request', true)).rejects.toThrow('A coordinator cannot approve: the person approves.')
+  }
+  await expect(call(host, 'bots.remove', cook.id)).rejects.toThrow('on the computer itself')
+  if (!linked) await expect(call(host, 'nodes.call', 'other', 'tasks.approve', [task.id])).rejects.toThrow('A coordinator cannot approve: the person approves.')
+})
+
+it('carries a coordinator statement to a linked computer without widening its rights', async () => {
+  const host: ApiHost = { ...tablet, scope: 'coordinate', device: 'Helper' }
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(askingOf(JSON.parse(JSON.stringify(asking)))).toEqual({ for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' })
+    return call({ ...studio, asking }, method, ...args)
+  })
+  try {
+    const task = await call(host, 'nodes.call', 'node-studio', 'tasks.create', [{ projectId: project.id, name: 'Menu' }]) as Task
+    expect(task.createdBy).toBe('computer:node-studio/coordinator:Helper')
+    expect(steps(task)).toEqual(['task.created computer:node-studio/coordinator:Helper'])
+  } finally {
+    forward.mockRestore()
+  }
 })
