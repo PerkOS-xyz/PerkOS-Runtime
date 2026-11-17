@@ -31,7 +31,7 @@ beforeEach(async () => {
     pairs.push(JSON.parse(body))
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: secret }))
   })
-  sockets = new WebSocketServer({ server })
+  sockets = new WebSocketServer({ server, path: '/ws' })
   sockets.on('connection', (socket, req) => {
     expect(req.headers.authorization).toBe(`Bearer ${secret}`)
     connections.push(req.url!)
@@ -89,7 +89,7 @@ it('reconnects with since and boot and returns replayed milestones', async () =>
   peer.send(JSON.stringify({ seq: 2, event: { type: 'other' } }))
   peer.close()
   expect(await waiting).toEqual([expect.objectContaining({ milestone: 'done' })])
-  expect(connections[1]).toContain('since=2&boot=boot')
+  expect(connections).toEqual(['/ws', '/ws?since=2&boot=boot'])
 })
 it('offers no approval or merge tools and gives an actionable unpaired error', async () => {
   expect(tools.some(t => /approve|merge/.test(t.name))).toBe(false)
@@ -103,7 +103,7 @@ it('starts a fresh session when paired again while connected', async () => {
   await client.pair('123456', 'Replacement')
   expect(await waiting).toBe('Event history expired. Read the board, then wait again.')
   await client.connect()
-  expect(connections).toEqual(['/', '/'])
+  expect(connections).toEqual(['/ws', '/ws'])
 })
 it('replays after disconnecting at sequence zero and omits the cursor on its first connection', async () => {
   initialSeq = 0
@@ -112,8 +112,7 @@ it('replays after disconnecting at sequence zero and omits the cursor on its fir
   const waiting = client.wait(['TASK-1'], ['done'], 3000)
   peer.close()
   expect(await waiting).toEqual([expect.objectContaining({ milestone: 'done' })])
-  expect(connections[0]).toBe('/')
-  expect(connections[1]).toContain('since=0&boot=boot')
+  expect(connections).toEqual(['/ws', '/ws?since=0&boot=boot'])
 })
 it('asks to reconcile the board when the server resets event history', async () => {
   await client.pair('123456')

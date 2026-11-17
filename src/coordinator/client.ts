@@ -59,7 +59,7 @@ export class Coordinator {
     try { token = (JSON.parse(await readFile(this.file, 'utf8')) as { token: string }).token } catch { throw new Error(PAIR) }
     await new Promise<void>((resolve, reject) => {
       const cursor = this.boot ? `?since=${this.seq}&boot=${encodeURIComponent(this.boot)}` : ''
-      const socket = new WebSocket(`ws://127.0.0.1:${this.port}/${cursor}`, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 })
+      const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws${cursor}`, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 })
       this.socket = socket
       socket.once('open', resolve)
       socket.on('error', () => reject(new Error('Open PerkOS and enable access in Settings, Devices; pair again if removed.')))
