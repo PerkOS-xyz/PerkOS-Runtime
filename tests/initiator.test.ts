@@ -7,6 +7,7 @@ import { WebSocket } from 'ws'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -112,6 +113,7 @@ it('keeps who set each step of a task going: the window, a paired device, a link
     'task.started computer:node-studio',
     `task.finished agent:${cook.id}`,
     'task.run_finished computer:node-studio',
+    'task.approved person:window',
     'task.done person:window',
   ])
 })
@@ -202,4 +204,36 @@ it('knows a paired device by the name it was paired with, and a linked computer 
   } finally {
     await access.stop()
   }
+})
+
+it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but not a manual closing', async kind => {
+  await ctx.plugin(Health, { dataDir })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approval journal', goal: '' })
+  const approved = ctx.projects.createTask({ projectId: project.id, name: 'Approved' })
+  const manual = ctx.projects.createTask({ projectId: project.id, name: 'Closed by hand' })
+  ctx.projects.record(approved.id, { status: 'Review' })
+  ctx.projects.record(manual.id, { status: 'Review' })
+  await call(windowHost, 'tasks.update', manual.id, { status: 'Done' })
+  expect(steps(manual).slice(-1)).toEqual(['task.done person:window'])
+  expect(steps(manual).some(line => line.startsWith('task.approved'))).toBe(false)
+  expect(ctx.health.report().day?.approved).toBe(0)
+
+  if (kind === 'person') await call(windowHost, 'tasks.approve', approved.id)
+  else await ctx.work.approve(approved.id, false, { kind })
+  const actor = kind === 'person' ? 'person:window' : kind
+  expect(ctx.projects.task(approved.id)?.status).toBe('Done')
+  expect(steps(approved).slice(-2)).toEqual([`task.approved ${actor}`, `task.done ${actor}`])
+  expect(steps(approved).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
+  expect(ctx.health.report().day?.approved).toBe(1)
+})
+
+it('leaves a folder-less task open when a reviewer approves it', async () => {
+  await ctx.plugin(Health, { dataDir })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviewer journal', goal: '' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a folder' })
+  ctx.projects.record(task.id, { status: 'Review' })
+  await ctx.work.approve(task.id, true)
+  expect(ctx.projects.task(task.id)?.status).toBe('Review')
+  expect(steps(task).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
+  expect(ctx.health.report().day?.approved).toBe(0)
 })

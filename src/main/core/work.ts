@@ -488,7 +488,11 @@ export class Work extends Service {
     if (task === undefined) throw new Error('That task no longer exists.')
     if (!reviewer) this.ctx.projects.decide(taskId, {})
     const worktree = task.worktree
-    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) return reviewer ? task : this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
+    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+      if (reviewer) return task
+      this.ctx.projects.recordApproval(task, by)
+      return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
+    }
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
     const agent = sparkyOf(this.ctx.bots.list())
     let window: number | undefined
@@ -506,6 +510,7 @@ export class Work extends Service {
       }, by)
     }
     if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
+    this.ctx.projects.recordApproval(task, by)
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
