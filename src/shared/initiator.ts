@@ -75,12 +75,12 @@ export function askingOf(value: unknown): Asking | undefined {
 /**
  * One word for the journal, easy to filter by its start.
  * @param by - who set the step going.
- * @returns `person`, `person:<device>`, `agent:<agent id>`, `reviewer` or `sparky`; for a linked computer
+ * @returns `person:window`, `person:<device>`, `agent:<agent id>`, `reviewer` or `sparky`; for a linked computer
  * `computer:<node id>`, followed by `/` and who was behind it there when that is known. A device's name is the
  * person's own words and comes last: whatever follows `person:` is the name, a `/` in it included.
  */
 export function initiatorText(by: Initiator): string {
-  if (by.kind === 'person') return by.device === undefined ? 'person' : `person:${by.device}`
+  if (by.kind === 'person') return by.device === undefined ? 'person:window' : `person:${by.device}`
   if (by.kind === 'computer') return by.for === undefined ? `computer:${by.nodeId}` : `computer:${by.nodeId}/${initiatorText(by.for)}`
   if (by.kind === 'agent') return `agent:${by.agentId}`
   return by.kind
