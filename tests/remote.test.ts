@@ -1,7 +1,7 @@
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -11,9 +11,12 @@ import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
+import { writeJson } from '../src/main/core/store'
 import { fromJson, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
 import type {} from '../src/main/core/terminals'
+
+vi.mock('../src/main/core/store', { spy: true })
 
 describe('nearby', () => {
   it('lets in this computer, private networks and Tailscale, and nothing else', () => {
@@ -264,7 +267,25 @@ describe('remote access', () => {
     expect((await pairWith(code)).status).toBe(410)
   })
 
-  it('gives a reconnecting device the events it missed, or tells it to start over when they are gone', async () => {
+  it('limits disk writes while publishing turn events to a connected device with a full replay ring', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const turn = { type: 'turn/text', botId: 'b', chatId: 'c', turnId: 't', delta: 'x' } as const
+    for (let i = 0; i < 4000; i++) ctx.emit('turn/event', turn)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
+    try {
+      await new Promise(resolve => socket.once('message', resolve))
+      vi.mocked(writeJson).mockClear()
+      for (let i = 0; i < 2000; i++) ctx.emit('turn/event', turn)
+      const writes = (file: string): number => vi.mocked(writeJson).mock.calls.filter(([path]) => path === join(dataDir, file)).length
+      expect(writes('remote-sequence.json')).toBeLessThanOrEqual(3)
+      expect(writes('remote-events.json')).toBe(0)
+    } finally {
+      socket.close()
+    }
+  })
+
+  it('replays missed milestones across a server restart and resets an expired position', async () => {
     await remote.enable()
     const code = remote.pair().pairing?.code ?? ''
     const { token } = await (await pairWith(code)).json() as { token: string }
@@ -279,31 +300,58 @@ describe('remote access', () => {
 
     const first = await open()
     await settle()
-    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
+    const { seq: start, boot, run } = first.messages[0]?.['hello'] as { seq: number; boot: string; run: string }
     first.socket.close()
     await settle()
     ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 })
-    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
 
     const fromZero = await open(0, boot)
     await settle()
-    expect(fromZero.messages.some(message => 'hello' in message || message['reset'])).toBe(false)
+    expect(fromZero.messages.some(message => message['reset'] === true)).toBe(false)
     expect(fromZero.messages.some(message => (message['event'] as { type?: string } | undefined)?.type === 'task/milestone')).toBe(true)
+    const lastBots = fromZero.messages.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event?.type === 'bots').at(-1)
+    expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
+    const turn = { type: 'turn/text', botId: 'b', chatId: 'c', turnId: 't', delta: 'x' } as const
+    ctx.emit('turn/event', turn)
+    await settle()
+    const turnPosition = fromZero.messages.at(-1)
+    expect(turnPosition).toMatchObject({ seq: expect.any(Number), event: turn })
+    const afterTurn = turnPosition?.['seq'] as number
+    const { seq: ceiling } = JSON.parse(readFileSync(join(dataDir, 'remote-sequence.json'), 'utf8')) as { seq: number }
+    expect(ceiling).toBeGreaterThan(afterTurn)
     fromZero.socket.close()
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await remote.start()
+    const fromTurn = await open(afterTurn, boot)
+    await settle()
+    expect(fromTurn.messages.some(message => message['reset'] === true)).toBe(false)
+    const turnHello = fromTurn.messages.find(message => 'hello' in message)?.['hello'] as { seq: number; boot: string }
+    expect(turnHello.boot).toBe(boot)
+    expect(turnHello.seq).toBeGreaterThanOrEqual(ceiling)
+    fromTurn.socket.close()
+    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
+    const replayFromTurn = await open(afterTurn, boot)
+    await settle()
+    expect(replayFromTurn.messages.some(message => message['reset'] === true)).toBe(false)
+    expect(replayFromTurn.messages.find(message => (message['event'] as { type?: string } | undefined)?.type === 'task/milestone'))
+      .toMatchObject({ event: { milestone: 'needs-you' } })
+    replayFromTurn.socket.close()
 
     const back = await open(start, boot)
     await settle()
     const missed = back.messages.filter(message => typeof message['seq'] === 'number')
     expect(missed.length).toBeGreaterThanOrEqual(2)
-    expect(missed.map(message => (message['event'] as { type: string }).type)).toContain('bots')
+    expect(back.messages.some(message => message['reset'] === true)).toBe(false)
+    const resumed = back.messages.find(message => 'hello' in message)?.['hello'] as { boot: string; run: string }
+    expect(resumed).toMatchObject({ boot, run: expect.any(String) })
+    expect(resumed.run).not.toBe(run)
     expect(missed.map(message => message['event']).filter(event => (event as { type: string }).type === 'task/milestone')).toEqual([
       { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 },
       { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 },
     ])
-    const lastBots = missed.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event.type === 'bots').at(-1)
-    expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
     back.socket.close()
     await settle()
 
@@ -314,12 +362,9 @@ describe('remote access', () => {
     for (const name of ['A', 'B', 'C']) ctx.bots.create({ name, role: 'builder', runtime: 'free', model: '', instructions: '' })
     const restarted = await open(1, boot)
     await settle()
-    // The app restarted since: the device's numbers belong to the earlier run, so it starts over.
-    expect(restarted.messages[0]).toMatchObject({ reset: true })
-    const { boot: now } = restarted.messages[0] as { boot: string }
-    expect(now).not.toBe(boot)
+    expect(restarted.messages[0]).toMatchObject({ reset: true, boot })
     restarted.socket.close()
-    const late = await open(1, now)
+    const late = await open(1, 'unknown-history')
     await settle()
     expect(late.messages[0]).toMatchObject({ reset: true })
     late.socket.close()
