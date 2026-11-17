@@ -134,3 +134,24 @@ it('keeps the needs-you highlight on hover and shows the full card\'s own line',
   expect(fullNormal).not.toBe('')
   expect(cards[2].querySelector('.board-card-review').textContent).toBe(fullNormal)
 })
+
+it('shows each merge waiting for the person with the same line as its full card', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const merging = { ...project, id: 'mrg', merger: { name: 'Merger' } }
+  const request = (id, state, reason = '') => ({ id, pr: `https://github.com/a/b/pull/${id}`, state, reason, summary: '' })
+  const tasks = [['1', 'ready'], ['2', 'blocked', 'checks failed'], ['3', 'dismissed']].map(([id, state, reason]) =>
+    ({ ...task, id: `m${id}`, code: `TASK-${id}`, projectId: 'mrg', status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: request(id, state, reason) }))
+  await act(async () => root.render(<ProjectBoard project={merging} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const full = [...host.querySelectorAll('.merge-approval .board-card-live')].map(node => node.textContent)
+  expect(full).toHaveLength(3)
+  expect(full[1]).toBe('Merge blocked:checks failed')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  const cards = [...host.querySelectorAll('.board-compact-task')]
+  expect(cards.map(card => card.querySelector('.board-card-live').textContent)).toEqual(full)
+  for (const card of cards) {
+    expect(card.dataset.needsYou).toBe('true')
+    expect(card.querySelector('.board-card-review')).toBeNull()
+  }
+})
