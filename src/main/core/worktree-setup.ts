@@ -1,9 +1,13 @@
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { join, resolve } from 'node:path'
 import { runShell } from './shell'
 import type { CheckFinished } from './proof'
 import { gitExclude } from './git'
+
+const execFileAsync = promisify(execFile)
 
 /**
  * The install commands a project in Ask first may run on its own: the same ones its
@@ -37,6 +41,7 @@ export async function readSetup(folder: string): Promise<string | undefined> {
 }
 
 async function reuseDependencies(projectRoot: string, worktreePath: string): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
   const destination = join(worktreePath, 'node_modules')
   if (await lstat(destination).then(() => true, () => false)) return false
   for (const lockfile of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
@@ -45,11 +50,17 @@ async function reuseDependencies(projectRoot: string, worktreePath: string): Pro
       const [projectLock, worktreeLock, modules] = await Promise.all([
         readFile(join(projectRoot, lockfile)),
         readFile(join(worktreePath, lockfile)),
-        stat(join(projectRoot, 'node_modules')),
+        lstat(join(projectRoot, 'node_modules')),
       ])
       if (!projectLock.equals(worktreeLock) || !modules.isDirectory()) return false
       await gitExclude(worktreePath, '/node_modules')
-      await symlink(resolve(projectRoot, 'node_modules'), destination, process.platform === 'win32' ? 'junction' : 'dir')
+      try {
+        // -c requires copy-on-write cloning; never fall back to a full copy.
+        await execFileAsync('/bin/cp', ['-cR', resolve(projectRoot, 'node_modules'), destination])
+      } catch {
+        await rm(destination, { recursive: true, force: true })
+        return false
+      }
       return true
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
