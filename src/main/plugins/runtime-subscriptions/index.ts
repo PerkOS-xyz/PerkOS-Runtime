@@ -34,9 +34,7 @@ export interface Config {
 
 const MODEL_CATALOG_INTERVAL_MS = 6 * 60 * 60_000
 /** How long a sign-in check is reused, since each one starts the vendor's CLI. */
-const ACCOUNT_TTL_MS = 30_000
-/** How long a signed-out check stands before it is read again. */
-const SIGNED_OUT_TTL_MS = 5_000
+const ACCOUNT_TTL_MS = 15 * 60_000
 /** How long the vendor's login may wait for the browser before it is stopped. */
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 
@@ -193,10 +191,12 @@ class SubscriptionRuntime implements BotRuntime {
   private cached: { at: number; account: Account } | undefined
   private modelCatalog: RuntimeModel[] = []
   private catalogReading: Promise<void> | undefined
+  private accountTimer: NodeJS.Timeout | undefined
   private catalogTimer: NodeJS.Timeout | undefined
   private accountReading: Promise<Account> | undefined
   /** How many times the person moved the agents between their own sign-in and a separate one. */
   private switched = 0
+  private loginTimer: NodeJS.Timeout | undefined
   private login: ChildProcess | undefined
   private prompt: LoginPrompt = {}
   private loginError: string | undefined
@@ -278,11 +278,24 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   start(): void {
+    this.scheduleAccountCheck()
     if (this.vendor.modelCatalog === undefined) return
     void this.refreshCatalog()
     this.catalogTimer = setInterval(() => {
       void this.refreshCatalog().then(this.onChange)
     }, MODEL_CATALOG_INTERVAL_MS).unref()
+  }
+
+  private scheduleAccountCheck(): void {
+    clearInterval(this.accountTimer)
+    this.accountTimer = setInterval(() => {
+      const binary = findCli(this.vendor.binary)
+      if (binary !== undefined && this.login === undefined && !this.updating) {
+        void this.account(binary, true).then(this.onChange)
+      } else {
+        this.onChange()
+      }
+    }, ACCOUNT_TTL_MS).unref()
   }
 
   private async refreshCatalog(): Promise<void> {
@@ -311,16 +324,19 @@ class SubscriptionRuntime implements BotRuntime {
     return windows !== undefined && Object.hasOwn(windows, model) ? windows[model] : undefined
   }
 
-  private async account(binary: string): Promise<Account> {
-    // A sign-out is read again sooner: the person may be signing in in a terminal or the browser right now.
-    if (this.cached !== undefined && Date.now() - this.cached.at < (this.cached.account.signedIn ? ACCOUNT_TTL_MS : SIGNED_OUT_TTL_MS)) return this.cached.account
+  private async account(binary: string, force = false): Promise<Account> {
+    // Model views explicitly request fresh checks; background readers reuse the account.
+    if (!force && this.cached !== undefined && Date.now() - this.cached.at < ACCOUNT_TTL_MS) return this.cached.account
     // Which sign-in this read is of. One that ends after the person moved the agents to the other sign-in says
     // nothing of that one: it is not kept, and the other is read.
     const round = this.switched
     const reading = this.accountReading ?? (this.accountReading = (async () => {
       const previous = this.cached?.account
       const keep = (account: Account): Account => {
-        if (round === this.switched) this.cached = { at: Date.now(), account }
+        if (round === this.switched) {
+          this.cached = { at: Date.now(), account }
+          if (this.accountTimer !== undefined) this.scheduleAccountCheck()
+        }
         return account
       }
       try {
@@ -343,8 +359,8 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   /** The card, with what a console with no window needs to say: installed, signed in, connected, and how to sign in. */
-  async status(): Promise<RuntimeStatus> {
-    const status = await this.card()
+  async status(force = false): Promise<RuntimeStatus> {
+    const status = await this.card(force)
     const installed = status.state !== 'unavailable'
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
@@ -353,7 +369,7 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   /** What the subscription's card in Settings shows. */
-  private async card(): Promise<RuntimeStatus> {
+  private async card(force = false): Promise<RuntimeStatus> {
     const { vendor } = this
     await this.catalogReading
     const binary = findCli(vendor.binary)
@@ -384,6 +400,7 @@ class SubscriptionRuntime implements BotRuntime {
       return { ...base, state: 'busy', detail, actions }
     }
     if (this.updating) return { ...base, state: 'busy', detail: `Updating ${vendor.label}…`, actions: [] }
+    if (force) await this.account(binary, true)
     const resting = this.resting()
     if (resting !== undefined) {
       // Not ready: work that would start here waits, and starts by itself when the limit is over.
@@ -479,6 +496,7 @@ class SubscriptionRuntime implements BotRuntime {
       this.catalogReading = undefined
       this.accountReading = undefined
       const signingIn = this.login
+      clearInterval(this.loginTimer)
       this.login = undefined
       this.prompt = {}
       signingIn?.kill()
@@ -517,6 +535,7 @@ class SubscriptionRuntime implements BotRuntime {
     if (actionId === 'cancel') {
       // The card goes back at once; a login that ignores the signal must not keep it waiting.
       const child = this.login
+      clearInterval(this.loginTimer)
       this.login = undefined
       this.prompt = {}
       child?.kill()
@@ -530,6 +549,10 @@ class SubscriptionRuntime implements BotRuntime {
     // The vendor's own login runs the sign-in; the app shows the page and code it prints, and waits for it to finish.
     const child = spawn(binary, this.vendor.loginArgs, { env: { ...process.env, ...this.env() }, stdio: ['ignore', 'pipe', 'pipe'], signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS) })
     this.login = child
+    // Fast checks belong only to a login the person started, and stop with it.
+    this.loginTimer = setInterval(() => {
+      void this.account(binary, true).then(this.onChange)
+    }, 5_000).unref()
     let output = ''
     let opened = false
     const read = (chunk: Buffer): void => {
@@ -547,6 +570,7 @@ class SubscriptionRuntime implements BotRuntime {
     child.stderr?.on('data', read)
     const done = (failed: boolean): void => {
       if (this.login !== child) return
+      clearInterval(this.loginTimer)
       this.login = undefined
       this.prompt = {}
       this.cached = undefined
@@ -591,6 +615,9 @@ class SubscriptionRuntime implements BotRuntime {
 
   /** Stop scheduled refreshes, rest notices, and pending sign-in when the plugin unloads. */
   stop(): void {
+    clearInterval(this.loginTimer)
+    clearInterval(this.accountTimer)
+    this.accountTimer = undefined
     clearInterval(this.catalogTimer)
     clearTimeout(this.rested)
     this.login?.kill()
@@ -678,9 +705,9 @@ class SubscriptionRuntime implements BotRuntime {
       const message = error instanceof Error ? error.message : String(error)
       // The vendor no longer accepts this computer's sign-in: say so plainly, and the card asks to sign in again.
       if (signedOut(message)) {
-        if (!this.lapsed && round === this.switched) {
+        if (round === this.switched) {
           this.lapsed = true
-          this.onChange()
+          void this.account(binary, true).then(this.onChange)
         }
         throw new Error(`${this.vendor.label} on ${this.here()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
       }
@@ -812,13 +839,18 @@ export function apply(ctx: Context, config: Config): void {
     return new Set(Array.isArray(bots) ? bots.map(bot => (typeof bot === 'object' && bot !== null ? (bot as Record<string, unknown>)['runtime'] : undefined)).filter(isText) : [])
   })
   for (const vendor of vendors) {
+    let active = true
     const runtime = new SubscriptionRuntime(vendor, workspace, () => {
-      void ctx.runtimes.refresh()
+      if (active) void ctx.runtimes.refresh(vendor.id)
     }, config.openUrl, connected, join(config.dataDir, 'accounts'), () => ctx.get('nodes')?.self().name ?? computerName())
     ctx.effect(() => {
       runtime.start()
       const remove = ctx.runtimes.add(runtime)
-      return () => { runtime.stop(); remove() }
+      return () => {
+        active = false
+        runtime.stop()
+        remove()
+      }
     })
   }
 }

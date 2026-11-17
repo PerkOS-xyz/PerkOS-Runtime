@@ -28,6 +28,7 @@ const headings = () => [...container.querySelectorAll('h3')].map(heading => head
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   onTab.mockClear()
+  window.perkos = { runtimes: { refresh: vi.fn(async () => {}) } }
   window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
@@ -36,10 +37,14 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Profile'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
+  await settings('voice')
+  await settings('models')
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledTimes(2)
   await settings('voice')
   // The model that hears, a test of the microphone, and the voice that answers.
   expect(headings()).toEqual(['Voice model', 'Test the microphone', 'Hear the voice'])

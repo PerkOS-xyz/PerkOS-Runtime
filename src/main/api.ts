@@ -301,7 +301,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
-    'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),

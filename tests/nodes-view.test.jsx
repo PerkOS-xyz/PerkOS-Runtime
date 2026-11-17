@@ -24,12 +24,14 @@ beforeEach(() => {
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
     if (method === 'runtimes.list') return [runtime]
     if (method === 'bots.create') return { id: 'new-agent', ...args[0], createdAt: 1 }
     if (method === 'bots.update') return { ...existing, ...args[1] }
     throw new Error(`Unexpected method ${method}`)
   })
   window.perkos = {
+    runtimes: { refresh: vi.fn(async () => {}) },
     nodes: { self: vi.fn().mockResolvedValue({ name: 'Here' }), call },
     bots: { create: vi.fn().mockResolvedValue({ id: 'local' }), update: vi.fn() },
     onEvent: () => () => {},
@@ -77,10 +79,11 @@ it('offers editing on online linked agent cards and explains when editing is off
 
 it('edits with the target runtime and catalog, sends only changed fields and replaces the card', async () => {
   await renderAgents()
-  call.mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
   await click('Edit')
   expect(container.querySelector('[role="dialog"] h2').textContent).toBe('Edit Builder on Studio Mac')
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
   expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual([runtime.id])
   expect([...container.querySelector('#bot-model').options].map(item => item.value)).toEqual(['', 'studio-large', 'studio-newest'])
   expect(container.querySelector('#bot-model').value).toBe('studio-large')
@@ -153,7 +156,7 @@ it('edits with the linked computer’s Codex catalog and its default', async () 
   const remote = { ...local, models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
   let receive
   window.perkos.onEvent = listener => { receive = listener; return () => {} }
-  call.mockResolvedValueOnce([{
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{
     ...local,
     models: ['gpt-6.1-sol', 'gpt-6.2-sol'],
     defaultModel: 'gpt-6.1-sol',
@@ -205,5 +208,6 @@ it('continues to create locally with the supplied runtimes when no computer is s
   await click('Create agent')
   expect(window.perkos.bots.create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Local researcher', runtime: runtime.id }))
   expect(call).not.toHaveBeenCalled()
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(saved).toHaveBeenCalledWith({ id: 'local' })
 })

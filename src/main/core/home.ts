@@ -145,7 +145,7 @@ export class Home extends Service {
   async summary(): Promise<HomeSummary> {
     const bots = this.ctx.bots.list()
     const projects = this.ctx.projects.list()
-    const statuses = await this.ctx.runtimes.statuses()
+    const statuses = this.ctx.runtimes.known()
 
     const chats: RecentChat[] = bots.flatMap(bot => {
       const last = this.ctx.chats.history(bot.id).at(-1)

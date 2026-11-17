@@ -64,7 +64,10 @@ describe('home', () => {
     ctx.chats.send(barista.id, 'Hello')
     for (let i = 0; i < 100 && ctx.chats.history(barista.id).length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5))
 
+    const readStatuses = vi.spyOn(ctx.runtimes, 'statuses')
     const summary = await ctx.home.summary()
+    expect(readStatuses).not.toHaveBeenCalled()
+    readStatuses.mockRestore()
     expect(summary.review).toEqual([expect.objectContaining({ taskId: menu.id, orgId: home, agentId: scout.id })])
     expect(summary.projects.map(project => project.name).sort()).toEqual(['Launch day', 'Menu board'])
     expect(summary.projects.find(project => project.name === 'Launch day')).toMatchObject({ total: 1, review: 1, done: 0, agentIds: [scout.id] })
