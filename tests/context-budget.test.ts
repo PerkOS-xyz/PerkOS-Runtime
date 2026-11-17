@@ -1,0 +1,135 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, expect, it, vi } from 'vitest'
+import { buildContext, contextSize, journalTrim, modelWindow } from '../src/main/core/context-budget'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work, REVIEW_INSTRUCTIONS, reviewPrompt } from '../src/main/core/work'
+import { Log } from '../src/main/core/log'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { sparkyOf } from '../src/shared/setup'
+import { sharedData } from './shared-data'
+
+const cleanup: Array<() => Promise<void>> = []
+afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose() })
+
+const parts = [
+  { name: 'Instructions', priority: 0, required: true, text: 'Follow the instructions.' },
+  { name: 'Current request', priority: 1, required: true, text: 'Do this task.' },
+  { name: 'Earlier review notes', priority: 2, text: 'r'.repeat(2000) },
+  { name: 'Briefs', priority: 3, text: 'b'.repeat(2000) },
+  { name: 'Knowledge', priority: 4, text: 'k'.repeat(20000) },
+  { name: 'Older messages', priority: 5, text: 'h'.repeat(20000) },
+]
+
+it('fits 8192, preserving instructions, request and path before knowledge and history', () => {
+  const trimmed = vi.fn()
+  const result = buildContext(parts, 8192, undefined, trimmed)
+  expect(result.slice(0, 4)).toEqual(parts.slice(0, 4).map(p => p.text))
+  expect(result[4]).toContain('Knowledge left out: 1.')
+  expect(result[5]).toBe('Older messages left out: 1.')
+  expect(contextSize(result.join('\n\n'))).toBeLessThanOrEqual(4096)
+  expect(trimmed).toHaveBeenCalledOnce()
+  expect(trimmed.mock.calls[0]![0]).toMatchObject({ window: 8192, budget: 4096 })
+})
+
+it.each([undefined, 131072])('leaves all text unchanged for window %s', window => {
+  const trimmed = vi.fn()
+  expect(buildContext(parts, window, undefined, trimmed)).toEqual(parts.map(p => p.text))
+  expect(trimmed).not.toHaveBeenCalled()
+})
+
+it('refuses an impossible request instead of silently cutting instructions or overflowing', () => {
+  expect(() => buildContext([{ name: 'Request', priority: 1, required: true, text: 'x'.repeat(20000) }], 8192)).toThrow('larger window')
+})
+
+async function machine() {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
+  const ctx = new Context()
+  cleanup.push(async () => { await ctx.fiber.dispose(); rmSync(dataDir, { recursive: true, force: true }) })
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(ProjectChat)
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Log, { dataDir })
+  const requests: RuntimeChatRequest[] = []
+  const runtime: BotRuntime = {
+    id: 'ollama', contextWindow: () => 8192,
+    status: async () => ({ id: 'ollama', label: 'Test', where: 'Test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) { requests.push(request); yield { type: 'text', delta: 'Finished.' } },
+  }
+  ctx.effect(() => ctx.runtimes.add(runtime))
+  const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: runtime.id, model: 'm', instructions: 'Keep these instructions.' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: 'g'.repeat(20000) })
+  return { ctx, bot, project, requests, runtime }
+}
+
+it('budgets chat history and knowledge and records one journal line without prompt bodies', async () => {
+  const { ctx, bot, requests } = await machine()
+  ctx.chats.brief(() => 'What you know (the global knowledge notes):\n' + 'k'.repeat(20000))
+  for (let i = 0; i < 5; i++) ctx.chats.post(bot.id, bot.id, 'old'.repeat(4000))
+  ctx.chats.send(bot.id, 'Answer the current question.')
+  await expect.poll(() => requests.length).toBe(1)
+  const request = requests[0]!
+  expect(request.bot.instructions).toContain(bot.instructions)
+  expect(request.messages.at(-1)!.content).toBe('Answer the current question.')
+  expect(contextSize([request.bot.instructions, ...request.messages.map(m => m.content)].join('\n\n'))).toBeLessThanOrEqual(4096)
+  const lines = ctx.log.query({ eventPrefix: 'context.trimmed' })
+  expect(lines).toHaveLength(1)
+  expect(lines[0]!.data).toMatchObject({ window: 8192, budget: 4096 })
+  expect(JSON.stringify(lines)).not.toContain('oldoldold')
+})
+
+it('budgets a shared project chat while retaining the latest request', async () => {
+  const { ctx, project, requests, runtime } = await machine()
+  const sparky = sparkyOf(ctx.bots.list())!
+  ctx.bots.update(sparky.id, { runtime: runtime.id, instructions: 'Coordinate.' })
+  for (let i = 0; i < 5; i++) ctx.chats.post(projectChatId(project.id), sparky.id, 'old'.repeat(4000))
+  ctx.projectChat.send(project.id, 'What is next?')
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0]!.messages[0]!.content).toContain('What is next?')
+  expect(requests[0]!.messages[0]!.content).toContain('left out:')
+  expect(contextSize([requests[0]!.bot.instructions, requests[0]!.messages[0]!.content].join('\n\n'))).toBeLessThanOrEqual(4096)
+})
+
+it('budgets a task with its prompt and send-back note preserved', async () => {
+  const { ctx, bot, project, requests } = await machine()
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change it', prompt: 'Implement this.', agentId: bot.id })
+  ctx.projects.record(task.id, { feedback: 'Keep this send-back note.', result: 'r'.repeat(20000) })
+  ctx.work.start(task.id)
+  await expect.poll(() => requests.length).toBe(1)
+  const request = requests[0]!
+  expect(request.messages[0]!.content).toContain('Implement this.')
+  expect(request.messages[0]!.content).toContain('Keep this send-back note.')
+  expect(contextSize(request.bot.instructions + '\n\n' + request.messages[0]!.content)).toBeLessThanOrEqual(4096)
+})
+
+it('budgets reviews and journals trimmed evidence', async () => {
+  const { ctx, bot, project, requests } = await machine()
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Review', prompt: 'Check this.', agentId: bot.id })
+  const trimmed = vi.fn(journalTrim(ctx.log))
+  const prompt = reviewPrompt({ ...task, result: 'r'.repeat(20000) }, 'diff', 8192, undefined, trimmed)
+  expect(trimmed).toHaveBeenCalledOnce()
+  ctx.bots.update(bot.id, { role: 'reviewer' })
+  await ctx.work.reviewAnswer(bot.id, prompt)
+  expect(requests[0]!.bot.instructions).toBe(REVIEW_INSTRUCTIONS)
+  expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + requests[0]!.messages[0]!.content)).toBeLessThanOrEqual(4096)
+  expect(ctx.log.query({ eventPrefix: 'context.trimmed' }).length).toBeGreaterThan(0)
+})
+
+it('uses route metadata when a runtime has no direct window', async () => {
+  const { runtime } = await machine()
+  runtime.contextWindow = undefined
+  runtime.route = async () => ({ id: 'test', label: 'Test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
+  expect(await modelWindow(runtime, 'm')).toBe(8192)
+})
