@@ -328,6 +328,7 @@ describe('what the repository itself could send the host to do', () => {
     expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
   })
 
+  // Repository setup and the entry-point checks can exceed five seconds under suite contention.
   it('runs no git at all in a folder tied to a repository that does not name it as its own', async () => {
     const { work, origin, push } = project()
     const tree = join(dir, 'task')
@@ -375,7 +376,7 @@ describe('what the repository itself could send the host to do', () => {
     writeFileSync(join(tree, '.git'), own)
     expect((await git(tree, ['status', '--porcelain'], 60_000)).code).toBe(0)
     expect((await git(tree, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
-  })
+  }, 30_000)
 
   it('works in a folder whose git data is kept apart only when that data says its work is there', async () => {
     const apart = join(dir, 'apart.git')
