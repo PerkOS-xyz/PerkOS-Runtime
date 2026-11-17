@@ -44,6 +44,7 @@ import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
+import { recoverUpdate } from './update-restore'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
@@ -84,6 +85,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
   await ctx.plugin(Oplog)
+  await recoverUpdate(ctx, options.dataDir)
   await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })

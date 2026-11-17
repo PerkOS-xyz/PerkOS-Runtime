@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { Work } from '../src/main/core/work'
 import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
+import type { DatabaseBackup } from '../src/main/core/update-backup'
 
 const folders: string[] = []
 const realNow = Date.now
@@ -59,7 +60,7 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-async function setup(lockChanged = false, computerBusy?: () => boolean) {
+async function setup(lockChanged = false, computerBusy?: () => boolean, backupDatabase?: (commit: string) => DatabaseBackup) {
   const source = repositories.get(lockChanged)!
   const root = await mkdtemp(join(tmpdir(), 'perkos-updater-test-'))
   folders.push(root)
@@ -81,7 +82,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean) {
     return ''
   })
   const log = vi.fn()
-  const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log })
+  const updater = new AutoUpdate({ port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
@@ -323,6 +324,16 @@ describe('idle source updates', () => {
     expect(f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'install')).toHaveLength(changed ? 1 : 0)
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
+  it('leaves the checkout and build in place when the database backup fails', async () => {
+    const backup = vi.fn(() => { throw new Error('Not enough free space') })
+    const f = await setup(false, undefined, backup)
+    await f.updater.check()
+    expect(backup).toHaveBeenCalledExactlyOnceWith(f.old)
+    expect(f.run.mock.calls.some(([cwd, command, args]) => cwd === f.root && command === 'git' && args[0] === 'merge')).toBe(false)
+    expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+    expect(f.updater.status.updateError).toContain('failed at back up database')
+    expect(f.relaunch).not.toHaveBeenCalled()
+  })
   it('is off by default and waits two minutes after startup', async () => {
     const f = await setup()
     vi.mocked(Date.now).mockRestore()
@@ -395,12 +406,12 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
 it.each([[true, false], [false, false], [false, true]])('watchdog recovery: healthy=%s, locked=%s', async (healthy, locked) => {
   let time = 0
   const run = vi.fn()
-  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn() }
+  const fs = { readFile: locked ? vi.fn().mockResolvedValue('456') : vi.fn().mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' })), access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(), writeFile: vi.fn(), unlink: vi.fn() }
   const child = { unref: vi.fn() }
   const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
   await runInNewContext(script, {
     require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
-    process: { kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
+    process: { pid: 789, kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
     Date: { now: () => time },
     setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
     fetch: async () => { if (!healthy) throw Error('offline') },

@@ -864,6 +864,7 @@ export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
