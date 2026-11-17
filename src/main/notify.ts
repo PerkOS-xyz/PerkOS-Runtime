@@ -12,7 +12,8 @@ import type {} from './core/chats'
 import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
 import type {} from './core/projects'
-import { type Notice, questionNotices, reviewNotices, Told } from './notices'
+import { waitingNotice } from './notices'
+import { workReminder, type ReminderState } from '../shared/work-reminders'
 
 /** One approval is announced once, however often its turn repeats it. */
 const announced = new Set<string>()
@@ -56,48 +57,53 @@ export function notifyClosedLinks(ctx: Context, window: BrowserWindow): () => vo
 }
 
 /**
- * Tell the person, while the window is not in front, about work ready for
- * review and the lead Sparky's questions, from every computer of a project.
+ * Summarize waiting work at startup and remind by project until settled.
+ * Focused windows receive the same news through the existing in-app notices.
  * @param ctx - the core context.
  * @param window - the app's window.
  * @returns a disposer.
  */
 export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
-  const told = new Told()
-  const seeded = new Set<string>()
-  const tell = (notices: Notice[]): void => {
-    if (!Notification.isSupported() || window.isDestroyed() || window.isFocused()) return
-    for (const each of notices) {
-      showNotice(window, each.title, each.body)
+  const clocks = new Map<string, ReminderState>()
+  const holds = new Set<string>()
+  const known = new Set<string>()
+  const look = (startup = false): void => {
+    if (window.isDestroyed()) return
+    const projects = ctx.projects.list()
+    for (const id of known) {
+      if (projects.some(project => project.id === id)) continue
+      clocks.delete(id)
+      holds.delete(id)
+      known.delete(id)
+      window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, announce: false })
+    }
+    for (const project of projects) {
+      known.add(project.id)
+      const { notice, count, held } = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit })
+      const reminder = workReminder(Date.now(), count, clocks.get(project.id))
+      const newHold = held && !holds.has(project.id)
+      if (held) holds.add(project.id)
+      else holds.delete(project.id)
+      if (reminder.state === undefined) clocks.delete(project.id)
+      else clocks.set(project.id, reminder.state)
+      window.webContents.send('perkos:event', { type: 'work/notice', projectId: project.id, text: notice === undefined ? undefined : `${notice.title}. ${notice.body}`, announce: reminder.due || newHold })
+      if (notice === undefined || (!reminder.due && !newHold)) continue
+      if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.body)
     }
   }
-  const look = (projectId: string): { name: string; self: string; hub: boolean; seeding: boolean; review: 'person' | 'reviewer' | undefined; sparky: boolean } | undefined => {
-    const project = ctx.projects.project(projectId)
-    if (project === undefined) return undefined
-    return { name: project.name, self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, seeding: false, review: project.review, sparky: project.selfRepair !== false }
-  }
-  // What already waits when the app starts was seen before: remember it without telling.
-  for (const project of ctx.projects.list()) {
-    seeded.add(project.id)
-    const self = ctx.nodes.self().id
-    const hub = ctx.nodes.list().length > 0
-    reviewNotices({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), self, hub, told, seeding: true, review: project.review, sparky: project.selfRepair !== false })
-    questionNotices({ projectId: project.id, projectName: project.name, messages: ctx.coordinator.messages(project.id), self, hub, told, seeding: true })
-  }
-  const offTasks = ctx.on('tasks/changed', (projectId, tasks) => {
-    const seen = look(projectId)
-    if (seen === undefined) return
-    tell(reviewNotices({ projectId, projectName: seen.name, tasks, self: seen.self, hub: seen.hub, told, seeding: !seeded.has(projectId), review: seen.review, sparky: seen.sparky }))
-    seeded.add(projectId)
-  })
-  const offQuestions = ctx.on('coordination/changed', (projectId, _lead, messages) => {
-    const seen = look(projectId)
-    if (seen === undefined) return
-    tell(questionNotices({ projectId, projectName: seen.name, messages, self: seen.self, hub: seen.hub, told, seeding: false, tasks: ctx.projects.board(projectId) }))
-  })
+  const offTasks = ctx.on('tasks/changed', () => look())
+  const offQuestions = ctx.on('coordination/changed', () => look())
+  const offProjects = ctx.on('projects/changed', () => look())
+  const timer = setInterval(() => look(), 1000)
+  const ready = (): void => look(true)
+  window.webContents.on('did-finish-load', ready)
+  look(true)
   return () => {
+    clearInterval(timer)
+    window.webContents.removeListener('did-finish-load', ready)
     offTasks()
     offQuestions()
+    offProjects()
   }
 }
 
