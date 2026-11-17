@@ -182,7 +182,9 @@ export class Nodes extends Service {
     if (!this.updater) throw new Error('Updates require a source checkout.')
     writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
     this.version.keepLatest = enabled
+    if (!enabled && !this.updater.applying) delete this.version.updatingTo
     this.publishVersion()
+    if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
 
   private readonly file: string
@@ -706,6 +708,7 @@ export class Nodes extends Service {
       },
     }, {
       ...this.config.link,
+      positionFile: join(this.folder(nodeId), 'position.json'),
       // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
       // in by the account asks for it.
       prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),

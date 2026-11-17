@@ -82,7 +82,7 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
-  /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+  /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
@@ -182,7 +182,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -1237,7 +1237,7 @@ export interface PerkosApi {
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
-    /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+    /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
@@ -1323,6 +1323,7 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */

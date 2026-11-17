@@ -8,6 +8,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShotBoard } from './ShotBoard'
 import { ShotNodes } from './ShotNodes'
+import { ShotAgents } from './ShotAgents'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
@@ -19,7 +20,7 @@ if (root !== null) {
     <StrictMode>
       <QuitConfirm />
       {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+      {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'agents' ? <ShotAgents /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
     </StrictMode>,
   )
 }
