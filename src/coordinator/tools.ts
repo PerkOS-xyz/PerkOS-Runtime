@@ -16,6 +16,7 @@ export const tools = [
   tool('task_create', 'Create a task. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt', 'agent', 'computer']),
   tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
+  tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
   tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
@@ -83,8 +84,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   const task = find(s('task'))
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [task.id, patch]))
   if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
-  const method = { task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
+  const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')
-  await client.call(method, name === 'task_send_back' ? [task.id, input.note] : [task.id])
+  await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+  if (name === 'task_note') return 'Note saved.'
   return name === 'task_send_back' ? 'Sent back with your note.' : name === 'task_start' ? 'Start requested.' : 'Stop requested.'
 }

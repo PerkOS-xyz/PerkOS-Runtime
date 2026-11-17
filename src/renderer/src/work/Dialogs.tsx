@@ -250,6 +250,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 }) {
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
+  const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
   const [choice, setChoice] = useState(task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
@@ -315,6 +316,14 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const act = (action: Promise<unknown>): void => {
     setError(undefined)
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
+  }
+  const sendAgentNote = (restart = false): void => {
+    if (task === undefined) return
+    setError(undefined)
+    window.perkos.tasks.note(task.id, agentNote, restart).then(
+      () => setAgentNote(''),
+      (failure: unknown) => setError(reason(failure)),
+    )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
@@ -399,6 +408,19 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   </div>
                 </div>
               )}
+              {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review') && (
+                <section className="work-box">
+                  <label>Note to the agent
+                    <textarea value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
+                  </label>
+                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
+                  <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                </section>
+              )}
+              {task?.notes?.map(item => <div className="work-box" key={item.id}>
+                <small>{item.author} · {new Date(item.at).toLocaleString()} · {item.state === 'queued' ? 'Queued for the next run' : 'Delivered to the agent'}</small>
+                <p>{item.text}</p>
+              </div>)}
               {task?.conflicts !== undefined && (
                 <div className="conflict-box" role="group" aria-labelledby="conflict-head">
                   <div className="conflict-head" id="conflict-head"><GitCompareArrows aria-hidden="true" />Changed on two computers at once. Keep one:</div>
