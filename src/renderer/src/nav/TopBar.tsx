@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import { Globe, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -16,7 +17,7 @@ function hue(name: string): number {
 export function BusinessTile({ org, size }: { org: Org | undefined; size: number }) {
   const h = hue(org?.name ?? '')
   return (
-    <span className="business-tile" style={{ width: size, height: size, fontSize: Math.round(size * 0.44), background: `linear-gradient(140deg, hsla(${h}, 70%, 58%, 0.95), hsla(${(h + 50) % 360}, 65%, 34%, 0.95))` }} aria-hidden="true">
+    <span className="business-tile" style={{ width: size, height: size, fontSize: Math.round(size * 0.44), '--tile-hue': h, '--tile-hue-end': (h + 50) % 360 } as CSSProperties} aria-hidden="true">
       {(org?.name.trim()[0] ?? 'B').toUpperCase()}
     </span>
   )
