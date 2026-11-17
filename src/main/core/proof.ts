@@ -15,13 +15,15 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { TaskProof } from '../../shared/contract'
 import { runShell } from './shell'
+import { git } from './git'
 
 export interface Check {
   label: string
   command: string
 }
 
-export type CheckFinished = (check: TaskProof, durationMs: number, output?: string) => void
+interface FailedFiles { own: string[]; untouched: string[] }
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
 export function failingNames(output: string): string[] {
@@ -37,9 +39,10 @@ export function failingNames(output: string): string[] {
 }
 
 export function checkJournal(log: Log | undefined, fields: LogFields): CheckFinished {
-  return (check, durationMs, output = '') => log?.write('info', 'check.finished', {
+  return (check, durationMs, output = '', failedFiles) => log?.write('info', 'check.finished', {
     ...fields,
     data: { label: check.label.slice(0, 60), command: check.command, status: check.status,
+      ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
   })
@@ -115,6 +118,37 @@ function noteOf(output: string): string {
   return text.length > NOTE_CHARS ? text.slice(-NOTE_CHARS) : text
 }
 
+/** Recognize simple runners that accept files; never append arguments to an unknown script. */
+async function fileCommand(folder: string, command: string): Promise<string | undefined> {
+  let runner = command
+  const script = /^(npm (?:run )?([\w:.-]+)|(?:pnpm|yarn|bun)(?: run)? ([\w:.-]+))$/.exec(command)
+  if (script) {
+    const pkg = await readJsonFile(join(folder, 'package.json')) as { scripts?: Record<string, string> } | undefined
+    runner = pkg?.scripts?.[script[2] === 't' ? 'test' : script[2] ?? script[3]!] ?? ''
+  }
+  if (!/^(?:(?:npx )?(?:vitest(?: run)?|jest)|python3? -m pytest|pytest)(?: [\w:./=@-]+)*$/.test(runner)) return undefined
+  return command + (script && command.startsWith('npm ') ? ' --' : '')
+}
+
+async function failedTestFiles(folder: string, output: string): Promise<FailedFiles | undefined> {
+  // Unlike the journal preview, classification must include every failed file.
+  const files = [...new Set(output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').flatMap(line => {
+    const match = /^\s*(?:FAIL(?:ED)?|[×✕❯])\s+((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))(?=\s|:|$)/.exec(line)
+    return match ? [match[1]!.replace(/^\.\//, '')] : []
+  }))]
+  if (!files.length) return undefined
+  const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
+  const base = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
+  if (!base) return undefined
+  const ancestor = await git(folder, ['merge-base', 'HEAD', base])
+  if (ancestor.code !== 0) return undefined
+  const diff = await git(folder, ['diff', '--no-renames', '--name-only', '-z', ancestor.stdout.trim()])
+  const added = await git(folder, ['ls-files', '--others', '--exclude-standard', '-z'])
+  if (diff.code !== 0 || added.code !== 0) return undefined
+  const changed = new Set((diff.stdout + added.stdout).split('\0'))
+  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+}
+
 /**
  * Run a task's checks in its worktree, one after another.
  * @param options.folder - the task's worktree.
@@ -142,9 +176,27 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
       throw error
     }
-    const note = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
+    let failedFiles: FailedFiles | undefined
+    let prefix = ''
+    if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
+      failedFiles = await failedTestFiles(folder, result.output)
+      if (failedFiles) {
+        prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
+        const command = await fileCommand(folder, check.command)
+        // A truncated failure summary must never turn a partial retry into a pass.
+        const count = /Test Files\s+(\d+) failed/.exec(result.output)
+        if (!failedFiles.own.length && !result.timedOut && command && (!count || Number(count[1]) === failedFiles.untouched.length)) {
+          const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
+          result = await runShell({ command: `${command} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+          prefix += result.code === 0 && !result.timedOut
+            ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
+            : 'Untouched files still failed when run alone.\n'
+        }
+      }
+    }
+    const note = prefix + (result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output))
     proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
-    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output)
+    options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
   }
   return proof
 }
