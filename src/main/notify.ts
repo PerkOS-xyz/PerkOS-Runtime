@@ -67,6 +67,27 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const clocks = new Map<string, ReminderState>()
   const holds = new Set<string>()
   const known = new Set<string>()
+  const waiting = new Map<string, ReturnType<typeof waitingNotice>>()
+  const sent = new Map<string, { text: string | undefined; announce: boolean }>()
+  const send = (id: string, text: string | undefined, announce: boolean): void => {
+    const previous = sent.get(id)
+    if (previous !== undefined && previous.text === text && previous.announce === announce) return
+    sent.set(id, { text, announce })
+    window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, text, announce })
+  }
+  const remind = (id: string, value: ReturnType<typeof waitingNotice>, startup = false): void => {
+    const { notice, count, held } = value
+    const reminder = workReminder(Date.now(), count, clocks.get(id))
+    const newHold = held && !holds.has(id)
+    if (held) holds.add(id)
+    else holds.delete(id)
+    if (reminder.state === undefined) clocks.delete(id)
+    else clocks.set(id, reminder.state)
+    send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold)
+    if (notice === undefined || (!reminder.due && !newHold)) return
+    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.body)
+  }
+  let pending: ReturnType<typeof setTimeout> | undefined
   const look = (startup = false): void => {
     if (window.isDestroyed()) return
     const projects = ctx.projects.list()
@@ -75,31 +96,35 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
       clocks.delete(id)
       holds.delete(id)
       known.delete(id)
+      waiting.delete(id)
+      sent.delete(id)
       window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, announce: false })
     }
     for (const project of projects) {
       known.add(project.id)
-      const { notice, count, held } = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit })
-      const reminder = workReminder(Date.now(), count, clocks.get(project.id))
-      const newHold = held && !holds.has(project.id)
-      if (held) holds.add(project.id)
-      else holds.delete(project.id)
-      if (reminder.state === undefined) clocks.delete(project.id)
-      else clocks.set(project.id, reminder.state)
-      window.webContents.send('perkos:event', { type: 'work/notice', projectId: project.id, text: notice === undefined ? undefined : `${notice.title}. ${notice.body}`, announce: reminder.due || newHold })
-      if (notice === undefined || (!reminder.due && !newHold)) continue
-      if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.body)
+      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit })
+      if (value.notice === undefined) waiting.delete(project.id)
+      else waiting.set(project.id, value)
+      remind(project.id, value, startup)
     }
   }
-  const offTasks = ctx.on('tasks/changed', () => look())
-  const offQuestions = ctx.on('coordination/changed', () => look())
-  const offProjects = ctx.on('projects/changed', () => look())
-  const timer = setInterval(() => look(), 1000)
-  const ready = (): void => look(true)
+  const schedule = (): void => {
+    if (pending !== undefined) return
+    pending = setTimeout(() => { pending = undefined; look() }, 500)
+  }
+  const offTasks = ctx.on('tasks/changed', schedule)
+  const offQuestions = ctx.on('coordination/changed', schedule)
+  const offProjects = ctx.on('projects/changed', schedule)
+  const timer = setInterval(() => {
+    if (window.isDestroyed()) return
+    for (const [id, value] of waiting) remind(id, value)
+  }, 60_000)
+  const ready = (): void => { sent.clear(); look(true) }
   window.webContents.on('did-finish-load', ready)
   look(true)
   return () => {
     clearInterval(timer)
+    clearTimeout(pending)
     window.webContents.removeListener('did-finish-load', ready)
     offTasks()
     offQuestions()
