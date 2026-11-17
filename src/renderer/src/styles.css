@@ -343,6 +343,55 @@ button { cursor: pointer; }
 
 .error-line { color: var(--danger); font-size: 13px; margin: 0 0 10px; }
 
+/* ── task dialog: two-column layout ──────────────────────────────── */
+
+.task-dialog { width: min(1180px, calc(100vw - 48px)); max-height: calc(100vh - 48px); display: flex; flex-direction: column; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 20px; box-shadow: 0 30px 80px -20px rgba(0, 0, 0, 0.7); overflow: hidden; }
+
+.task-dialog-header { flex: none; display: flex; align-items: flex-start; gap: 16px; padding: 20px 24px 16px; border-bottom: 1px solid var(--line); background: var(--bg-raised); }
+
+.task-dialog-title-block { flex: 1; min-width: 0; }
+
+.task-dialog-header h2 { margin: 0 0 4px; font-size: 20px; letter-spacing: -0.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.task-dialog-header .task-summary-line { margin: 0; }
+
+.task-dialog-header-actions { flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+
+.task-dialog-header[data-failed='true'] .task-summary-checks { color: var(--danger); }
+
+.task-dialog-shipping { font-size: 13.5px; color: var(--warn); }
+
+.task-dialog form { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.task-dialog-error { flex: none; margin: 0; padding: 8px 24px; }
+
+.task-dialog-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 300px; }
+
+.task-dialog-main { overflow-y: auto; padding: 20px 24px; min-width: 0; }
+
+.task-dialog-main #task-prompt { min-height: 160px; }
+
+.task-dialog-side { overflow-y: auto; padding: 16px 20px; border-left: 1px solid var(--line); min-width: 0; }
+
+.task-dialog-footer { flex: none; display: flex; align-items: center; gap: 8px; padding: 12px 24px; border-top: 1px solid var(--line); background: var(--bg-raised); }
+
+.task-dialog-footer .dialog-spacer { flex: 1; }
+
+.review-round { margin-bottom: 8px; }
+
+.review-round-folded { margin-bottom: 8px; }
+
+.review-round-folded > summary { cursor: pointer; color: var(--text-muted); font-size: 13.5px; list-style: revert; padding: 4px 0; }
+
+@media (max-width: 900px) {
+  .task-dialog { width: calc(100vw - 24px); height: calc(100vh - 24px); max-height: calc(100vh - 24px); }
+  .task-dialog-body { display: block; overflow-y: auto; overflow-x: hidden; }
+  .task-dialog-main, .task-dialog-side { overflow-y: visible; padding: 16px 20px; }
+  .task-dialog-side { border-left: none; border-top: 1px solid var(--line); }
+  .task-dialog-header { flex-wrap: wrap; }
+  .task-dialog-header-actions { flex: 1 1 100%; }
+}
+
 /* ── connections ──────────────────────────────────────────────────── */
 
 .head-tile {
