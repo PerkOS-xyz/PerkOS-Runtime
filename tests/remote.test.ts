@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
@@ -72,6 +73,57 @@ describe('remote access', () => {
   const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
+
+  it('binds both loopback families, refuses private peers, and keeps the choice after restarting', async () => {
+    expect(remote.status().reach).toBe('network')
+    await remote.setReach('local')
+    await remote.enable()
+    const servers = (remote as unknown as { servers: Set<Server> }).servers
+    expect([...servers].map(server => (server.address() as { address: string }).address).sort()).toEqual(['127.0.0.1', '::1'])
+    const response = { writeHead: (code: number) => { expect(code).toBe(403); return { end: () => {} } } }
+    await (remote as unknown as { handle(req: IncomingMessage, res: ServerResponse): Promise<void> }).handle(
+      { socket: { remoteAddress: '192.168.1.20' } } as IncomingMessage, response as unknown as ServerResponse)
+    const code = remote.pair().pairing?.code ?? ''
+    expect(code).toMatch(/^\d{6}$/)
+    expect((await pairWith(code)).status).toBe(200)
+    expect((await fetch(`http://[::1]:${port}/auth`)).status).toBe(401)
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await remote.start()
+    expect(remote.status()).toMatchObject({ enabled: true, reach: 'local', devices: [{ name: 'Test phone' }] })
+    await remote.disable()
+    await remote.enable()
+    expect(remote.status().reach).toBe('local')
+  })
+
+  it('restarts on a reach change, closes existing connections, and restores network behavior', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    // Model a network peer on the real upgraded connection; the test itself runs on loopback.
+    const listening = (remote as unknown as { server: Server }).server
+    listening.prependOnceListener('upgrade', request => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    })
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
+    await new Promise(resolve => socket.once('open', resolve))
+    const closed = new Promise(resolve => socket.once('close', resolve))
+    await remote.setReach('local')
+    await closed
+    expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(204)
+    await remote.setReach('network')
+    const server = (remote as unknown as { server: Server }).server
+    expect((server.address() as { address: string }).address).toBe('0.0.0.0')
+    expect((remote as unknown as { allows(address: string): boolean }).allows('192.168.1.20')).toBe(true)
+  })
+
+  it('keeps serve on its own port and network binding despite a desktop local choice', async () => {
+    await remote.setReach('local')
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, forceOn: true })
+    await remote.start()
+    expect(remote.status()).toMatchObject({ enabled: true, reach: 'network', port })
+    expect(((remote as unknown as { server: Server }).server.address() as { address: string }).address).toBe('0.0.0.0')
+  })
 
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
     const status = await remote.enable()

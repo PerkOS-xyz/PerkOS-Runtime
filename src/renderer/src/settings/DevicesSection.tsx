@@ -69,20 +69,30 @@ export function DevicesSection() {
 
       <div className="devices-switch">
         <div>
-          <b>{status.enabled ? 'Other devices can reach this computer' : 'Only this computer'}</b>
+          <b>{status.enabled ? (status.reach === 'local' ? 'Programs on this computer can reach the board' : 'Other devices can reach this computer') : 'Remote access is off'}</b>
           <span>{status.enabled ? `Listening on port ${status.port}.` : 'Turn it on to pair your phone.'}</span>
         </div>
         <button type="button" className={status.enabled ? 'ghost' : 'primary'} onClick={() => run(status.enabled ? window.perkos.remote.disable : window.perkos.remote.enable)}>
           {status.enabled ? 'Turn off' : 'Turn on'}
         </button>
       </div>
+      <label className="devices-switch">
+        <b>Who can reach it</b>
+        <select aria-label="Who can reach it" value={status.reach ?? 'network'} onChange={event => {
+          const reach = event.target.value === 'local' ? 'local' : 'network'
+          run(() => window.perkos.remote.setReach(reach))
+        }}>
+          <option value="local">Only this computer</option>
+          <option value="network">This computer and your network</option>
+        </select>
+      </label>
       {status.problem !== undefined && <div className="notice error" role="alert">{status.problem}</div>}
       {error !== undefined && <div className="notice error" role="alert">{error}</div>}
 
       {status.enabled && (
         <>
           <div className="devices-urls">
-            <span>Open on the other device</span>
+            <span>{status.reach === 'local' ? 'Open on this computer' : 'Open on the other device'}</span>
             {status.urls.length === 0 ? <code>No network found. Connect this computer to Wi-Fi or Tailscale.</code> : status.urls.map(url => <code key={url}>{url}</code>)}
           </div>
           {pairing === undefined
@@ -91,7 +101,7 @@ export function DevicesSection() {
               <div className="devices-code">
                 {qr !== undefined && <img src={qr} alt="Scan to open PerkOS Runtime with this code" width={180} height={180} />}
                 <div>
-                  <span>Scan it with your phone, or open the address and type this code</span>
+                  <span>{status.reach === 'local' ? 'Use this code to pair a program on this computer' : 'Scan it with your phone, or open the address and type this code'}</span>
                   <strong>{pairing.code.slice(0, 3)} {pairing.code.slice(3)}</strong>
                   <small>Works once, for {Math.floor(left / 60)}:{String(left % 60).padStart(2, '0')} more.</small>
                 </div>
