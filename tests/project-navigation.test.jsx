@@ -84,6 +84,23 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('rechecks sign-ins on window focus and removes the listener when unmounted', async () => {
+  await start()
+  const refresh = window.perkos.runtimes.refresh
+  refresh.mockClear()
+  await act(async () => { vi.advanceTimersByTime(10 * 60_000) })
+  expect(refresh).not.toHaveBeenCalled()
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(refresh).toHaveBeenCalledOnce()
+  refresh.mockRejectedValueOnce(new Error('Core disconnected'))
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(refresh).toHaveBeenCalledTimes(2)
+  act(() => root.unmount())
+  root = undefined
+  window.dispatchEvent(new Event('focus'))
+  expect(refresh).toHaveBeenCalledTimes(2)
+})
+
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()

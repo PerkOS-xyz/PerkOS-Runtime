@@ -188,7 +188,8 @@ export function App() {
       } catch { /* No saved project. */ }
       setLoaded(true)
     })
-    const refresh = (): void => void window.perkos.runtimes.refresh()
+    // The person returned to the window. Re-check sign-ins even within the account cache TTL.
+    const refresh = (): void => { void window.perkos.runtimes.refresh().catch(() => undefined) }
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
