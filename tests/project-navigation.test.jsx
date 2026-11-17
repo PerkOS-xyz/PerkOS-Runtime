@@ -30,7 +30,7 @@ vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null })
 vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: ({ bot }) => <div data-node-chat={bot.id} /> }))
 vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: linked.nodes, teams: linked.teams }) }))
 vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: () => null }))
-vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: false, ...joined.overrides }], localName: 'Mac' }) }))
+vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: 0, ...joined.overrides }], localName: 'Mac' }) }))
 
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */

@@ -1667,7 +1667,7 @@ export function reviewDiffWasCut(prompt: string): boolean {
  */
 export function reviewSource(task: Task): string {
   // `updatedAt` moves with every write, even one that changes nothing a reviewer looked at.
-  const { reviews: _history, reviewAttempt: _pending, reviewNotice: _notice, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, ...source } = task
+  const { reviews: _history, reviewAttempt: _pending, reviewNotice: _notice, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, statusAt: _statusAt, createdOn: _createdOn, ...source } = task
   return createHash('sha256').update(JSON.stringify(source)).digest('hex')
 }
 

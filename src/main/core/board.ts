@@ -122,6 +122,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
     ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
     ...(mine.length === 0 ? {} : { conflicts: mine }),
+    ...(typeof fields.statusAt === 'number' ? { statusAt: fields.statusAt } : {}),
     createdAt,
     updatedAt: Number.isFinite(updatedAt) ? Math.max(updatedAt, createdAt) : createdAt,
   }

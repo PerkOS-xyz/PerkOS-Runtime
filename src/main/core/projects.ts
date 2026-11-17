@@ -465,12 +465,14 @@ export class Projects extends Service {
   board(projectId: string): Task[] {
     const scope = projectScope(projectId)
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
+    const creators = this.ctx.oplog.creators(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope)
     const reviews = this.taskReviews(projectId)
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
-        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.filter(review => review.taskId === task.id) }]
+        const createdOn = creators.get(each.id)
+        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.filter(review => review.taskId === task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -548,6 +550,7 @@ export class Projects extends Service {
     const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
     const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
     const id = randomUUID()
+    const now = Date.now()
     const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       cycleId: this.currentCycleId(project.id),
@@ -555,10 +558,11 @@ export class Projects extends Service {
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
+      statusAt: now,
       priority: draft.priority ?? 'Medium',
       ...plan(draft),
       ...assignee,
-      createdAt: Date.now(),
+      createdAt: now,
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     })
@@ -646,7 +650,7 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
-      ...(patch.status === undefined ? {} : { status: patch.status }),
+      ...(patch.status === undefined || patch.status === current.status ? {} : { status: patch.status, statusAt: Date.now() }),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan(patch),
       ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
@@ -698,7 +702,10 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
-    if (record.status !== undefined) fields['status'] = record.status
+    if (record.status !== undefined && record.status !== current.status) {
+      fields.status = record.status
+      fields.statusAt = Date.now()
+    }
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
@@ -722,7 +729,7 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That task no longer exists.')
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
       reviewAttempt: null, reviewNotice: 'Person decided.',
-      ...(decision.status === undefined ? {} : { status: decision.status }),
+      ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
     this.transition(current, this.task(id)!, by)
@@ -740,7 +747,7 @@ export class Projects extends Service {
   reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, status: 'Backlog', dispatchState: null, failures: null, error: null })
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 
@@ -754,8 +761,15 @@ export class Projects extends Service {
   resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    if (current.conflicts?.some(each => each.id === conflictId) !== true) throw new Error('That change was already settled.')
-    this.ctx.oplog.resolve(projectScope(current.projectId), conflictId, choice)
+    const conflict = current.conflicts?.find(each => each.id === conflictId)
+    if (conflict === undefined) throw new Error('That change was already settled.')
+    const scope = projectScope(current.projectId)
+    this.ctx.db.transaction(() => {
+      this.ctx.oplog.resolve(scope, conflictId, choice)
+      if (conflict.field === 'status' && conflict[choice] !== current.status) {
+        this.ctx.oplog.write(scope, TASK, id, { statusAt: Date.now() })
+      }
+    })
     return this.task(id) as Task
   }
 

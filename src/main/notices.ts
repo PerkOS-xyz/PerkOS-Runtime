@@ -5,6 +5,7 @@
  * person's own) tells about all of them; any other tells about its own.
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import { needsYou } from '../shared/needs-you'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
@@ -18,14 +19,10 @@ export interface Notice {
 
 /** The current work only the person can settle, grouped into one project notice. */
 export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined }): { notice: Notice | undefined; count: number; held: boolean } {
-  const waiting = input.tasks.filter(task => task.status === 'Review' && reviewNotices({ ...input, tasks: [task], told: new Told(), seeding: false }).some(notice => !notice.body.startsWith('Merged by PerkOS Runtime')))
-  const ids = new Set(waiting.map(task => task.id))
-  const questions = input.messages.filter(message => message.to === 'person' && message.ok !== true && (input.hub || message.from === input.self))
-  for (const message of questions) {
-    if (message.taskId !== undefined && input.tasks.some(task => task.id === message.taskId && task.status !== 'Done')) ids.add(message.taskId)
-  }
-  const questionsCount = questions.filter(message => message.taskId === undefined).length
-  const count = ids.size + questionsCount
+  const items = needsYou({ id: input.projectId, selfRepair: input.sparky !== false }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })
+  const ids = new Set(items.flatMap(item => item.taskId === undefined ? [] : [item.taskId]))
+  const count = items.length
+  const questionsCount = count - ids.size
   const hold = reviewHold(input, input.tasks)
   const held = input.autoRun === true && hold.held && input.tasks.filter(task => task.status === 'Review').every(task => ids.has(task.id))
   if (count === 0) return { notice: undefined, count, held: false }

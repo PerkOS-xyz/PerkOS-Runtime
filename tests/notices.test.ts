@@ -129,6 +129,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      ctx.projects.setReview(project.id, 'person')
       ctx.projects.setFolder(project.id, folder)
       expect(() => ctx.projects.setAllowed(project.id, ['npm test && rm -rf ~'])).toThrow(/not one plain command/)
       // The window hears of the new list, as of any change to the board's settings.
