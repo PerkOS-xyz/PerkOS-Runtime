@@ -99,14 +99,27 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     setError(undefined)
     const fields = { ...draft, avatar }
     setSaving(true)
-    const task = computer !== undefined ? window.perkos.nodes.call<Bot>(computer.id, 'bots.create', [fields]) : bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
-    task.then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason))).finally(() => setSaving(false))
+    const send = async (): Promise<Bot> => {
+      if (computer === undefined) return bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
+      if (bot === undefined) return window.perkos.nodes.call<Bot>(computer.id, 'bots.create', [fields])
+      const patch: Partial<BotDraft> = {
+        ...(draft.name !== bot.name ? { name: draft.name } : {}),
+        ...(draft.role !== bot.role ? { role: draft.role } : {}),
+        ...(draft.runtime !== bot.runtime ? { runtime: draft.runtime } : {}),
+        ...(draft.model !== bot.model ? { model: draft.model } : {}),
+        ...(draft.instructions !== bot.instructions ? { instructions: draft.instructions } : {}),
+        ...((draft.dailyTokens ?? 0) !== (bot.dailyTokens ?? 0) ? { dailyTokens: draft.dailyTokens ?? 0 } : {}),
+        ...(picked !== bot.avatar ? { avatar } : {}),
+      }
+      return window.perkos.nodes.call<Bot>(computer.id, 'bots.update', [bot.id, patch])
+    }
+    void send().then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason))).finally(() => setSaving(false))
   }
 
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{computer !== undefined ? `New agent on ${computer.name}` : bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}{computer !== undefined && ` on ${computer.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
