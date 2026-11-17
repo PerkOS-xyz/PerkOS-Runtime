@@ -198,6 +198,7 @@ class SubscriptionRuntime implements BotRuntime {
   private aliases: Record<string, string> = {}
   private aliasVersion: string | undefined
   private probeAbort: AbortController | undefined
+  private probeReading: Promise<void> | undefined
   private catalogReading: Promise<void> | undefined
   private catalogTimer: NodeJS.Timeout | undefined
   private accountReading: Promise<Account> | undefined
@@ -314,24 +315,12 @@ class SubscriptionRuntime implements BotRuntime {
               this.aliasVersion = this.cliVersion
               this.aliases = { ...this.savedAliases()[this.cliVersion] }
             }
-            for (const alias of ["sonnet", "opus", "haiku"]) {
-              if (this.stopped || this.active > 0 || this.switched !== round) break
-              if (this.aliases[alias] !== undefined) continue
-              const abort = new AbortController()
-              this.probeAbort = abort
-              const timer = setTimeout(() => abort.abort(), 60_000)
-              try {
-                let detected: string | undefined
-                for await (const line of this.lines(binary, ["-p", "--model", alias, "--output-format", "json", "Reply with the single word ok"], { cwd: this.workspace, signal: abort.signal })) {
-                  const result = typeof line === "object" && line !== null ? line as Record<string, unknown> : {}
-                  if (result.is_error === true) throw new Error("Claude model probe failed.")
-                  const usage = result.modelUsage
-                  const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
-                  if (models.length === 1 && models[0] !== "") detected = models[0]
-                }
-                if (detected !== undefined && !abort.signal.aborted && this.switched === round) this.remember(alias, detected)
-              } catch { /* Retry on the next catalog read. */ }
-              finally { clearTimeout(timer); this.probeAbort = undefined }
+            if (this.connected.has(this.vendor.id) && this.probeReading === undefined) {
+              const probing = this.probeAliases(binary, round)
+              this.probeReading = probing
+              void probing.finally(() => {
+                if (this.probeReading === probing) this.probeReading = undefined
+              })
             }
           }
         }
@@ -341,6 +330,28 @@ class SubscriptionRuntime implements BotRuntime {
     this.catalogReading = reading
     try { await reading } finally {
       if (this.catalogReading === reading) this.catalogReading = undefined
+    }
+  }
+
+  private async probeAliases(binary: string, round: number): Promise<void> {
+    for (const alias of ["sonnet", "opus", "haiku"]) {
+      if (this.stopped || this.active > 0 || this.switched !== round || !this.connected.has(this.vendor.id)) break
+      if (this.aliases[alias] !== undefined) continue
+      const abort = new AbortController()
+      this.probeAbort = abort
+      const timer = setTimeout(() => abort.abort(), 60_000)
+      try {
+        let detected: string | undefined
+        for await (const line of this.lines(binary, ["-p", "--model", alias, "--output-format", "json", "Reply with the single word ok"], { cwd: this.workspace, signal: abort.signal })) {
+          const result = typeof line === "object" && line !== null ? line as Record<string, unknown> : {}
+          if (result.is_error === true) throw new Error("Claude model probe failed.")
+          const usage = result.modelUsage
+          const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
+          if (models.length === 1 && models[0] !== "") detected = models[0]
+        }
+        if (detected !== undefined && !abort.signal.aborted && this.switched === round) this.remember(alias, detected)
+      } catch { /* Retry on the next catalog read. */ }
+      finally { clearTimeout(timer); this.probeAbort = undefined }
     }
   }
 
@@ -521,6 +532,7 @@ class SubscriptionRuntime implements BotRuntime {
     if (actionId === 'check') {
       if (this.cached !== undefined) this.cached.at = -Infinity
       await this.refreshCatalog()
+      await this.probeReading
       return
     }
     if (actionId === 'connect' || actionId === 'reconnect' || actionId === 'disconnect') {
@@ -538,6 +550,7 @@ class SubscriptionRuntime implements BotRuntime {
       this.modelCatalog = []
       this.probeAbort?.abort()
       const previousCatalog = this.catalogReading
+      const previousProbes = this.probeReading
       this.cliVersion = undefined
       this.aliasVersion = undefined
       this.aliases = {}
@@ -553,7 +566,9 @@ class SubscriptionRuntime implements BotRuntime {
       this.loginError = undefined
       // Drain the cancelled round before probing the new sign-in environment.
       await previousCatalog
+      await previousProbes
       await this.refreshCatalog()
+      await this.probeReading
       return
     }
     if (actionId === 'test') {
@@ -689,7 +704,7 @@ class SubscriptionRuntime implements BotRuntime {
     this.active += 1
     this.probeAbort?.abort()
     try {
-      await this.catalogReading
+      await this.probeReading
       yield* this.runChat(request)
     } finally { this.active -= 1 }
   }

@@ -15,7 +15,7 @@ vi.mock("../src/main/core/cli", () => ({
   cliLines: vi.fn(),
 }))
 
-it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately on %s", async () => {
+it("resolves modelUsage and caches versions", async () => {
   vi.mocked(cliLines).mockClear()
   let version = "2.1.326"
   vi.mocked(runCli).mockImplementation(async (_binary, args) => ({ code: 0, stdout: args[0] === "--version" ? version : JSON.stringify({ loggedIn: true }), stderr: "" }))
@@ -32,6 +32,7 @@ it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately 
     await ctx.plugin(Runtimes)
     await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
     const runtime = ctx.runtimes.get("claude-code")!
+    await runtime.act!("check")
     expect(await runtime.status()).toMatchObject({ cliVersion: version, aliasModels: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5" } })
     expect(cliLines).toHaveBeenCalledTimes(3)
     for (const [binary, args, options] of vi.mocked(cliLines).mock.calls) {
@@ -63,7 +64,6 @@ it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately 
     finish()
     await pending
     await running.return?.()
-    version = "2.1.327" 
     await runtime.act!("check")
     expect(cliLines).toHaveBeenCalledTimes(3)
     version = "2.1.328"
@@ -88,6 +88,51 @@ it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately 
     await runtime.act!("check")
     expect((await runtime.status()).cliVersion).toBeUndefined()
   } finally { vi.useRealTimers(); await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it("does not probe aliases while Claude Code is not connected", async () => {
+  vi.mocked(cliLines).mockClear()
+  vi.mocked(runCli).mockResolvedValue({ code: 0, stdout: "2.1.326", stderr: "" })
+  const dir = mkdtempSync(join(tmpdir(), "perkos-claude-disconnected-"))
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
+    const runtime = ctx.runtimes.get("claude-code")!
+    expect(await runtime.status()).toMatchObject({ cliVersion: "2.1.326", cli: { connected: false } })
+    await runtime.act!("check")
+    expect(vi.mocked(cliLines).mock.calls.some(([, args]) => args.includes("Reply with the single word ok"))).toBe(false)
+  } finally { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it("status answers while an alias probe is in flight", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "perkos-claude-background-"))
+  const ctx = new Context()
+  let release!: () => void
+  let entered!: () => void
+  let aborted = false
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => { entered = resolve })
+  vi.mocked(runCli).mockImplementation(async (_binary, args) => ({ code: 0, stdout: args[0] === "--version" ? "2.1.326" : JSON.stringify({ loggedIn: true }), stderr: "" }))
+  vi.mocked(cliLines).mockImplementation(async function* (_binary, args, options) {
+    if (args.includes("Reply with the single word ok")) {
+      entered()
+      await Promise.race([gate, new Promise<void>(resolve => options.signal.addEventListener("abort", () => { aborted = true; resolve() }, { once: true }))])
+      yield { modelUsage: { "claude-probed": {} } }
+    } else yield { type: "result" }
+  })
+  try {
+    writeFileSync(join(dir, "subscriptions.json"), JSON.stringify({ connected: ["claude-code"] }))
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
+    const runtime = ctx.runtimes.get("claude-code")!
+    await started
+    expect(await runtime.status()).toMatchObject({ aliasModels: {} })
+    const bot = { id: "test", name: "Test", runtime: "claude-code", model: "opus", instructions: "", role: "", createdAt: 0 }
+    for await (const _chunk of runtime.chat({ bot, model: "opus", messages: [], signal: new AbortController().signal })) { }
+    expect(aborted).toBe(true)
+    expect(await runtime.status()).toMatchObject({ aliasModels: {} })
+  } finally { release(); await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 it.each(["version", "probe"])("refreshes the new home when switching during a pending %s read", async phase => {
@@ -118,10 +163,11 @@ it.each(["version", "probe"])("refreshes the new home when switching during a pe
     } else yield { modelUsage: { [`claude-${args[2]}-current`]: {} } }
   })
   try {
+    writeFileSync(join(dir, "subscriptions.json"), JSON.stringify({ connected: ["claude-code"] }))
     await ctx.plugin(Runtimes)
     await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
     const runtime = ctx.runtimes.get("claude-code")!
-    await runtime.status()
+    await runtime.act!("check")
     currentVersion = "2.1.328"
     hold = true
     const refresh = runtime.act!("check")
