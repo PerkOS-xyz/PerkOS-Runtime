@@ -13,6 +13,9 @@ import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import { checkLine } from '../src/main/core/check-line'
+import { Log } from '../src/main/core/log'
+import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
 
@@ -26,7 +29,8 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner'])('Approve through the window respects merge gates: %s', async scenario => {
+  const remoteOwner = scenario === 'automatic remote owner'
   const automatic = scenario.startsWith('automatic')
   const failedChecks = scenario === 'automatic failed checks'
   const sensitive = scenario === 'automatic sensitive'
@@ -50,14 +54,17 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
   scratchPush(dir, origin)
+  const transport = join(dir, 'transport/git')
+  writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
   writeFileSync(join(dir, 'gh'), `#!${process.execPath}
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 const fs = require('node:fs');
-const { execFileSync } = require('node:child_process');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
-const head = execFileSync('git', ['--git-dir', ${JSON.stringify(origin)}, 'rev-parse', 'refs/heads/task'], {encoding:'utf8'}).trim();
+const head = fs.readFileSync(${JSON.stringify(join(origin, 'refs/heads/task'))}, 'utf8').trim();
 const route = args[1] === '--method' ? args[3] : args[1];
 let value;
 if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
@@ -82,6 +89,7 @@ console.log(JSON.stringify(value));
     return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha }
   }
   ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir: dir })
   await ctx.plugin(Bots, { dataDir: dir })
@@ -119,7 +127,26 @@ console.log(JSON.stringify(value));
     } })
   }
   // checkMerges invokes the real private prepareMerge and summary policy.
-  await ctx.work.checkMerges()
+  if (remoteOwner) {
+    ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
+    const record = vi.spyOn(ctx.projects, 'record')
+    let release!: () => void
+    const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
+    const merging = ctx.work.checkMerges()
+    try {
+      await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
+    } finally { release(); await busy }
+    await merging
+    expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
+    record.mockRestore()
+    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
+    expect(ctx.log.query({ eventPrefix: 'check.started' }).some(line => line.taskId === task.id)).toBe(true)
+    expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
+    // The owner observes the merge and completes the task on its next poll.
+    const self = ctx.nodes.self()
+    const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
+    try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+  } else await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
     expect(card.state).toBe('blocked')
@@ -152,4 +179,4 @@ console.log(JSON.stringify(value));
   expect(requests.every(args => args[0] === 'api')).toBe(true)
   expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
   expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks)
-}, 30_000)
+}, 60_000)
