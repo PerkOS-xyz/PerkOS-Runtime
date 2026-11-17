@@ -823,7 +823,8 @@ export class Projects extends Service {
     if (after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.step(after, 'task.approved', by)
     if (before.status !== after.status) {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
-      if (event) this.step(after, event, by)
+      if (event === 'task.sent_back') this.event(after, event, { note: after.feedback?.slice(0, 200) ?? null }, undefined, after.agentId, by)
+      else if (event) this.step(after, event, by)
     }
   }
 

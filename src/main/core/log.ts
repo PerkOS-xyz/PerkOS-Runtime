@@ -112,4 +112,24 @@ export class Log extends Service {
     } catch { /* Reads also tolerate unavailable storage. */ }
     return entries
   }
+
+  /** Audit reads must identify every retained file and surface storage failures. */
+  audit(): { entries: LogEntry[]; files: Array<{ file: string; firstTime: string | null; lastTime: string | null }> } {
+    this.flush()
+    if (this.pending.length) throw new Error('Journal writes could not be read from disk.')
+    const entries: LogEntry[] = []
+    const files = this.files().map(file => {
+      const times: string[] = []
+      for (const line of readFileSync(join(this.dir, file), 'utf8').split('\n')) {
+        if (!line.trim()) continue
+        const entry = JSON.parse(line) as LogEntry
+        if (typeof entry.ts !== 'string' || typeof entry.event !== 'string') throw new Error(`Cannot read journal ${file}`)
+        entries.push(entry)
+        times.push(entry.ts)
+      }
+      times.sort()
+      return { file, firstTime: times[0] ?? null, lastTime: times.at(-1) ?? null }
+    })
+    return { entries, files }
+  }
 }

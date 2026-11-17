@@ -4,6 +4,7 @@
  * Every argument that arrives is checked here; what only the computer itself
  * can do (a folder picker, opening a browser) comes from the host.
  */
+import { projectAudit } from './core/project-audit'
 import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -29,6 +30,7 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
+  saveAudit?(name: string, json: string): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -73,7 +75,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -294,6 +296,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
+    'projects.exportAudit': async id => {
+      if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
+      const audit = projectAudit(ctx, text(id, 'project'))
+      return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
+    },
     'projects.list': () => ctx.projects.list(),
     'projects.create': value => ctx.projects.create({
       orgId: text(field(value, 'orgId'), 'business'),

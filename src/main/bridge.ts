@@ -2,6 +2,7 @@
  * The window's transport: the API in `api.ts` over Electron IPC, and core
  * events on one channel.
  */
+import { writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
@@ -22,6 +23,12 @@ export const EVENT_CHANNEL = 'perkos:event'
 export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess): () => void {
   const api = createApi(ctx, {
     local: true,
+    saveAudit: async (name, json) => {
+      const picked = await dialog.showSaveDialog(window, { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (picked.canceled || !picked.filePath) return false
+      await writeFile(picked.filePath, json, { mode: 0o600 })
+      return true
+    },
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
