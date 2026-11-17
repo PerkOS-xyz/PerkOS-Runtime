@@ -7,7 +7,7 @@
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { needsYou } from '../shared/needs-you'
 import { noticeLine, reviewExit } from '../shared/review-exits'
-import { reviewHold } from '../shared/review-limit'
+import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 
 export interface Notice {
@@ -24,10 +24,10 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const count = items.length
   const questionsCount = count - ids.size
   const hold = reviewHold(input, input.tasks)
-  const held = input.autoRun === true && hold.held && input.tasks.filter(task => task.status === 'Review').every(task => ids.has(task.id))
+  const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   if (count === 0) return { notice: undefined, count, held: false }
   const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
-  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? `New tasks are on hold: all ${hold.inReview} tasks in Review wait for you (limit ${hold.limit}).` : 'Open the project to review the waiting work.' } }
+  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? reviewHoldLine(hold) : 'Open the project to review the waiting work.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */

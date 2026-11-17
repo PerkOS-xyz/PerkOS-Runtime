@@ -13,6 +13,37 @@ import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
 
+function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string }) {
+  const [open, setOpen] = useState(false)
+  const [evidence, setEvidence] = useState<{ prompt: string; diff?: string }>()
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    if (!open) return
+    setEvidence(undefined)
+    setError(undefined)
+    let active = true
+    window.perkos.tasks.reviewEvidence(taskId, reviewId).then(
+      value => { if (active) setEvidence(value) },
+      failure => { if (active) setError(reason(failure)) },
+    )
+    return () => { active = false }
+  }, [open, taskId, reviewId])
+  return (
+    <details onToggle={event => {
+      setOpen(event.currentTarget.open)
+    }}>
+      <summary>Review evidence</summary>
+      {open && (error !== undefined ? <p role="alert">{error}</p> : evidence === undefined ? <p>Loading review evidence…</p> : (
+        <>
+          <h4>Prompt</h4>
+          <pre className="work-text">{evidence.prompt}</pre>
+          {evidence.diff !== undefined && <><h4>Diff</h4><pre className="work-text">{evidence.diff}</pre></>}
+        </>
+      ))}
+    </details>
+  )
+}
+
 export const STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
 
@@ -452,6 +483,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
+                        <ReviewEvidence taskId={task.id} reviewId={review.id} />
                         {(review.state === 'queued' || review.state === 'reviewing') && (
                           <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>
                         )}
