@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { PullRequests } from '../src/main/core/ship'
 import type { Task, WorkState } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -39,7 +40,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(): Promise<Context> {
+async function core(pullRequests?: PullRequests): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -47,7 +48,7 @@ async function core(): Promise<Context> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir, pullRequests, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }
@@ -64,6 +65,90 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
 }
 
 describe('agents working their tasks', () => {
+  it('keeps explicit awaiting-merge checks unthrottled and skips Done and other computers', async () => {
+    const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const { task } = setup(ctx)
+      const waiting = task('Approved')
+      ctx.projects.setFolder(waiting.projectId, dataDir)
+      const pr = 'https://github.com/test/repo/pull/1'
+      ctx.projects.record(waiting.id, { status: 'Review', dispatchState: 'awaiting_merge', pr })
+      ctx.projects.record(task('Finished').id, { status: 'Done', pr })
+      const remote = task('Remote')
+      ctx.projects.record(remote.id, { status: 'Review', pr })
+      ctx.projects.reassign(remote.id, { ownerNode: 'another-computer', ownerName: 'Other', agentId: 'other-agent', agentName: 'Other agent' })
+      view.mockRejectedValueOnce(new Error('Offline')).mockRejectedValueOnce(new Error('Offline'))
+      await ctx.work.checkMerges()
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(view).toHaveBeenCalledTimes(3)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Review', 'Backlog'] as const)('finishes merged work in %s and clears its notice and error', async status => {
+    const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const item = setup(ctx).task('Already merged')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { status, dispatchState: 'held', pr: 'https://github.com/test/repo/pull/1', reviewNotice: 'Waiting for the person', error: 'Old error' })
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Done' })
+      expect(ctx.projects.task(item.id)?.reviewNotice).toBeUndefined()
+      expect(ctx.projects.task(item.id)?.error).toBeUndefined()
+      expect(ctx.projects.task(item.id)?.dispatchState).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['OPEN', 'CLOSED', 'unreadable'] as const)('preserves other work when the PR is %s and limits reads to two minutes', async state => {
+    const view = vi.fn(async () => {
+      if (state === 'unreadable') throw new Error('Offline')
+      return { state, number: 1, url: 'https://github.com/test/repo/pull/1' }
+    })
+    const ctx = await core({ view } as unknown as PullRequests)
+    const clock = vi.spyOn(Date, 'now')
+    try {
+      const item = setup(ctx).task('Still waiting')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { status: 'Review', dispatchState: 'held', pr: 'https://github.com/test/repo/pull/1', reviewNotice: 'Person decided.', error: 'Keep this' })
+      const before = ctx.projects.task(item.id)
+      const start = Date.now()
+      clock.mockReturnValue(start)
+      await ctx.work.checkMerges()
+      clock.mockReturnValue(start + 119_999)
+      await ctx.work.checkMerges()
+      expect(view).toHaveBeenCalledTimes(1)
+      clock.mockReturnValue(start + 120_000)
+      await ctx.work.checkMerges()
+      expect(view).toHaveBeenCalledTimes(2)
+      expect(ctx.projects.task(item.id)).toEqual(before)
+    } finally { clock.mockRestore(); await ctx.fiber.dispose() }
+  })
+
+  it('stops a builder before finishing merged work and stays Done when the run settles', async () => {
+    const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
+    const ctx = await core({ view } as unknown as PullRequests)
+    let release: (() => void) | undefined
+    let request: RuntimeChatRequest | undefined
+    reply = async function* (input) {
+      request = input
+      await new Promise<void>(resolve => { release = resolve })
+      yield 'Late answer'
+    }
+    try {
+      const item = setup(ctx).task('Building again')
+      ctx.work.start(item.id)
+      await until(() => request !== undefined)
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { pr: 'https://github.com/test/repo/pull/1' })
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(request?.signal?.aborted).toBe(true)
+      release!()
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(item.id)?.status).toBe('Done')
+      expect(ctx.projects.task(item.id)?.error).toBeUndefined()
+    } finally { release?.(); await ctx.fiber.dispose() }
+  })
   it.each(['moved', 'conflicts', 'offline'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')

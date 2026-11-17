@@ -519,7 +519,7 @@ export class Work extends Service {
   }
 
   /**
-   * Look at the pull requests of approved work this computer did. A merged
+   * Look at the pull requests of unfinished work this computer did. A merged
    * one makes its task Done and takes its worktree away; a closed one sends
    * the task back to the person's review.
    * @returns how many tasks became Done.
@@ -537,6 +537,7 @@ export class Work extends Service {
 
   private readonly updatedRepositories = new Set<string>()
   private mergeBusy = new Set<string>()
+  private readonly mergeLookedAt = new Map<string, number>()
 
   /**
    * The window and host merge loop share this path. No agent tool exposes it.
@@ -653,14 +654,15 @@ export class Work extends Service {
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
       if (current === undefined || current.status === 'Done') return 'MERGED'
-      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
+      this.stop(task.id, LOOKING)
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
       // The work is in the base branch now: its working copy goes; the branch stays.
       if (project.folder !== undefined && task.worktree !== undefined) {
         await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
       }
-    } else if (pr?.state === 'CLOSED') {
+    } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
       this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
     }
     return pr?.state === 'OPEN' || pr?.state === 'CLOSED' || pr?.state === 'MERGED' ? pr.state : undefined
@@ -670,7 +672,17 @@ export class Work extends Service {
     let merged = 0
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
-        if (task.dispatchState !== 'awaiting_merge' || task.pr === undefined) continue
+        if (task.status === 'Done' || task.pr === undefined) continue
+        if (task.dispatchState !== 'awaiting_merge') {
+          // Extra reconciliation never prepares a merge or changes unmerged work.
+          // Keep approved work's existing polling cadence, including explicit checks.
+          if (!this.ctx.projects.owns(task)) continue
+          const last = this.mergeLookedAt.get(task.id)
+          if (last !== undefined && Date.now() - last < MERGE_MS) continue
+          this.mergeLookedAt.set(task.id, Date.now())
+          if (await this.reconcilePullRequest(task) === 'MERGED') merged += 1
+          continue
+        }
         const state = await this.reconcilePullRequest(task)
         if (state === 'MERGED') { merged += 1; continue }
         // A state this computer could not read still gets its merge prepared: the task may be another computer's and the merger this one.
@@ -1316,6 +1328,7 @@ export class Work extends Service {
         this.movement(run, activity)
         this.push(true)
       }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }))
+      if (this.ctx.projects.task(taskId)?.status === 'Done') return
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       // A merge of the latest main the app left open for this run is recorded now, before the checks and the review.
       const merge = worktree === undefined ? [] : await this.finishMerge(taskId, worktree)
@@ -1331,12 +1344,13 @@ export class Work extends Service {
         }
       }
       // The agent's own step: it hands the work in.
+      if (this.ctx.projects.task(taskId)?.status === 'Done') return
       this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) }, { kind: 'agent', agentId: agent.id })
     } catch (error) {
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
       const now = this.ctx.projects.task(taskId)
-      if (now === undefined || !this.ctx.projects.owns(now)) return
+      if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
       if (stopped) {
         this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
         return
