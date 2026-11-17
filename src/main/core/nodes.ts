@@ -325,6 +325,10 @@ export class Nodes extends Service {
     writeJson(join(this.folder(nodeId), 'cache.json'), cache)
   }
 
+  onlineIds(): string[] {
+    return Array.from(this.links).filter(([, link]) => link.open).map(([id]) => id)
+  }
+
   /** @returns every linked computer, with its state and its queue. */
   list(): NodeView[] {
     return this.linked().map(node => {
@@ -467,10 +471,15 @@ export class Nodes extends Service {
    * @returns what it returned.
    */
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
+    const link = this.links.get(nodeId)
+    // Load is live and never stored in the linked-computer cache.
+    if (method === 'nodes.load') {
+      if (!link?.open) throw new Error('That linked computer is offline.')
+      return link.call(method, args, asking)
+    }
     const node = this.find(nodeId)
     // No chains: a linked computer's own links and devices stay its own.
     if (method.startsWith('nodes.') || method.startsWith('remote.')) throw new Error('That cannot be done through another computer.')
-    const link = this.links.get(nodeId)
     if (link === undefined || !link.open) return this.saved(node, method, args)
     const result = await link.call(method, args, asking)
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })

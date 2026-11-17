@@ -7,17 +7,19 @@ import './styles.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShotBoard } from './ShotBoard'
+import { ShotNodes } from './ShotNodes'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
 
 const root = document.getElementById('root')
 if (root !== null) {
+  const shot = new URLSearchParams(location.search).get('shot')
   createRoot(root).render(
     <StrictMode>
       <QuitConfirm />
       {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {new URLSearchParams(location.search).get('shot') === 'board' ? <ShotBoard /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+      {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
     </StrictMode>,
   )
 }

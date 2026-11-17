@@ -1079,6 +1079,33 @@ export interface AccountStatus {
   finishing?: true
 }
 
+export const NODE_LOAD_INTERVAL_MS = 2_000
+export const NODE_LOAD_HISTORY_MS = 10 * 60_000
+
+export interface NodeWorkLoad {
+  agents: number
+  checks: number
+  reviews: number
+  merges: number
+  queued: number
+}
+
+export interface NodeLoadSample {
+  at: number
+  cpuBusy: number
+  loadAverage: [number, number, number]
+  cores: number
+  memoryUsedBytes: number
+  memoryFreePercent: number
+  app?: { cpuPercent: number; memoryBytes: number }
+  work: NodeWorkLoad
+}
+
+export interface NodeLoad {
+  latest: NodeLoadSample | null
+  series: NodeLoadSample[]
+}
+
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
@@ -1115,6 +1142,7 @@ export type CoreEvent =
   /** This computer was given another name. */
   | { type: 'computer-name'; name: string }
   | { type: 'nodes'; nodes: NodeView[] }
+  | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
@@ -1379,6 +1407,10 @@ export interface PerkosApi {
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
     list(): Promise<NodeView[]>
+    /** The latest sample and up to ten minutes of this computer’s load. */
+    load(): Promise<NodeLoad>
+    /** Start or stop sending load events to this window. */
+    watchLoad(open: boolean): Promise<void>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>

@@ -36,6 +36,7 @@ import { ProjectsView } from './work/ProjectsView'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
 import { useNodes } from './nodes/useNodes'
+import { useNodeLoad } from './nodes/useNodeLoad'
 import { RailProjects } from './work/RailProjects'
 import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
@@ -114,6 +115,7 @@ export function App() {
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams } = useNodes()
+  const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
@@ -850,7 +852,7 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} onChat={(nodeId, botId) => {
+        ? <NodesView nodes={nodes} teams={teams} loads={nodeLoads} onChat={(nodeId, botId) => {
           setNodeChat({ nodeId, botId })
           setView('node-chat')
         }} />

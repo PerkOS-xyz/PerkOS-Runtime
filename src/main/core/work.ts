@@ -22,7 +22,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState, NodeWorkLoad } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
@@ -68,6 +68,7 @@ const LOOKING: Initiator = { kind: 'sparky' }
 const REVIEWER: Initiator = { kind: 'reviewer' }
 
 interface Run {
+  review?: boolean
   state: WorkState
   controller: AbortController
   /** Who had the task started, kept from the moment it was queued until its run begins. */
@@ -425,6 +426,21 @@ export class Work extends Service {
 
   private available(): void {
     if (this.ctx.nodes.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
+  }
+
+  load(): NodeWorkLoad {
+    let agents = 0
+    let reviews = this.reviewing.size
+    let queued = 0
+    for (const run of this.runs.values()) {
+      if (run.state.state === 'queued') {
+        if (!run.review) queued += 1
+      } else if (run.review) reviews += 1
+      else agents += 1
+    }
+    let merges = this.merging.size
+    for (const taskId of this.mergeBusy) if (!this.merging.has(taskId)) merges += 1
+    return { agents, checks: checkLine.running, reviews, merges, queued }
   }
 
   /** @returns the tasks agents are on now or waiting for. */
@@ -990,7 +1006,7 @@ export class Work extends Service {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'queued' || this.runs.has(record.id)) continue
         const task = this.ctx.projects.task(record.taskId)
         if (task?.reviewAttempt !== record.id || reviewSource(task) !== record.source) continue
-        this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController() })
+        this.runs.set(record.id, { review: true, state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController() })
         this.push(true)
         this.next(record.agentId)
       }

@@ -14,6 +14,8 @@ export class CheckLine {
   private active?: CheckTurn
   private pending: Array<{ turn: CheckTurn; start: () => void }> = []
 
+  get running(): number { return this.active === undefined ? 0 : 1 }
+
   async run<T>(turn: CheckTurn, checks: () => Promise<T>): Promise<T> {
     turn.signal?.throwIfAborted()
     const since = performance.now()

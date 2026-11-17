@@ -109,6 +109,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
   let boot: string | undefined
   let heard = Date.now()
   let socket: WebSocket | undefined
+  let watchingLoad = false
   let attempt = 0
   let retry: ReturnType<typeof setTimeout> | undefined
 
@@ -158,6 +159,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
         socket = next
         heard = Date.now()
         attempt = 0
+        if (watchingLoad) void call('nodes.watchLoad', true).catch(() => undefined)
         onState('open')
         resolve('open')
       }
@@ -210,6 +212,7 @@ export async function connect(token: string, onState: (state: LinkState) => void
   if (first !== 'open') throw new ConnectError(first === 'unpaired' ? 'unpaired' : 'unreachable')
 
   const call = async <T,>(name: string, ...args: unknown[]): Promise<T> => new Promise<T>((resolve, reject) => {
+    if (name === 'nodes.watchLoad') watchingLoad = args[0] === true
     if (socket === undefined || socket.readyState !== WebSocket.OPEN) {
       reject(new Error('Not connected to the computer right now. It reconnects by itself.'))
       return

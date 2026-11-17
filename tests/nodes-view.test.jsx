@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { useNodeLoad } from '../src/renderer/src/nodes/useNodeLoad'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null, avatarImage: () => undefined }))
@@ -31,6 +32,59 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+it('renders all load levels and dates the last sample of an offline computer', async () => {
+  const at = Date.UTC(2026, 10, 17, 12)
+  const makeLoad = (cpuBusy, memoryFreePercent) => {
+    const latest = { at, cpuBusy, cores: 8, loadAverage: [12, 7, 3], memoryUsedBytes: 4 * 1024 ** 3, memoryFreePercent, work: { agents: 2, checks: 1, reviews: 3, merges: 1, queued: 4 } }
+    return { latest, series: [{ ...latest, at: at - 2000, cpuBusy: 35 }, latest] }
+  }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{
+    local: makeLoad(59, 45),
+    linked: { studio: makeLoad(60, 15), laptop: makeLoad(85.1, 40) },
+  }} onChat={() => {}} />))
+  const [local, studio, laptop] = container.querySelectorAll('.node-load')
+  expect(local.textContent).toContain('Room for work')
+  expect(studio.textContent).toContain('Busy')
+  expect(studio.textContent).toContain('1.50 load per core')
+  expect(studio.textContent).toContain('4 queued')
+  expect(studio.querySelector('meter[aria-label="Memory"]').value).toBe(85)
+  expect(studio.querySelectorAll('svg polyline')).toHaveLength(2)
+  expect(laptop.textContent).toContain('Full')
+  expect(laptop.dataset.offline).toBe('true')
+  expect(laptop.querySelector('time').dateTime).toBe(new Date(at).toISOString())
+})
+
+it('subscribes only while Nodes is open and keeps the last offline sample on return', async () => {
+  const listeners = new Set()
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  const watchLoad = window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(undefined)
+  const at = Date.UTC(2026, 10, 17, 12)
+  const latest = { at, cpuBusy: 32, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 0, memoryFreePercent: 78, work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 } }
+  function Page({ open, computers }) {
+    const loads = useNodeLoad(open)
+    return open ? <NodesView nodes={computers} teams={{}} loads={loads} onChat={() => {}} /> : null
+  }
+  const show = (open, computers = nodes) => act(async () => root.render(<Page open={open} computers={computers} />))
+  await show(false)
+  expect(watchLoad).not.toHaveBeenCalled()
+  await show(true)
+  expect(watchLoad).toHaveBeenLastCalledWith(true)
+  await act(async () => {
+    for (const receive of listeners) receive({ type: 'nodes/load', local: { latest: null, series: [] }, linked: { studio: { latest, series: [latest] } } })
+  })
+  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('32%')
+  await show(false)
+  expect(watchLoad).toHaveBeenLastCalledWith(false)
+  expect(listeners.size).toBe(0)
+  await show(true, [{ ...nodes[0], state: 'offline' }])
+  const panel = container.querySelector('[aria-label="Studio Mac"] .node-load')
+  expect(panel.textContent).toContain('32%')
+  expect(panel.querySelector('time').dateTime).toBe(new Date(at).toISOString())
+})
+
 const button = text => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === text)
 const click = text => act(async () => button(text).click())
 const change = async (selector, value) => {
