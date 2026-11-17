@@ -155,3 +155,17 @@ it('shows each merge waiting for the person with the same line as its full card'
     expect(card.querySelector('.board-card-review')).toBeNull()
   }
 })
+
+it('shows late queued notes on the Review card in full and compact views', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  const noted = { ...task, status: 'Review', notes: [{ id: 'n', text: 'Keep the title', author: 'Person', at: 1, state: 'queued' }] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[noted]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain('Note queued for the next run')
+  expect(host.querySelector('[title="Keep the title"]')).not.toBeNull()
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain('Note queued for the next run')
+})
