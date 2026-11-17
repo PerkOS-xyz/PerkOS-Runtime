@@ -229,7 +229,16 @@ export interface TaskDiff {
  * agents. Every computer that works on the project shows the same board; the
  * computer whose agent does a task is its owner, and only it records the run.
  */
+export interface TaskNote {
+  id: string
+  text: string
+  author: string
+  at: number
+  state: 'queued' | 'delivered'
+}
+
 export interface Task {
+  notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
   cycleId?: string
   code?: string
@@ -1289,6 +1298,7 @@ export interface PerkosApi {
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
+    note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>

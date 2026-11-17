@@ -224,3 +224,34 @@ it('mounts more Done cards when the end of the current batch approaches the view
   await act(async () => callbacks.get(list)([{ isIntersecting: true }]))
   expect(list.querySelectorAll('.board-card')).toHaveLength(20)
 })
+
+it('shows late queued notes on the Review card in full and compact views', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  const noted = { ...task, status: 'Review', notes: [{ id: 'n', text: 'Keep the title', author: 'Person', at: 1, state: 'queued' }] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[noted]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain('Note queued for the next run')
+  expect(host.querySelector('[title="Keep the title"]')).not.toBeNull()
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain('Note queued for the next run')
+})
+
+it('updates a memoized Review card when a note is queued on the same task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  const review = { ...task, status: 'Review' }
+  const onEdit = () => {}
+  const render = task => act(async () => root.render(
+    <ProjectBoard project={project} tasks={[task]} crews={crews} agents={[]} work={[]} onEdit={onEdit} />
+  ))
+  await render(review)
+  expect(host.querySelector('.board-card').textContent).not.toContain('Note queued for the next run')
+  await render({ ...review, notes: [{ id: 'n', text: 'Keep the title', author: 'Person', at: 1, state: 'queued' }] })
+  expect(host.querySelector('.board-card').textContent).toContain('Note queued for the next run')
+})
