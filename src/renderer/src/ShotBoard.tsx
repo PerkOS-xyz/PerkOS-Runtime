@@ -14,6 +14,17 @@ const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers'
 Object.assign(tasks[2]!, { result: 'Ready for your review.', worktree: '/demo/task-67' })
 Object.assign(tasks[4]!, { status: 'Review', result: 'Ready for your review.' })
 Object.assign(tasks[5]!, { status: 'Review', result: 'Merged.', reviewNotice: 'Merged by Sparky' })
+// Dense proof fixture: 45 tasks, including a queue, dependencies and recent completions.
+if (new URLSearchParams(location.search).has('density')) {
+  tasks[0]!.parents = [tasks[1]!.id]
+  tasks[1]!.dispatchState = 'working'
+  tasks.push(...Array.from({ length: 39 }, (_, i): Task => ({
+    ...tasks[0]!, id: `dense-${i}`, code: `TASK-${100 + i}`, name: `Board task ${i + 1}: keep the queue visible`,
+    parents: [], status: i < 20 ? 'Done' : i < 30 ? 'Backlog' : 'In progress',
+    dispatchState: i >= 30 ? 'queued' : undefined, updatedAt: i + 1,
+    ...(i < 20 ? { pr: `https://github.com/perkos/runtime/pull/${288 + i}` } : {}),
+  })))
+}
 const reviewTasks: Task[] = Array.from({ length: 24 }, (_, i) => ({ ...tasks[0]!, id: `review-${i}`, name: `Check project layout ${i + 1}`, reviewAttempt: `attempt-${i}`, reviews: [{ id: `attempt-${i}`, projectId: project.id, taskId: `review-${i}`, round: 2, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'reviewing', note: '', createdAt: 0, source: '' }] }))
 const noop = () => {}
 // The isolated screenshot page has no connection to real data or agents.
@@ -28,6 +39,8 @@ if (new URLSearchParams(location.search).get('shot') === 'board') {
   } as unknown as PerkosApi
 }
 export function ShotBoard() {
+  const density = new URLSearchParams(location.search).get('density')
+  if (density) localStorage.setItem('perkos.projectBoard.compact.demo', String(density === 'compact'))
   const team = new URLSearchParams(location.search).get('team')
   if (team === 'open') localStorage.setItem('perkos.projectComputers.open.demo', JSON.stringify(crews.map(crew => crew.nodeId)))
   else localStorage.removeItem('perkos.projectComputers.open.demo')
