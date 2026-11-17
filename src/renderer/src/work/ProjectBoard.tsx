@@ -15,6 +15,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { mergeCardState } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
@@ -336,9 +337,22 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       if (compact) {
                         const state = states.get(task.id)!
                         const quiet = run === undefined && away === undefined
+                        // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
+                        const request = task.mergeRequest
+                        const mergePr = request === undefined ? '' : `PR #${request.pr.split('/').pop()}`
+                        const mergeWaiting = request === undefined || manualMergeLine(task) || mergeCardState(project, task) === undefined ? undefined
+                          : request.state === 'ready' ? `Ready to merge ${mergePr}`
+                          : request.state === 'blocked' ? `Merge blocked${request.reason ? ':' : ''}`
+                          : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
+                        const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
                         const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
                           : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-                          : state.kind === 'attention' ? <span className="board-card-repair" title={repairNote ?? task.reviewNotice ?? state.label}>{state.label}</span>
+                          : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
+                          : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
+                          : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
+                          : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+                          : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
+                          : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
