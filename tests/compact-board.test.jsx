@@ -121,6 +121,8 @@ it('keeps the needs-you highlight on hover and shows the full card\'s own line',
   const normal = { ...task, id: 'n', status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing', agentName: 'X' }] }
   await act(async () => root.render(<ProjectBoard project={{ ...project, id: 'hover' }} tasks={[failed, split, normal].map(t => ({ ...t, projectId: 'hover' }))} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
   const fullError = host.querySelector('.board-card-error').textContent
+  const fullReviews = host.querySelectorAll('.board-card-review')
+  const fullNormal = fullReviews[fullReviews.length - 1].textContent
   expect(fullError).toBe('Stopped trying: boom')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   const cards = [...host.querySelectorAll('.board-compact-task')]
@@ -129,5 +131,6 @@ it('keeps the needs-you highlight on hover and shows the full card\'s own line',
   expect(cards[0].textContent).not.toContain('needs you')
   expect(cards[1].querySelector('.board-card-conflict').textContent).toBe('Changed on two computers')
   expect(cards[2].dataset.needsYou).toBe('false')
-  expect(cards[2].querySelector('.board-card-review').textContent).toBe('reviewing')
+  expect(fullNormal).not.toBe('')
+  expect(cards[2].querySelector('.board-card-review').textContent).toBe(fullNormal)
 })
