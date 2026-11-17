@@ -171,6 +171,7 @@ beforeEach(() => {
   writeFileSync(join(repo, 'file.txt'), 'base\n')
   git('add', 'file.txt'); git('commit', '-qm', 'Base')
   git('config', 'branch.task.perkos-base', git('rev-parse', 'HEAD'))
+  git('config', 'branch.task.perkos-start', git('rev-parse', 'HEAD'))
   writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
   git('add', 'file.txt'); git('commit', '-qm', 'Reviewed')
   head = git('rev-parse', 'HEAD')
@@ -224,6 +225,16 @@ it('keeps local versions available when GitHub cannot be reached', async () => {
   expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
 })
 
+it('bounds a stalled GitHub read and still returns saved versions', async () => {
+  writeFileSync(cli.gh, '#!/bin/sh\nexec sleep 30\n')
+  const started = Date.now()
+  const result = await gitTaskVersions(task, repo)
+  expect(Date.now() - started).toBeLessThan(4_500)
+  expect(result.versions.find(version => version.name === 'What was merged')?.reason).toContain('GitHub could not read the merged version')
+  expect(result.versions[0]?.files[0]?.diff).toContain('+reviewed')
+  expect(result.versions.find(version => version.name === 'What was approved')?.files[0]?.diff).toContain('+reviewed')
+})
+
 it('recognizes a cleaned-up folder when the task no longer carries its path', async () => {
   delete task.worktree
   expect((await gitTaskVersions(task, repo)).versions.at(-1)?.reason).toBe('The task’s folder no longer exists.')
@@ -259,7 +270,7 @@ it('reads the reviewed tree in Review before the task is approved', async () => 
   expect(result.versions.find(version => version.name === 'What was approved')?.reason).toContain('not recorded')
 })
 
-it('uses the merge base of each version when origin/main moves after a squash merge', async () => {
+it('uses the immutable start when a later squash repeats the reviewed tree and origin/main moves', async () => {
   const base = git('rev-parse', 'HEAD~1')
   git('branch', 'task')
   git('config', 'branch.task.perkos-base', 'origin/main')
@@ -267,6 +278,7 @@ it('uses the merge base of each version when origin/main moves after a squash me
   git('reset', '--hard', base)
   writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
   git('add', 'file.txt'); git('commit', '-qm', 'Squash task')
+  github(git('rev-parse', 'HEAD'))
   writeFileSync(join(repo, 'later.txt'), 'unrelated main work\n')
   git('add', 'later.txt'); git('commit', '-qm', 'Later main work')
   git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'))

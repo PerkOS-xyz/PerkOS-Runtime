@@ -1061,22 +1061,14 @@ export async function gitTaskVersions(task: Task, projectFolder?: string): Promi
       const start = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : ''
       const stored = start || (task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-base`])).stdout.trim() : '')
       if (!stored && !comparison) throw new Error('The task’s starting commit was not recorded.')
-      // A review may capture an uncommitted tree. Use its matching commit when
-      // retained; otherwise the task head supplies ancestry (also before approval).
-      let ancestry = ref
-      if (!comparison && name === 'What the reviewer saw') {
-        const commits = await git(folder, ['log', '--all', '--format=%H %T'])
-        const matching = commits.stdout.split('\n').find(line => line.endsWith(' ' + version.tree))?.split(' ')[0]
-        for (const candidate of [matching, task.approvedHead, task.branch, 'HEAD']) {
-          if (!candidate) continue
-          const commit = await git(folder, ['rev-parse', '--verify', `${candidate}^{commit}`])
-          if (commit.code === 0) { ancestry = commit.stdout.trim(); break }
-        }
-      }
-      const baseResult = comparison ? undefined : await git(folder, ['merge-base', ancestry, stored])
-      const base = comparison ?? (baseResult?.code === 0 ? baseResult.stdout.trim() : '')
+      // Trees have no ancestry. A later squash may repeat the reviewed tree.
+      // Use the immutable start directly. Older tasks only have a base ref,
+      // so their fallback uses task ancestry, never a repository-wide tree match.
+      const ancestry = name === 'What the reviewer saw' ? task.approvedHead ?? task.branch : ref
+      const baseResult = comparison || start ? undefined : ancestry ? await git(folder, ['merge-base', ancestry, stored]) : undefined
+      const base = comparison ?? (start || (baseResult?.code === 0 ? baseResult.stdout.trim() : ''))
       if (!base) throw new Error('The comparison commit is no longer available in this repository.')
-      version.comparedWith = comparison ? 'What the reviewer saw' : `Task base ${base.slice(0, 12)} (merge base with ${stored})`
+      version.comparedWith = comparison ? 'What the reviewer saw' : `Task starting commit ${base.slice(0, 12)}`
       const result = await gitTaskDiff(folder, MOST_DIFF, { base, head: ref })
       version.files = result.files
       version.omitted = result.omitted
@@ -1091,8 +1083,8 @@ export async function gitTaskVersions(task: Task, projectFolder?: string): Promi
   let merged: TaskDiffVersion
   try {
     if (!task.pr) throw new Error('This task has no pull request yet.')
-    const result = await run(ghBinary(), ['pr', 'view', task.pr, '--json', 'state,headRefOid'], tmpdir(), NETWORK_MS)
-    if (result.code !== 0) throw failure(result, 'GitHub could not read the merged version.')
+    const result = await run(ghBinary(), ['pr', 'view', task.pr, '--json', 'state,headRefOid'], tmpdir(), 1_500)
+    if (result.code !== 0) throw new Error('GitHub could not read the merged version: ' + failure(result, 'The request timed out or GitHub is unavailable.').message)
     const pr = JSON.parse(result.stdout) as { state: string; headRefOid: string }
     if (pr.state !== 'MERGED') throw new Error('The pull request has not been merged yet.')
     merged = await read('What was merged', pr.headRefOid)
