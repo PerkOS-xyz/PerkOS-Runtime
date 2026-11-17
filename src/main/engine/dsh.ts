@@ -237,6 +237,11 @@ export class DshKernel {
     return handle.agent
   }
 
+  /** Deliver a person's note at the agent's next step boundary. */
+  steer(agent: Agent, text: string): void {
+    agent.steer(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+  }
+
   /**
    * Run one turn: the message, every step and tool call it leads to, until the agent is idle.
    * @param agent - from `open`.

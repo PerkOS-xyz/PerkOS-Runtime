@@ -1,3 +1,4 @@
+import { readTheme, hueColor } from '../theme'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject } from 'react-force-graph-2d'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
@@ -27,10 +28,8 @@ interface Item {
 type Node = NodeObject<Item>
 type Link = LinkObject<Node, { kind: 'category' | 'note' | 'hub' }>
 
-const EMBER = '#ff6a2b'
 const idOf = (end: string | number | Node | undefined): string => (typeof end === 'object' && end !== null ? String(end.id) : String(end))
 const radius = (node: Item): number => node.kind === 'center' ? 15 : node.kind === 'hub' ? 8 : node.kind === 'category' ? 4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1 : 2.4
-const color = (node: Item, alpha = 1): string => `hsla(${node.hue ?? 24}, 72%, 64%, ${alpha})`
 
 /** The notes of one scope as category spokes and note leaves around a center. */
 function spokes(source: BrainScope, center: string, items: Item[], links: Link[], small: boolean): void {
@@ -139,19 +138,21 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     if (shown) fit(300)
   }, [size, shown, fit])
 
+  const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const x = node.x ?? 0
     const y = node.y ?? 0
     const r = radius(node)
+    const color = (alpha = 1) => hueColor(node.hue ?? theme('--knowledge-default-hue'), theme('--knowledge-category-sl'), alpha)
     ctx.save()
     ctx.globalAlpha = lit(String(node.id)) ? 1 : 0.12
     if (node.kind === 'center') {
-      ctx.shadowColor = EMBER
+      ctx.shadowColor = theme('--ember')
       ctx.shadowBlur = 30
       if (center.scope.kind === 'global' && face !== undefined) {
         ctx.beginPath()
         ctx.arc(x, y, r * 0.9, 0, Math.PI * 2)
-        ctx.fillStyle = 'rgba(236, 27, 105, 0.16)'
+        ctx.fillStyle = theme('--sparky-16')
         ctx.fill()
         ctx.shadowBlur = 0
         ctx.drawImage(face, x - r * 1.25, y - r * 1.25, r * 2.5, r * 2.5)
@@ -163,13 +164,13 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
         ctx.lineTo(x - r, y)
         ctx.closePath()
         const gradient = ctx.createLinearGradient(x - r, y - r, x + r, y + r)
-        gradient.addColorStop(0, '#ffb27a')
-        gradient.addColorStop(1, EMBER)
+        gradient.addColorStop(0, theme('--ember-soft'))
+        gradient.addColorStop(1, theme('--ember'))
         ctx.fillStyle = gradient
         ctx.fill()
       }
     } else if (node.kind === 'hub') {
-      ctx.shadowColor = EMBER
+      ctx.shadowColor = theme('--ember')
       ctx.shadowBlur = hover === node.id ? 18 : 8
       ctx.beginPath()
       ctx.moveTo(x, y - r)
@@ -177,19 +178,19 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
       ctx.lineTo(x, y + r)
       ctx.lineTo(x - r, y)
       ctx.closePath()
-      ctx.fillStyle = EMBER
+      ctx.fillStyle = theme('--ember')
       ctx.fill()
     } else if (node.kind === 'category') {
-      ctx.shadowColor = color(node)
+      ctx.shadowColor = color()
       ctx.shadowBlur = hover === node.id ? 20 : 10
       ctx.beginPath()
       ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fillStyle = color(node, 0.9)
+      ctx.fillStyle = color(0.9)
       ctx.fill()
     } else {
       ctx.beginPath()
       ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fillStyle = color(node, hover === node.id ? 1 : 0.72)
+      ctx.fillStyle = color(hover === node.id ? 1 : 0.72)
       ctx.fill()
     }
     ctx.shadowBlur = 0
@@ -207,13 +208,13 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
       const top = node.kind === 'center' ? y + r + 4 / scale : y
       ctx.lineJoin = 'round'
       ctx.lineWidth = 3.2 / scale
-      ctx.strokeStyle = 'rgba(13, 10, 9, 0.92)'
+      ctx.strokeStyle = theme('--graph-label-outline')
       ctx.strokeText(short, at, top)
-      ctx.fillStyle = node.kind === 'category' ? color(node) : node.kind === 'note' ? '#e9dcd2' : '#ffe2cc'
+      ctx.fillStyle = node.kind === 'category' ? color() : node.kind === 'note' ? theme('--graph-text') : theme('--graph-brain-text')
       ctx.fillText(short, at, top)
     }
     ctx.restore()
-  }, [lit, hover, face, center.scope.kind])
+  }, [lit, hover, face, center.scope.kind, theme])
 
   return (
     <div className="brain" ref={box} data-shown={shown}>
@@ -222,7 +223,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
         width={size.width}
         height={size.height}
         graphData={data}
-        backgroundColor="rgba(0,0,0,0)"
+        backgroundColor={theme('--transparent')}
         nodeId="id"
         nodeLabel={node => (node.kind === 'note' ? [node.label, node.excerpt ?? ''].filter(Boolean).join('\n') : '')}
         nodeCanvasObject={draw}
@@ -232,7 +233,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
           ctx.fillStyle = paint
           ctx.fill()
         }}
-        linkColor={link => (lit(idOf(link.target)) && (hover !== undefined || focus !== undefined) ? 'rgba(255, 196, 160, 0.4)' : 'rgba(255, 196, 160, 0.1)')}
+        linkColor={link => (lit(idOf(link.target)) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-40') : theme('--line-ink-10'))}
         linkWidth={link => (link.kind === 'hub' ? 1.1 : 0.7)}
         linkLineDash={link => (link.kind === 'hub' ? [3, 3] : null)}
         onNodeHover={node => setHover(node === null || node.kind === 'center' ? undefined : String(node.id))}

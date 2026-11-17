@@ -91,7 +91,13 @@ export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
 
 export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
   const { project, business, task } = input
-  return [
+  const notes = (task.notes ?? []).filter(note => note.state === 'queued').map(note => ({
+    name: 'Notes from the person while you worked',
+    priority: 1,
+    required: true,
+    text: `Notes from the person while you worked\n${note.author} (${new Date(note.at).toISOString()})\n${note.text}`,
+  }))
+  return notes.concat([
     `You are working on a task in the project "${project.name}" for ${business}.`,
     project.goal === '' ? '' : `Project goal: ${project.goal}`,
     `Your task: ${task.name}`,
@@ -110,7 +116,7 @@ export function workContext(input: { project: Project; business: string; task: T
     priority: i === 7 ? 4 : i === 6 ? 2 : i < 2 ? 3 : 1,
     required: i >= 2 && i !== 6 && i !== 7,
     text,
-  })).filter(part => part.text !== '')
+  })).filter(part => part.text !== ''))
 }
 
 /** Auxiliary turns put their command first, context in the middle, and response format last. */
@@ -1262,6 +1268,29 @@ export class Work extends Service {
     return result
   }
 
+  /** The owner keeps each note on the shared task and delivers it to its builder. */
+  async addNote(taskId: string, text: string, by: Initiator = { kind: 'person' }, restart = false): Promise<void> {
+    const task = this.ctx.projects.task(taskId)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (text.trim() === '') throw new Error('Write a note for the agent.')
+    const note = { id: randomUUID(), text: text.trim().slice(0, 4000), author: initiatorText(by), at: Date.now(), state: 'queued' as const }
+    this.ctx.projects.record(taskId, { notes: [...(task.notes ?? []), note] })
+    this.ctx.get('log')?.write('info', 'task.note', { taskId, projectId: task.projectId, by, data: { noteId: note.id, text: note.text } })
+    if (restart) {
+      this.stop(taskId, by)
+      while (this.runs.has(taskId)) await new Promise(resolve => setTimeout(resolve, 20))
+      this.start(taskId, by)
+      return
+    }
+    const run = this.runs.get(taskId)
+    const delivered = run !== undefined && !run.controller.signal.aborted && await this.ctx.get('engine')?.steer(`task-${taskId}`, `Note from ${note.author} while you worked:\n${note.text}`) === true
+    const current = this.ctx.projects.task(taskId)!
+    if (delivered) {
+      this.ctx.projects.record(taskId, { notes: current.notes?.map(item => item.id === note.id ? { ...item, state: 'delivered' } : item) })
+      this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId: note.id } })
+    }
+  }
+
   /**
    * Return the work to its builder with a note, and have it done again.
    * @param by - who sends it back; the builder is told, and the person's own send back starts the reviewer's rounds again.
@@ -1424,7 +1453,10 @@ export class Work extends Service {
       const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
       const extraAllow = [...(project.allow ?? []), ...checkCmds]
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
-      const context = workContext({ project, business, task, agent, knowledge, shots: folder !== undefined && await hasShotScript(folder), ...(folder === undefined ? {} : { folder }) })
+      const shots = folder !== undefined && await hasShotScript(folder)
+      const promptTask = this.ctx.projects.task(taskId) ?? task
+      const context = workContext({ project, business, task: promptTask, agent, knowledge, shots, ...(folder === undefined ? {} : { folder }) })
+      const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
         this.movement(run, run.state.activity ?? THINKING)
@@ -1434,6 +1466,11 @@ export class Work extends Service {
         this.movement(run, activity)
         this.push(true)
       }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }), context, taskId)
+      const noted = this.ctx.projects.task(taskId)
+      if (noted?.notes !== undefined) {
+        this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
+        for (const noteId of included) this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId, via: 'prompt' } })
+      }
       if (this.ctx.projects.task(taskId)?.status === 'Done') return
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       // A merge of the latest main the app left open for this run is recorded now, before the checks and the review.
