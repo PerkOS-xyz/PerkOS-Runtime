@@ -31,21 +31,8 @@
   --code-number: #ffc27a;
   --code-name: #8fc4ff;
   --code-type: #ffd479;
+  --code-search-match: rgba(255, 196, 80, 0.3);
   color-scheme: dark;
-}
-
-/* Code and diff colors for a light theme; the app has only the dark one today. */
-:root[data-theme='light'] {
-  --diff-add: #1f7a46;
-  --diff-add-bg: rgba(31, 122, 70, 0.1);
-  --diff-remove: #b3321f;
-  --diff-remove-bg: rgba(179, 50, 31, 0.1);
-  --diff-hunk: #7a3fc4;
-  --code-keyword: #7a3fc4;
-  --code-string: #1f7a46;
-  --code-number: #a8590c;
-  --code-name: #1f62b3;
-  --code-type: #8a6a00;
 }
 
 * { box-sizing: border-box; }
@@ -925,7 +912,9 @@ button { cursor: pointer; }
 .code-frame { min-width: 0; margin: 0 0 12px; }
 .code-view { max-height: 360px; display: flex; flex-direction: column; overflow: hidden; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); }
 .code-view .cm-editor { max-height: 360px; min-height: 0; }
-.git-changes .code-view { max-height: none; }
+.git-changes .code-frame { flex: 1; min-height: 0; margin: 0; display: flex; flex-direction: column; }
+.git-changes .code-view { flex: 1; min-height: 0; max-height: none; }
+.git-changes .code-view .cm-editor { max-height: none; flex: 1; min-height: 0; }
 .review-actions.merge-wait > span { display: inline-flex; align-items: center; gap: 7px; }
 .review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
 .board-card-waits { font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--text); }

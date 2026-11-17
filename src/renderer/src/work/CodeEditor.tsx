@@ -7,10 +7,10 @@ import { markdown } from '@codemirror/lang-markdown'
 import { python } from '@codemirror/lang-python'
 import { HighlightStyle, syntaxHighlighting, type LanguageSupport } from '@codemirror/language'
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
-import { EditorState, RangeSetBuilder, type Extension } from '@codemirror/state'
+import { EditorState, RangeSetBuilder, Text, type Extension } from '@codemirror/state'
 import { Decoration, EditorView, drawSelection, keymap, lineNumbers } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { LONG_LINE, lineMarks, type CodeMark } from './code-marks'
 
 /** The language of a file by its extension, if the view knows it. */
@@ -51,22 +51,25 @@ const theme = EditorView.theme({
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--line-strong)' },
   '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)', borderColor: 'var(--line)' },
   '.cm-panels input, .cm-panels button': { font: 'inherit', color: 'var(--text)' },
-  '.cm-searchMatch': { backgroundColor: 'rgba(255, 196, 80, 0.3)' },
+  '.cm-searchMatch': { backgroundColor: 'var(--code-search-match)' },
   '.cm-line[data-line="add"]': { color: 'var(--diff-add)', backgroundColor: 'var(--diff-add-bg)' },
   '.cm-line[data-line="remove"]': { color: 'var(--diff-remove)', backgroundColor: 'var(--diff-remove-bg)' },
   '.cm-line[data-line="hunk"]': { color: 'var(--diff-hunk)' },
   '.cm-line[data-line="file"]': { color: 'var(--text)', fontWeight: '600' },
 })
 
-function marked(marksByLine: CodeMark[]): Extension {
-  return EditorView.decorations.of(view => {
-    const builder = new RangeSetBuilder<Decoration>()
-    for (let number = 1; number <= view.state.doc.lines && number <= marksByLine.length; number++) {
-      const mark = marksByLine[number - 1]
-      if (mark) builder.add(view.state.doc.line(number).from, view.state.doc.line(number).from, Decoration.line({ attributes: { 'data-line': mark } }))
-    }
-    return builder.finish()
-  })
+/** Line decorations built once for a content, not on every view update. */
+function marked(marksByLine: CodeMark[], doc: Text): Extension {
+  const builder = new RangeSetBuilder<Decoration>()
+  const decorations: Partial<Record<CodeMark, Decoration>> = {}
+  for (let number = 1; number <= doc.lines && number <= marksByLine.length; number++) {
+    const mark = marksByLine[number - 1]
+    if (!mark) continue
+    const decoration = (decorations[mark] ??= Decoration.line({ attributes: { 'data-line': mark } }))
+    const from = doc.line(number).from
+    builder.add(from, from, decoration)
+  }
+  return EditorView.decorations.of(builder.finish())
 }
 
 export interface CodeEditorProps {
@@ -83,24 +86,27 @@ export interface CodeEditorProps {
 /** A read only CodeMirror view of a file or a diff. */
 export default function CodeEditor({ text, path, diff, changedLines, label }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null)
+  const changedKey = changedLines?.join(',')
+  const marks = useMemo(() => lineMarks(text, diff ?? false, changedLines), [text, diff, changedKey]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!host.current) return
     // A very long line (a minified file) is shown plain, so the view stays smooth.
     const plain = text.split('\n').some(line => line.length > LONG_LINE)
     const language = plain || diff ? undefined : languageFor(path)
+    const doc = Text.of(text.split('\n'))
     const view = new EditorView({
       parent: host.current,
       state: EditorState.create({
-        doc: text,
+        doc,
         extensions: [
           EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }),
           lineNumbers(), drawSelection(), search({ top: true }), highlightSelectionMatches(), keymap.of(searchKeymap),
-          theme, syntaxHighlighting(colors), marked(lineMarks(text, diff ?? false, changedLines)),
+          theme, syntaxHighlighting(colors), marked(marks, doc),
           ...(language ? [language] : []),
         ],
       }),
     })
     return () => view.destroy()
-  }, [text, path, diff, changedLines])
+  }, [text, path, diff, marks])
   return <div ref={host} className="code-view" role="region" aria-label={label} />
 }
