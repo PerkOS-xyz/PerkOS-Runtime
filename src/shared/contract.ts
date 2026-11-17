@@ -857,7 +857,7 @@ export interface UsageReport {
  * `act`: also talk to the agents, approve or send back their work, and make tasks. Neither changes who the agents
  * are, what they can reach, or opens a terminal: that is done on a computer.
  */
-export type DeviceScope = 'view' | 'act'
+export type DeviceScope = 'view' | 'act' | 'coordinate'
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {

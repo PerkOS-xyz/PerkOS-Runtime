@@ -6,7 +6,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
-import { waitingFor, waitersOf } from '../../../shared/tasks'
+import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
@@ -247,6 +247,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
   const [choice, setChoice] = useState(task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
   const [parents, setParents] = useState<string[]>(task?.parents ?? [])
+  const [parentText, setParentText] = useState((task?.parents ?? []).map(id => tasks.find(each => each.id === id)?.code ?? '').filter(Boolean).join(', '))
+  const [parentError, setParentError] = useState<string>()
   const [priority, setPriority] = useState<TaskPriority>(task?.priority ?? 'Medium')
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
@@ -257,19 +259,26 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const crew = crewOf(crews, chosen)
   // A computer without an agent: Sparky there picks one when the task starts.
   const sparkyPicks = ownerNode !== '' && agentId === ''
-  // A task cannot wait for one that waits for it.
-  const waiters = task === undefined ? new Set<string>() : waitersOf(tasks, task.id)
   const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
   const waitNames = waits.map(each => each.code ?? each.name).join(', ')
-  const choices = tasks.filter(each => each.id !== task?.id && !parents.includes(each.id) && !waiters.has(each.id))
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
-  const sameParents = parents.length === (task?.parents ?? []).length && parents.every(id => task?.parents?.includes(id) === true)
-  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column, ...(sameParents ? {} : { parents }) }
+  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
+  const commitParents = (): string[] | undefined => {
+    try {
+      const resolved = resolveTaskParents(parentText, tasks.filter(each => each.projectId === projectId), task?.id)
+      setParents(resolved)
+      setParentError(undefined)
+      return resolved
+    } catch (failure) {
+      setParentError(reason(failure))
+      return undefined
+    }
+  }
   /** How a value of a field changed on two computers reads. */
   const show = (conflict: TaskConflict, value: unknown): string => {
     if (value === null || value === undefined || value === '') return 'Empty'
@@ -281,15 +290,20 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const save = (): void => {
     setError(undefined)
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
+    const resolved = commitParents()
+    if (resolved === undefined) return
+    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, { ...fields, parents: resolved })
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   /** Save what the dialog shows, then hand the task to its agent. */
   const start = (): void => {
     setError(undefined)
-    const startFields = { ...fields, status: waits.length > 0 ? 'Backlog' as const : column }
+    const resolved = commitParents()
+    if (resolved === undefined) return
+    const blocked = (waitingFor([{ id: '', name, status: column, parents: resolved }, ...tasks]).get('') ?? []).length > 0
+    const startFields = { ...fields, parents: resolved, status: blocked ? 'Backlog' as const : column }
     const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
-    saving.then(saved => waits.length > 0 ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
+    saving.then(saved => blocked ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const act = (action: Promise<unknown>): void => {
     setError(undefined)
@@ -361,7 +375,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
         </div>
         {task !== undefined && ['Predecessors', 'Successors'].map(label => {
-          const related = tasks.filter(each => label === 'Predecessors' ? task.parents?.includes(each.id) : each.parents?.includes(task.id))
+          const related = label === 'Predecessors' ? parents.flatMap(id => tasks.find(each => each.id === id) ?? []) : tasks.filter(each => each.parents?.includes(task.id))
           return related.length === 0 ? null : (
           <div className="field" key={label}><strong>{label}</strong>
             <div className="task-parents">{related.map(each => (
@@ -369,27 +383,25 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             ))}</div>
           </div>
         )})}
-        {(parents.length > 0 || choices.length > 0) && (
-          <div className="field">
-            <label htmlFor="task-parents">Waits for</label>
-            <div className="task-parents">
-              {parents.map(id => {
-                const parent = tasks.find(each => each.id === id)
-                if (parent === undefined) return null
-                return (
-                  <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)}
-                    onRemove={() => setParents(list => list.filter(each => each !== id))} />
-                )
-              })}
-              {choices.length > 0 && (
-                <select id="task-parents" value="" onChange={event => { const id = event.target.value; if (id !== '') setParents(list => [...list, id]) }}>
-                  <option value="">{parents.length === 0 ? 'Any time' : 'And after…'}</option>
-                  {choices.map(each => <option key={each.id} value={each.id}>{each.code} {each.name}</option>)}
-                </select>
-              )}
-            </div>
+        <div className="field">
+          <label htmlFor="task-parents">Blocked by <span className="field-hint">(optional)</span></label>
+          <input id="task-parents" value={parentText} placeholder="TASK-41, TASK-42" aria-invalid={parentError !== undefined} aria-describedby={parentError ? 'task-parents-error' : undefined}
+            onChange={event => setParentText(event.target.value)} onBlur={() => { commitParents() }}
+            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitParents() } }} />
+          {parentError && <p id="task-parents-error" className="error-line" role="alert">{parentError}</p>}
+          <div className="task-parents">
+            {parents.map(id => {
+              const parent = tasks.find(each => each.id === id)
+              if (parent === undefined) return null
+              return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={() => {
+                const rest = parents.filter(each => each !== id)
+                setParents(rest)
+                setParentText(rest.map(each => tasks.find(item => item.id === each)?.code ?? '').join(', '))
+                setParentError(undefined)
+              }} />
+            })}
           </div>
-        )}
+        </div>
         <div className="task-row">
           <div className="field">
             <label id="task-priority-label">Priority</label>

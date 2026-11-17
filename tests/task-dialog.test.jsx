@@ -12,7 +12,7 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   const create = vi.fn(async fields => ({ ...fields, id: 'child' }))
   const start = vi.fn(async () => {})
   window.perkos = { tasks: { create, start } }
-  const parent = { id: 'parent', code: 'TASK-37', name: 'First', status }
+  const parent = { id: 'parent', code: 'TASK-37', name: 'First', projectId: 'project', status }
   const crews = [{ nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false, agents: [] }]
   const node = document.createElement('div')
   root = createRoot(node)
@@ -24,9 +24,10 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   })
   const wait = node.querySelector('#task-parents')
   await act(async () => {
-    wait.value = 'parent'
-    wait.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(wait, 'TASK-37')
+    wait.dispatchEvent(new Event('input', { bubbles: true }))
   })
+  await act(async () => wait.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
   const select = [...node.querySelectorAll('select')].find(each => [...each.options].some(option => option.value === 'here|'))
   await act(async () => {
     select.value = 'here|'
@@ -38,4 +39,97 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   await act(async () => button.click())
   expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }))
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
+})
+
+
+const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
+async function mount(task, tasks = board) {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
+  const update = vi.fn(async (id, fields) => ({ id, ...fields }))
+  const onClose = vi.fn()
+  window.perkos = { tasks: { create, update } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={[]} onClose={onClose} />))
+  return { node, create, update, onClose }
+}
+async function type(node, selector, text) {
+  const input = node.querySelector(selector)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+async function submit(node) {
+  await act(async () => node.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+}
+it.each([
+  ['TASK-41', ['41']], ['TASK-41, TASK-42', ['41', '42']],
+  ['41 42 45', ['41', '42', '45']], ['41', ['41']], ['task-41', ['41']],
+  ['42, 41 42', ['42', '41']], ['', []],
+])('resolves %s on confirmation', async (text, ids) => {
+  const { node, create } = await mount()
+  await type(node, '#task-name', 'After')
+  await type(node, '#task-parents', text)
+  expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
+  await submit(node)
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }))
+})
+it('typing TASK-41 creates no partial chips; Enter resolves only the complete number', async () => {
+  const { node, create } = await mount()
+  for (const text of ['T', 'TASK-', 'TASK-4', 'TASK-41']) {
+    await type(node, '#task-parents', text)
+    expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
+  }
+  await act(async () => node.querySelector('#task-parents').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
+  expect([...node.querySelectorAll('.parent-chip-link')].map(n => n.textContent)).toEqual(['TASK-41 Title 41'])
+  expect(create).not.toHaveBeenCalled()
+})
+it.each([
+  ['99', 'TASK-99 does not exist in this project.'],
+  ['50', 'TASK-50 cannot be blocked by itself.'],
+  ['51', 'TASK-51 would create a cycle.'],
+  ['52', 'TASK-52 would create a cycle.'],
+])('refuses %s without saving', async (text, error) => {
+  const task = { id: '50', code: 'TASK-50', name: 'Editing', projectId: 'project', status: 'Backlog' }
+  const { node, update, onClose } = await mount(task, [...board, task,
+    { ...task, id: '51', code: 'TASK-51', parents: ['50'] },
+    { ...task, id: '52', code: 'TASK-52', parents: ['51'] },
+  ])
+  await type(node, '#task-parents', '41 ' + text)
+  await submit(node)
+  expect(node.querySelector('#task-parents-error').textContent).toBe(error)
+  expect(update).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+})
+it.each([false, true])('removes one chip and preserves the rest (editing: %s)', async editing => {
+  const task = editing ? { ...board[0], id: 'child', name: 'Child', parents: ['41', '42'] } : undefined
+  const { node, create, update } = await mount(task)
+  if (!editing) {
+    await type(node, '#task-name', 'Child')
+    await type(node, '#task-parents', '41 42 45')
+    await act(async () => node.querySelector('#task-parents').dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
+  }
+  await act(async () => node.querySelector('[aria-label="Stop waiting for Title 41"]').click())
+  expect(node.querySelector('#task-parents').value).toBe(editing ? 'TASK-42' : 'TASK-42, TASK-45')
+  if (editing) {
+    const line = [...node.querySelectorAll('.field')].find(n => n.querySelector('strong')?.textContent === 'Predecessors')
+    expect(line.textContent).toContain('TASK-42')
+    expect(line.textContent).not.toContain('TASK-41')
+  }
+  await submit(node)
+  expect((editing ? update.mock.calls[0][1] : create.mock.calls[0][0]).parents).toEqual(editing ? ['42'] : ['42', '45'])
+})
+
+
+it.each(['99', '60'])('rejects an unknown or other-project number on a new task: %s', async text => {
+  const { node, create, onClose } = await mount(undefined, [...board, { ...board[0], id: '60', code: 'TASK-60', projectId: 'elsewhere' }])
+  await type(node, '#task-name', 'New task')
+  await type(node, '#task-parents', '41 ' + text)
+  await submit(node)
+  expect(node.querySelector('#task-parents-error').textContent).toBe('TASK-' + text + ' does not exist in this project.')
+  expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
+  expect(create).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
 })

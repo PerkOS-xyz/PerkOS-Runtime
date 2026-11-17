@@ -4,6 +4,22 @@
  */
 import type { Task } from './contract'
 
+/** Resolve the complete list atomically, never a prefix while typing. */
+export function resolveTaskParents(text: string, board: readonly Pick<Task, 'id' | 'code' | 'parents'>[], taskId?: string): string[] {
+  const waiters = taskId === undefined ? new Set<string>() : waitersOf(board, taskId)
+  const parents: string[] = []
+  for (const token of text.split(/[,\s]+/).filter(Boolean)) {
+    const number = /^(?:TASK-)?(\d+)$/i.exec(token)?.[1]
+    const code = number === undefined ? token : `TASK-${number}`
+    const parent = number === undefined ? undefined : board.find(each => each.code?.toUpperCase() === code)
+    if (parent === undefined) throw new Error(`${code} does not exist in this project.`)
+    if (parent.id === taskId) throw new Error(`${code} cannot be blocked by itself.`)
+    if (waiters.has(parent.id)) throw new Error(`${code} would create a cycle.`)
+    if (!parents.includes(parent.id)) parents.push(parent.id)
+  }
+  return parents
+}
+
 /**
  * @param board - a project's board.
  * @returns for each task, the tasks it waits for that are not Done yet. A task deleted since does not hold anything up.
