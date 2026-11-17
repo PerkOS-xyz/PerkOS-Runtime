@@ -219,6 +219,7 @@ export class Work extends Service {
   private readonly pullRequests: PullRequests
   private readonly activity = new ActivityThrottle((taskId, value) => this.ctx.emit('work/activity', taskId, value?.text, value === undefined ? 0 : Date.now() - value.at))
   private readonly merging = new Set<string>()
+  private disposed = false
   /** Merges on this computer, one after another: two at once move the default branch under each other. */
   private mergeLine: Promise<unknown> = Promise.resolve()
   readonly github: typeof hostGithub
@@ -234,7 +235,10 @@ export class Work extends Service {
 
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
-    ctx.effect(() => () => this.activity.dispose())
+    ctx.effect(() => () => {
+      this.disposed = true
+      this.activity.dispose()
+    })
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
     // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
@@ -1017,6 +1021,7 @@ export class Work extends Service {
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
             }
           } catch (error) {
+            if (this.disposed) return
             this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
             this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
           } finally { this.merging.delete(task.id) } })()
