@@ -139,11 +139,7 @@ async function failedTestFiles(folder: string, output: string, base?: string): P
   if (!files.length) return undefined
   const changed = await changedFiles(folder, base)
   if (!changed) return undefined
-  const own = files.filter(file => changed.has(file))
-  // Partial output cannot establish that every failed file was untouched.
-  const count = /Test Files\s+(\d+) failed/.exec(output)
-  if (!own.length && count && Number(count[1]) !== files.length) return undefined
-  return { own, untouched: files.filter(file => !changed.has(file)) }
+  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
 }
 
 async function changedFiles(folder: string, base?: string): Promise<Set<string> | undefined> {
@@ -194,6 +190,7 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.projectRoot - the project's folder.
  * @param options.full - the project has Full access: any check runs; otherwise only build and test commands do.
  * @param options.signal - stops the check running and the ones after it.
+ * @param options.base - compares a prepared merge against this commit when supplied.
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
@@ -220,11 +217,15 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const suiteNote = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
     if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
       failedFiles = await failedTestFiles(folder, result.output, base)
-      if (result.timedOut && !failedFiles?.own.length) failedFiles = undefined
+      // A truncated failure summary must never turn a partial retry into a pass.
+      const count = /Test Files\s+(\d+) failed/.exec(result.output)
+      const complete = !count || Number(count[1]) === failedFiles?.untouched.length
+      // Merge routing can defer failures only when every failed file is accounted for.
+      if (base !== undefined && !failedFiles?.own.length && (result.timedOut || !complete)) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
         const command = await fileCommand(folder, check.command)
-        if (!failedFiles.own.length && !result.timedOut && command) {
+        if (!failedFiles.own.length && !result.timedOut && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           result = await runShell({ command: `${command} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
           prefix += result.code === 0 && !result.timedOut

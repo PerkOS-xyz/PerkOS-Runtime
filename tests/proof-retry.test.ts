@@ -209,3 +209,13 @@ it('routes a merge failure in a changed file to repair', async () => {
   expect(reviewExit(notice).kind).toBe('send back')
   expect(waitingToRetry).not.toHaveBeenCalled()
 })
+
+it.each(['No test files found', 'FAIL tests/quiet.test.ts\nTest Files 2 failed'])('keeps the existing merge failure route for incomplete attribution: %s', async output => {
+  const { project, task, review, stillApproved, github } = failingMerge('tests/quiet.test.ts')
+  vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
+  const waitingToRetry = vi.fn()
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
+  expect(notice).toBe('Waiting for you: checks: Tests')
+  expect(reviewExit(notice).kind).toBe('send back')
+  expect(waitingToRetry).not.toHaveBeenCalled()
+})

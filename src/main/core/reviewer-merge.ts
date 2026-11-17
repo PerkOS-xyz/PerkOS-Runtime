@@ -204,9 +204,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
         const names = new Set(details.flatMap(files => files?.untouched ?? []))
         throw new UntouchedMergeFailures(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
       }
-      const labels = failed.map(check => check.label).join(', ')
-      const own = details.some(files => files && files.own.length > 0)
-      wait(`checks: ${own ? labels : `unclassified failures in ${labels}`}`)
+      wait(`checks: ${failed.map(check => check.label).join(', ')}`)
     }
     if ((await git(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
     // Never merge a different head, or knowingly merge against a newer base.
