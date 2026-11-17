@@ -23,6 +23,7 @@ import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
 import { heldSubprocess } from './held-subprocess'
+import { sessionBash } from './session-bash'
 
 export type { EngineRoute }
 
@@ -165,7 +166,9 @@ export class DshKernel {
     for (const [name, config] of composition(home)) {
       const module = await import(name) as { default?: unknown }
       // The subprocess service is the engine's own with the app's rule for the environment put on every spawn.
-      const plugin = (name === SUBPROCESS ? heldSubprocess(noGitHub) : module.default ?? module) as Parameters<Context['plugin']>[0]
+      const plugin = (name === SUBPROCESS ? heldSubprocess(noGitHub)
+        : name === '@deepseek-ai/dsh-bash-sandbox' ? sessionBash(join(home, 'scratch'))
+        : module.default ?? module) as Parameters<Context['plugin']>[0]
       fibers.set(name, ctx.plugin(plugin, config))
     }
     const timeout = new Promise<never>((_, reject) => setTimeout(() => {

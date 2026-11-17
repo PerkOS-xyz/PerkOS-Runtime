@@ -62,6 +62,7 @@ export function App() {
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
+  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; version: number }>>({})
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -195,6 +196,15 @@ export function App() {
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
       switch (event.type) {
+        case 'work/notice':
+          setWorkNotices(previous => {
+            if (previous[event.projectId]?.text === event.text && !event.announce) return previous
+            const next = { ...previous }
+            if (event.text === undefined) delete next[event.projectId]
+            else next[event.projectId] = { text: event.text, version: (previous[event.projectId]?.version ?? 0) + 1 }
+            return next
+          })
+          break
         case 'bots':
           setBots(event.bots)
           return
@@ -720,6 +730,7 @@ export function App() {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
+        {Object.entries(workNotices).map(([id, notice]) => <div key={`${id}:${notice.version}`} className="notice" role="status">{notice.text}</div>)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}

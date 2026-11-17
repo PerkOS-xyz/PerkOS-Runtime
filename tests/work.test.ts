@@ -10,6 +10,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -148,6 +149,67 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.error).toBeUndefined()
     } finally { release?.(); await ctx.fiber.dispose() }
   })
+  it.each(['moved', 'conflicts', 'offline'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(repo, 'shared.txt'), 'original\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { task } = setup(ctx)
+      const item = task('First')
+      ctx.projects.setFolder(item.projectId, repo)
+      ctx.work.start(item.id)
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      const saved = ctx.projects.task(item.id)!
+      expect(saved.pr).toBeUndefined()
+      if (scenario === 'conflicts') {
+        writeFileSync(join(saved.worktree!, 'shared.txt'), 'task change\n')
+        git(saved.worktree!, 'commit', '-qam', 'Task change')
+      }
+      writeFileSync(join(repo, 'shared.txt'), 'main change\n')
+      git(repo, 'commit', '-qam', 'Main moved')
+      git(repo, 'push', '-q', 'origin', 'main')
+      const main = git(repo, 'rev-parse', 'HEAD')
+      if (scenario === 'offline') git(repo, 'remote', 'set-url', 'origin', join(dataDir, 'missing.git'))
+      let content = ''
+      let prompt = ''
+      let head = ''
+      reply = async function* (request) {
+        content = readFileSync(join(request.workspace!.folder, 'shared.txt'), 'utf8')
+        prompt = request.messages.at(-1)!.content
+        head = git(request.workspace!.folder, 'rev-parse', 'HEAD')
+        yield 'Finished'
+      }
+      ctx.work.sendBack(item.id, 'Try again')
+      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
+      expect(prompt).toContain('Try again')
+      if (scenario === 'moved') {
+        expect(head).toBe(main)
+        expect(content).toBe('main change\n')
+      } else if (scenario === 'conflicts') {
+        expect(content).toContain('<<<<<<<')
+        expect(prompt).toContain('shared.txt')
+        expect(prompt).toContain('conflict')
+      } else {
+        expect(content).toBe('original\n')
+        expect(head).not.toBe(main)
+        expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
+          expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
+        ])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  }, 30_000)
 
   it('isolates concurrent tasks and reuses a saved worktree when sent back', async () => {
     const repo = join(dataDir, 'repo')

@@ -44,6 +44,8 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
+  { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
+  { match: /^The reviewer ran out of time twice/, kind: 'person', reason: 'the reviewer ran out of time twice' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
   { match: /timed out|before the deadline/i, kind: 'retry', reason: 'the reviewer timed out' },
   { match: /^Review was interrupted/, kind: 'retry', reason: 'the review was interrupted' },
@@ -99,6 +101,8 @@ const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
 
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
+  'both reviewers ran out of time': 'Review it yourself or split the change.',
+  'the reviewer ran out of time twice': 'Review it yourself or split the change.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
@@ -132,7 +136,7 @@ export function noticeLine(notice: string, sparky = true): string {
   if (exit.kind === 'person') {
     // An unknown notice keeps its own words, without the app's "Waiting for you" prefix.
     // What the reviewer asks the person to look at is the cause: it keeps the reviewer's words.
-    if (exit.reason === 'the reviewer asks you to look') return `${sentenceCase(notice)}. ${PERSON_ACTIONS[exit.reason]}`
+    if (exit.reason === 'the reviewer asks you to look' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') return `${sentenceCase(notice)}. ${PERSON_ACTIONS[exit.reason]}`
     const cause = exit.reason === 'unknown' ? sentenceCase(notice.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '')) : sentenceCase(exit.reason)
     return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
   }
