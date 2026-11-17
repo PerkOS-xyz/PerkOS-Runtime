@@ -9,6 +9,9 @@ import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
+import { buildContext } from '../src/main/core/context-budget'
+import { workContext } from '../src/main/core/work'
+import { Log } from '../src/main/core/log'
 
 let dataDir: string
 let vault: string
@@ -57,6 +60,78 @@ describe('notes as Markdown files', () => {
 })
 
 describe('knowledge scopes', () => {
+  it('finds body matches, ranks the closest first, and falls back to the existing brief', () => {
+    expect(ctx.knowledge.relevant('quasar')).toBe('')
+    ctx.knowledge.write('global', { title: 'General', body: 'Deployment uses a server.' })
+    ctx.knowledge.write('global', { title: 'Procedure', body: 'Deployment rollback restores snapshots.' })
+    expect(ctx.knowledge.search('global', 'deployment rollback snapshots')[0]!.title).toBe('Procedure')
+    expect(ctx.knowledge.relevant('quasar')).toBe(ctx.knowledge.brief('global', 'What you know across every business (the global knowledge notes):'))
+    expect(ctx.knowledge.relevant('rollback')).toContain('Deployment rollback restores snapshots.')
+    // The fallback has the same ordering when SQLite lacks FTS5.
+    Reflect.set(ctx.knowledge, 'fts', false)
+    expect(ctx.knowledge.search('global', 'deployment rollback snapshots')[0]!.title).toBe('Procedure')
+  })
+
+  it('sends project and global body matches to task knowledge, cutting it before the request', async () => {
+    await ctx.plugin(Log, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Release' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Restore snapshots', prompt: 'Explain rollback.' })
+    const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'test', model: 'test', instructions: 'Keep instructions.' })
+    ctx.knowledge.write(`project:${project.id}`, { title: 'Local procedure', body: 'Rollback restores the project snapshot.' })
+    ctx.knowledge.write('global', { title: 'Company procedure', body: 'Rollback requires approval.' })
+    const knowledge = ctx.knowledge.relevant(`${task.name}\n${task.prompt}`, project.id)
+    const parts = workContext({ project, task, agent, business: 'Test', knowledge })
+    expect(parts.find(part => part.name === 'Knowledge')?.text).toContain('Rollback restores the project snapshot.')
+    expect(knowledge).toContain('Rollback requires approval.')
+    expect(knowledge.indexOf('Local procedure')).toBeLessThan(knowledge.indexOf('Company procedure'))
+    const fitted = buildContext([
+      { name: 'Instructions', priority: 0, required: true, text: agent.instructions },
+      { name: 'Request', priority: 1, required: true, text: task.prompt },
+      { name: 'Knowledge', priority: 4, text: knowledge.repeat(30) },
+    ], 200)
+    expect(fitted.slice(0, 2)).toEqual([agent.instructions, task.prompt])
+    expect(fitted[2]).toContain('Knowledge left out: 1.')
+    ctx.knowledge.journal(knowledge, { taskId: task.id })
+    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' })[0]!.data).toEqual({ titles: ['Company procedure', 'Local procedure'] })
+    ctx.knowledge.journal('Knowledge left out: 1.', { taskId: task.id })
+    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' })[1]!.data).toEqual({ titles: [] })
+  })
+
+  it('never sends secret notes or skipped folders, and follows edits, removal and startup', async () => {
+    const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
+    const path = join(vault, note.path)
+    expect(ctx.knowledge.search('global', 'snapshots')).toHaveLength(1)
+    writeFileSync(path, 'Rollback uses archives.\n')
+    ctx.emit('knowledge/changed', 'global')
+    expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('archives')).toEqual([{ title: 'Procedure' }])
+    await until(() => ctx.knowledge.search('global', 'archives').length === 1)
+    expect(ctx.knowledge.search('global', 'snapshots')).toEqual([])
+    writeFileSync(join(vault, 'Global', 'Private.md'), 'Rollback token: ' + 'ghp' + '_' + 'a'.repeat(36))
+    writeFileSync(join(vault, 'Global', 'Metadata.md'), '---\ntoken: ' + 'ghp' + '_' + 'a'.repeat(36) + '\n---\nRollback instructions')
+    mkdirSync(join(vault, 'Global', 'node_modules'), { recursive: true })
+    writeFileSync(join(vault, 'Global', 'node_modules', 'Hidden.md'), 'Rollback hidden answer')
+    expect(ctx.knowledge.relevant('rollback')).not.toMatch(/Private|Metadata|ghp_|Hidden/)
+    await ctx.fiber.dispose()
+    ctx = new Context()
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Knowledge, { dir: vault })
+    expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('archives')).toEqual([{ title: 'Procedure' }])
+    expect(ctx.knowledge.search('global', 'archives')[0]!.title).toBe('Procedure')
+    ctx.knowledge.remove('global', ctx.knowledge.search('global', 'archives')[0]!.id)
+    expect(ctx.knowledge.search('global', 'archives')).toEqual([])
+  })
+
+  it('caps matched bodies and does not repeat matched notes in the remaining list', () => {
+    ctx.knowledge.write('global', { title: 'Long procedure', body: 'Rollback ' + 'detail '.repeat(1000) + 'UNSENT END' })
+    const text = ctx.knowledge.relevant('rollback')
+    expect(text).toContain('### Notes · Long procedure\nRollback')
+    expect(text).not.toContain('UNSENT END')
+    expect(text.match(/Long procedure/g)).toHaveLength(1)
+  })
+
   it('has a global scope and one per project, each in its own folder made when first used', () => {
     const org = ctx.orgs.defaultOrg()
     const project = ctx.projects.create({ orgId: org.id, name: 'Launch day', goal: 'Open on Friday with the new menu.' })
@@ -89,7 +164,7 @@ describe('knowledge scopes', () => {
     ctx.knowledge.remove('global', note.id)
     expect(existsSync(join(vault, '.trash', 'Global', 'Team', 'Ana Ruiz.md'))).toBe(true)
     expect(ctx.knowledge.notes('global').map(each => each.title)).toEqual(['Ana Ruiz 2'])
-    expect(() => ctx.knowledge.write('global', { title: 'Keys', body: 'ghp_abcdefghijklmnopqrstuvwxyz0123456789' })).toThrow(/key, a token or a password/)
+    expect(() => ctx.knowledge.write('global', { title: 'Keys', body: 'ghp' + '_' + 'a'.repeat(36) })).toThrow(/key, a token or a password/)
   })
 
   it('reads notes made in Obsidian, and keeps finding a project folder renamed in Finder', () => {
@@ -156,5 +231,11 @@ describe('knowledge scopes', () => {
     await new Promise(resolve => setTimeout(resolve, 100))
     writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Written outside the app.\n')
     await until(() => changed.includes('global'))
+    const rows = ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('outside')
+    expect(rows).toEqual([{ title: 'From Obsidian' }])
+    changed.length = 0
+    writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Updated to mention galaxies.\n')
+    await until(() => changed.includes('global'))
+    expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('galaxies')).toEqual([{ title: 'From Obsidian' }])
   })
 })
