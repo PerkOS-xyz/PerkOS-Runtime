@@ -20,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type { EngineRoute } from '../core/runtime'
+import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
 import { heldSubprocess } from './held-subprocess'
 
@@ -137,6 +138,7 @@ export class DshKernel {
     private readonly credentials: EngineCredentials,
     private readonly llm: Fiber,
     private readonly compaction: Fiber,
+    private readonly spill: Fiber,
   ) {
     ctx.on('approval/request', async req => {
       const ask = this.askers.get(req.agent)
@@ -172,8 +174,9 @@ export class DshKernel {
     await Promise.race([Promise.all([...fibers.values()].map(async fiber => fiber.await())), timeout])
     const llm = fibers.get('@deepseek-ai/dsh-llm-pi-ai')
     const compaction = fibers.get('@deepseek-ai/dsh-compaction-basic')
-    if (llm === undefined || compaction === undefined) throw new Error('The agent engine is missing its model layer.')
-    return new DshKernel(ctx, credentials, llm, compaction)
+    const spill = fibers.get('@deepseek-ai/dsh-spill-policy')
+    if (llm === undefined || compaction === undefined || spill === undefined) throw new Error('The agent engine is missing its model layer or spill policy.')
+    return new DshKernel(ctx, credentials, llm, compaction, spill)
   }
 
   /** Register or refresh a route before a turn uses it. */
@@ -183,6 +186,8 @@ export class DshKernel {
     const same = known !== undefined && JSON.stringify({ ...known, apiKey: '' }) === JSON.stringify({ ...route, apiKey: '' })
     if (same) return
     this.routes.set(route.id, route)
+    // Cordis reapplies this plugin with the new limit and awaits its readiness.
+    await this.spill.update({ maxInlineTokens: inlineToolLimit([...this.routes.values()].map(each => each.contextWindow)) })
     const providers = Object.fromEntries([...this.routes.values()].map(each => [each.id, profileOf(each)]))
     await this.llm.update({ providers })
     // Small windows need headroom that fits them, or compaction refuses the model.
