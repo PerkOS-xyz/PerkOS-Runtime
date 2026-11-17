@@ -1,0 +1,79 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import type { BrowserWindow } from 'electron'
+import type { Task } from '../src/shared/contract'
+
+const show = vi.hoisted(() => vi.fn())
+vi.mock('electron', () => ({ Notification: class {
+  static isSupported() { return true }
+  on() {}
+  show = show
+} }))
+import { notifyWork } from '../src/main/notify'
+
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
+
+function fixture(tasks: Task[] = []) {
+  const callbacks = new Map<string, () => void>()
+  const board = vi.fn(() => tasks)
+  const ctx = {
+    projects: { list: () => [{ id: 'p', name: 'Project' }], board },
+    coordinator: { messages: () => [] },
+    nodes: { self: () => ({ id: 'local' }), list: () => [] },
+    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+  }
+  const send = vi.fn()
+  const ready = vi.fn()
+  const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send, on: ready, removeListener: vi.fn() } }
+  const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
+  return { board, send, callbacks, stop, ready }
+}
+
+it('does no board reads for a quiet minute and coalesces ten changes with a trailing call', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const f = fixture()
+  f.board.mockClear()
+  vi.advanceTimersByTime(60_000)
+  expect(f.board).not.toHaveBeenCalled()
+  for (let n = 0; n < 10; n++) {
+    f.callbacks.get('tasks/changed')!()
+    vi.advanceTimersByTime(20)
+  }
+  vi.advanceTimersByTime(500)
+  expect(f.board).toHaveBeenCalledTimes(1)
+  f.stop()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('does not resend unchanged notices and refreshes a reloaded window', () => {
+  vi.useFakeTimers()
+  const f = fixture()
+  f.callbacks.get('tasks/changed')!()
+  vi.advanceTimersByTime(500)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  f.ready.mock.calls[0]![1]()
+  expect(f.send).toHaveBeenCalledTimes(2)
+  f.stop()
+})
+
+it('reminds waiting projects on the clock without reading their boards', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  const task = { id: 't', projectId: 'p', name: 'Work', status: 'Review', priority: 'Medium', result: 'Done', createdAt: 0, updatedAt: 0 } as Task
+  const f = fixture([task])
+  expect(show).toHaveBeenCalledTimes(1)
+  f.board.mockClear()
+  vi.advanceTimersByTime(60_000)
+  const sends = f.send.mock.calls.length
+  f.callbacks.get('tasks/changed')!()
+  vi.advanceTimersByTime(500)
+  expect(f.send).toHaveBeenCalledTimes(sends)
+  f.board.mockClear()
+  vi.advanceTimersByTime(14 * 60_000)
+  expect(show).toHaveBeenCalledTimes(2)
+  expect(f.board).not.toHaveBeenCalled()
+  expect(f.send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ announce: true }))
+  f.stop()
+})
