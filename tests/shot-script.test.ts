@@ -6,6 +6,7 @@ it.each([
   { view: 'board', density: undefined, chat: 'closed' },
   { view: 'board', density: 'full', chat: 'closed' },
   { view: 'board', density: 'compact', chat: 'closed' },
+  { view: 'board-maximized', density: 'compact', chat: 'open' },
   { view: 'agents', density: undefined, chat: 'open' },
 ])('loads the $view fixture with density $density', async ({ view, density, chat }) => {
   const loadFile = vi.fn()
@@ -29,7 +30,8 @@ it.each([
   })
   await ready[0]!()
   const query = loadFile.mock.calls[0]![1].query
-  expect(query).toEqual({ shot: view, chat, team: 'closed', ...(density ? { density } : {}) })
+  const maximized = view === 'board-maximized'
+  expect(query).toEqual({ shot: maximized ? 'board' : view, chat, team: 'closed', ...(density ? { density } : {}), ...(maximized ? { maximized: 'true' } : {}) })
   expect(Object.hasOwn(query, 'density')).toBe(density !== undefined)
   expect(executeJavaScript).toHaveBeenCalledTimes(1)
   expect(exit).toHaveBeenCalledWith(0)
