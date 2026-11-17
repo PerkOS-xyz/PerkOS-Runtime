@@ -1,0 +1,68 @@
+import type { Bot, Task, Project, CoordinationMessage } from '../shared/contract'
+import { Coordinator } from './client'
+
+const string = { type: 'string' }
+const strings = { type: 'array', items: string }
+const taskFields = { name: string, prompt: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
+function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
+  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
+}
+export const tools = [
+  tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
+  tool('list_projects', 'List project IDs and names.'),
+  tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
+  tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
+  tool('task_create', 'Create a task. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt', 'agent', 'computer']),
+  tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
+  ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
+  tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
+  tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
+  tool('sparky_questions', 'Read unanswered questions for the person.', { project: string }, ['project']),
+  tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+]
+
+export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
+  const spec = tools.find(t => t.name === name)
+  if (!spec) throw new Error('Unknown tool. Use tools/list to choose a coordinator tool.')
+  for (const key of spec.inputSchema.required) if (typeof input[key] !== 'string' || !String(input[key]).trim()) throw new Error(`Provide ${key}.`)
+  for (const [key, value] of Object.entries(input)) {
+    const schema = spec.inputSchema.properties[key] as { type: string; enum?: string[] } | undefined
+    if (!schema) throw new Error(`Remove unknown field ${key}.`)
+    if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 600000)) throw new Error(`Provide a valid ${key}.`)
+    if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
+  }
+  const s = (key: string): string => input[key] as string
+  if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
+  if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
+  if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
+  if (name === 'list_agents') {
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const remote = input.computer && input.computer !== self.id
+    const agents = await client.call<Bot[]>(remote ? 'nodes.call' : 'bots.list', remote ? [input.computer, 'bots.list', []] : [])
+    const computers = await client.call<{ id: string; name: string }[]>('nodes.list')
+    return { computer: input.computer ?? self.id, agents: agents.map(a => ({ id: a.id, name: a.name })), computers: [self, ...computers.map(n => ({ id: n.id, name: n.name }))] }
+  }
+  if (name === 'sparky_questions') {
+    const data = await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [input.project])
+    return data.messages.filter(m => m.to === 'person' && m.ok !== true).map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
+  }
+  if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
+  const tasks = await client.call<Task[]>('tasks.list', [input.project])
+  const find = (id: string): Task => {
+    const task = tasks.find(t => t.id === id || t.code === id)
+    if (!task) throw new Error(`Task ${id} was not found. Read the board and use its ID or code.`)
+    return task
+  }
+  const compact = (t: Task) => ({ id: t.id, code: t.code, name: t.name, status: t.status, agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode, waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [], notice: t.reviewNotice ?? t.error })
+  if (name === 'board') return tasks.map(compact)
+  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: (input.waits as string[] | undefined)?.map(id => find(id).id) }).filter(([, v]) => v !== undefined))
+  if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
+  const task = find(s('task'))
+  if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [task.id, patch]))
+  if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
+  const method = { task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
+  if (!method) throw new Error('Choose a coordinator tool from tools/list.')
+  await client.call(method, name === 'task_send_back' ? [task.id, input.note] : [task.id])
+  return name === 'task_send_back' ? 'Sent back with your note.' : name === 'task_start' ? 'Start requested.' : 'Stop requested.'
+}

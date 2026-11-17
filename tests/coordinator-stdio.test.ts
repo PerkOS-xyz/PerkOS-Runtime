@@ -1,0 +1,155 @@
+import { createServer, type Server } from 'node:http'
+import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { WebSocketServer, type WebSocket } from 'ws'
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import { Coordinator } from '../src/coordinator/client'
+import { callTool, tools } from '../src/coordinator/tools'
+import { startMcp } from '../src/coordinator/mcp'
+
+let server: Server
+let sockets: WebSocketServer
+let client: Coordinator
+let directory: string
+let peer: WebSocket
+let port: number
+const secret = 'private-token-never-print'
+let pairs: unknown[]
+let calls: { method: string; args: unknown[] }[]
+let connections: string[]
+let initialSeq: number
+const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
+beforeEach(async () => {
+  pairs = []; calls = []; connections = []
+  initialSeq = 1
+  directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
+  server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    pairs.push(JSON.parse(body))
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: secret }))
+  })
+  sockets = new WebSocketServer({ server, path: '/ws' })
+  sockets.on('connection', (socket, req) => {
+    expect(req.headers.authorization).toBe(`Bearer ${secret}`)
+    connections.push(req.url!)
+    peer = socket
+    socket.send(JSON.stringify({ hello: { seq: initialSeq, boot: 'boot' } }))
+    if (connections.length > 1) socket.send(JSON.stringify({ seq: 3, event: { type: 'task/milestone', code: 'TASK-1', milestone: 'done' } }))
+    socket.on('message', raw => {
+      const message = JSON.parse(String(raw))
+      calls.push(message)
+      const results: Record<string, unknown> = { 'tasks.list': [task], 'nodes.self': { id: 'local-id', name: 'This computer' }, 'nodes.list': [{ id: 'other-id', name: 'Other computer' }], 'bots.list': [{ id: 'agent', name: 'Builder' }], 'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }] }
+      socket.send(JSON.stringify({ id: message.id, result: results[message.method] ?? task }))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  port = (server.address() as { port: number }).port
+  client = new Coordinator(port, join(directory, 'token.json'))
+})
+afterEach(async () => {
+  client.close()
+  for (const socket of sockets.clients) socket.terminate()
+  await new Promise<void>(resolve => sockets.close(() => resolve()))
+  await new Promise<void>(resolve => server.close(() => resolve()))
+  await rm(directory, { recursive: true, force: true })
+})
+it('pairs with coordinate scope, keeps the token private and saves mode 600, including on re-pair', async () => {
+  const first = await callTool(client, 'pair', { code: '123456' })
+  await chmod(join(directory, 'token.json'), 0o644)
+  const second = await client.pair('123456', 'My helper')
+  expect(JSON.stringify([first, second])).not.toContain(secret)
+  expect(pairs).toEqual([{ code: '123456', name: 'Claude coordinator', scope: 'coordinate' }, { code: '123456', name: 'My helper', scope: 'coordinate' }])
+  expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
+  expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
+})
+it('sends task_create and task_send_back using the existing calls and resolved waits', async () => {
+  await client.pair('123456')
+  await callTool(client, 'task_create', { project: 'project', name: 'Next', prompt: 'Do it', agent: 'agent', computer: 'computer', priority: 'High', waits: ['TASK-1'] })
+  await callTool(client, 'task_send_back', { project: 'project', task: 'TASK-1', note: 'Fix it' })
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['task-id'] }] }))
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))
+})
+it('waits for a matching milestone, leaves unmatched events queued and times out', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const waiting = client.wait(['TASK-1'], ['done'], 1000)
+  peer.send(JSON.stringify({ seq: 2, event: { type: 'task/milestone', code: 'TASK-2', milestone: 'done' } }))
+  peer.send(JSON.stringify({ seq: 3, event: { type: 'task/milestone', code: 'TASK-1', milestone: 'done' } }))
+  expect(await waiting).toEqual([expect.objectContaining({ code: 'TASK-1' })])
+  expect(await client.wait(['any'], ['any'], 1000)).toEqual([expect.objectContaining({ code: 'TASK-2' })])
+  expect(await client.wait([], [], 5)).toBe('Timed out. No matching milestones.')
+})
+it('reconnects with since and boot and returns replayed milestones', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const waiting = client.wait(['TASK-1'], ['done'], 3000)
+  peer.send(JSON.stringify({ seq: 2, event: { type: 'other' } }))
+  peer.close()
+  expect(await waiting).toEqual([expect.objectContaining({ milestone: 'done' })])
+  expect(connections).toEqual(['/ws', '/ws?since=2&boot=boot'])
+})
+it('offers no approval or merge tools and gives an actionable unpaired error', async () => {
+  expect(tools.some(t => /approve|merge/.test(t.name))).toBe(false)
+  await expect(callTool(client, 'approve', {})).rejects.toThrow('tools/list')
+  await expect(callTool(client, 'list_projects', {})).rejects.toThrow('Pair first: open a code in Settings, Devices.')
+})
+it('starts a fresh session when paired again while connected', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const waiting = client.wait([], [], 1000)
+  await client.pair('123456', 'Replacement')
+  expect(await waiting).toBe('Event history expired. Read the board, then wait again.')
+  await client.connect()
+  expect(connections).toEqual(['/ws', '/ws'])
+})
+it('replays after disconnecting at sequence zero and omits the cursor on its first connection', async () => {
+  initialSeq = 0
+  await client.pair('123456')
+  await client.connect()
+  const waiting = client.wait(['TASK-1'], ['done'], 3000)
+  peer.close()
+  expect(await waiting).toEqual([expect.objectContaining({ milestone: 'done' })])
+  expect(connections).toEqual(['/ws', '/ws?since=0&boot=boot'])
+})
+it('asks to reconcile the board when the server resets event history', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const waiting = client.wait([], [], 1000)
+  peer.send(JSON.stringify({ reset: true, seq: 5, boot: 'new-boot' }))
+  expect(await waiting).toBe('Event history expired. Read the board, then wait again.')
+})
+it('discovers computer IDs and lists agents locally or on a linked computer', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'list_agents', {})).toMatchObject({ computer: 'local-id', agents: [{ id: 'agent' }], computers: [{ id: 'local-id' }, { id: 'other-id' }] })
+  expect(await callTool(client, 'list_agents', { computer: 'local-id' })).toMatchObject({ agents: [{ id: 'agent' }] })
+  expect(await callTool(client, 'list_agents', { computer: 'other-id' })).toMatchObject({ agents: [{ id: 'remote-agent' }] })
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'nodes.call', args: ['other-id', 'bots.list', []] }))
+})
+it('speaks newline-delimited MCP without printing the token and allows calls while waiting', async () => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  let printed = ''
+  const replies: Record<string, any>[] = []
+  output.on('data', chunk => { printed += String(chunk); replies.push(...String(chunk).trim().split('\n').map(line => JSON.parse(line))) })
+  const lines = startMcp(client, input, output)
+  const send = (id: number, method: string, params?: unknown): void => { input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') }
+  const response = async (id: number): Promise<Record<string, any>> => {
+    await expect.poll(() => replies.find(r => r.id === id)).toBeDefined()
+    return replies.find(r => r.id === id)!
+  }
+  send(1, 'initialize')
+  expect((await response(1)).result.capabilities).toEqual({ tools: {} })
+  send(2, 'tools/call', { name: 'pair', arguments: { code: '123456' } })
+  expect((await response(2)).result.isError).toBeUndefined()
+  send(3, 'tools/call', { name: 'wait_for', arguments: { timeout_ms: 2000 } })
+  send(4, 'tools/list')
+  expect((await response(4)).result.tools.some((t: { name: string }) => t.name === 'approve')).toBe(false)
+  await client.connect()
+  peer.send(JSON.stringify({ seq: 2, event: { type: 'task/milestone', code: 'TASK-1', milestone: 'done' } }))
+  expect((await response(3)).result.content[0].text).toContain('TASK-1')
+  expect(printed).not.toContain(secret)
+  lines.close()
+})
