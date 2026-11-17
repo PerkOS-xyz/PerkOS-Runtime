@@ -1,3 +1,4 @@
+import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
@@ -17,7 +18,7 @@ import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/revie
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
-import { BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { Check, LoaderCircle, BookOpen, GitCompareArrows, GitPullRequest, MessageSquare, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -83,6 +84,21 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   let savedCompact = false
   try { savedCompact = localStorage.getItem(`perkos.projectBoard.compact.${project.id}`) === 'true' } catch { /* Optional persistence. */ }
   const compact = viewChoice?.project === project.id ? viewChoice.compact : savedCompact
+  const approving = useRef(new Set<string>())
+  const [approvalBusy, setApprovalBusy] = useState<Record<string, boolean>>({})
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string | undefined>>({})
+  const approve = async (task: Task): Promise<void> => {
+    if (approving.current.has(task.id)) return
+    approving.current.add(task.id)
+    setApprovalBusy(previous => ({ ...previous, [task.id]: true }))
+    setApprovalErrors(previous => ({ ...previous, [task.id]: undefined }))
+    try { await window.perkos.tasks.approve(task.id) }
+    catch (failure) { setApprovalErrors(previous => ({ ...previous, [task.id]: failure instanceof Error ? failure.message : String(failure) })) }
+    finally {
+      approving.current.delete(task.id)
+      setApprovalBusy(previous => ({ ...previous, [task.id]: false }))
+    }
+  }
   const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const showChat = chat !== undefined && !chatHidden
@@ -332,18 +348,15 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
                           <div
-                            role="button"
-                            tabIndex={0}
-                            onKeyDown={event => { if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); setDialog({ task }) } }}
                             className="board-card"
                             data-reviewing={pendingReview !== undefined}
                             data-working={run?.state === 'working' || away === 'working'}
                             data-conflict={task.conflicts !== undefined}
                             draggable={!readOnly}
                             onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
-                            onClick={() => setDialog({ task })}
+                            onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) setDialog({ task }) }}
                           >
-                            <span className="board-card-name">{task.code ? `${task.code} ${task.name}` : task.name}</span>
+                            <button type="button" className="board-card-name board-card-open" onClick={() => setDialog({ task })}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
                             {task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}
@@ -376,7 +389,21 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
-                            {foot}
+                            {approvalErrors[task.id] && <span className="board-card-error" role="alert">{approvalErrors[task.id]}</span>}
+                            <div className="board-card-footer">
+                              {foot}
+                              {!readOnly && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.dispatchState !== 'working' && task.dispatchState !== 'queued' && run === undefined && away === undefined && !wasMerged(task) && (
+                                <button type="button"
+                                  className="ghost board-card-approve"
+                                  title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+                                  aria-label={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+                                  aria-busy={approvalBusy[task.id] === true}
+                                  disabled={approvalBusy[task.id] === true}
+                                  onClick={() => void approve(task)}>
+                                  {approvalBusy[task.id] ? <LoaderCircle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </BoardCardMotion>
                       )
