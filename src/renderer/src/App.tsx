@@ -722,7 +722,7 @@ export function App() {
         {dialog !== undefined && (
           <BotDialog
             {...(dialog.bot === undefined ? {} : { bot: dialog.bot })}
-            {...(dialog.computer === undefined ? {} : { computer: dialog.computer })}
+            computer={dialog.computer}
             runtimes={runtimes}
             onClose={() => setDialog(undefined)}
             onSaved={saved => {
