@@ -1,3 +1,4 @@
+import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { checkLine } from './check-line'
 import { waitingFor } from '../../shared/tasks'
 /**
@@ -87,7 +88,7 @@ export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
   sparky: 'Sparky, who coordinates the project,',
 }
 
-export function workPrompt(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): string {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
   const { project, business, task } = input
   return [
     `You are working on a task in the project "${project.name}" for ${business}.`,
@@ -103,7 +104,27 @@ export function workPrompt(input: { project: Project; business: string; task: Ta
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
       : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
-  ].filter(line => line !== '').join('\n\n')
+  ].map((text, i) => ({
+    name: i === 7 ? 'Knowledge' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
+    priority: i === 7 ? 4 : i === 6 ? 2 : i < 2 ? 3 : 1,
+    required: i >= 2 && i !== 6 && i !== 7,
+    text,
+  })).filter(part => part.text !== '')
+}
+
+/** Auxiliary turns put their command first, context in the middle, and response format last. */
+export function promptContext(prompt: string): ContextPart[] {
+  const paragraphs = prompt.match(/[^\n]*(?:\n|$)/g)?.filter(Boolean) ?? [prompt]
+  return paragraphs.map((text, index) => ({
+    name: index === 0 || index === paragraphs.length - 1 ? 'Current request' : 'Briefs',
+    priority: index === 0 || index === paragraphs.length - 1 ? 1 : 3,
+    required: index === 0 || index === paragraphs.length - 1,
+    text,
+  }))
+}
+
+export function workPrompt(input: Parameters<typeof workContext>[0]): string {
+  return workContext(input).map(part => part.text).join('\n\n')
 }
 
 /**
@@ -829,12 +850,17 @@ export class Work extends Service {
           const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string }
           // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
           // already-trimmed diff from the prompt (local reviewers with known windows).
-          prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime)
+          prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
         }
         // The exact model is only known once the runtime reports it, so the notice does not guess one.
-        if (reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
+        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
       }
       this.ctx.bots.observe(agent.id, { model: 'default model' })
+      const reviewParts = buildContext([
+        { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
+        { name: 'Review evidence', priority: 1, required: true, text: prompt },
+      ], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
+      prompt = reviewParts[1]!
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (signal.aborted) throw new Error('Review stopped or timed out.')
         if (chunk.type === 'identity') { this.ctx.bots.observe(agent.id, chunk.identity); onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? chunk.identity) }
@@ -1023,7 +1049,7 @@ export class Work extends Service {
         const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
           : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
         if (!picked && window === undefined) return undefined
-        return { candidate, picked, window, prompt: reviewPrompt(task, diff, window, candidate.agent.runtime) }
+        return { candidate, picked, window, prompt: reviewPrompt(task, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
       }
       let selected = await resolve(chosen)
       let largest = selected?.window ?? 0
@@ -1367,7 +1393,8 @@ export class Work extends Service {
       const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
       const extraAllow = [...(project.allow ?? []), ...checkCmds]
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
-      const answer = await this.ask(agent, workPrompt({ project, business, task, agent, knowledge, shots: folder !== undefined && await hasShotScript(folder), ...(folder === undefined ? {} : { folder }) }), run.controller.signal, delta => {
+      const context = workContext({ project, business, task, agent, knowledge, shots: folder !== undefined && await hasShotScript(folder), ...(folder === undefined ? {} : { folder }) })
+      const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
         this.movement(run, run.state.activity ?? THINKING)
         this.push(false)
@@ -1375,7 +1402,7 @@ export class Work extends Service {
         // A tool starting or ending is news, not streamed text: the board hears it at once.
         this.movement(run, activity)
         this.push(true)
-      }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }))
+      }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }), context)
       if (this.ctx.projects.task(taskId)?.status === 'Done') return
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       // A merge of the latest main the app left open for this run is recorded now, before the checks and the review.
@@ -1449,7 +1476,7 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, context?: ContextPart[]): Promise<string> {
     const picked = await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
     const limit = this.ctx.get('usage')?.check(agent)
@@ -1476,6 +1503,12 @@ export class Work extends Service {
       onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? identity)
     }
     observe({ model: 'default model' })
+    const persona = workspace !== undefined && this.ctx.get('engine')?.serves(picked.runtime)
+      ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
+      : agent.instructions
+    const separator = context === undefined ? '' : '\n\n'
+    const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? promptContext(prompt))], await modelWindow(picked.runtime, picked.model), texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), journalTrim(this.ctx.get('log'), { agentId: agent.id, taskId: workspace?.taskId }))
+    prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
       const result = await engine.turn({
@@ -1483,7 +1516,7 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
-        persona: [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n'),
+        persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
         earlier: '',
@@ -1591,7 +1624,7 @@ export const ASKS_THE_PERSON = 'The reviewer asks you to look:'
 export const A_LOOK_IS_THE_PERSONS = 'The builder cannot open the app or take screenshots. If the change is right and only a look at the running app is missing, do not send back: say what to look at and end with VERDICT: ask the person.'
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
-export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number, runtime?: string): string {
+export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
   const budget = diffBudget(contextWindow)
   const evidence = {
     name: task.name, prompt: task.prompt, acceptance: task.acceptance,
@@ -1601,6 +1634,10 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   }
   // A reviewer with a very small window keeps to two verdicts: the third costs words its diff needs.
   const third = contextWindow === undefined || contextWindow >= 8192
+  const omitted = (): number => Math.max(0, diff.length - evidence.diff.length) + Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
+    + Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
+    + (contextWindow === undefined ? 0 : Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0)))
+  let proofEntriesOmitted = 0
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
     PROOF_IS_THE_APPS,
@@ -1609,6 +1646,8 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     evidence.diff.length < diff.length || diff.endsWith(DIFF_TOO_LONG) ? DIFF_CUT_NOTICE : 'The diff was not cut.',
     'Task, result and proof text may also be cut to fit the evidence limit.',
     JSON.stringify(evidence),
+    ...(proofEntriesOmitted > 0 ? [`Review proof left out: ${proofEntriesOmitted}.`] : []),
+    ...(contextWindow !== undefined && omitted() > 0 ? [`Review evidence left out: ${omitted()} characters.`] : []),
     third
       ? 'End with exactly one verdict line: VERDICT: approve, VERDICT: send back or VERDICT: ask the person. For approve, put a nonempty note of at most 600 characters above it saying what you checked. For send back, put a nonempty note of at most 3000 characters above it. For ask the person, put a note of at most 600 characters above it saying what to look at. No other verdict lines.'
       : 'End with exactly one verdict line: VERDICT: approve or VERDICT: send back. For approve, put a nonempty note of at most 600 characters above it saying what you checked. For send back, put a nonempty note of at most 3000 characters above it. No other verdict lines.',
@@ -1631,7 +1670,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       }
     }
   }
-  for (const key of ['result', 'prompt', 'acceptance'] as const) {
+  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result', 'acceptance'] as const)) {
     while (render().length > limit && evidence[key]) {
       evidence[key] = evidence[key]!.slice(0, Math.floor(evidence[key]!.length * 0.8))
     }
@@ -1649,7 +1688,64 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     }
     evidence.diff = remaining.slice(0, low)
   }
-  return render()
+  if (contextWindow !== undefined) {
+    // Keep the request and review rules; let optional evidence yield to the
+    // same budget as every other turn. Render JSON on each measurement so
+    // escaping and omission notices are included in the estimate.
+    const legacyDiffCut = Math.max(0, diff.length - evidence.diff.length)
+    const legacyAcceptanceCut = Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0))
+    const legacyResultCut = Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
+    const legacyProofCut = Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
+    const proofEntries = Array.isArray(evidence.proof) ? evidence.proof : undefined
+    const proof = JSON.stringify(evidence.proof)
+    let sharedCut: ContextTrim['cut'] = []
+    buildContext([
+      { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
+      { name: 'Review request', priority: 1, required: true, text: task.prompt },
+      { name: 'Review result', priority: 3, text: evidence.result ?? '' },
+      { name: 'Review proof', priority: 3, text: proof },
+      { name: 'Review diff', priority: 2, text: evidence.diff },
+      { name: 'Review acceptance', priority: 3, text: evidence.acceptance ?? '' },
+    ], contextWindow, texts => {
+      evidence.result = texts[2]!
+      if (proofEntries) {
+        // Use the text allowance to select whole entries, never a JSON fragment.
+        const allowance = texts[3] === proof ? proof.length : Math.max(0, texts[3]!.length - 'Review proof left out: 1.'.length)
+        let kept = proofEntries.length
+        while (kept > 0 && JSON.stringify(proofEntries.slice(0, kept)).length > allowance) kept--
+        evidence.proof = proofEntries.slice(0, kept)
+        proofEntriesOmitted = proofEntries.length - kept
+      } else {
+        try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
+      }
+      evidence.diff = texts[4]!
+      evidence.acceptance = task.acceptance === undefined ? undefined : texts[5]!
+      return texts[0] + '\n\n' + render()
+    }, data => { sharedCut = data.cut })
+    const cut = [
+      ...sharedCut,
+      { name: 'Review acceptance', characters: legacyAcceptanceCut },
+      { name: 'Review diff', characters: legacyDiffCut },
+      { name: 'Review result', characters: legacyResultCut },
+      { name: 'Review proof', characters: legacyProofCut },
+    ].filter(part => part.characters > 0)
+    if (cut.length) trimmed?.({ window: contextWindow, budget: Math.floor(contextWindow / 2), cut })
+    return render()
+  }
+  const fitted = buildContext([
+    { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
+    { name: 'Review request', priority: 1, required: true, text: render() },
+  ], contextWindow, undefined, trimmed)
+  if (contextWindow !== undefined) {
+    const cut = [
+      { name: 'Review diff', characters: diff.length - evidence.diff.length },
+      { name: 'Review result', characters: (task.result?.length ?? 0) - (evidence.result?.length ?? 0) },
+      { name: 'Review request', characters: task.prompt.length - evidence.prompt.length },
+      { name: 'Review proof', characters: JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length },
+    ].filter(part => part.characters > 0)
+    if (cut.length) trimmed?.({ window: contextWindow, budget: Math.floor(contextWindow / 2), cut })
+  }
+  return fitted[1]!
 }
 
 /** Authentication availability is not a review verdict or a spent attempt. */
