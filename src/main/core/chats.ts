@@ -455,6 +455,7 @@ export class Chats extends Service {
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, await modelWindow(runtime, model), render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
       this.ctx.bots.observe(botId, { model: 'default model' })
@@ -561,6 +562,7 @@ export class Chats extends Service {
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], await modelWindow(turn.runtime, turn.model), undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
       persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, turn.brief].filter(part => part.trim() !== '').join('\n\n')
       const result = await engine.turn({

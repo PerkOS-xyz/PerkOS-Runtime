@@ -2,6 +2,8 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { readFileSync } from 'node:fs'
+import { RailProjects } from '../src/renderer/src/work/RailProjects'
 import { expect, it } from 'vitest'
 import { projectComputers } from '../src/shared/project-computers'
 import { ProjectComputers } from '../src/renderer/src/work/ProjectComputers'
@@ -49,35 +51,52 @@ it('uses the linked computer business identity when it differs from this one', (
   expect(rows[0].working).toBe(1)
 })
 
-it('shows three computers with matching counts, names, task codes and connectivity', () => {
+
+it('shows the project total and three compact computer rows in the sidebar', () => {
   const element = document.createElement('div')
-  element.innerHTML = renderToStaticMarkup(<ProjectComputers project={project} tasks={tasks} work={work} crews={crews} />)
-  const rows = [...element.querySelectorAll('li')].map(row => row.textContent)
+  const joined = { projectId: 'p', orgId: 'business', name: 'Runtime', nodes: [], threads: [] }
+  element.innerHTML = renderToStaticMarkup(<RailProjects projects={[joined]} nodes={[]} openProjectId="p" tasks={tasks} work={work} crews={crews} />)
+  const team = element.querySelector('[aria-label="Team"]')
+  expect(team.querySelector('[role="status"]').textContent).toBe('2 working · 1 waiting · 1 reviewing · 1 free')
+  const rows = team.querySelectorAll(':scope > ul > li')
   expect(rows).toHaveLength(3)
-  expect(rows[0]).toContain('Mac mini: 1 working, 1 waiting, 1 reviewing, 1 free')
-  for (const text of ['This computer', 'Online', 'Builder: working P-1', 'Queued: waiting P-2', 'Reviewer: reviewing P-3', 'Idle: free']) expect(rows[0]).toContain(text)
-  expect(rows[1]).toContain('Mac Studio: 1 working, 0 waiting, 0 reviewing, 0 free')
-  expect(rows[1]).toContain('Offline')
-  expect(rows[1]).toContain('Remote: working P-4')
-  expect(rows[2]).toContain('Laptop: no agents here yet')
-  expect(element.textContent).not.toContain('Other:')
+  expect(rows[0].textContent).toContain('Mac mini')
+  expect(rows[1].textContent).toContain('Offline')
+  expect(rows[1].dataset.offline).toBe('true')
+  expect(team.querySelectorAll('[aria-expanded="false"]')).toHaveLength(3)
+  expect(element.querySelector('.rail-team-badge').textContent).toBe('2')
+  expect(element.querySelector('.rail-project-head').title).toContain('2 working · 1 waiting · 1 reviewing · 1 free')
 })
 
-it('folds the rows and remembers the choice for this project', async () => {
+it('opens agents one per line and remembers each computer per project', async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   const host = document.createElement('div')
-  const root = createRoot(host)
+  let root = createRoot(host)
+  const render = (id = 'p') => root.render(<ProjectComputers key={id} project={{...project, id}} tasks={tasks} work={work} crews={crews} />)
   try {
-    await act(async () => root.render(<ProjectComputers project={project} tasks={tasks} work={work} crews={crews} />))
+    await act(async () => render())
+    await act(async () => host.querySelector('button').click())
+    expect(host.querySelector('button').getAttribute('aria-expanded')).toBe('true')
+    expect([...host.querySelectorAll('.rail-team-agents li')].map(row => row.textContent)).toEqual(['Builder: working P-1', 'Queued: waiting P-2', 'Reviewer: reviewing P-3', 'Idle: free'])
+    expect(localStorage.getItem('perkos.projectComputers.open.p')).toBe('["here"]')
+    await act(async () => host.querySelectorAll('button')[1].click())
+    expect(host.textContent).toContain('Remote: working P-4')
+    await act(async () => render('other'))
+    expect(host.querySelector('.rail-team-agents')).toBeNull()
+    await act(async () => render())
+    expect(host.querySelectorAll('.rail-team-agents')).toHaveLength(2)
     await act(async () => host.querySelector('button').click())
     expect(host.querySelector('button').getAttribute('aria-expanded')).toBe('false')
-    expect(host.querySelector('ul')).toBeNull()
-    expect(localStorage.getItem('perkos.projectComputers.folded.p')).toBe('1')
-    await act(async () => host.querySelector('button').click())
-    expect(host.querySelectorAll('li')).toHaveLength(3)
   } finally {
     await act(async () => root.unmount())
     localStorage.clear()
     delete globalThis.IS_REACT_ACT_ENVIRONMENT
   }
+})
+
+it('keeps the team out of the board and displays its badge when minimized', () => {
+  const board = readFileSync('src/renderer/src/work/ProjectBoard.tsx', 'utf8')
+  expect(board).not.toContain('ProjectComputers')
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toContain(".app[data-rail-minimized='true'] .rail-team-badge { display: block")
 })
