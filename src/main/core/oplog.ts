@@ -25,8 +25,8 @@ declare module '@deepseek-ai/cordis' {
     oplog: Oplog
   }
   interface Events {
-    /** Shared data in a scope changed, here or from a linked node. */
-    'oplog/changed'(scope: string): void
+    /** Shared data changed locally or on a linked node. An omitted field list means the scope was forgotten. */
+    'oplog/changed'(scope: string, touched?: readonly ChangedField[]): void
   }
 }
 
@@ -47,6 +47,15 @@ export interface Op {
   base: string | null
   at: string
 }
+
+type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field'>
+interface ChangedTimes {
+  entity: string
+  field?: string
+  dates: Map<string, string>
+}
+
+type AuthoredFields = 'all' | 'summary' | 'evidence'
 
 /** The last sequence number seen from each node. */
 export type Vector = Record<string, number>
@@ -219,16 +228,22 @@ export class OpLog {
     })
   }
 
+  has(scope: string, entity: string, entityId: string): boolean {
+    return this.database.prepare('SELECT 1 FROM state WHERE scope = ? AND entity = ? AND entity_id = ? LIMIT 1').get(scope, entity, entityId) !== undefined
+  }
+
   /** @returns an entity's fields, or undefined when nothing was ever written. */
-  get(scope: string, entity: string, entityId: string): Record<string, unknown> | undefined {
-    const rows = this.database.prepare('SELECT field, value FROM state WHERE scope = ? AND entity = ? AND entity_id = ?').all(scope, entity, entityId) as Array<{ field: string; value: string }>
+  get(scope: string, entity: string, entityId: string, field?: string): Record<string, unknown> | undefined {
+    const rows = this.database.prepare(`SELECT field, value FROM state WHERE scope = ? AND entity = ? AND entity_id = ?${field === undefined ? '' : ' AND field = ?'}`)
+      .all(scope, entity, entityId, ...(field === undefined ? [] : [field])) as Array<{ field: string; value: string }>
     if (rows.length === 0) return undefined
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value) as unknown]))
   }
 
   /** @returns every entity of one kind in a scope, with its fields. */
-  list(scope: string, entity: string): Array<{ id: string; fields: Record<string, unknown> }> {
-    const rows = this.database.prepare('SELECT entity_id, field, value FROM state WHERE scope = ? AND entity = ? ORDER BY entity_id').all(scope, entity) as Array<{ entity_id: string; field: string; value: string }>
+  list(scope: string, entity: string, field?: string): Array<{ id: string; fields: Record<string, unknown> }> {
+    const rows = this.database.prepare(`SELECT entity_id, field, value FROM state WHERE scope = ? AND entity = ?${field === undefined ? '' : ' AND field = ?'} ORDER BY entity_id`)
+      .all(scope, entity, ...(field === undefined ? [] : [field])) as Array<{ entity_id: string; field: string; value: string }>
     const byId = new Map<string, Record<string, unknown>>()
     for (const row of rows) {
       const fields = byId.get(row.entity_id) ?? {}
@@ -247,9 +262,10 @@ export class OpLog {
   }
 
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
-  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
+  changedAt(scope: string, entity: string, field?: string, entityId?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
-      WHERE s.scope = ? AND s.entity = ? AND (? IS NULL OR s.field = ?) GROUP BY s.entity_id`).all(scope, entity, field ?? null, field ?? null) as Array<{ id: string; at: string }>
+      WHERE s.scope = ? AND s.entity = ?${field === undefined ? '' : ' AND s.field = ?'}${entityId === undefined ? '' : ' AND s.entity_id = ?'}
+      GROUP BY s.entity_id`).all(scope, entity, ...(field === undefined ? [] : [field]), ...(entityId === undefined ? [] : [entityId])) as Array<{ id: string; at: string }>
     return new Map(rows.map(row => [row.id, row.at]))
   }
 
@@ -277,9 +293,10 @@ export class OpLog {
   }
 
   /** Read fields from the designated writer rather than the merged value. */
-  authored(scope: string, entity: string, entityId: string, node: string): Record<string, unknown> {
-    const rows = this.database.prepare('SELECT * FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ORDER BY seq')
-      .all(scope, entity, entityId, node) as unknown as OpRow[]
+  authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
+    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff')" : "AND field IN ('prompt', 'diff')"
+    const rows = this.database.prepare(`SELECT field, value FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ${filter} ORDER BY seq`)
+      .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
   }
 
@@ -322,7 +339,7 @@ export class OpLog {
    * @param incoming - changes as another node's `since` returned them.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[]): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[]): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const parsed: Array<{ op: Op; json: string }> = []
@@ -357,6 +374,7 @@ export class OpLog {
         }
         this.record(op, json)
         report.applied += 1
+        touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
         const now = this.current(scope, op.entity, op.entityId, op.field)
         if (now === undefined || op.base === now.op) {
           this.show(op, json)
@@ -383,8 +401,9 @@ export class OpLog {
   }
 
   /** @returns the open conflicts in a scope, the newest first. */
-  conflicts(scope: string): ConflictView[] {
-    const rows = this.database.prepare('SELECT * FROM conflicts WHERE scope = ? AND closed_at IS NULL ORDER BY at DESC').all(scope) as unknown as ConflictRow[]
+  conflicts(scope: string, entity?: string): ConflictView[] {
+    const rows = this.database.prepare(`SELECT * FROM conflicts WHERE scope = ? AND closed_at IS NULL${entity === undefined ? '' : ' AND entity = ?'} ORDER BY at DESC`)
+      .all(scope, ...(entity === undefined ? [] : [entity])) as unknown as ConflictRow[]
     return rows.map(row => ({
       id: row.id, scope: row.scope, entity: row.entity, entityId: row.entity_id, field: row.field, at: row.at,
       kept: { op: row.kept_op, value: JSON.parse(row.kept_value) as unknown },
@@ -413,7 +432,8 @@ export class Oplog extends Service {
   private readonly log: OpLog
   private changes = 0
   private readonly scopeChanges = new Map<string, number>()
-  /** Reads that every board look repeats, kept until the log changes. */
+  /** Board timestamps are kept by entity so a field write refreshes only its own row. */
+  private readonly changedTimes = new Map<string, Map<string, ChangedTimes>>()
   private readonly kept = new Map<string, Map<string, unknown>>()
 
   constructor(ctx: Context) {
@@ -431,11 +451,31 @@ export class Oplog extends Service {
     return this.scopeChanges.get(scope) ?? 0
   }
 
-  private changed(scope: string): void {
+  private changed(scope: string, touched?: readonly ChangedField[]): void {
     this.changes += 1
     this.scopeChanges.set(scope, this.scopeGeneration(scope) + 1)
     this.kept.delete(scope)
-    this.ctx.emit('oplog/changed', scope)
+    if (touched === undefined) this.changedTimes.delete(scope)
+    else this.refreshChangedTimes(scope, touched)
+    this.ctx.emit('oplog/changed', scope, touched)
+  }
+
+  private refreshChangedTimes(scope: string, touched: readonly ChangedField[]): void {
+    const cached = this.changedTimes.get(scope)
+    if (cached === undefined) return
+    for (const [key, { entity, field, dates }] of cached) {
+      const ids = new Set(touched.filter(change => change.entity === entity && (field === undefined || change.field === field))
+        .map(change => change.entityId))
+      if (ids.size > 1 && ids.size >= dates.size) {
+        cached.delete(key)
+        continue
+      }
+      for (const id of ids) {
+        const at = this.log.changedAt(scope, entity, field, id).get(id)
+        if (at === undefined) dates.delete(id)
+        else dates.set(id, at)
+      }
+    }
   }
 
   private keep<T>(scope: string, key: string, read: () => T): T {
@@ -451,16 +491,20 @@ export class Oplog extends Service {
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
     const ops = this.log.write(scope, entity, entityId, fields)
-    if (ops.length > 0) this.changed(scope)
+    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field }) => ({ entity, entityId, field })))
     return ops
   }
 
-  get(scope: string, entity: string, entityId: string): Record<string, unknown> | undefined {
-    return this.log.get(scope, entity, entityId)
+  has(scope: string, entity: string, entityId: string): boolean {
+    return this.log.has(scope, entity, entityId)
   }
 
-  list(scope: string, entity: string): Array<{ id: string; fields: Record<string, unknown> }> {
-    return this.log.list(scope, entity)
+  get(scope: string, entity: string, entityId: string, field?: string): Record<string, unknown> | undefined {
+    return this.log.get(scope, entity, entityId, field)
+  }
+
+  list(scope: string, entity: string, field?: string): Array<{ id: string; fields: Record<string, unknown> }> {
+    return this.log.list(scope, entity, field)
   }
 
   scopes(): string[] {
@@ -471,8 +515,8 @@ export class Oplog extends Service {
     return this.log.vector(scope)
   }
 
-  authored(scope: string, entity: string, entityId: string, node: string): Record<string, unknown> {
-    return this.log.authored(scope, entity, entityId, node)
+  authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
+    return this.log.authored(scope, entity, entityId, node, fields)
   }
 
   since(scope: string, vector: Vector, limit?: number): Op[] {
@@ -481,13 +525,14 @@ export class Oplog extends Service {
 
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[]): ApplyReport {
-    const report = this.log.apply(scope, incoming)
-    if (report.applied > 0) this.changed(scope)
+    const touched: ChangedField[] = []
+    const report = this.log.apply(scope, incoming, touched)
+    if (report.applied > 0) this.changed(scope, touched)
     return report
   }
 
-  conflicts(scope: string): ConflictView[] {
-    return [...this.keep(scope, `conflicts\0${scope}`, () => this.log.conflicts(scope))]
+  conflicts(scope: string, entity?: string): ConflictView[] {
+    return [...this.keep(scope, `conflicts\0${entity ?? ''}`, () => this.log.conflicts(scope, entity))]
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
@@ -495,7 +540,18 @@ export class Oplog extends Service {
   }
 
   changedAt(scope: string, entity: string, field?: string): Map<string, string> {
-    return new Map(this.keep(scope, `changedAt ${scope} ${entity} ${field ?? ''}`, () => this.log.changedAt(scope, entity, field)))
+    let cached = this.changedTimes.get(scope)
+    if (cached === undefined) {
+      cached = new Map()
+      this.changedTimes.set(scope, cached)
+    }
+    const key = JSON.stringify([entity, field])
+    let times = cached.get(key)
+    if (times === undefined) {
+      times = { entity, field, dates: this.log.changedAt(scope, entity, field) }
+      cached.set(key, times)
+    }
+    return new Map(times.dates)
   }
 
   /** See `OpLog.forget`. */
@@ -507,7 +563,7 @@ export class Oplog extends Service {
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
     const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.changed(scope)
+    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field }) => ({ entity, entityId, field })))
     return ops
   }
 }
