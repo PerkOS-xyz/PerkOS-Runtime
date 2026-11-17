@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -11,6 +11,7 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, reviewSource } from '../src/main/core/work'
 import { checkLine } from '../src/main/core/check-line'
+import { Log } from '../src/main/core/log'
 import type { Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
@@ -21,13 +22,15 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd,
 afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
 
 const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit']
-it.each(changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))))('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  const checking = join(dir, 'checking')
+  const check = phase === 'running' ? `node -e "require('node:fs').writeFileSync('${checking}', 'running'); setTimeout(() => {}, 30000)"` : 'node -e "process.exit(0)"'
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'switch', '-qc', 'task'); writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
@@ -40,6 +43,8 @@ it.each(changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, 
   let merged = false
   let mutate = () => {}
   ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  const journal = vi.spyOn(ctx.log, 'write')
   await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
   const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: head }
@@ -66,7 +71,8 @@ it.each(changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, 
     await ctx.work.reviewTasks()
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe('Waiting for checks on OTHER')
     mutate = () => {
-      if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
+      if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
+      else if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
       else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
       else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
       else if (change === 'send back') {
@@ -78,8 +84,22 @@ it.each(changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, 
     if (phase === 'queued') mutate()
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
     release(); await busy
-    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe(change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    if (phase === 'running') {
+      await expect.poll(() => existsSync(checking), { timeout: 15_000 }).toBe(true)
+      expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')
+      mutate()
+    }
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe(change === 'stop' ? 'Merge stopped by the person.' : change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    // Wait for cleanup as Stop publishes its notice before the merge promise settles.
+    await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, AbortController> }).mergeCheckStops.size, { timeout: 15_000 }).toBe(0)
     expect(merged).toBe(change === 'none')
+    if (change === 'stop') {
+      expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))
+      expect(journal).not.toHaveBeenCalledWith('info', 'merge.retried', expect.anything())
+      await ctx.work.reviewTasks()
+      expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Merge stopped by the person.')
+      expect(merged).toBe(false)
+    }
     if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
   } finally { release(); await busy }
 }, 30_000)

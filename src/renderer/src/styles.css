@@ -2603,3 +2603,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .project-computers li strong { font-weight: 500; }
 .project-computers li span { color: var(--text-muted); }
 @media (max-width: 720px) { .project-computers { margin: 8px 12px 0; } }
+
+.changes-context { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
+.changes-browser { display: grid; grid-template-columns: minmax(120px, 30%) minmax(0, 1fr); gap: 8px; }
+.changes-browser nav { max-height: 360px; overflow: auto; }
+.changes-browser nav button { display: flex; flex-direction: column; width: 100%; text-align: left; overflow-wrap: anywhere; }
+.changes-browser nav button[aria-pressed="true"] { background: var(--surface-raised, #303640); }
+.changes-browser .task-diff { max-height: 360px; min-width: 0; }
+@media (max-width: 640px) {
+  .changes-browser { grid-template-columns: minmax(0, 1fr); }
+  .changes-browser nav { max-height: 140px; }
+}

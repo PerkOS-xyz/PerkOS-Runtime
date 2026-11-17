@@ -174,6 +174,29 @@ export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
 export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
+export interface TaskDiffFile {
+  path: string
+  oldPath?: string
+  state: 'added' | 'changed' | 'renamed' | 'deleted' | 'in conflict'
+  diff: string
+}
+
+export interface TaskDiff {
+  computer: { id: string; name: string }
+  agent?: { id: string; name: string }
+  branch?: string
+  base?: string
+  head?: string
+  uncommitted?: boolean
+  /** Unix milliseconds, on the computer that attempted the read. */
+  readAt: number
+  pr?: string
+  files: TaskDiffFile[]
+  reason?: 'empty' | 'missing-folder' | 'unreachable' | 'failed' | 'size-limit'
+  message?: string
+  omitted: string[]
+}
+
 /**
  * One card on a project's board, optionally assigned to one of the business's
  * agents. Every computer that works on the project shows the same board; the
@@ -1218,8 +1241,8 @@ export interface PerkosApi {
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
     approve(id: string): Promise<Task>
-    /** What the task's branch changed since it started, as a diff; empty for work outside a repository. */
-    diff(id: string): Promise<string>
+    /** Read the task’s own working copy on its owner computer, including uncommitted files. */
+    diff(id: string): Promise<TaskDiff>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
