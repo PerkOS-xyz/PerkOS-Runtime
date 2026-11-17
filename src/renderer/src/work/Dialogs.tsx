@@ -6,7 +6,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
-import { waitersOf } from '../../../shared/tasks'
+import { waitingFor, waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
@@ -155,37 +155,57 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId }: { taskId: string }) {
-  const [diff, setDiff] = useState<TaskDiff>()
-  const [failed, setFailed] = useState<string>()
-  const [selected, setSelected] = useState(0)
+export function TaskChanges({ taskId, working = false }: { taskId: string; working?: boolean }) {
+  const [diff, setDiff] = useState<TaskDiff | undefined>()
+  const [selected, setSelected] = useState('')
+  const [failed, setFailed] = useState<string | undefined>()
+  const [loading, setLoading] = useState(false)
+  const [versionIndex, setVersionIndex] = useState(0)
   const show = (): void => {
-    setSelected(0)
+    setVersionIndex(0)
     setFailed(undefined)
-    window.perkos.tasks.diff(taskId).then(setDiff, (failure: unknown) => {
-      const message = reason(failure)
-      setFailed(message)
-      setDiff({ versions: ['What the reviewer saw', 'What was approved', 'What was merged', 'Now in the folder'].map(name => ({
-        name, comparedWith: 'Unavailable while this computer cannot be reached', reason: message, files: [],
-      })) })
-    })
+    setLoading(true)
+    window.perkos.tasks.diff(taskId).then(value => {
+      setDiff(value)
+      const currentIndex = value.versions?.findIndex(item => item.name === 'Now in the folder') ?? -1
+      const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
+      setVersionIndex(initialIndex)
+      const files = value.versions?.[initialIndex]?.files ?? value.files
+      setSelected(previous => files.some(file => file.path === previous) ? previous : files[0]?.path ?? '')
+    }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
-  const version = diff?.versions[selected]
-  return <div className="task-changes">
-    <button type="button" className="ghost" onClick={show}>Show the changes</button>
-    {failed && <p className="error-line">The task’s computer could not show the versions: {failed}</p>}
-    {diff?.reviewedAndMerged && <p>What the reviewer saw and what was merged are {diff.reviewedAndMerged === 'same' ? 'the same' : 'different'}.</p>}
-    {diff && <label>Version <select value={selected} onChange={event => setSelected(Number(event.target.value))}>
-      {diff.versions.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
-    </select></label>}
-    {version && <>
-      <p className="field-hint">Compared with: {version.comparedWith}</p>
-      {version.truncated && <p className="field-hint">This version is too large to show in full. Only the first part is shown.</p>}
-      {version.reason ? <p>{version.name}: {version.reason}</p> : version.files.length === 0 ? <p>No file changed.</p> : version.files.map(file => <details key={file.path}>
-        <summary>{file.path}</summary><pre className="git-diff task-diff">{file.diff.split('\n').map((line, index) => <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : ''}>{line}{'\n'}</span>)}</pre>
-      </details>)}
+  const version = diff?.versions?.[versionIndex]
+  const files = version?.files ?? diff?.files ?? []
+  const file = files.find(each => each.path === selected) ?? files[0]
+  return <section className="task-changes" aria-label="Task changes">
+    <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
+    {working && <span className="field-hint">Work in progress</span>}
+    {failed && <p role="alert" className="error-line">{failed}</p>}
+    {diff && <>
+      <header className="changes-context">
+        <strong>{diff.computer.name}</strong> · {diff.agent?.name ?? 'No agent'} · Branch: {diff.branch ?? 'Unavailable'}
+        <div>Base: {diff.base ?? 'Unavailable'} · HEAD: {diff.head ?? 'Unavailable'}</div>
+        <div>Read: {new Date(diff.readAt).toLocaleString()} · {diff.uncommitted === undefined ? 'Working copy not read' : diff.uncommitted ? 'Uncommitted work' : 'All work committed'}</div>
+        {diff.pr && <a href={diff.pr} onClick={event => { event.preventDefault(); void window.perkos.openExternal(diff.pr!) }}>Pull request</a>}
+      </header>
+      {diff.reviewedAndMerged && <p>What the reviewer saw and what was merged are {diff.reviewedAndMerged === 'same' ? 'the same' : 'different'}.</p>}
+      {diff.versions && <label>Version <select value={versionIndex} onChange={event => { setVersionIndex(Number(event.target.value)); setSelected('') }}>
+        {diff.versions.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
+      </select></label>}
+      {version && <p className="field-hint">Compared with: {version.comparedWith}</p>}
+      {version ? <p role="status">{version.reason ? version.name + ': ' + version.reason : version.files.length === 0 ? 'No file changed.' : ''}</p> : diff.message && <p role="status">{diff.message}</p>}
+      {files.length > 0 && <div className="changes-browser">
+        <nav aria-label="Changed files">{files.map(each => <button type="button" key={each.path} aria-pressed={file?.path === each.path} onClick={() => setSelected(each.path)}>
+          <span>{each.oldPath ? each.oldPath + ' → ' : ''}{each.path}</span><small>{each.state}</small>
+        </button>)}</nav>
+        {file && <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>
+          {file.diff === '' ? 'No textual diff available.' : file.diff.split('\n').map((line, index) => (
+            <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
+          ))}
+        </pre>}
+      </div>}
     </>}
-  </div>
+  </section>
 }
 
 /** One choice of the agent picker: a computer and one of its agents. */
@@ -239,6 +259,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const sparkyPicks = ownerNode !== '' && agentId === ''
   // A task cannot wait for one that waits for it.
   const waiters = task === undefined ? new Set<string>() : waitersOf(tasks, task.id)
+  const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
+  const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   const choices = tasks.filter(each => each.id !== task?.id && !parents.includes(each.id) && !waiters.has(each.id))
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
@@ -265,8 +287,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   /** Save what the dialog shows, then hand the task to its agent. */
   const start = (): void => {
     setError(undefined)
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
-    saving.then(saved => window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
+    const startFields = { ...fields, status: waits.length > 0 ? 'Backlog' as const : column }
+    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
+    saving.then(saved => waits.length > 0 ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const act = (action: Promise<unknown>): void => {
     setError(undefined)
@@ -434,7 +457,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           </div>)}
         </section>}
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-        {run === undefined && away === undefined && task !== undefined && (task.status === 'Review' || task.status === 'Done' || task.worktree !== undefined) && <TaskChanges key={task.id} taskId={task.id} />}
+        {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
         {task && <ManualMerge task={task} sparky={sparky} />}
         {(inReview || merging !== undefined) && task !== undefined && (note === undefined
@@ -470,7 +493,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
           <span className="dialog-spacer" />
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
+          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
           <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
         </div>
       </form>

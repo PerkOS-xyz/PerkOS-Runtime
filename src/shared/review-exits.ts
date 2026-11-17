@@ -87,6 +87,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
+  { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
   { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
   { match: /^Waiting for you: size: /, kind: 'person', reason: 'it is larger than the merge limit' },

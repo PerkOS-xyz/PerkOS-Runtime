@@ -136,18 +136,14 @@ export interface ReviewRecord {
   diff?: string
 }
 
-/** Returned on demand; never included in task records or audit exports. */
+/** Read on demand only; never saved in audit records. */
 export interface TaskDiffVersion {
   name: string
   comparedWith: string
-  truncated?: boolean
   tree?: string
   reason?: string
-  files: Array<{ path: string; diff: string }>
-}
-export interface TaskDiff {
-  versions: TaskDiffVersion[]
-  reviewedAndMerged?: 'same' | 'different'
+  files: TaskDiffFile[]
+  omitted: string[]
 }
 
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
@@ -187,6 +183,31 @@ export interface TaskConflict {
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
 export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+
+export interface TaskDiffFile {
+  path: string
+  oldPath?: string
+  state: 'added' | 'changed' | 'renamed' | 'deleted' | 'in conflict'
+  diff: string
+}
+
+export interface TaskDiff {
+  versions?: TaskDiffVersion[]
+  reviewedAndMerged?: 'same' | 'different'
+  computer: { id: string; name: string }
+  agent?: { id: string; name: string }
+  branch?: string
+  base?: string
+  head?: string
+  uncommitted?: boolean
+  /** Unix milliseconds, on the computer that attempted the read. */
+  readAt: number
+  pr?: string
+  files: TaskDiffFile[]
+  reason?: 'empty' | 'no-folder' | 'missing-folder' | 'unreachable' | 'failed' | 'size-limit'
+  message?: string
+  omitted: string[]
+}
 
 /**
  * One card on a project's board, optionally assigned to one of the business's
@@ -1232,7 +1253,7 @@ export interface PerkosApi {
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
     approve(id: string): Promise<Task>
-    /** Available task versions and per-version reasons, read on the task’s computer. */
+    /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
