@@ -212,12 +212,18 @@ describe('remote access', () => {
     await settle()
     ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
+    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 })
+    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
 
     const back = await open(start, boot)
     await settle()
     const missed = back.messages.filter(message => typeof message['seq'] === 'number')
     expect(missed.length).toBeGreaterThanOrEqual(2)
     expect(missed.map(message => (message['event'] as { type: string }).type)).toContain('bots')
+    expect(missed.map(message => message['event']).filter(event => (event as { type: string }).type === 'task/milestone')).toEqual([
+      { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 },
+      { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 },
+    ])
     const lastBots = missed.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event.type === 'bots').at(-1)
     expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
     back.socket.close()
