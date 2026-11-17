@@ -25,7 +25,7 @@ export function projectAudit(ctx: Context, projectId: string) {
   const journal = read?.entries ?? []
   const computers = new Set([self.id, ...ops.map(op => op.node)])
   for (const seat of project.team ?? []) computers.add(seat.nodeId)
-  const reviews = ctx.projects.reviews(projectId)
+  const reviews = ctx.projects.reviewSummaries(projectId)
   for (const review of reviews) computers.add(review.nodeId)
   const tasks = ctx.projects.board(projectId).map(task => {
     if (task.ownerNode) computers.add(task.ownerNode)

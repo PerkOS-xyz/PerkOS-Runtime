@@ -22,7 +22,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
@@ -356,7 +356,7 @@ export class Work extends Service {
       }
     }
     for (const project of this.ctx.projects.list()) {
-      for (const record of this.ctx.projects.reviews(project.id)) {
+      for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'reviewing' || this.runs.has(record.id)) continue
         // A restart cut this review: it goes back in this computer's queue and runs again, once. A second cut,
         // or one past the owner's deadline, is a failure the owner hears about.
@@ -558,7 +558,7 @@ export class Work extends Service {
     this.runs.delete(taskId)
     this.note()
     // The person stopped it: a board that runs on its own leaves it until they start it again.
-    const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === taskId)
+    const review = this.ctx.projects.reviewSummaries(run.state.projectId).find(record => record.id === taskId)
     if (review !== undefined) this.ctx.projects.recordReview(review, { state: 'failed', note: 'Review stopped.', finishedAt: Date.now() }, by)
     else this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held' })
     this.push(true)
@@ -683,7 +683,7 @@ export class Work extends Service {
       const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
       if (added.code !== 0) throw new Error('Could not prepare the merge folder')
       try {
-        const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as ReviewRecord
+        const review = { state: 'approved', finishedAt: Date.now(), agentName: project.merger.name } as TaskReview
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           const fresh = this.ctx.projects.task(taskId)
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
@@ -983,7 +983,7 @@ export class Work extends Service {
   private async reviewPass(): Promise<void> {
     if (this.braked() || this.ctx.nodes.updater?.applying) return
     for (const project of this.ctx.projects.list()) {
-      for (const record of this.ctx.projects.reviews(project.id)) {
+      for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
         const valid = task !== undefined && project.review === 'reviewer' && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewAttempt === record.id && reviewSource(task) === record.source
         if (record.nodeId === this.ctx.nodes.self().id && !valid) {
@@ -1058,7 +1058,7 @@ export class Work extends Service {
         this.reviewing.add(task.id)
         try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
       }
-      for (const record of this.ctx.projects.reviews(project.id)) {
+      for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'queued' || this.runs.has(record.id)) continue
         const task = this.ctx.projects.task(record.taskId)
         if (task?.reviewAttempt !== record.id || reviewSource(task) !== record.source) continue
@@ -1073,7 +1073,7 @@ export class Work extends Service {
     if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (/stopped|cancelled|Person decided/i.test(task.reviewNotice ?? '')) return false
     if (reviewSignedOut(task.reviewNotice ?? '')) {
-      const last = this.ctx.projects.reviews(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
+      const last = this.ctx.projects.reviewSummaries(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
       return last?.finishedAt !== undefined && Date.now() - last.finishedAt >= 5_000
     }
     const retry = task.reviewRetry
@@ -1094,7 +1094,7 @@ export class Work extends Service {
       const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
-      const activeReviews = this.ctx.projects.reviews(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
+      const activeReviews = this.ctx.projects.reviewSummaries(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
       const activeCount = new Map<string, number>()
       for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
       const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
@@ -1184,7 +1184,7 @@ export class Work extends Service {
       const round = Math.min(3, (task.reviewRounds ?? 0) + 1)
       const id = `${task.id}:review:${randomUUID()}`
       attempt = id
-      if (this.ctx.projects.reviews(project.id).some(record => record.id === id)) return
+      if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
       this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
       this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: chosen.agent.id, agentName: chosen.agent.name, nodeId: chosen.node.nodeId, nodeName: chosen.node.name, source: reviewSource(this.ctx.projects.task(task.id)!), prompt, tree, deadlineMs: reviewTimeout(chosen.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(budget, REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
     } catch (error) {
@@ -1253,7 +1253,7 @@ export class Work extends Service {
     this.deferred.clear()
     for (const [id, run] of [...this.runs]) {
       count += 1
-      const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === id)
+      const review = this.ctx.projects.reviewSummaries(run.state.projectId).find(record => record.id === id)
       run.controller.abort()
       if (review !== undefined) {
         if (review.state === 'queued' || review.state === 'reviewing') this.ctx.projects.recordReview(review, { state: 'failed', note: reason, finishedAt: Date.now() })
@@ -1451,7 +1451,7 @@ export class Work extends Service {
     if (task !== undefined && this.ctx.projects.owns(task)) this.ctx.projects.record(run.state.taskId, { dispatchState: 'working' })
     this.push(true)
     const runId = randomUUID()
-    const review = this.ctx.projects.reviews(run.state.projectId).find(record => record.id === run.state.taskId)
+    const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
     const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
     const runStarted = performance.now()
     if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)

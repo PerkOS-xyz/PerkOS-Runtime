@@ -1295,6 +1295,7 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */

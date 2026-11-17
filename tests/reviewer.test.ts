@@ -79,7 +79,7 @@ async function settled(ctx: Context, id: string) {
 it('shares one more review pass among the asks made during a pass', async () => {
   const ctx = await machine(); task(ctx)
   await ctx.work.reviewTasks()
-  const reviews = vi.spyOn(ctx.projects, 'reviews')
+  const reviews = vi.spyOn(ctx.projects, 'reviewSummaries')
   await ctx.work.reviewTasks()
   const perPass = reviews.mock.calls.length
   reviews.mockClear()
@@ -1005,16 +1005,16 @@ it('waits for the reviewer completion marker before applying a partially synced 
 
 it('ignores a request whose taskId differs from the record taskId', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  // Reviews are read once until the log changes, so the altered read is in place before the record is written.
+  // Make the authored taskId differ from the merged one when this review is refreshed.
   let recordId = ''
   const authored = ctx.oplog.authored.bind(ctx.oplog)
-  vi.spyOn(ctx.oplog, 'authored').mockImplementation((s, kind, id, node) => {
-    const fields = authored(s, kind, id, node)
+  vi.spyOn(ctx.oplog, 'authored').mockImplementation((s, kind, id, node, projection) => {
+    const fields = authored(s, kind, id, node, projection)
     return kind === 'review' && id === recordId ? { ...fields, taskId: 'different-task' } : fields
   })
   const record = pending(ctx, t)
   recordId = record.id
-  ctx.projects.record(t.id, { reviewDiffSize: 'touch' })
+  ctx.oplog.write('project:' + t.projectId, 'review', record.id, { note: 'touch' })
   expect(ctx.projects.reviews(t.projectId)).toEqual([])
 })
 it('createReview rejects a computer that does not own the task', async () => {
