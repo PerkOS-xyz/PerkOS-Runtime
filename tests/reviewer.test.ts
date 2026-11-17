@@ -232,7 +232,6 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
   answer = async request => {
     const prompt = request.messages[0]!.content
     expect(prompt).toContain(acceptance)
-    expect(prompt).toContain(APP_OWNS_GIT)
     expect(prompt).toContain('"status":"passed"')
     expect(prompt).toContain('+export const count = 1')
     return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
@@ -242,10 +241,33 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
   expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
   expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  const reviewRequests = asked.filter(request => request.reviewOnly)
+  expect(reviewRequests).toHaveLength(2)
+  const [initial, retry] = reviewRequests
+  expect(initial?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.bot.instructions).toContain(APP_OWNS_GIT)
   expect(ctx.projects.reviews(t.projectId)).toEqual([
     expect.objectContaining({ round: 1, state: 'failed' }),
     expect.objectContaining({ round: 1, state: 'approved' }),
   ])
+})
+
+it('stops repeated Git-only verdicts without sending work back to the builder', async () => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  answer = async () => 'Open a PR.\nVERDICT: send back'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review' })
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
+  expect(ctx.projects.reviews(t.projectId).map(({ round, state }) => ({ round, state }))).toEqual(
+    Array.from({ length: 3 }, () => ({ round: 1, state: 'failed' })),
+  )
 })
 
 it('keeps a send-back that also identifies a real defect', async () => {
@@ -280,6 +302,7 @@ it('tells the builder what the task is done when', async () => {
   const without = workPrompt({ project, business: 'Cafe', task: bare, agent: author })
   // The same line the reviewer and Sparky read, right after what to do.
   const told = prompt('Every drink on the menu has a price.')
+  expect(told).toContain(APP_OWNS_GIT)
   expect(told).toContain('Done when: Every drink on the menu has a price.')
   expect(told.indexOf('Done when:')).toBeGreaterThan(told.indexOf('Your task:'))
   expect(told.indexOf('Done when:')).toBeLessThan(told.indexOf('Do the task now.'))
@@ -1113,6 +1136,21 @@ it('merge gates do not block reconciliation and reviewer approval preserves the 
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
 })
 
+it('handles a shipping failure after the review owner shuts down', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const shipping = Promise.withResolvers<Awaited<ReturnType<Work['approve']>>>()
+  const approve = vi.spyOn(ctx.work, 'approve').mockReturnValue(shipping.promise)
+  ctx.projects.record(t.id, { worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+  await ctx.work.reviewTasks()
+  expect(approve).toHaveBeenCalledWith(t.id, true)
+  await ctx.fiber.dispose()
+  shipping.reject(new Error('Shipping stopped during shutdown.'))
+  // Let the background approval finish so Vitest can detect an unhandled rejection.
+  await new Promise(resolve => setImmediate(resolve))
+})
+
 it('records the owner captured tree in the review request', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
@@ -1278,7 +1316,10 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(asked).toHaveLength(oversized ? 0 : 1)
   if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for every reviewer')
-  else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+  else {
+    expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+    expect(asked[0]?.messages[0]?.content).toContain('Check that tests would fail without the change. Missing evidence means send back.')
+  }
 })
 
 
