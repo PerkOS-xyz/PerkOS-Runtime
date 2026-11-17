@@ -434,6 +434,8 @@ describe('who asks, said with each call to a linked computer', () => {
 
     // Straight to the link, past this computer's own API: the other computer refuses by itself.
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], PHONE)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Phone edit' }], PHONE)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(home.ctx.bots.get(builder.id)?.name).toBe('Builder')
     await expect(laptop.ctx.nodes.call(nodeId, 'chats.send', [builder.id, 'Delete the menu'], LOOKING)).rejects.toThrow(VIEW_ONLY)
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], LOOKING)).rejects.toThrow(VIEW_ONLY)
     expect(home.ctx.bots.list().map(bot => bot.name)).not.toContain('Cook')
@@ -441,6 +443,8 @@ describe('who asks, said with each call to a linked computer', () => {
     // Reading is for all of them, and the person at the window does what a computer does.
     expect(await laptop.ctx.nodes.call(nodeId, 'bots.list', [], LOOKING)).toHaveLength(home.ctx.bots.list().length)
     await laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], AT_THE_WINDOW)
+    await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
+      .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
     expect(home.ctx.bots.list().map(bot => bot.name)).toContain('Cook')
   })
 
