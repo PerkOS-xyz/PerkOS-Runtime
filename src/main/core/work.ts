@@ -410,8 +410,14 @@ export class Work extends Service {
     return {
       checkTurn: {
         code: task.code ?? task.id, signal: controller.signal, log: this.ctx.get('log'), fields: about,
-        waiting: code => { this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` }) },
-        ready: () => { this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' }) },
+        waiting: code => {
+          const current = this.ctx.projects.task(task.id)
+          if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` })
+        },
+        ready: () => {
+          const current = this.ctx.projects.task(task.id)
+          if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' })
+        },
       },
       retried: (reason, attempt) => this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } }),
       failed: checks => {
@@ -645,7 +651,7 @@ export class Work extends Service {
       }
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
-      const permanentBlock = old?.state === 'blocked' && /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
+      const permanentBlock = old?.state === 'blocked' && (/^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason) || / does this task, so only it records the work\.$/.test(old.reason))
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
