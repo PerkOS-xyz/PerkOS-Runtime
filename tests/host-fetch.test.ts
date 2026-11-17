@@ -3,9 +3,10 @@
  * ssh command, a file-system monitor, a credential helper, a hook, a rewritten address or a remote helper.
  */
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitMergeBase, gitPull, originAddress, setHostFolder } from '../src/main/core/git'
 
@@ -71,29 +72,40 @@ function signer(): string {
 /** What an agent with a shell in the repository could write into it, each line leaving a file when it runs. */
 function plant(folder: string): void {
   const mark = (name: string): string => `touch '${join(dir, `RAN-${name}`)}'`
-  plain(folder, 'config', 'core.sshCommand', `${mark('ssh')}; false`)
-  plain(folder, 'config', 'core.fsmonitor', mark('monitor'))
-  plain(folder, 'config', 'credential.helper', `!${mark('helper')}; echo`)
-  plain(folder, 'config', 'remote.origin.uploadpack', `${mark('uploadpack')}; git-upload-pack`)
-  plain(folder, 'config', 'core.gitProxy', mark('proxy'))
-  const hooks = join(realpathSync(resolve(folder, plain(folder, '-c', 'core.fsmonitor=false', 'rev-parse', '--git-common-dir'))), 'hooks')
+  const common = realpathSync(resolve(folder, plain(folder, 'rev-parse', '--git-common-dir')))
+  // Install all settings as data in one write, rather than spawning git for each one.
+  // Keep every hostile setting (including subsection names containing equals signs).
+  const settings: string[] = []
+  const setting = (name: string, value: string): void => {
+    const [section, ...rest] = name.split('.')
+    const key = rest.pop()
+    const subsection = rest.length ? ` ${JSON.stringify(rest.join('.'))}` : ''
+    settings.push(`[${section}${subsection}]\n\t${key} = ${JSON.stringify(value)}\n`)
+  }
+  setting('core.sshCommand', `${mark('ssh')}; false`)
+  setting('core.fsmonitor', mark('monitor'))
+  setting('credential.helper', `!${mark('helper')}; echo`)
+  setting('remote.origin.uploadpack', `${mark('uploadpack')}; git-upload-pack`)
+  setting('core.gitProxy', mark('proxy'))
+  const hooks = join(common, 'hooks')
   mkdirSync(hooks, { recursive: true })
   for (const hook of ['reference-transaction', 'post-merge', 'post-checkout', 'pre-auto-gc']) writeFileSync(join(hooks, hook), `#!/bin/sh\n${mark(`hook-${hook}`)}\n`, { mode: 0o755 })
   // Hooks written in the config itself, which the hooks folder's setting does not cover.
   for (const hook of PLANTED_HOOKS) {
-    plain(folder, 'config', `hook.agent-${hook}.event`, hook)
-    plain(folder, 'config', `hook.agent-${hook}.command`, mark(`config-hook-${hook}`))
+    setting(`hook.agent-${hook}.event`, hook)
+    setting(`hook.agent-${hook}.command`, mark(`config-hook-${hook}`))
   }
   // The same under a name with an equals sign in it, which a setting given as `name=value` cannot reach.
-  plain(folder, 'config', 'hook.a=b.event', 'post-merge')
-  plain(folder, 'config', 'hook.a=b.command', mark('config-hook-equals'))
+  setting('hook.a=b.event', 'post-merge')
+  setting('hook.a=b.command', mark('config-hook-equals'))
   // A program to merge a file with and one to pass its content through, for the files the repository says, and
   // one to check signatures with.
-  plain(folder, 'config', 'merge.a=b.driver', `${mark('merge-driver')}; exit 1`)
-  plain(folder, 'config', 'filter.a=b.clean', `${mark('filter-clean')}; cat`)
-  plain(folder, 'config', 'filter.a=b.smudge', `${mark('filter-smudge')}; cat`)
-  plain(folder, 'config', 'merge.verifySignatures', 'true')
-  plain(folder, 'config', 'gpg.program', join(dir, 'planted-gpg'))
+  setting('merge.a=b.driver', `${mark('merge-driver')}; exit 1`)
+  setting('filter.a=b.clean', `${mark('filter-clean')}; cat`)
+  setting('filter.a=b.smudge', `${mark('filter-smudge')}; cat`)
+  setting('merge.verifySignatures', 'true')
+  setting('gpg.program', join(dir, 'planted-gpg'))
+  appendFileSync(join(common, 'config'), '\n' + settings.join(''))
   writeFileSync(join(dir, 'planted-gpg'), `#!/bin/sh\n${mark('gpg')}\nexit 1\n`, { mode: 0o755 })
   for (const name of ran()) rmSync(join(dir, name), { force: true })
 }
@@ -153,6 +165,8 @@ describe('bringing from origin as the host', () => {
     expect(ran()).toEqual([])
   })
 
+  // These real-Git integration paths exceeded the default 5-second deadline
+  // under suite contention. Allow headroom for their multiple repositories.
   it('does the same from a task\'s worktree, whose settings and hooks are the repository\'s', async () => {
     const { work, push } = project()
     const tree = join(dir, 'task')
@@ -170,7 +184,7 @@ describe('bringing from origin as the host', () => {
     // Both changes are in the file: git's own merge did it, not the program the config named.
     expect(readFileSync(join(tree, 'menu.txt'), 'utf8')).toBe('soup of the day\n\n\n\n\n\n\ncake and tea\n')
     expect(ran()).toEqual([])
-  })
+  }, 15_000)
 
   it('pulls a branch forward only, from the branch of origin it follows, and runs no hook', async () => {
     const { work, origin, push } = project()
@@ -199,7 +213,7 @@ describe('bringing from origin as the host', () => {
     plain(work, '-c', 'core.fsmonitor=false', 'config', 'branch.alone.merge', 'refs/heads/main')
     await expect(gitPull(work)).rejects.toThrow('This branch follows elsewhere, not origin.')
     expect(ran()).toEqual([])
-  })
+  }, 15_000)
 
   it('refuses an origin that is a command, and says so when there is none', async () => {
     const { work } = project()
@@ -380,7 +394,8 @@ describe('what the repository itself could send the host to do', () => {
     const { origin, push } = project()
     push('bread.txt')
     const shallow = join(dir, 'shallow')
-    plain(dir, 'clone', '-q', '--depth', '1', `file://${origin}`, shallow)
+    // The app can put temporary folders under a checkout whose path contains spaces.
+    plain(dir, 'clone', '-q', '--depth', '1', pathToFileURL(origin).href, shallow)
     const next = push('tea.txt')
     expect((await git(shallow, ['fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main'], 60_000)).code).toBe(0)
     expect(plain(shallow, 'rev-parse', 'refs/remotes/origin/main')).toBe(next)
@@ -395,7 +410,9 @@ describe('what the repository itself could send the host to do', () => {
     plain(origin, 'branch', '-D', 'side')
     expect((await git(tables, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
     expect(plain(tables, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin')).toBe('refs/remotes/origin/main')
-  })
+    // The app check exceeded 5 seconds here on 2026-11-16. Like the other
+    // multi-repository paths, allow 3x that observed threshold under contention.
+  }, 15_000)
 })
 
 describe('what the host passes to git', () => {
@@ -409,6 +426,8 @@ describe('what the host passes to git', () => {
     const real = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
     const bin = join(dir, 'stand-in')
     mkdirSync(bin)
+    // When TMPDIR is inside our ESM checkout, the extensionless executable would inherit its module type.
+    writeFileSync(join(bin, 'package.json'), JSON.stringify({ type: 'commonjs' }))
     const log = join(dir, 'calls.jsonl')
     writeFileSync(join(bin, 'git'), `#!${process.execPath}
 const { execFileSync } = require('node:child_process'); const fs = require('node:fs');
