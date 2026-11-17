@@ -60,11 +60,11 @@ function board(ctx: Context) {
 }
 
 
-it('drops git and PR parts and continues with the note when only one part remains', async () => {
+it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('drops a PR part (%s) and continues with the note when only one part remains', async prompt => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
-    { name: 'Commit and Create PR', prompt: 'Run git commit and gh pr create', acceptance: 'PR opened' },
+    { name: 'Publish work', prompt, acceptance: 'PR opened' },
   ], note: 'Fix the test first.' }))
   const back = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
@@ -75,19 +75,19 @@ it('drops git and PR parts and continues with the note when only one part remain
   expect(consult.mock.calls[0]![0]).toContain('A failing test caused by the change itself, missing proof, or a request to open a pull request is never a reason to split; choose "continue".')
 })
 
-it('preserves the whole task in storage and prompts and makes waiters wait for the last part', async () => {
+it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 'Explain git diff'])('preserves the whole task and keeps valid second part %s with waiter dependencies', async secondName => {
   const ctx = await machine(); const { project, task, author } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', parents: [task.id] })
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { name: 'First part', prompt: 'First change', acceptance: 'Tests pass' },
-    { name: 'Second part', prompt: 'Second change', acceptance: 'Tests pass' },
+    { name: secondName, prompt: 'Second change', acceptance: 'Tests pass' },
   ], note: 'Two changes.' }))
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
   await ctx.coordinator.rethink(task.id, 'Too big.')
   const first = ctx.projects.task(task.id)!
   expect(first.splitFrom).toEqual({ name: task.name, prompt: task.prompt })
-  const second = ctx.projects.board(project.id).find(each => each.name === 'Second part')!
+  const second = ctx.projects.board(project.id).find(each => each.name === secondName)!
   expect(second.parents).toEqual([task.id])
   expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, second.id])
   for (const prompt of [workContext({ project, business: 'Business', task: first, agent: author }).map(each => each.text).join('\n'), reviewPrompt(first, 'diff')]) {
@@ -100,6 +100,10 @@ it('preserves the whole task in storage and prompts and makes waiters wait for t
   expect(reviewPrompt(evidence, evidence.diff)).toContain(`Part of: ${task.name}. The whole task was: ${task.prompt}`)
 })
 
-it.each(['git status', 'gh pr create', 'gh pr edit', 'Commit and Create PR', 'Push the branch', 'Open a pull request', 'Update the PR'])('recognizes git or PR work in %s', text => {
+it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git commit', 'gh pr create', 'gh pr edit'])('recognizes git work in %s', text => {
   expect(beyondAnAgent(text).some(problem => problem.what === 'git commands')).toBe(true)
+})
+
+it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences'])('allows ordinary work in %s', text => {
+  expect(beyondAnAgent(text)).toEqual([])
 })

@@ -381,7 +381,11 @@ export class Coordinator extends Service {
     if (decision.action === 'split') {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
-      const parts = decision.tasks.filter(each => !beyondAnAgent(`${each.name}\n${each.prompt}`).some(problem => problem.what === 'git commands'))
+      const parts = decision.tasks.filter(each => {
+        const text = `${each.name}\n${each.prompt}`
+        return !beyondAnAgent(text).some(problem => problem.what === 'git commands')
+          && !/\b(?:open(?:ing)?|updat(?:e|ing)|creat(?:e|ing))\s+(?:a\s+|the\s+)?(?:pull request|PR)\b/i.test(text)
+      })
       if (parts.length < 2) {
         back(`${note}\n\nSparky continues the task: ${decision.note}`)
         return true
