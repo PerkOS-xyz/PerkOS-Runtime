@@ -790,10 +790,9 @@ export class Work extends Service {
     if (project === undefined) throw new Error('That project no longer exists.')
     const bots = this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
     const sparky = sparkyOf(bots)
-    const team = bots.filter(bot => bot !== sparky)
-    const candidates = team.length > 0 ? team : bots
+    const candidates = bots.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer')
     const first = candidates[0]
-    if (first === undefined) throw new Error('No agent on this computer can take it. Add one here first.')
+    if (first === undefined) throw new Error('No agent on this computer can build it: add a builder here or choose another computer.')
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
       const prompt = [
