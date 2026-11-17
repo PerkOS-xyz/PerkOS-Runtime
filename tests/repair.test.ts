@@ -98,6 +98,8 @@ it('knows a way out of every notice the code writes', () => {
   expect(reviewExit('Waiting for you: GitHub could not read pull request: Gh: HTTP 401')).toMatchObject({ kind: 'person', reason: 'GitHub refused the request' })
   expect(reviewExit('Sparky is rethinking this task after two send-backs.').kind).toBe('none')
   expect(reviewExit('Sparky asked you about it.').kind).toBe('none')
+  expect(reviewExit('Waiting for checks on RUN-12').kind).toBe('none')
+  expect(reviewExit('Running merge checks').kind).toBe('none')
 })
 
 it('reviews a task again once when a passing cause has stood for 15 minutes', async () => {

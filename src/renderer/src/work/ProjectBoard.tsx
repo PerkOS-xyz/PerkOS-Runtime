@@ -299,6 +299,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             onClick={() => setDialog({ task })}
                           >
                             <span className="board-card-name">{task.code ? `${task.code} ${task.name}` : task.name}</span>
+                            {task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}
                             {boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
