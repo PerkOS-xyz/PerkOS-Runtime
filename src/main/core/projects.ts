@@ -795,6 +795,14 @@ export class Projects extends Service {
     this.ctx.get('log')?.write(event.endsWith('failed') || event.endsWith('blocked') ? 'warn' : 'info', event, { projectId: task.projectId, taskId: task.id, taskCode: task.code, agentId, reviewId, pr: task.pr, data, by })
   }
 
+  /** Record GitHub's merge once, even for work already closed by hand. */
+  recordPullRequestMerged(task: Task, pr: { url: string; mergedAt?: string | null; mergedBy?: string | null }): void {
+    const scope = projectScope(task.projectId)
+    if (this.ctx.oplog.get(scope, TASK, task.id)?.['prMergeRecorded'] === true) return
+    this.ctx.oplog.write(scope, TASK, task.id, { prMergeRecorded: true })
+    this.event(task, 'task.pr_merged', { pr: pr.url, mergedAt: pr.mergedAt ?? null, mergedBy: pr.mergedBy ?? null })
+  }
+
   /** A step of the task itself, with who set it going when the caller says. */
   private step(task: Task, event: string, by?: Initiator): void {
     this.event(task, event, undefined, undefined, task.agentId, by)
@@ -802,9 +810,9 @@ export class Projects extends Service {
 
   /** @param by - who made the change, when the caller says; the journal keeps it with the step. */
   private transition(before: Task, after: Task, by?: Initiator): void {
-    if (before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.step(after, 'task.approved', by)
+    if (after.status !== 'Done' && before.dispatchState !== 'awaiting_merge' && after.dispatchState === 'awaiting_merge') this.step(after, 'task.approved', by)
     if (before.status !== after.status) {
-      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.approved' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
+      const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : after.status === 'Backlog' && before.status === 'Review' ? 'task.sent_back' : undefined
       if (event) this.step(after, event, by)
     }
   }

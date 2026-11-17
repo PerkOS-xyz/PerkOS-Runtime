@@ -345,6 +345,8 @@ export interface GitStatus {
 
 /** A pull request on GitHub. */
 export interface GitPullRequest {
+  mergedAt?: string | null
+  mergedBy?: string | null
   number: number
   url: string
   /** `OPEN`, `MERGED` or `CLOSED`. */

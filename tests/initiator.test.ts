@@ -76,7 +76,7 @@ afterEach(async () => {
 })
 
 it('names each kind of initiator in one word', () => {
-  expect(initiatorText({ kind: 'person' })).toBe('person')
+  expect(initiatorText({ kind: 'person' })).toBe('person:window')
   expect(initiatorText({ kind: 'person', device: 'Kitchen tablet' })).toBe('person:Kitchen tablet')
   expect(initiatorText({ kind: 'computer', nodeId: 'node-studio' })).toBe('computer:node-studio')
   expect(initiatorText({ kind: 'agent', agentId: 'cook' })).toBe('agent:cook')
@@ -92,10 +92,10 @@ it('keeps who set each step of a task going: the window, a paired device, a link
   await call(tablet, 'tasks.start', task.id)
   await inReview(task)
   // The task itself keeps who added it and who started it last, for every computer that works on the project.
-  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person', startedBy: 'person:Kitchen tablet' })
+  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person:window', startedBy: 'person:Kitchen tablet' })
   await call(studio, 'tasks.sendBack', task.id, 'Add the prices.')
   await inReview(task)
-  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person', startedBy: 'computer:node-studio' })
+  expect(ctx.projects.task(task.id)).toMatchObject({ createdBy: 'person:window', startedBy: 'computer:node-studio' })
   await call(windowHost, 'tasks.approve', task.id)
 
   expect(ctx.projects.task(task.id)?.status).toBe('Done')
@@ -104,7 +104,7 @@ it('keeps who set each step of a task going: the window, a paired device, a link
     expect((entry.data as { durationMs: number }).durationMs).toBeGreaterThanOrEqual(0)
   }
   expect(steps(task)).toEqual([
-    'task.created person',
+    'task.created person:window',
     'task.started person:Kitchen tablet',
     `task.finished agent:${cook.id}`,
     'task.run_finished person:Kitchen tablet',
@@ -112,7 +112,7 @@ it('keeps who set each step of a task going: the window, a paired device, a link
     'task.started computer:node-studio',
     `task.finished agent:${cook.id}`,
     'task.run_finished computer:node-studio',
-    'task.approved person',
+    'task.done person:window',
   ])
 })
 
@@ -127,7 +127,7 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
   await call(windowHost, 'tasks.stop', task.id)
   await expect.poll(() => ctx.work.states().length).toBe(0)
-  expect(steps(task)).toEqual(['task.created null', 'task.started sparky', 'task.stopped person', 'task.run_finished sparky'])
+  expect(steps(task)).toEqual(['task.created null', 'task.started sparky', 'task.stopped person:window', 'task.run_finished sparky'])
 
   expect(ctx.projects.task(task.id)?.createdBy).toBeUndefined()
   expect(ctx.projects.task(task.id)?.startedBy).toBe('sparky')
@@ -161,7 +161,7 @@ it('keeps who set each step of a merge and of a review going', async () => {
   ctx.projects.recordMerge(task, { ...card, state: 'ready' }, { kind: 'sparky' })
   ctx.projects.recordMerge(task, { ...card, state: 'merging' }, { kind: 'person' })
   ctx.projects.recordMerge(task, { ...card, state: 'merged' }, { kind: 'person' })
-  expect(lines('merge.')).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person', 'merge.merged person'])
+  expect(lines('merge.')).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person:window', 'merge.merged person:window'])
 
   ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
   const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }

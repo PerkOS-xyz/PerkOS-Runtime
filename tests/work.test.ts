@@ -65,6 +65,29 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
 }
 
 describe('agents working their tasks', () => {
+  it.each(['Backlog', 'In progress', 'Review', 'Done'] as const)('journals a merge once from %s, separately from closing and approval', async status => {
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', mergedAt: '2026-11-16T12:00:00Z', mergedBy: 'octocat' }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    await ctx.plugin(Log, { dataDir })
+    try {
+      const item = setup(ctx).task('Merge journal')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.record(item.id, { status, pr: pr.url }, { kind: 'person' })
+      if (status === 'Review') {
+        ctx.projects.record(item.id, { dispatchState: 'awaiting_merge' }, { kind: 'person' })
+        ctx.projects.record(item.id, { dispatchState: 'awaiting_merge' }, { kind: 'person' })
+      }
+      await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
+      await ctx.work.reconcilePullRequest({ ...item, pr: pr.url })
+      const lines = ctx.log.query({ eventPrefix: 'task.' }).filter(line => line.taskId === item.id)
+      expect(lines.filter(line => line.event === 'task.approved')).toHaveLength(status === 'Review' ? 1 : 0)
+      expect(lines.find(line => line.event === 'task.approved')?.by).toBe(status === 'Review' ? 'person:window' : undefined)
+      expect(lines.filter(line => line.event === 'task.done')).toHaveLength(1)
+      expect(lines.find(line => line.event === 'task.done')?.by).toBe(status === 'Done' ? 'person:window' : 'sparky')
+      expect(lines.filter(line => line.event === 'task.pr_merged')).toEqual([expect.objectContaining({ data: { pr: pr.url, mergedAt: pr.mergedAt, mergedBy: pr.mergedBy } })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('keeps explicit awaiting-merge checks unthrottled and skips Done and other computers', async () => {
     const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
     const ctx = await core({ view } as unknown as PullRequests)
