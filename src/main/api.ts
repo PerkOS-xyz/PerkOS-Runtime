@@ -776,10 +776,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const computer = text(nodeId, 'computer')
         const sent = Array.isArray(args) ? args : []
         return (async () => {
+          const creating = method === 'bots.create'
+          // An edit is journalled here as there: only the fields whose values it changed.
+          const before = creating
+            ? undefined
+            : (await ctx.nodes.call(computer, 'bots.list', [], through()) as Bot[]).find(each => each.id === sent[0])
           const bot = await ctx.nodes.call(computer, text(method, 'call'), sent, through()) as Bot
-          const fields = method === 'bots.create' ? sent[0] : sent[1]
+          const fields = creating ? sent[0] : sent[1]
+          const keys = (typeof fields === 'object' && fields !== null ? Object.keys(fields) : []) as Array<keyof Bot>
+          const changed = before === undefined ? keys : keys.filter(key => bot[key] !== before[key])
           const name = ctx.nodes.list().find(node => node.id === computer)?.name ?? computer
-          journalAgent(method === 'bots.create' ? 'agent.created' : 'agent.updated', bot, typeof fields === 'object' && fields !== null ? Object.keys(fields) : [], { id: computer, name })
+          journalAgent(creating ? 'agent.created' : 'agent.updated', bot, changed, { id: computer, name })
           return bot
         })()
       }
@@ -812,7 +819,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')
       return remoteOf(host).setScope(text(deviceId, 'device'), scope)
     },
-    'remote.setManageAgents': (deviceId, on) => remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true),
+    'remote.setManageAgents': (deviceId, on) => {
+      // Only the person at this computer's window lets a device manage agents: never a device, not even for itself.
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
+    },
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))

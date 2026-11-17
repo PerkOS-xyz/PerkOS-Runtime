@@ -106,7 +106,7 @@ describe('a coordinator creating and editing agents', () => {
 
     const remoteBuilder = await call(here, host, 'nodes.call', 'node-studio', 'bots.create', [{ name: 'Studio builder', role: 'builder', runtime: 'codex' }]) as Bot
     expect(studio.bots.get(remoteBuilder.id)).toMatchObject({ name: 'Studio builder', runtime: 'codex', model: '' })
-    await call(here, host, 'nodes.call', 'node-studio', 'bots.update', [remoteBuilder.id, { model: 'gpt-5.5' }])
+    await call(here, host, 'nodes.call', 'node-studio', 'bots.update', [remoteBuilder.id, { name: 'Studio builder', model: 'gpt-5.5' }])
     expect(studio.bots.get(remoteBuilder.id)?.model).toBe('gpt-5.5')
     expect(names(here)).toEqual(['Builder'])
 
@@ -115,6 +115,7 @@ describe('a coordinator creating and editing agents', () => {
       // The name was sent as it was: only the model changed.
       `agent.updated coordinator:Helper ${self} model`,
       'agent.created coordinator:Helper Studio name,role,runtime',
+      // Here as there: the name was resent unchanged, so only the model is journalled.
       'agent.updated coordinator:Helper Studio model',
     ])
     const hereId = here.nodes.self().id
@@ -217,6 +218,11 @@ describe('the switch in Settings, Devices', () => {
     const device = access.status().devices[0]!
     expect(device.manageAgents).toBeUndefined()
     expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).error).toBe(COORDINATOR_NO_AGENTS)
+    // A coordinator cannot turn the switch on for itself: only this computer's window does.
+    expect((await ask(token, 'remote.setManageAgents', device.id, true)).error).toBe(NOT_FROM_A_DEVICE)
+    expect(access.status().devices[0]).toMatchObject({ scope: 'coordinate' })
+    expect(access.status().devices[0]?.manageAgents).toBeUndefined()
+    expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).error).toBe(COORDINATOR_NO_AGENTS)
 
     expect(access.setManageAgents(device.id, true).devices[0]).toMatchObject({ scope: 'coordinate', manageAgents: true })
     expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).result).toMatchObject({ name: 'B' })
@@ -229,7 +235,5 @@ describe('the switch in Settings, Devices', () => {
     expect(access.status().devices[0]?.manageAgents).toBeUndefined()
     access.setScope(device.id, 'view')
     expect(() => access.setManageAgents(device.id, true)).toThrow('Only a device that coordinates')
-    // Only this computer's window turns it on.
-    expect((await ask(token, 'remote.setManageAgents', device.id, true)).error).toBeDefined()
   })
 })
