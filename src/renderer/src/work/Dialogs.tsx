@@ -317,211 +317,255 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
-  // A task in Review or Done opens on where it stands; a finished one keeps its fields folded under it.
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   return (
-    <Frame title={task === undefined ? 'New task' : task.code === undefined ? 'Edit task' : summary === undefined ? `Edit ${task.code}` : `${task.code} · ${task.status}`} onClose={onClose}>
-      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-      {task !== undefined && summary !== undefined && (
-        <div className="task-summary" data-status={task.status} data-failed={summary.failed}>
-          <strong className="task-summary-name">{task.name}</strong>
-          <p className="task-summary-line" role="status">{summary.line}</p>
-          <div className="task-summary-foot">
-            {summary.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
-            {canReviewAgain(task) && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>}
-            {task.pr !== undefined && <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}><GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}</button>}
+    <div className="scrim" role="presentation"
+      onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
+      onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
+      <div className="task-dialog" role="dialog" aria-modal="true" aria-labelledby="work-dialog-title">
+
+        <div className="task-dialog-header">
+          <div className="task-dialog-title-block">
+            <h2 id="work-dialog-title">
+              {task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'}
+            </h2>
+            {summary !== undefined && <p className="task-summary-line" role="status">{summary.line}</p>}
           </div>
-        </div>
-      )}
-      <form onSubmit={event => { event.preventDefault(); save() }}>
-        <EditFields folded={task?.status === 'Done'}>
-        <div className="field">
-          <label htmlFor="task-name">Task</label>
-          <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
-        </div>
-        <div className="field">
-          <label htmlFor="task-prompt">What to do</label>
-          <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
-          <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
-        </div>
-        {task?.splitFrom !== undefined && (
-          <div className="field">
-            <strong>Part of {task.splitFrom.name}</strong>
-            <p style={{ whiteSpace: 'pre-wrap' }}>{task.splitFrom.prompt}</p>
-          </div>
-        )}
-        <div className="field">
-          <label htmlFor="task-agent">Agent</label>
-          <div className="task-agent">
-            {agentName === undefined
-              ? <span className="task-agent-empty" aria-hidden="true">?</span>
-              : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
-            <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
-              <option value="">Nobody yet</option>
-              {crews.length === 1
-                ? (
-                  <>
-                    <option value={pick(crews[0]?.nodeId ?? '', '')}>Sparky picks</option>
-                    {crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
-                  </>
-                )
-                : crews.map(each => (
-                  <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
-                    <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
-                    {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
-                  </optgroup>
-                ))}
-              {/* A computer this one cannot see still shows as the task's. */}
-              {task?.agentId === undefined && task?.ownerNode !== undefined && crew === undefined && choice === pick(task.ownerNode, '') && (
-                <option value={choice}>Sparky picks{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
-              )}
-              {/* An agent on a computer this one cannot see still shows as the task's agent. */}
-              {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
-                <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
-              )}
-            </select>
-          </div>
-          {sparkyPicks
-            ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
-            : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
-        </div>
-        {task !== undefined && ['Predecessors', 'Successors'].map(label => {
-          const related = label === 'Predecessors' ? parents.flatMap(id => tasks.find(each => each.id === id) ?? []) : tasks.filter(each => each.parents?.includes(task.id))
-          return related.length === 0 ? null : (
-          <div className="field" key={label}><strong>{label}</strong>
-            <div className="task-parents">{related.map(each => (
-              <TaskChip key={each.id} task={each} onOpen={() => onOpen?.(each)} />
-            ))}</div>
-          </div>
-        )})}
-        <div className="field">
-          <label htmlFor="task-parents">Blocked by <span className="field-hint">(optional)</span></label>
-          <input id="task-parents" value={parentText} placeholder="TASK-41, TASK-42" aria-invalid={parentError !== undefined} aria-describedby={parentError ? 'task-parents-error' : undefined}
-            onChange={event => setParentText(event.target.value)} onBlur={() => { commitParents() }}
-            onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitParents() } }} />
-          {parentError && <p id="task-parents-error" className="error-line" role="alert">{parentError}</p>}
-          <div className="task-parents">
-            {parents.map(id => {
-              const parent = tasks.find(each => each.id === id)
-              if (parent === undefined) return null
-              return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={() => {
-                const rest = parents.filter(each => each !== id)
-                setParents(rest)
-                setParentText(rest.map(each => tasks.find(item => item.id === each)?.code ?? '').join(', '))
-                setParentError(undefined)
-              }} />
-            })}
-          </div>
-        </div>
-        <div className="task-row">
-          <div className="field">
-            <label id="task-priority-label">Priority</label>
-            <div className="segmented" role="radiogroup" aria-labelledby="task-priority-label">
-              {PRIORITIES.map(item => (
-                <button key={item} type="button" role="radio" aria-checked={priority === item} data-priority={item} onClick={() => setPriority(item)}>{item}</button>
-              ))}
-            </div>
-          </div>
-          <div className="field">
-            <label htmlFor="task-status">Column</label>
-            <select id="task-status" value={column} onChange={event => setColumn(event.target.value as TaskStatus)}>
-              {STATUSES.map(item => <option key={item} value={item}>{item}</option>)}
-            </select>
-          </div>
-        </div>
-        </EditFields>
-        {run !== undefined && (
-          <div className="work-box" data-live="true">
-            <div className="work-head">
-              {agent !== undefined && <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={run.state === 'working'} />}
-              <span>{run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task.` : `${agent?.name ?? 'The agent'} is working on it.`}</span>
-              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>
-            </div>
-            {run.text !== '' && <pre className="work-text">{run.text}</pre>}
-          </div>
-        )}
-        {away !== undefined && task !== undefined && (
-          <div className="work-box" data-live="true">
-            <div className="work-head">
-              {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
-              <span>{away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
-              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
-            </div>
-          </div>
-        )}
-        {task?.conflicts !== undefined && (
-          <div className="conflict-box" role="group" aria-labelledby="conflict-head">
-            <div className="conflict-head" id="conflict-head"><GitCompareArrows aria-hidden="true" />Changed on two computers at once. Keep one:</div>
-            {task.conflicts.map(conflict => (
-              <div key={conflict.id} className="conflict-row">
-                <span className="conflict-field">{FIELD_LABELS[conflict.field] ?? conflict.field}</span>
-                <button type="button" className="conflict-pick" data-shown="true" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'kept'))}>
-                  <small>Shown now</small>{show(conflict, conflict.kept)}
-                </button>
-                <button type="button" className="conflict-pick" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'other'))}>
-                  <small>The other</small>{show(conflict, conflict.other)}
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        {run === undefined && away === undefined && task?.result !== undefined && (
-          <div className="work-box">
-            <div className="work-head"><span>{task.status === 'Done' ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
-            <pre className="work-text">{task.result}</pre>
-          </div>
-        )}
-        {(task?.reviews?.length ?? 0) > 0 && <section aria-label="Review rounds">
-          <h3>Review rounds</h3>
-          {task?.reviews?.map(review => <div key={review.id}>
-            <p title={identityLabel(review.observedRuntime)}>{review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · {review.agentName} on {review.nodeName} · {review.state} · {new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</p>
-            {review.note !== '' && <pre className="work-text">{review.note}</pre>}
-            {(review.state === 'queued' || review.state === 'reviewing') && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>}
-          </div>)}
-        </section>}
-        {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-        {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
-        {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
-        {task && <ManualMerge task={task} sparky={sparky} />}
-        {(inReview || merging !== undefined) && task !== undefined && (note === undefined
-          ? merging !== undefined
-            ? (
-              <div className="review-actions merge-wait">
-                <span><GitPullRequest aria-hidden="true" />Pull request #{pullNumber(merging)} waits for your merge. The task is Done once it is merged.</span>
-                <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
-                <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
-              </div>
-            )
-            : (
-              <div className="review-actions">
-                <span>{shipping ? 'Committing, pushing and opening the pull request…' : 'Is this what you wanted?'}</span>
+          <div className="task-dialog-header-actions">
+            {summary?.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
+            {task !== undefined && canReviewAgain(task) && (
+              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
+            )}
+            {task?.pr !== undefined && (
+              <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}>
+                <GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}
+              </button>
+            )}
+            {inReview && note === undefined && (
+              <>
+                {shipping && <span className="task-dialog-shipping">Committing, pushing and opening the pull request…</span>}
                 <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
-                  if (task.worktree !== undefined) setShipping(true)
-                  act(window.perkos.tasks.approve(task.id).finally(() => setShipping(false)))
-                }}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
-              </div>
-            )
-          : (
-            <div className="field review-note">
-              <label htmlFor="review-note">What should change?</label>
-              <textarea id="review-note" autoFocus value={note} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote(event.target.value)} />
-              <div className="review-actions">
-                <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agentName ?? 'the agent'}</button>
-              </div>
-            </div>
-          ))}
-        <div className="dialog-actions">
-          {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
-          <span className="dialog-spacer" />
-          <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
-          <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
+                  if (task!.worktree !== undefined) setShipping(true)
+                  act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
+                }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+              </>
+            )}
+            {merging !== undefined && note === undefined && (
+              <>
+                <span className="task-dialog-shipping">PR #{pullNumber(merging)} waits for your merge.</span>
+                <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
+                <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
+              </>
+            )}
+          </div>
         </div>
-      </form>
-    </Frame>
+
+        <form onSubmit={event => { event.preventDefault(); save() }}>
+          {error !== undefined && <p className="error-line task-dialog-error" role="alert">{error}</p>}
+
+          <div className="task-dialog-body">
+            <div className="task-dialog-main">
+              <div className="field">
+                <label htmlFor="task-name">Task</label>
+                <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="task-prompt">What to do</label>
+                <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
+                <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
+              </div>
+
+              {run !== undefined && (
+                <div className="work-box" data-live="true">
+                  <div className="work-head">
+                    {agent !== undefined && <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={run.state === 'working'} />}
+                    <span>{run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task.` : `${agent?.name ?? 'The agent'} is working on it.`}</span>
+                    <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>
+                  </div>
+                  {run.text !== '' && <pre className="work-text">{run.text}</pre>}
+                </div>
+              )}
+              {away !== undefined && task !== undefined && (
+                <div className="work-box" data-live="true">
+                  <div className="work-head">
+                    {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
+                    <span>{away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
+                    <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
+                  </div>
+                </div>
+              )}
+              {task?.conflicts !== undefined && (
+                <div className="conflict-box" role="group" aria-labelledby="conflict-head">
+                  <div className="conflict-head" id="conflict-head"><GitCompareArrows aria-hidden="true" />Changed on two computers at once. Keep one:</div>
+                  {task.conflicts.map(conflict => (
+                    <div key={conflict.id} className="conflict-row">
+                      <span className="conflict-field">{FIELD_LABELS[conflict.field] ?? conflict.field}</span>
+                      <button type="button" className="conflict-pick" data-shown="true" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'kept'))}>
+                        <small>Shown now</small>{show(conflict, conflict.kept)}
+                      </button>
+                      <button type="button" className="conflict-pick" onClick={() => act(window.perkos.tasks.resolve(task.id, conflict.id, 'other'))}>
+                        <small>The other</small>{show(conflict, conflict.other)}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {run === undefined && away === undefined && task?.result !== undefined && (
+                <div className="work-box">
+                  <div className="work-head"><span>{task.status === 'Done' ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
+                  <pre className="work-text">{task.result}</pre>
+                </div>
+              )}
+
+              {(task?.reviews?.length ?? 0) > 0 && (
+                <section aria-label="Review rounds">
+                  <h3>Review rounds</h3>
+                  {task?.reviews?.map((review, index) => {
+                    const isLatest = index === (task.reviews?.length ?? 1) - 1
+                    const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const body = (
+                      <>
+                        {review.note !== '' && <pre className="work-text">{review.note}</pre>}
+                        {(review.state === 'queued' || review.state === 'reviewing') && (
+                          <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop review</button>
+                        )}
+                      </>
+                    )
+                    return isLatest ? (
+                      <div key={review.id} className="review-round">
+                        <p title={identityLabel(review.observedRuntime)}>{headline}</p>
+                        {body}
+                      </div>
+                    ) : (
+                      <details key={review.id} className="review-round-folded">
+                        <summary title={identityLabel(review.observedRuntime)}>{headline}</summary>
+                        {body}
+                      </details>
+                    )
+                  })}
+                </section>
+              )}
+
+              {(inReview || merging !== undefined) && task !== undefined && note !== undefined && (
+                <div className="field review-note">
+                  <label htmlFor="review-note">What should change?</label>
+                  <textarea id="review-note" autoFocus value={note} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote(event.target.value)} />
+                  <div className="review-actions">
+                    <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
+                    <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agentName ?? 'the agent'}</button>
+                  </div>
+                </div>
+              )}
+
+              {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
+              {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+              {task && <ManualMerge task={task} sparky={sparky} />}
+            </div>
+
+            <div className="task-dialog-side">
+              <div className="field">
+                <label htmlFor="task-agent">Agent</label>
+                <div className="task-agent">
+                  {agentName === undefined
+                    ? <span className="task-agent-empty" aria-hidden="true">?</span>
+                    : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
+                  <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
+                    <option value="">Nobody yet</option>
+                    {crews.length === 1
+                      ? (
+                        <>
+                          <option value={pick(crews[0]?.nodeId ?? '', '')}>Sparky picks</option>
+                          {crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+                        </>
+                      )
+                      : crews.map(each => (
+                        <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
+                          <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
+                          {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
+                        </optgroup>
+                      ))}
+                    {task?.agentId === undefined && task?.ownerNode !== undefined && crew === undefined && choice === pick(task.ownerNode, '') && (
+                      <option value={choice}>Sparky picks{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+                    )}
+                    {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
+                      <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+                    )}
+                  </select>
+                </div>
+                {sparkyPicks
+                  ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
+                  : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+              </div>
+
+              {task !== undefined && ['Predecessors', 'Successors'].map(label => {
+                const related = label === 'Predecessors' ? parents.flatMap(id => tasks.find(each => each.id === id) ?? []) : tasks.filter(each => each.parents?.includes(task.id))
+                return related.length === 0 ? null : (
+                  <div className="field" key={label}><strong>{label}</strong>
+                    <div className="task-parents">{related.map(each => (
+                      <TaskChip key={each.id} task={each} onOpen={() => onOpen?.(each)} />
+                    ))}</div>
+                  </div>
+                )
+              })}
+
+              <div className="field">
+                <label htmlFor="task-parents">Blocked by <span className="field-hint">(optional)</span></label>
+                <input id="task-parents" value={parentText} placeholder="TASK-41, TASK-42" aria-invalid={parentError !== undefined} aria-describedby={parentError ? 'task-parents-error' : undefined}
+                  onChange={event => setParentText(event.target.value)} onBlur={() => { commitParents() }}
+                  onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitParents() } }} />
+                {parentError && <p id="task-parents-error" className="error-line" role="alert">{parentError}</p>}
+                <div className="task-parents">
+                  {parents.map(id => {
+                    const parent = tasks.find(each => each.id === id)
+                    if (parent === undefined) return null
+                    return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={() => {
+                      const rest = parents.filter(each => each !== id)
+                      setParents(rest)
+                      setParentText(rest.map(each => tasks.find(item => item.id === each)?.code ?? '').join(', '))
+                      setParentError(undefined)
+                    }} />
+                  })}
+                </div>
+              </div>
+
+              <div className="field">
+                <label id="task-priority-label">Priority</label>
+                <div className="segmented" role="radiogroup" aria-labelledby="task-priority-label">
+                  {PRIORITIES.map(item => (
+                    <button key={item} type="button" role="radio" aria-checked={priority === item} data-priority={item} onClick={() => setPriority(item)}>{item}</button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="task-status">Column</label>
+                <select id="task-status" value={column} onChange={event => setColumn(event.target.value as TaskStatus)}>
+                  {STATUSES.map(item => <option key={item} value={item}>{item}</option>)}
+                </select>
+              </div>
+
+              {task?.splitFrom !== undefined && (
+                <div className="field">
+                  <strong>Part of {task.splitFrom.name}</strong>
+                  <p style={{ whiteSpace: 'pre-wrap' }}>{task.splitFrom.prompt}</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="task-dialog-footer">
+            {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
+            <span className="dialog-spacer" />
+            <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+            {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
+            <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
+          </div>
+        </form>
+      </div>
+    </div>
   )
 }
