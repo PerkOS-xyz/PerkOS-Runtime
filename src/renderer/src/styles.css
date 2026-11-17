@@ -21,7 +21,31 @@
   --radius: 14px;
   --font-display: 'Bricolage Grotesque', ui-sans-serif, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --diff-add: #9be3b8;
+  --diff-add-bg: rgba(127, 214, 163, 0.07);
+  --diff-remove: #ffaba0;
+  --diff-remove-bg: rgba(255, 122, 107, 0.07);
+  --diff-hunk: #c9a7ff;
+  --code-keyword: #c9a7ff;
+  --code-string: #9be3b8;
+  --code-number: #ffc27a;
+  --code-name: #8fc4ff;
+  --code-type: #ffd479;
   color-scheme: dark;
+}
+
+/* Code and diff colors for a light theme; the app has only the dark one today. */
+:root[data-theme='light'] {
+  --diff-add: #1f7a46;
+  --diff-add-bg: rgba(31, 122, 70, 0.1);
+  --diff-remove: #b3321f;
+  --diff-remove-bg: rgba(179, 50, 31, 0.1);
+  --diff-hunk: #7a3fc4;
+  --code-keyword: #7a3fc4;
+  --code-string: #1f7a46;
+  --code-number: #a8590c;
+  --code-name: #1f62b3;
+  --code-type: #8a6a00;
 }
 
 * { box-sizing: border-box; }
@@ -2088,9 +2112,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .git-badge[data-status='added'], .git-badge[data-status='untracked'] { color: var(--ok); background: rgba(127, 214, 163, 0.12); }
 .git-badge[data-status='deleted'], .git-badge[data-status='conflict'] { color: var(--danger); background: rgba(255, 122, 107, 0.12); }
 .git-diff { flex: 1; min-height: 0; margin: 0; overflow: auto; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; color: var(--text-muted); white-space: pre; }
-.git-diff [data-line='add'] { color: #9be3b8; background: rgba(127, 214, 163, 0.07); }
-.git-diff [data-line='remove'] { color: #ffaba0; background: rgba(255, 122, 107, 0.07); }
-.git-diff [data-line='hunk'] { color: #c9a7ff; }
+.git-diff [data-line='add'] { color: var(--diff-add); background: var(--diff-add-bg); }
+.git-diff [data-line='remove'] { color: var(--diff-remove); background: var(--diff-remove-bg); }
+.git-diff [data-line='hunk'] { color: var(--diff-hunk); }
 .git-diff [data-line='file'] { color: var(--text); font-weight: 600; }
 .git-steps { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
 .git-step { display: flex; flex-direction: column; gap: 8px; padding: 14px; border-radius: 14px; border: 1px solid var(--line-strong); background: linear-gradient(170deg, var(--surface), var(--bg-raised) 70%); }

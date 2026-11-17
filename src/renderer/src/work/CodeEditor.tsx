@@ -31,14 +31,14 @@ export function languageFor(path: string): LanguageSupport | undefined {
 }
 
 const colors = HighlightStyle.define([
-  { tag: [tags.keyword, tags.modifier, tags.operatorKeyword, tags.controlKeyword], color: 'var(--code-keyword, #c9a7ff)' },
-  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: 'var(--code-string, #9be3b8)' },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: 'var(--code-number, #ffc27a)' },
+  { tag: [tags.keyword, tags.modifier, tags.operatorKeyword, tags.controlKeyword], color: 'var(--code-keyword)' },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: 'var(--code-string)' },
+  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: 'var(--code-number)' },
   { tag: [tags.comment, tags.lineComment, tags.blockComment], color: 'var(--text-faint)', fontStyle: 'italic' },
-  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.propertyName, tags.attributeName], color: 'var(--code-name, #8fc4ff)' },
-  { tag: [tags.typeName, tags.className, tags.tagName, tags.namespace], color: 'var(--code-type, #ffd479)' },
+  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.propertyName, tags.attributeName], color: 'var(--code-name)' },
+  { tag: [tags.typeName, tags.className, tags.tagName, tags.namespace], color: 'var(--code-type)' },
   { tag: [tags.heading, tags.strong], color: 'var(--text)', fontWeight: '600' },
-  { tag: [tags.link, tags.url], color: 'var(--code-name, #8fc4ff)', textDecoration: 'underline' },
+  { tag: [tags.link, tags.url], color: 'var(--code-name)', textDecoration: 'underline' },
   { tag: tags.emphasis, fontStyle: 'italic' },
 ])
 
@@ -52,9 +52,9 @@ const theme = EditorView.theme({
   '.cm-panels': { backgroundColor: 'var(--surface)', color: 'var(--text)', borderColor: 'var(--line)' },
   '.cm-panels input, .cm-panels button': { font: 'inherit', color: 'var(--text)' },
   '.cm-searchMatch': { backgroundColor: 'rgba(255, 196, 80, 0.3)' },
-  '.cm-line[data-line="add"]': { color: '#9be3b8', backgroundColor: 'rgba(127, 214, 163, 0.07)' },
-  '.cm-line[data-line="remove"]': { color: '#ffaba0', backgroundColor: 'rgba(255, 122, 107, 0.07)' },
-  '.cm-line[data-line="hunk"]': { color: '#c9a7ff' },
+  '.cm-line[data-line="add"]': { color: 'var(--diff-add)', backgroundColor: 'var(--diff-add-bg)' },
+  '.cm-line[data-line="remove"]': { color: 'var(--diff-remove)', backgroundColor: 'var(--diff-remove-bg)' },
+  '.cm-line[data-line="hunk"]': { color: 'var(--diff-hunk)' },
   '.cm-line[data-line="file"]': { color: 'var(--text)', fontWeight: '600' },
 })
 
