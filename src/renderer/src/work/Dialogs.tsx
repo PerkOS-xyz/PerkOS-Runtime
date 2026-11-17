@@ -6,7 +6,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
-import { waitersOf } from '../../../shared/tasks'
+import { waitingFor, waitersOf } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
@@ -246,6 +246,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const sparkyPicks = ownerNode !== '' && agentId === ''
   // A task cannot wait for one that waits for it.
   const waiters = task === undefined ? new Set<string>() : waitersOf(tasks, task.id)
+  const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
+  const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   const choices = tasks.filter(each => each.id !== task?.id && !parents.includes(each.id) && !waiters.has(each.id))
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
@@ -272,8 +274,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   /** Save what the dialog shows, then hand the task to its agent. */
   const start = (): void => {
     setError(undefined)
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields }) : window.perkos.tasks.update(task.id, fields)
-    saving.then(saved => window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
+    const startFields = { ...fields, status: waits.length > 0 ? 'Backlog' as const : column }
+    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
+    saving.then(saved => waits.length > 0 ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const act = (action: Promise<unknown>): void => {
     setError(undefined)
@@ -477,7 +480,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
           <span className="dialog-spacer" />
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
+          {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
           <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
         </div>
       </form>
