@@ -1,6 +1,9 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { NodeLink } from '../src/main/core/node-link'
 
@@ -82,5 +85,23 @@ describe('the link to another computer', () => {
     closing.push(other.close)
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
     expect(other.seen.sockets).toEqual(['/ws?token=secret-token'])
+  })
+
+  it('resumes from a saved position even when the last sequence was zero', async () => {
+    const other = await otherComputer(true, 'secret-token')
+    const dir = mkdtempSync(join(tmpdir(), 'node-position-'))
+    closing.push(other.close, () => rmSync(dir, { recursive: true, force: true }))
+    const positionFile = join(dir, 'position.json')
+    const on = { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() }
+    const first = new NodeLink(other.url, 'secret-token', on, { positionFile })
+    closing.unshift(() => first.stop())
+    first.start()
+    await vi.waitFor(() => expect(JSON.parse(readFileSync(positionFile, 'utf8'))).toEqual({ boot: 'b', seq: 0 }))
+    first.stop()
+
+    const second = new NodeLink(other.url, 'secret-token', on, { positionFile })
+    closing.unshift(() => second.stop())
+    second.start()
+    await vi.waitFor(() => expect(other.seen.sockets[1]).toBe('/ws?ticket=one-use&since=0&boot=b'))
   })
 })

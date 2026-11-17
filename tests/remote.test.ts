@@ -261,7 +261,7 @@ describe('remote access', () => {
     expect((await pairWith(code)).status).toBe(410)
   })
 
-  it('gives a reconnecting device the events it missed, or tells it to start over when they are gone', async () => {
+  it('replays missed milestones across a server restart and resets an expired position', async () => {
     await remote.enable()
     const code = remote.pair().pairing?.code ?? ''
     const { token } = await (await pairWith(code)).json() as { token: string }
@@ -276,31 +276,37 @@ describe('remote access', () => {
 
     const first = await open()
     await settle()
-    const { seq: start, boot } = first.messages[0]?.['hello'] as { seq: number; boot: string }
+    const { seq: start, boot, run } = first.messages[0]?.['hello'] as { seq: number; boot: string; run: string }
     first.socket.close()
     await settle()
     ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 })
-    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
 
     const fromZero = await open(0, boot)
     await settle()
-    expect(fromZero.messages.some(message => 'hello' in message || message['reset'])).toBe(false)
+    expect(fromZero.messages.some(message => message['reset'] === true)).toBe(false)
     expect(fromZero.messages.some(message => (message['event'] as { type?: string } | undefined)?.type === 'task/milestone')).toBe(true)
+    const lastBots = fromZero.messages.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event?.type === 'bots').at(-1)
+    expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
     fromZero.socket.close()
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+    await remote.start()
+    ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
 
     const back = await open(start, boot)
     await settle()
     const missed = back.messages.filter(message => typeof message['seq'] === 'number')
     expect(missed.length).toBeGreaterThanOrEqual(2)
-    expect(missed.map(message => (message['event'] as { type: string }).type)).toContain('bots')
+    expect(back.messages.some(message => message['reset'] === true)).toBe(false)
+    const resumed = back.messages.find(message => 'hello' in message)?.['hello'] as { boot: string; run: string }
+    expect(resumed).toMatchObject({ boot, run: expect.any(String) })
+    expect(resumed.run).not.toBe(run)
     expect(missed.map(message => message['event']).filter(event => (event as { type: string }).type === 'task/milestone')).toEqual([
       { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 },
       { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 },
     ])
-    const lastBots = missed.map(message => message['event'] as { type: string; bots?: Array<{ name: string }> }).filter(event => event.type === 'bots').at(-1)
-    expect(lastBots?.bots?.map(bot => bot.name)).toContain('Builder')
     back.socket.close()
     await settle()
 
@@ -311,12 +317,9 @@ describe('remote access', () => {
     for (const name of ['A', 'B', 'C']) ctx.bots.create({ name, role: 'builder', runtime: 'free', model: '', instructions: '' })
     const restarted = await open(1, boot)
     await settle()
-    // The app restarted since: the device's numbers belong to the earlier run, so it starts over.
-    expect(restarted.messages[0]).toMatchObject({ reset: true })
-    const { boot: now } = restarted.messages[0] as { boot: string }
-    expect(now).not.toBe(boot)
+    expect(restarted.messages[0]).toMatchObject({ reset: true, boot })
     restarted.socket.close()
-    const late = await open(1, now)
+    const late = await open(1, 'unknown-history')
     await settle()
     expect(late.messages[0]).toMatchObject({ reset: true })
     late.socket.close()
