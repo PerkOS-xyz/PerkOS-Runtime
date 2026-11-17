@@ -13,7 +13,10 @@ import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
 
 const cli = vi.hoisted(() => ({ gh: '' }))
-vi.mock('../src/main/core/cli', () => ({ findCli: (name: string) => name === 'gh' ? cli.gh : undefined }))
+vi.mock('../src/main/core/cli', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/core/cli')>()
+  return { ...actual, findCli: (name: string, env?: NodeJS.ProcessEnv) => name === 'gh' ? cli.gh : actual.findCli(name, env) }
+})
 
 let dir: string
 let repo: string
