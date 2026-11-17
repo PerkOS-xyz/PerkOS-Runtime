@@ -21,6 +21,7 @@ async function mount(task, extra = {}) {
       create: vi.fn(async f => ({ ...f, id: 'new' })),
       update: vi.fn(async (id, f) => ({ id, ...f })),
       approve: vi.fn(async () => {}),
+      note: vi.fn(async () => {}),
       sendBack: vi.fn(async () => {}),
       reviewAgain: vi.fn(async () => {}),
       remove: vi.fn(async () => {}),
@@ -157,4 +158,20 @@ it('header and footer are outside the scrolling body regardless of viewport', as
   const footer = node.querySelector('.task-dialog-footer')
   expect(body.contains(header)).toBe(false)
   expect(body.contains(footer)).toBe(false)
+})
+
+it.each(['In progress', 'Review'])('shows the agent note controls and queued history in %s', async status => {
+  await mount({ id: 't1', name: 'Work', projectId: 'p1', status, notes: [{ id: 'n1', text: 'Keep the title', author: 'The person', at: 1, state: 'queued' }] })
+  expect(node.textContent).toContain('Note to the agent')
+  expect(node.textContent).toContain('Queued for the next run')
+  expect(node.textContent).toContain('Keep the title')
+  const label = [...node.querySelectorAll('label')].find(label => label.textContent.includes('Note to the agent'))
+  const textarea = label.querySelector('textarea')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Use blue')
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const send = [...node.querySelectorAll('button')].find(button => button.textContent === 'Send note')
+  await act(async () => send.click())
+  expect(window.perkos.tasks.note).toHaveBeenCalledWith('t1', 'Use blue', false)
 })
