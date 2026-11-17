@@ -20,7 +20,7 @@ async function locate(folder: string, value: unknown): Promise<{ path: string; t
   return { path, target, blocked: protectedPath(path) || protectedPath(rel) }
 }
 
-export async function taskFolder(folder: string, value: unknown): Promise<TaskFolderEntry[]> {
+async function readFolder(folder: string, value: unknown): Promise<TaskFolderEntry[]> {
   const location = await locate(folder, value)
   if (location.blocked) throw new Error('This folder is protected.')
   const changes = await gitTaskDiff(folder, undefined, true)
@@ -39,10 +39,10 @@ export async function taskFolder(folder: string, value: unknown): Promise<TaskFo
     entries.push({ name, path, kind: info.isDirectory() ? 'folder' : 'file', size: info.size,
       state: changes.files.find(file => file.path === path)?.state, ...(reason ? { reason } : {}) })
   }
-  return entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name))
+  return entries.sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name))
 }
 
-export async function taskFile(folder: string, value: unknown): Promise<TaskFileRead> {
+async function readFile(folder: string, value: unknown): Promise<TaskFileRead> {
   const { path, target, blocked } = await locate(folder, value)
   if (blocked) return { path, reason: 'protected' }
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -73,3 +73,23 @@ export async function taskFile(folder: string, value: unknown): Promise<TaskFile
   }
   return { path, text, changedLines }
 }
+
+// Filesystem errors contain owner paths and must not cross the device boundary.
+async function safeRead<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read() }
+  catch (error) {
+    const message = error instanceof Error ? error.message : ''
+    if (message === 'Path must stay inside the task folder.' || message === 'This folder is protected.') throw new Error(message)
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT') throw new Error('That path does not exist.')
+    if (code === 'ENOTDIR') throw new Error('That is a file, not a folder.')
+    if (code === 'EACCES' || code === 'EPERM') throw new Error('That path cannot be read.')
+    throw new Error('Unable to read that path.')
+  }
+}
+
+export const taskFolder = (folder: string, value: unknown): Promise<TaskFolderEntry[]> =>
+  safeRead(() => readFolder(folder, value))
+
+export const taskFile = (folder: string, value: unknown): Promise<TaskFileRead> =>
+  safeRead(() => readFile(folder, value))

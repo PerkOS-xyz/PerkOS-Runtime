@@ -1176,7 +1176,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 
 /* ── a project: its chat beside its board ──────────────────────────── */
 
-.head-actions .ghost[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); background: var(--surface); }
+.head-actions .ghost[aria-pressed='true'],
+.task-changes .ghost[aria-pressed='true'] { color: var(--text); border-color: var(--line-strong); background: var(--surface); }
 .workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
 .workspace[data-chat='true'] { grid-template-columns: clamp(340px, 31%, 400px) minmax(0, 1fr); }
 .project-chat-panel { display: contents; }

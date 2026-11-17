@@ -10,6 +10,7 @@ import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
+import type { TaskFolderEntry } from '../src/shared/contract'
 
 let dir: string
 let repo: string
@@ -18,6 +19,34 @@ const git = (cwd: string, ...args: string[]): string => execFileSync('git', args
 const write = (name: string, value: string): void => writeFileSync(join(repo, name), value)
 const handlers = (local = true) => createApi(ctx, { local, scope: 'view', pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const read = (id: string, local = true) => handlers(local)['tasks.diff']!(id)
+
+it('lists folders first and sorts each kind by name', async () => {
+  const value = task()
+  mkdirSync(join(repo, 'z-folder'))
+  mkdirSync(join(repo, 'a-folder'))
+  write('a-file', 'text')
+  const listing = await handlers(false)['tasks.folder']!(value.id, '') as TaskFolderEntry[]
+  const folders = listing.filter(entry => entry.kind === 'folder')
+  const files = listing.filter(entry => entry.kind === 'file')
+  expect(listing).toEqual([...folders, ...files])
+  expect(folders.map(entry => entry.name)).toEqual(['.git', 'a-folder', 'z-folder'])
+  expect(files.map(entry => entry.name)).toEqual(['a-file', 'changed', 'deleted', 'old'])
+})
+
+it('returns plain filesystem errors to paired viewers without owner paths', async () => {
+  const value = task()
+  const api = handlers(false)
+  for (const [method, path, reason] of [
+    ['tasks.folder', 'changed', 'That is a file, not a folder.'],
+    ['tasks.folder', 'missing', 'That path does not exist.'],
+    ['tasks.file', 'missing', 'That path does not exist.'],
+    ['tasks.file', 'changed/child', 'That is a file, not a folder.'],
+  ] as const) {
+    await expect(api[method]!(value.id, path)).rejects.toThrow(new Error(reason))
+    try { await api[method]!(value.id, path) }
+    catch (error) { expect(String(error)).not.toContain(dir) }
+  }
+})
 
 it('browses only the requested directory and refuses escapes and protected content', async () => {
   const value = task()

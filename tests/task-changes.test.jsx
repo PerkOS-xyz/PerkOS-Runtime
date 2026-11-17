@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskChanges } from '../src/renderer/src/work/Dialogs'
@@ -21,6 +22,31 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 const click = text => act(async () => [...container.querySelectorAll('button')].find(button => button.textContent.includes(text)).click())
+
+it('visibly styles the active Changes or All files side', async () => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([])
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  const pressed = () => container.querySelector('.task-changes .ghost[aria-pressed="true"]').textContent
+  expect(pressed()).toBe('Changes')
+  await click('All files')
+  expect(pressed()).toBe('All files')
+  await click('Changes')
+  expect(pressed()).toBe('Changes')
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.task-changes \.ghost\[aria-pressed='true'\]\s*\{[^}]*color: var\(--text\);[^}]*border-color: var\(--line-strong\);[^}]*background: var\(--surface\);/)
+})
+
+it('shows file sizes without directory metadata sizes', async () => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([
+    { name: 'src', path: 'src', kind: 'folder', size: 384 },
+    { name: 'one.txt', path: 'one.txt', kind: 'file', size: 5 },
+  ])
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  await click('All files')
+  const buttons = [...container.querySelectorAll('nav button')]
+  expect(buttons.find(button => button.textContent.includes('src')).textContent).not.toMatch(/384|bytes/)
+  expect(buttons.find(button => button.textContent.includes('one.txt')).textContent).toContain('5 bytes')
+})
 
 it('loads folders on demand and opens files read only with changed lines marked', async () => {
   const folder = vi.fn().mockResolvedValueOnce([

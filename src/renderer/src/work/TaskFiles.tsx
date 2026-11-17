@@ -25,7 +25,7 @@ export function TaskFiles({ taskId }: { taskId: string }) {
           try { setFile(await window.perkos.tasks.file(taskId, entry.path)) }
           catch (failure) { setError(String(failure)) }
         }
-      }}>{entry.kind === 'folder' ? '▸ ' : ''}{entry.name} <small>{entry.size} bytes {entry.state} {entry.reason}</small></button>
+      }}>{entry.kind === 'folder' ? '▸ ' : ''}{entry.name} <small>{entry.kind === 'file' ? entry.size + ' bytes ' : ''}{entry.state} {entry.reason}</small></button>
     {entry.kind === 'folder' && opened.includes(entry.path) && tree(entry.path)}
   </li>)}</ul>
   return <div>
