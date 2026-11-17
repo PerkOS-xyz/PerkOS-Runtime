@@ -597,7 +597,7 @@ export class Projects extends Service {
       const request = this.ctx.oplog.authored(scope, 'review', each.id, owner)
       if (request.taskId !== taskId || typeof request.nodeId !== 'string') return []
       const progress = this.ctx.oplog.authored(scope, 'review', each.id, request.nodeId)
-      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
+      return [{ ...request, observedRuntime: progress.observedRuntime, firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id: each.id, projectId } as unknown as ReviewRecord]
     }).sort((a, b) => a.createdAt - b.createdAt || a.round - b.round)
   }
 
@@ -614,7 +614,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
+  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId)
     const starts = patch.startedAt === undefined ? undefined : [

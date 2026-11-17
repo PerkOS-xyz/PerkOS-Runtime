@@ -109,6 +109,10 @@ export interface ReviewRecord {
   agentName: string
   nodeId: string
   nodeName: string
+  /** Runtime of the reviewing agent when the review was queued; absent on older records. */
+  runtime?: string
+  /** Milliseconds from start to the first line of output; absent when none came. */
+  firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the change reads right, and what is left only a person can confirm by looking at the running app. */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
@@ -276,7 +280,7 @@ export interface Task {
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   reviewNotice?: string
