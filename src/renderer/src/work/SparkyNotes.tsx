@@ -3,6 +3,7 @@ import { Check, ChevronDown, CircleAlert, Hourglass, MonitorSmartphone, Undo2 } 
 import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
 import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { wasMerged } from '../../../shared/leftover'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
 const MORE: Record<NoticeKind, string> = { computer: 'details', wait: 'why it waits', rounds: 'reviewer note', attention: 'details' }
@@ -16,7 +17,9 @@ function remember(projectId: string, value: boolean): void {
 }
 
 /** One thing Sparky needs from the person: what, why in a line, the long part folded, and what to do. */
-function Note({ projectId, message, same, task, index, onOpen, onError }: {
+function Note({ projectId, message, same, task, index, onOpen, onError, decisions, blocked }: {
+  blocked: boolean
+  decisions: React.ReactNode
   projectId: string
   message: CoordinationMessage
   /** Every notice this row stands for, itself included. */
@@ -27,7 +30,8 @@ function Note({ projectId, message, same, task, index, onOpen, onError }: {
   onError: (message: string) => void
 }) {
   const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
+  const [working, setBusy] = useState(false)
+  const busy = working || blocked
   const detailId = useId()
   const { kind, headline, detail } = noticeParts(message, task)
   const Icon = ICON[kind]
@@ -55,6 +59,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError }: {
         )}
       </div>
       <div className="sparky-note-actions">
+        {decisions}
         {message.action !== undefined && <button type="button" className="sparky-note-primary" disabled={busy} onClick={() => run(() => window.perkos.coordination.act(projectId, message.id))}>{message.action.label}</button>}
         {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>Open</button>}
         <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label="Done" title="Done: I dealt with it" onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
@@ -77,11 +82,58 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   onError: (message: string) => void
 }) {
   const [isFolded, setFolded] = useState(() => folded(projectId))
+  const desktop = window.runtimeLifecycle !== undefined
+  const [selected, setSelected] = useState<string[]>([])
+  const [removed, setRemoved] = useState<string[]>([])
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+  const [editing, setEditing] = useState<string>()
+  const [note, setNote] = useState('')
+  const [report, setReport] = useState('')
   const listId = useId()
-  if (questions.length === 0 && handled.length === 0) return null
+  if (questions.length === 0 && handled.length === 0 && !report) return null
   // Notices that repeat each other are one row, and the count is of what needs the person, not of messages.
-  const rows = groupNotices(questions)
-  const summary = noticeSummary(questions)
+  const visible = questions.filter(message => !removed.includes(message.id))
+  const rows = groupNotices(visible)
+  const summary = noticeSummary(visible)
+  const eligible = (task: Task | undefined): task is Task => task !== undefined && (task.status === 'Review' || (task.status !== 'Done' && wasMerged(task))) && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
+  const chosen = tasks.filter(task => eligible(task) && rows.some(row => row.message.taskId === task.id && selected.includes(row.message.id)))
+  const approve = chosen.filter(task => !wasMerged(task) && task.dispatchState !== 'awaiting_merge')
+  const done = chosen.filter(wasMerged)
+  const back = chosen.filter(task => !wasMerged(task))
+  const decide = async (targets: Task[], action: 'approve' | 'back' | 'done', bulk = false): Promise<void> => {
+    if (!desktop || busy || (action === 'back' && !note.trim())) return
+    setBusy(true)
+    setReport('')
+    let succeeded = 0
+    const failures: string[] = []
+    for (const task of targets) {
+      try {
+        if (action === 'approve') await window.perkos.tasks.approve(task.id)
+        else if (action === 'back') await window.perkos.tasks.sendBack(task.id, note.trim())
+        else await window.perkos.tasks.update(task.id, { status: 'Done' })
+        // Persist dismissal too, so an approved pull request does not ask again on reload.
+        for (const message of questions.filter(message => message.taskId === task.id)) {
+          await window.perkos.coordination.done(projectId, message.id)
+        }
+        const ids = questions.filter(message => message.taskId === task.id).map(message => message.id)
+        setRemoved(previous => [...previous, ...ids])
+        setSelected(previous => previous.filter(id => !ids.includes(id)))
+        succeeded++
+      } catch (failure) {
+        const reason = failure instanceof Error ? failure.message : String(failure)
+        setErrors(previous => ({ ...previous, [task.id]: reason }))
+        failures.push(`${task.name}: ${reason}`)
+      }
+    }
+    if (bulk) setReport(`${succeeded} succeeded${failures.length ? `; Failed: ${failures.join('; ')}` : ''}`)
+    setBusy(false)
+  }
+  const noteForm = (targets: Task[], bulk = false): React.ReactNode => <form className="sparky-note-actions" onSubmit={event => { event.preventDefault(); void decide(targets, 'back', bulk) }}>
+    <input aria-label="What should change?" autoFocus value={note} onChange={event => setNote(event.target.value)} disabled={busy} />
+    <button className="sparky-note-primary" disabled={busy || !note.trim()} type="submit">Send back{bulk ? ` ${targets.length}` : ''}</button>
+    <button className="ghost" type="button" disabled={busy} onClick={() => setEditing(undefined)}>Cancel</button>
+  </form>
   const fold = (): void => { setFolded(value => { remember(projectId, !value); return !value }) }
   return (
     <section className="sparky-notes" aria-label={questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'} data-folded={isFolded}>
@@ -90,15 +142,37 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
         <strong>{questions.length > 0 ? 'Sparky needs you' : 'Sparky handled it'}</strong>
         {questions.length > 0 && <span className="sparky-notes-count">{rows.length}</span>}
         {summary !== '' && <span className="sparky-notes-summary">{summary}</span>}
+        {desktop && rows.length > 0 && <label><input type="checkbox" aria-label="Select all" disabled={busy} checked={rows.every(row => selected.includes(row.message.id))} onChange={event => setSelected(event.target.checked ? rows.map(row => row.message.id) : [])} />Select all</label>}
         {questions.length > 0 && (
           <button type="button" className="ghost sparky-notes-fold" aria-expanded={!isFolded} aria-controls={listId} onClick={fold} title={isFolded ? 'Show what Sparky needs' : 'Fold away'}>
             {isFolded ? 'Show' : 'Fold'}<ChevronDown aria-hidden="true" />
           </button>
         )}
       </header>
-      {!isFolded && questions.length > 0 && (
+      {desktop && (selected.length > 0 || report) && <div className="sparky-notes-bulk">
+        <div className="sparky-note-actions">
+          {approve.length > 0 && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide(approve, 'approve', true)}>Approve {approve.length}</button>}
+          {back.length > 0 && editing !== 'bulk' && <button className="ghost" disabled={busy} onClick={() => { setEditing('bulk'); setNote('') }}>Send back {back.length}</button>}
+          {done.length > 0 && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide(done, 'done', true)}>Mark {done.length} done</button>}
+        </div>
+        {editing === 'bulk' && back.length > 0 && noteForm(back, true)}
+        {report && <p role="status">{report}</p>}
+      </div>}
+      {!isFolded && visible.length > 0 && (
         <ol id={listId} className="sparky-notes-list">
-          {rows.map(({ message, all }, index) => <Note key={message.id} projectId={projectId} message={message} same={all} task={tasks.find(item => item.id === message.taskId)} index={index} onOpen={onOpen} onError={onError} />)}
+          {rows.map(({ message, all }, index) => {
+            const task = tasks.find(item => item.id === message.taskId)
+            return <Note key={message.id} blocked={busy} projectId={projectId} message={message} same={all} task={task} index={index} onOpen={onOpen} onError={onError} decisions={desktop && <>
+              <input type="checkbox" aria-label={`Select ${task?.name ?? 'Computer health'}`} disabled={busy} checked={selected.includes(message.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, message.id] : previous.filter(id => id !== message.id))} />
+              {eligible(task) && <>
+                {wasMerged(task) ? <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'done')}>Mark done</button> : <>
+                  {task.dispatchState !== 'awaiting_merge' && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
+                  {editing === message.id ? noteForm([task]) : <button className="ghost" disabled={busy} onClick={() => { setEditing(message.id); setNote('') }}>Send back</button>}
+                </>}
+              </>}
+              {task !== undefined && errors[task.id] && <span className="error-line" role="alert">{errors[task.id]}</span>}
+            </>} />
+          })}
         </ol>
       )}
       {handled.length > 0 && (

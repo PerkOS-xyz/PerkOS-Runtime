@@ -923,7 +923,14 @@ button { cursor: pointer; }
   font-size: 12px; line-height: 1.55; color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere;
   animation: rise 220ms cubic-bezier(.2,.8,.2,1) both;
 }
-.sparky-note-actions { display: flex; align-items: center; gap: 6px; }
+.sparky-note-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sparky-note > .sparky-note-actions { max-width: 420px; }
+.sparky-notes > header { flex-wrap: wrap; }
+.sparky-notes-bulk { padding: 8px 4px; font-size: 12px; }
+.sparky-notes-bulk p { margin: 6px 0 0; }
+.sparky-notes > header label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+.sparky-note-actions input:not([type='checkbox']) { min-width: 120px; width: 180px; }
+.sparky-note-actions .error-line { flex-basis: 100%; }
 .sparky-note-actions button { white-space: nowrap; padding: 4px 10px; font-size: 12px; }
 .sparky-note-primary { border-radius: 9px; border: 1px solid rgba(242, 192, 99, 0.5); background: rgba(242, 192, 99, 0.16); color: var(--warn); font-weight: 650; transition: background 140ms ease, border-color 140ms ease; }
 .sparky-note-primary:hover:not(:disabled) { background: rgba(242, 192, 99, 0.26); border-color: var(--warn); }
