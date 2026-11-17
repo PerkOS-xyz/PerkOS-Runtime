@@ -193,6 +193,15 @@ export class Engine extends Service {
     return { outcome, tools: [...tools.values()] }
   }
 
+  /** Accept steering only while this conversation has a running driver. */
+  async steer(chatId: string, text: string): Promise<boolean> {
+    const kernel = await this.kernel
+    const current = this.live.get(chatId)
+    if (kernel === undefined || current === undefined || current.agent.status !== 'running') return false
+    kernel.steer(current.agent, text)
+    return true
+  }
+
   private async ask(request: { tool: string; reason: string; signal: AbortSignal | undefined }, turn: EngineTurn): Promise<boolean> {
     const approval: ApprovalView = { id: randomUUID(), tool: request.tool, reason: request.reason, state: 'asking' }
     turn.onApproval(approval)

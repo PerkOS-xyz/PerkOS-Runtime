@@ -39,15 +39,17 @@ if (new URLSearchParams(location.search).get('shot') === 'board') {
   } as unknown as PerkosApi
 }
 export function ShotBoard() {
-  const density = new URLSearchParams(location.search).get('density')
+  const params = new URLSearchParams(location.search)
+  const maximized = params.get('maximized') === 'true'
+  const density = params.get('density')
   if (density) localStorage.setItem('perkos.projectBoard.compact.demo', String(density === 'compact'))
   const team = new URLSearchParams(location.search).get('team')
   if (team === 'open') localStorage.setItem('perkos.projectComputers.open.demo', JSON.stringify(crews.map(crew => crew.nodeId)))
   else localStorage.removeItem('perkos.projectComputers.open.demo')
   const joined = { projectId: project.id, orgId: org.id, name: project.name, working: true, waiting: true, updatedAt: 0, threads: [], nodes: [{ nodeId: undefined, short: crews[0]!.short, name: crews[0]!.name, state: 'working' as const, offline: false, orgId: org.id }] }
 
-  return <AppShell railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
+  return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard project={project} tasks={tasks} agents={agents} crews={crews} work={[]} onEdit={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
+      <ProjectBoard project={project} tasks={tasks} agents={agents} crews={crews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop} chatHidden={new URLSearchParams(location.search).get('chat') === 'closed'} chat={<ProjectChat project={project} sparky={agents[0]} team={agents.slice(1)} tasks={reviewTasks} work={[]} speaker={agents[1]!.id} answering={() => false} history={Array.from({ length: 12 }, (_, i) => ({ id: `message-${i}`, role: 'user', content: `Layout check ${i + 1}: the composer stays visible while reviews and messages scroll.`, at: 0 }))} live={undefined} notice={undefined} onSpeaker={noop} onSend={noop} onCleared={noop} />} />
   </AppShell>
 }
