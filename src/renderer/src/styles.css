@@ -854,7 +854,6 @@ button { cursor: pointer; }
 .auto-run-state { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 5px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--text-faint); }
 .auto-run[aria-pressed='true'] .auto-run-state { border-color: rgba(255, 106, 43, 0.45); color: var(--ember-soft); }
 .task-parents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.task-parents select { flex: 1; min-width: 160px; }
 .parent-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 3px 4px 3px 10px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--surface); font-size: 12.5px; }
 .parent-chip[data-done='true'] { color: var(--ok); border-color: rgba(127, 214, 163, 0.35); }
 .parent-chip-remove { flex: 0 0 18px; display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--text-faint); cursor: pointer; }
