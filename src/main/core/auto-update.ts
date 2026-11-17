@@ -32,12 +32,16 @@ export class AutoUpdate {
   readonly status: ComputerVersion
   private readonly started = Date.now()
   private running = false
+  private installing = false
+
+  get applying(): boolean { return this.installing }
   constructor(private readonly options: {
     port: number
     recoveryLog: string
     root: string
     version: string
     enabled: boolean
+    relaunched?: boolean
     busy: () => boolean
     changed: () => void
     relaunch: () => void | Promise<void>
@@ -69,16 +73,19 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Dispatch checks bypass startup delay; only already queued work may drain a waiting update. */
+  /** Existing reservations can drain while new builders wait for the update. */
   async beforeWork(drainQueue = false): Promise<boolean> {
+    if (this.applying) return true
     if (!this.status.keepLatest) return false
+    if (this.updating && this.options.busy()) return !drainQueue
     if (this.checking) await this.checking
     else await this.check(true)
     // Existing reservations must drain before the waiting update can take over.
-    return this.updating && (this.running || !drainQueue || !this.options.busy())
+    return this.updating && (this.applying || !drainQueue || !this.options.busy())
   }
 
-  async check(dispatch = false, forceFetch = false): Promise<void> {
+  async check(dispatch = false, forceFetch = false, requested = false): Promise<void> {
+    if (!requested && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
     this.checking = this.performCheck(dispatch, forceFetch).finally(() => { this.checking = undefined })
     return this.checking
@@ -95,6 +102,7 @@ export class AutoUpdate {
     let stage = 'fetch'
     let target = ''
     let ready = false
+    let waiting = false
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
@@ -118,10 +126,13 @@ export class AutoUpdate {
       }
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
+      if (!this.status.keepLatest) return
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
+      waiting = this.options.busy()
+      this.installing = !waiting
       this.options.changed()
-      if (this.options.busy()) return
+      if (waiting) return
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -141,8 +152,7 @@ export class AutoUpdate {
       stage = 'verify dependencies'
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
-      if (this.options.busy() || await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before) return
-      if (this.options.busy()) return
+      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before || this.options.busy()) return
       stage = 'back up database'
       const database = this.options.backupDatabase?.(before)
       stage = 'activate checkout'
@@ -177,7 +187,7 @@ export class AutoUpdate {
       stage = 'relaunch'
       ready = true
     } catch (error) {
-      await rollback?.()
+      await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
       if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
       this.failed = { target, at: Date.now() }
@@ -187,8 +197,8 @@ export class AutoUpdate {
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
-      if (!ready && (!this.options.busy() || this.status.updateError)) delete this.status.updatingTo
-      this.running = ready
+      if (!ready && !waiting) delete this.status.updatingTo
+      this.installing = this.running = ready
       this.options.changed()
     }
     if (ready) {
@@ -196,11 +206,11 @@ export class AutoUpdate {
         this.options.log?.('update.relaunched', { target })
         await this.options.relaunch()
       } catch (error) {
-        await rollback?.()
-        if (temporary) await rm(temporary, { recursive: true, force: true })
+        await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
+        if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
         this.failed = { target, at: Date.now() }
-        this.running = false
+        this.installing = this.running = false
         delete this.status.updatingTo
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.options.changed()
@@ -271,6 +281,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       await fs.rename(join(temporary, folder), join(root, folder));
     }
     execFileSync('git', ['reset', '--hard', before], { cwd: root });
+    const restartFile = join(dataDir, 'update-window.json');
+    const restart = await fs.readFile(restartFile, 'utf8').then(JSON.parse).catch(() => ({}));
+    await fs.writeFile(restartFile, JSON.stringify({ ...restart, relaunched: true })).catch(() => {});
   } finally {
     await fs.unlink(lockFile);
   }

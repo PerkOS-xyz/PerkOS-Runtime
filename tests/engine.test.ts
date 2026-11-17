@@ -2,11 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Context as CordisContext, Context, Service } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreEvent, ToolView } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import type { EngineTurn } from '../src/main/core/engine'
+import { Engine, type EngineTurn } from '../src/main/core/engine'
+import { DshKernel } from '../src/main/engine/dsh'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -183,5 +184,57 @@ describe('chats on the agent engine', () => {
     const error = events.find(event => event.type === 'turn/error')
     expect(error?.type === 'turn/error' ? error.error : '').toContain('The folder moved-away is gone')
     expect(calls).toHaveLength(0)
+  })
+})
+
+describe('engine turns while this computer updates', () => {
+  const engines: Context[] = []
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    for (const each of engines.splice(0)) await each.fiber.dispose()
+  })
+
+  /** The real engine on a kernel that answers every turn, on a computer whose update is in the given state. */
+  async function engine(updater: { updating: boolean; applying: boolean }): Promise<{ engine: Engine; turns: string[] }> {
+    const turns: string[] = []
+    const kernel = {
+      open: async () => ({ session: { id: 'session-1' }, status: 'idle' }),
+      turn: async (_agent: unknown, request: { text: string; onEvent: (event: { type: 'text'; delta: string }) => void }) => {
+        turns.push(request.text)
+        request.onEvent({ type: 'text', delta: 'Done.' })
+        return { kind: 'completed' }
+      },
+      close: async () => undefined,
+      dispose: async () => undefined,
+    }
+    vi.spyOn(DshKernel, 'start').mockResolvedValue(kernel as never)
+    const each = new Context()
+    engines.push(each)
+    each.provide('nodes')
+    each.set('nodes', { updater })
+    await each.plugin(Engine, { dataDir })
+    return { engine: each.engine, turns }
+  }
+
+  function turn(text: string): EngineTurn {
+    return {
+      chatId: 'chat-1', folder: dataDir, runtime: toolRuntime, model: 'echo-1', persona: 'You are Scout.', access: 'ask', text, earlier: '',
+      signal: new AbortController().signal, onStatus: () => undefined, onText: () => undefined, onTool: () => undefined, onApproval: () => undefined, onUsage: () => undefined,
+    }
+  }
+
+  it('an engine turn runs while an update only waits', async () => {
+    const { engine: waiting, turns } = await engine({ updating: true, applying: false })
+    const texts: string[] = []
+    const result = await waiting.turn({ ...turn('Fix the test'), onText: delta => { texts.push(delta) } })
+    expect(result.outcome).toEqual({ kind: 'completed' })
+    expect(turns).toEqual(['Fix the test'])
+    expect(texts).toEqual(['Done.'])
+  })
+
+  it('an engine turn is refused while the update is being applied', async () => {
+    const { engine: applying, turns } = await engine({ updating: true, applying: true })
+    await expect(applying.turn(turn('Fix the test'))).rejects.toThrow('This computer is updating. Try again after it restarts.')
+    expect(turns).toHaveLength(0)
   })
 })

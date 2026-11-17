@@ -84,7 +84,7 @@ async function main(): Promise<void> {
   })
   primaryWindow = window
   const restartFile = join(dataDir, 'update-window.json')
-  const restart = readJson(restartFile, {}) as { hidden?: boolean }
+  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
   writeJson(restartFile, {})
   window.once('ready-to-show', () => { if (openRequested || !restart.hidden) window.show() })
   window.webContents.setWindowOpenHandler(({ url }) => {
@@ -136,6 +136,7 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
           enabled: saved.enabled === true,
+          relaunched: restart.hidden !== undefined || restart.relaunched === true,
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
@@ -150,7 +151,10 @@ async function main(): Promise<void> {
         const check = (): void => { if (ctx.brakes.stopped !== true) void updater.check() }
         const timer = setInterval(check, 5 * 60_000)
         const initial = setTimeout(check, 120_000)
-        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial) })
+        const waiting = setInterval(() => {
+          if (updater.updating && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
+        }, 1_000)
+        ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
     } catch (error) { ctx.log.write('error', 'update.step_failed', { msg: 'Update initialization failed', data: error }) }
   }
