@@ -50,6 +50,40 @@ describe('reading Sparky\'s draft', () => {
     expect(() => readDraft('No plan today.', roster, 'laptop')).toThrow(/could not be read/)
   })
 
+  it('moves reviewer assignments to a builder on the same computer or leaves the agent empty', () => {
+    const team: RosterNode[] = [
+      { nodeId: 'build', name: 'Build Mac', busy: 0, agents: [
+        { id: 'review', name: 'Critic', role: ' Reviewer ' },
+        { id: 'other-review', name: 'Second critic', role: 'reviewer' },
+        { id: 'builder', name: 'Maker', role: 'developer' },
+      ] },
+      { nodeId: 'review-only', name: 'Review Mac', busy: 0, agents: [{ id: 'only', name: 'Critic', role: 'reviewer' }] },
+    ]
+    const tasks = readDraft(JSON.stringify({ tasks: [
+      { name: 'Build the API', agent: 'Critic', computer: 'Build Mac' },
+      { name: 'Build the page', agent: 'Critic', computer: 'Review Mac' },
+      { name: 'Build the menu', agent: 'Critic' },
+    ] }), team, 'build')
+    expect(tasks[0]).toMatchObject({ ownerNode: 'build', agentId: 'builder', agentName: 'Maker' })
+    expect(tasks[1]).toMatchObject({ ownerNode: 'review-only', ownerName: 'Review Mac' })
+    expect(tasks[1]?.agentId).toBeUndefined()
+    expect(tasks[1]?.agentName).toBeUndefined()
+    expect(tasks[2]).toMatchObject({ ownerNode: 'build', agentId: 'builder' })
+  })
+
+  it('omits tasks beyond an agent while keeping the order and links between remaining tasks', () => {
+    const tasks = readDraft(JSON.stringify({ tasks: [
+      { key: 'a', name: 'Build the page' },
+      { key: 'b', name: 'Deploy to the server', after: ['a'] },
+      { key: 'c', name: 'Test the page', after: ['a', 'b'] },
+      { key: 'd', name: 'Finish delivery', prompt: 'git push the branch', after: ['c'] },
+      { key: 'e', name: 'Polish the page', acceptance: 'A screenshot confirms the layout.', after: ['c'] },
+      { key: 'f', name: 'Document the page', after: ['a', 'c', 'd', 'e'] },
+    ] }), roster, 'laptop')
+    expect(tasks.map(task => task.name)).toEqual(['Build the page', 'Test the page', 'Document the page'])
+    expect(tasks.map(task => task.deps)).toEqual([[], [tasks[0]?.id], [tasks[0]?.id, tasks[1]?.id]])
+  })
+
   it('cleans draft file lists and finds files shared by distinct tasks', () => {
     const tasks = readDraft(JSON.stringify({ tasks: [
       { key: 'a', name: 'First', files: [' src/shared.ts ', 'src/shared.ts', '', 42, 'src/first.ts'] },
@@ -149,6 +183,8 @@ describe('a project\'s shared plan', () => {
     // What the person asked is what Sparky plans.
     expect(prompts.at(-1)).toContain('The person asks you to plan this, and only this:\nTake bookings for groups of up to six.')
     expect(prompts.at(-1)).toContain('new tasks that do what the person asks')
+    expect(prompts.at(-1)).toContain('An agent with the role reviewer gets no task of the plan, since it reviews what the others build.')
+    expect(prompts.at(-1)).toContain('The plan holds no task that publishes or releases anything to a server: the person does that after the merge.')
     expect(prompts.at(-1)).toContain('repository-relative files')
     expect(prompts.at(-1)).toContain('\"files\":[\"path of each file the task changes\"]')
     expect(ctx.plans.get(project.id)?.id).toBe(plan.id)
