@@ -15,7 +15,15 @@ it("labels aliases from the selected computers catalog and keeps Default", () =>
 
 it("shows an installed CLI version in runtime details", () => {
   const runtime = { id: "claude-code", label: "Claude Code", state: "ready", detail: "Signed in.", models: [], actions: [], cliVersion: "2.1.326" }
-  const render = runtime => renderToStaticMarkup(<RuntimeSection id="subscriptions" title="Subscriptions" lead="" runtimes={[runtime]} />)
-  expect(render(runtime)).toContain("Claude Code 2.1.326")
-  expect(render({ ...runtime, cliVersion: undefined })).not.toContain("2.1.326")
+  const newer = { ...runtime, cliVersion: "2.1.327" }
+  const render = (runtime, computer, peer, peerRuntime) => renderToStaticMarkup(
+    <RuntimeSection id="subscriptions" title="Subscriptions" lead="" runtimes={[runtime]}
+      cliComparison={{ computer, peers: [{ name: peer, runtimes: [peerRuntime] }] }} />
+  )
+  const notice = "Claude Code 2.1.326 on Studio is older than 2.1.327 on Mini. Update it to get the newest models."
+  expect(render(runtime, "Studio", "Mini", newer)).toContain(notice)
+  expect(render(newer, "Mini", "Studio", runtime)).not.toContain(" is older than ")
+  expect(render(runtime, "Studio", "Mini", runtime)).not.toContain(" is older than ")
+  expect(render(runtime, "Studio", "Mini", { ...newer, cliVersion: undefined })).not.toContain(" is older than ")
+  expect(render({ ...runtime, cliVersion: undefined }, "Studio", "Mini", newer)).not.toContain("2.1.")
 })

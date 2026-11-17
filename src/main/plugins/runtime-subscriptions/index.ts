@@ -308,13 +308,13 @@ class SubscriptionRuntime implements BotRuntime {
           this.cliVersion = version?.code === 0 ? /\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version.stdout)?.[0] : undefined
           if (read !== undefined) catalog = await read(binary, this.env())
           if (this.vendor.id === CLAUDE_CODE.id && this.cliVersion !== undefined) {
-            const saved = readJson(join(this.homes, "claude-models.json"), {}) as Record<string, Record<string, string>>
             if (this.aliasVersion !== this.cliVersion) {
               this.aliasVersion = this.cliVersion
-              this.aliases = { ...saved[this.cliVersion] }
+              this.aliases = { ...this.savedAliases()[this.cliVersion] }
             }
             for (const alias of ["sonnet", "opus", "haiku"]) {
-              if (this.stopped || this.active > 0 || this.aliases[alias] !== undefined) continue
+              if (this.stopped || this.active > 0 || this.switched !== round) break
+              if (this.aliases[alias] !== undefined) continue
               const abort = new AbortController()
               this.probeAbort = abort
               const timer = setTimeout(() => abort.abort(), 60_000)
@@ -325,7 +325,7 @@ class SubscriptionRuntime implements BotRuntime {
                   if (result.is_error === true) throw new Error("Claude model probe failed.")
                   const usage = result.modelUsage
                   const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
-                  if (models.length === 1 && models[0] !== "" ) detected = models[0]
+                  if (models.length === 1 && models[0] !== "") detected = models[0]
                 }
                 if (detected !== undefined && !abort.signal.aborted) this.remember(alias, detected)
               } catch { /* Retry on the next catalog read. */ }
@@ -342,14 +342,22 @@ class SubscriptionRuntime implements BotRuntime {
     }
   }
 
+  private savedAliases(): Record<string, Record<string, string>> {
+    try {
+      return (readJson(join(this.homes, "claude-models.json"), {}) ?? {}) as Record<string, Record<string, string>>
+    } catch {
+      return {}
+    }
+  }
+
   private remember(alias: string, model: string): void {
     if (!["sonnet", "opus", "haiku"].includes(alias) || model === "" || ["sonnet", "opus", "haiku"].includes(model)) return
     if (this.aliases[alias] === model) return
     this.aliases[alias] = model
     if (this.aliasVersion !== undefined) {
-      const file = join(this.homes, "claude-models.json")
-      const versions = readJson(file, {}) as Record<string, Record<string, string>>
-      writeJson(file, { ...versions, [this.aliasVersion]: this.aliases })
+      try {
+        writeJson(join(this.homes, "claude-models.json"), { ...this.savedAliases(), [this.aliasVersion]: this.aliases })
+      } catch { /* Keep the observation in memory if the cache cannot be written. */ }
     }
     this.onChange()
   }
@@ -399,7 +407,7 @@ class SubscriptionRuntime implements BotRuntime {
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
     const login = this.loginCommand()
-    return { ...status, ...(this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
+    return { ...status, ...(installed && this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
   }
 
   /** What the subscription's card in Settings shows. */
@@ -526,7 +534,7 @@ class SubscriptionRuntime implements BotRuntime {
       // on its way: a status read, a turn, a sign-in that had begun for the other one.
       this.switched += 1
       this.modelCatalog = []
-      this.catalogReading = undefined
+      this.probeAbort?.abort()
       this.accountReading = undefined
       const signingIn = this.login
       this.login = undefined
@@ -665,10 +673,16 @@ class SubscriptionRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
+    if (this.vendor.id !== CLAUDE_CODE.id) {
+      yield* this.runChat(request)
+      return
+    }
     this.active += 1
     this.probeAbort?.abort()
-    await this.catalogReading
-    try { yield* this.runChat(request) } finally { this.active -= 1 }
+    try {
+      await this.catalogReading
+      yield* this.runChat(request)
+    } finally { this.active -= 1 }
   }
 
   private async *runChat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
@@ -763,7 +777,7 @@ class SubscriptionRuntime implements BotRuntime {
       if (failure !== undefined && failure !== message) throw new Error(failure)
       throw error
     } finally {
-      if (this.vendor.id === CLAUDE_CODE.id && state.model !== undefined && round === this.switched) this.remember(request.model || "sonnet", state.model)
+      if (this.vendor.id === CLAUDE_CODE.id && state.model !== undefined && round === this.switched) this.remember(request.model, state.model)
       if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true })
       await github?.stop()
       await approvals?.server.stop()

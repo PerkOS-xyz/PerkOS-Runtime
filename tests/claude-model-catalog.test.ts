@@ -28,12 +28,17 @@ it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately 
   const dir = mkdtempSync(join(tmpdir(), "perkos-claude-models-"))
   const ctx = new Context()
   try {
-    writeFileSync(join(dir, "subscriptions.json"), JSON.stringify({ connected: ["claude-code"] }))
+    writeFileSync(join(dir, "subscriptions.json"), JSON.stringify({ connected: ["claude-code"], ownHome: ["claude-code"] }))
     await ctx.plugin(Runtimes)
     await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
     const runtime = ctx.runtimes.get("claude-code")!
     expect(await runtime.status()).toMatchObject({ cliVersion: version, aliasModels: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5" } })
     expect(cliLines).toHaveBeenCalledTimes(3)
+    for (const [binary, args, options] of vi.mocked(cliLines).mock.calls) {
+      expect(binary).toBe("/fake/claude")
+      expect(args).toEqual(["-p", "--model", expect.any(String), "--output-format", "json", "Reply with the single word ok"])
+      expect(options.env?.CLAUDE_CONFIG_DIR).toBe(join(dir, "accounts", "claude-code"))
+    }
     failed = false
     await runtime.act!("check")
     expect(cliLines).toHaveBeenCalledTimes(4)
