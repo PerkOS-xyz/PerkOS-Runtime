@@ -672,6 +672,7 @@ function readPullRequest(output: string): GitPullRequest | undefined {
       ? {
           number: value['number'], url: value['url'], state: String(value['state'] ?? 'OPEN'), title: String(value['title'] ?? ''),
           mergedAt: typeof value['mergedAt'] === 'string' ? value['mergedAt'] : null,
+          headRefOid: typeof value['headRefOid'] === 'string' ? value['headRefOid'] : undefined,
           mergedBy: typeof mergedBy?.login === 'string' ? mergedBy.login : null,
         }
       : undefined
@@ -686,7 +687,7 @@ function readPullRequest(output: string): GitPullRequest | undefined {
  */
 export async function gitPullRequest(folder: string): Promise<GitPullRequest | undefined> {
   ensureFolder(folder)
-  const result = await run(ghBinary(), ['pr', 'view', '--json', 'number,url,state,title,mergedAt,mergedBy'], folder, NETWORK_MS)
+  const result = await run(ghBinary(), ['pr', 'view', '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], folder, NETWORK_MS)
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
@@ -697,7 +698,7 @@ export async function gitPullRequest(folder: string): Promise<GitPullRequest | u
  */
 export async function gitPullRequestAt(folder: string, ref: string): Promise<GitPullRequest | undefined> {
   ensureFolder(folder)
-  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy'], folder, NETWORK_MS)
+  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], folder, NETWORK_MS)
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 

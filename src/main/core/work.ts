@@ -662,11 +662,31 @@ export class Work extends Service {
       this.ctx.projects.recordPullRequestMerged(current, pr)
       if (current.status === 'Done') return 'MERGED'
       this.stop(task.id, LOOKING)
-      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }, LOOKING))
+      let kept: TaskProof | undefined
+      if (current.worktree !== undefined && statSync(current.worktree, { throwIfNoEntry: false })?.isDirectory()) {
+        let files: number | undefined
+        try {
+          if (!pr.headRefOid || !/^[a-f0-9]{40,64}$/.test(pr.headRefOid)) throw new Error('The merged head is unavailable')
+          const available = await git(current.worktree, ['cat-file', '-e', `${pr.headRefOid}^{commit}`])
+          if (available.code !== 0) {
+            const fetched = await git(current.worktree, ['fetch', 'origin', pr.headRefOid])
+            if (fetched.code !== 0) throw new Error('The merged head could not be fetched')
+          }
+          const tree = await reviewedTree(current.worktree)
+          const changes = await git(current.worktree, ['diff', '--name-only', '--no-renames', '-z', pr.headRefOid, tree, '--', '.', ':(exclude).perkos'])
+          if (changes.code !== 0) throw new Error('The merged work could not be compared')
+          files = changes.stdout.split('\0').filter(Boolean).length
+        } catch { /* Keep the folder when its comparison cannot be completed. */ }
+        if (files !== 0) {
+          kept = { status: 'passed', label: 'Work kept', note: files === undefined ? `Folder kept because its work could not be compared with the merge. ${current.worktree}` : `Folder has work that is not in the merge (${files} ${files === 1 ? 'file' : 'files'}). ${current.worktree}`, at: Date.now() }
+          this.ctx.get('log')?.write('info', 'task.work_kept', { taskId: task.id, taskCode: task.code, projectId: project.id, by: LOOKING, msg: kept.note, data: { files: files ?? null, folder: current.worktree } })
+        }
+      }
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
-      // The work is in the base branch now: its working copy goes; the branch stays.
-      if (project.folder !== undefined && task.worktree !== undefined) {
+      // Remove the working copy only after confirming all its work was merged.
+      if (kept === undefined && project.folder !== undefined && task.worktree !== undefined) {
         await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => this.ctx.projects.record(task.id, { worktree: null }), () => undefined)
       }
     } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
