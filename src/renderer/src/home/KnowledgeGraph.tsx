@@ -1,3 +1,4 @@
+import { readTheme, withAlpha } from '../theme'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D, { type ForceGraphMethods, type LinkObject, type NodeObject } from 'react-force-graph-2d'
 import type { Bot, GraphLink, GraphNode } from '../../../shared/contract'
@@ -10,17 +11,17 @@ type Link = LinkObject<Node, { kind: GraphLink['kind'] }>
 
 /** Colours per kind of node, in the app's ember night. */
 const COLOR: Record<GraphNode['type'], string> = {
-  sparky: '#ec1b69',
-  business: '#ffb27a',
-  agent: '#38bdf8',
-  project: '#ff6a2b',
-  task: '#a8978b',
-  model: '#7fd6a3',
-  chat: '#c9a7ff',
+  sparky: '--sparky',
+  business: '--ember-soft',
+  agent: '--info',
+  project: '--ember',
+  task: '--text-muted',
+  model: '--ok',
+  chat: '--lavender',
 }
 /** Finished work the system keeps: warm gold, as a page. */
-const LEARNED = '#ffd27a'
-const TASK_COLOR: Record<string, string> = { Backlog: '#8a7c73', 'In progress': '#38bdf8', Review: '#f2c063', Done: '#7fd6a3' }
+const LEARNED = '--learned'
+const TASK_COLOR: Record<string, string> = { Backlog: '--off', 'In progress': '--info', Review: '--warn', Done: '--ok' }
 
 const SIZE: Record<GraphNode['type'], number> = { sparky: 30, business: 11, agent: 12, project: 8, task: 3.4, model: 6, chat: 4.6 }
 
@@ -164,12 +165,13 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
     if (fittedShape.current !== undefined && !moved.current) fit(300)
   }, [fit])
 
+  const theme = readTheme()
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const x = node.x ?? 0
     const y = node.y ?? 0
     const on = lit(String(node.id))
     const r = SIZE[node.type] * (node.type === 'agent' || node.type === 'business' ? 1 + Math.min(0.5, node.degree * 0.04) : node.learned === true ? 1.45 : 1)
-    const color = node.learned === true ? LEARNED : node.type === 'task' ? TASK_COLOR[node.state ?? ''] ?? COLOR.task : COLOR[node.type]
+    const color = theme(node.learned === true ? LEARNED : node.type === 'task' ? TASK_COLOR[node.state ?? ''] ?? COLOR.task : COLOR[node.type])
     ctx.save()
     ctx.globalAlpha = on ? 1 : 0.16
     const face = faceOf(node)
@@ -180,7 +182,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.shadowBlur = node.type === 'sparky' ? 36 : hover === node.id ? 20 : 10
       ctx.beginPath()
       ctx.arc(x, y, r * 0.82, 0, Math.PI * 2)
-      ctx.fillStyle = `${color}22`
+      ctx.fillStyle = withAlpha(color, 0x22 / 255)
       ctx.fill()
       ctx.shadowBlur = 0
       const size = r * 2.4
@@ -188,7 +190,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       if (node.type === 'agent' && node.state !== 'ready') {
         ctx.beginPath()
         ctx.arc(x + r * 0.8, y + r * 0.8, Math.max(2, r * 0.22), 0, Math.PI * 2)
-        ctx.fillStyle = '#8a7c73'
+        ctx.fillStyle = theme('--off')
         ctx.fill()
       }
     } else if (node.type === 'business') {
@@ -198,12 +200,12 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.beginPath()
       ctx.roundRect(x - side / 2, y - side / 2, side, side, side * 0.28)
       const gradient = ctx.createLinearGradient(x - side / 2, y - side / 2, x + side / 2, y + side / 2)
-      gradient.addColorStop(0, '#ffb27a')
-      gradient.addColorStop(1, '#ec1b69')
+      gradient.addColorStop(0, theme('--ember-soft'))
+      gradient.addColorStop(1, theme('--sparky'))
       ctx.fillStyle = gradient
       ctx.fill()
       ctx.shadowBlur = 0
-      ctx.fillStyle = 'rgba(255,255,255,0.95)'
+      ctx.fillStyle = theme('--white-95')
       ctx.font = `700 ${side * 0.55}px 'Bricolage Grotesque', sans-serif`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
@@ -235,7 +237,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.fillStyle = color
       ctx.fill()
       ctx.shadowBlur = 0
-      ctx.fillStyle = 'rgba(40, 24, 8, 0.55)'
+      ctx.fillStyle = theme('--graph-ink-55')
       for (let line = 0; line < 3; line += 1) ctx.fillRect(x - w * 0.3, y - h * 0.12 + line * h * 0.2, w * (line === 2 ? 0.36 : 0.6), Math.max(0.35, h * 0.06))
     } else if (node.type === 'chat') {
       // A conversation: a speech bubble.
@@ -244,17 +246,17 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       ctx.moveTo(x - r * 0.35, y + r * 0.65)
       ctx.lineTo(x - r * 0.7, y + r * 1.15)
       ctx.lineTo(x + r * 0.1, y + r * 0.68)
-      ctx.fillStyle = `${color}cc`
+      ctx.fillStyle = withAlpha(color, 0xcc / 255)
       ctx.fill()
     } else if (node.type === 'model') {
       ctx.beginPath()
       ctx.arc(x, y, r, 0, Math.PI * 2)
       ctx.lineWidth = 1.6
-      ctx.strokeStyle = node.state === 'ready' ? COLOR.model : '#6f6158'
+      ctx.strokeStyle = node.state === 'ready' ? theme(COLOR.model) : theme('--text-faint')
       ctx.stroke()
       ctx.beginPath()
       ctx.arc(x, y, r * 0.42, 0, Math.PI * 2)
-      ctx.fillStyle = node.state === 'ready' ? COLOR.model : '#6f6158'
+      ctx.fillStyle = node.state === 'ready' ? theme(COLOR.model) : theme('--text-faint')
       ctx.fill()
     } else {
       ctx.beginPath()
@@ -273,13 +275,13 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
       // A dark edge keeps a label readable where it crosses a face or a line.
       ctx.lineJoin = 'round'
       ctx.lineWidth = 3.2 / scale
-      ctx.strokeStyle = 'rgba(13, 10, 9, 0.92)'
+      ctx.strokeStyle = theme('--graph-label-outline')
       ctx.strokeText(text, x, top)
-      ctx.fillStyle = node.type === 'business' ? '#ffd2b4' : '#e9dcd2'
+      ctx.fillStyle = node.type === 'business' ? theme('--graph-business-text') : theme('--graph-text')
       ctx.fillText(text, x, top)
     }
     ctx.restore()
-  }, [faceOf, hover, images, lit])
+  }, [faceOf, hover, images, lit, theme])
 
   return (
     <div className="kgraph" ref={box} data-shown={shown}>
@@ -288,7 +290,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
         width={size.width}
         height={size.height}
         graphData={data}
-        backgroundColor="rgba(0,0,0,0)"
+        backgroundColor={theme('--transparent')}
         nodeId="id"
         nodeLabel={node => [`${node.label}${node.state === undefined ? '' : ` · ${node.state}`}`, node.detail ?? ''].filter(Boolean).join('\n')}
         nodeCanvasObject={draw}
@@ -298,7 +300,7 @@ export function KnowledgeGraph({ nodes, links, bots, onPick }: {
           ctx.fillStyle = color
           ctx.fill()
         }}
-        linkColor={link => (hover === undefined || hover === idOf(link.source) || hover === idOf(link.target) ? 'rgba(255, 196, 160, 0.28)' : 'rgba(255, 196, 160, 0.05)')}
+        linkColor={link => (hover === undefined || hover === idOf(link.source) || hover === idOf(link.target) ? theme('--line-ink-28') : theme('--line-ink-05'))}
         linkWidth={link => (hover !== undefined && (hover === idOf(link.source) || hover === idOf(link.target)) ? 1.6 : 0.7)}
         linkLineDash={link => (link.kind === 'thinks with' ? [2, 3] : link.kind === 'talked with' || link.kind === 'about' ? [1, 2] : null)}
         onNodeHover={node => setHover(node === null ? undefined : String(node.id))}
