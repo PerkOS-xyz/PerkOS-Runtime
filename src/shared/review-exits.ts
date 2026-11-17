@@ -1,3 +1,5 @@
+import type { TaskRepair } from './contract'
+
 /**
  * Every notice a task in Review can show, and its way out. Sparky reads this
  * table to move stuck work on its own; a notice that matches nothing goes to
@@ -32,6 +34,13 @@ interface Rule extends ReviewExit { match: RegExp }
 /** What a builder is asked when the latest main conflicts with its branch; never "rebase", which agents did by copying files. */
 export function mergeMainNote(files: readonly string[] = []): string {
   return `Merge the latest main into this branch yourself: run \`git fetch origin main\` and \`git merge origin/main\` in this folder, resolve the conflicts${files.length === 0 ? '' : ` in ${files.join(', ')}`} without changing behavior, run the tests, and commit the merge. Do not copy files from main and do not leave changes uncommitted.`
+}
+
+export const REPAIR_PER_TASK = 2
+
+/** Whether automatic repair has tries left for this task. */
+export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>): boolean {
+  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK
 }
 
 export const REVIEW_EXIT_WAIT_MS = 15 * 60_000
@@ -130,11 +139,12 @@ function sentenceCase(text: string): string {
  * @param notice - the task's review notice.
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
-export function noticeLine(notice: string, sparky = true): string {
+export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>): string {
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  sparky = canRepairTask(sparky, repair)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
   if (exit.kind === 'person') {
@@ -145,7 +155,9 @@ export function noticeLine(notice: string, sparky = true): string {
     return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
   }
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
-  if (exit.reason === 'the pull request has conflicts') return `Its pull request conflicts with main. ${sparky ? 'Sparky brings the latest main next.' : 'Needs you: review it yourself or send it back.'}`
+  if (exit.reason === 'the pull request has conflicts') return sparky
+    ? 'Its pull request conflicts with main. Sparky brings the latest main next.'
+    : notice.startsWith('Needs a manual merge on GitHub:') ? notice : `Needs a manual merge on GitHub: ${exit.reason}`
   const cause = checks === undefined ? sentenceCase(exit.reason) : `Checks failed before the merge: ${checks}`
   return `${cause}. ${sparky ? NEXT[exit.kind] : 'Needs you: review it yourself or send it back.'}`
 }

@@ -28,7 +28,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
-  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky && (task.repair?.count ?? 0) < 2)
+  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
   return task.reviewNotice ?? 'Waiting for you'
@@ -75,7 +75,7 @@ export function changedLineCount(diff: string): number {
 /** The same refusal line on the board, in the dialog and in project chat. */
 export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair'>, sparky = true): string | undefined {
   const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
-  return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' && sparky && (task.repair?.count ?? 0) < 2 ? noticeLine(line) : line) : undefined
+  return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line, sparky, task.repair) : line) : undefined
 }
 
 /**
@@ -108,7 +108,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   const failed = checks.filter(line => line.status !== 'passed').length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
-    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky && (task.repair?.count ?? 0) < 2)
+    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair)
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
     : 'Waiting for its review.'
   return {

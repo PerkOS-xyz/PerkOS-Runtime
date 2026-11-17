@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { noticeLine, reviewExit, REVIEW_EXIT_WAIT_MS } from '../src/shared/review-exits'
+import { noticeLine, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
@@ -14,13 +14,17 @@ it('shows what happens next before the conflict repair acts', () => {
   expect(noticeLine(task.reviewNotice!)).toBe(line)
   expect(reviewCardLine('reviewer', task)).toBe(line)
   expect(taskSummary(task)?.line).toBe(line)
-  expect(noticeLine(task.reviewNotice!, false)).toContain('Needs you:')
+  expect(noticeLine(task.reviewNotice!, false)).toBe(task.reviewNotice)
 })
 
-it.each([[0, true], [1, true], [2, true], [0, false], [1, false], [2, false]])('keeps the manual merge line honest at count %s with Sparky %s', (count, sparky) => {
+it.each([[0, true], [1, true], [REPAIR_PER_TASK, true], [0, false], [1, false], [REPAIR_PER_TASK, false]])('keeps the manual merge line honest at count %s with Sparky %s', (count, sparky) => {
   const original = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
-  const task = { reviewNotice: original, repair: { count } } as Task
-  expect(manualMergeLine(task, sparky)).toBe(sparky && count < 2
-    ? 'Its pull request conflicts with main. Sparky brings the latest main next.' : original)
+  const task = { status: 'Review', reviewNotice: original, repair: { count } } as Task
+  const expected = sparky && count < REPAIR_PER_TASK
+    ? 'Its pull request conflicts with main. Sparky brings the latest main next.' : original
+  expect(noticeLine(original, sparky, task.repair)).toBe(expected)
+  expect(reviewCardLine('reviewer', task, undefined, sparky)).toBe(expected)
+  expect(taskSummary(task, sparky)?.line).toBe(expected)
+  expect(manualMergeLine(task, sparky)).toBe(expected)
   expect(manualMergeLine({ ...task, mergeRequest: { state: 'blocked', reason: original } } as Task, sparky)).toBe(manualMergeLine(task, sparky))
 })

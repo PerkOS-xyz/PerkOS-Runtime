@@ -436,3 +436,16 @@ it('does not touch a fresh notice that needs the person', async () => {
   expect(bring).not.toHaveBeenCalled()
   expect(ctx.projects.task(task.id)).toEqual(before)
 })
+
+it('asks the person immediately when a conflict has exhausted the repair tries', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const version = ctx.nodes.self().version ?? 'unknown'
+  ctx.projects.record(task.id, { repair: { version, count: 2, done: [], times: [], note: '' } })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate')
+  stuck(ctx, task.id, 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch', 0)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(bring).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)[0]?.detail).toContain('Sparky already moved it 2 times')
+})
