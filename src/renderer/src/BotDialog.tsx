@@ -1,3 +1,4 @@
+import { RuntimeModelOptions } from './RuntimeModelOptions'
 import { agentModel } from '../../shared/model'
 import { useEffect, useRef, useState } from 'react'
 import { ImagePlus } from 'lucide-react'
@@ -65,18 +66,26 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const [error, setError] = useState<string | undefined>()
   const [saving, setSaving] = useState(false)
   const computerId = computer?.id
+  const editing = bot !== undefined
   useEffect(() => {
     if (computerId === undefined) return
     let active = true
-    void window.perkos.nodes.call<RuntimeStatus[]>(computerId, 'runtimes.list').then(items => {
-      if (!active) return
+    let loaded = false
+    const update = (items: RuntimeStatus[]): void => {
       setRemoteRuntimes(items)
-      setDraft(current => ({ ...current, runtime: items.find(item => item.state === 'ready')?.id ?? items[0]?.id ?? '' }))
-    }, (failure: unknown) => {
-      if (active) setError(failure instanceof Error ? failure.message : String(failure))
+      if (!loaded && !editing) setDraft(current => ({ ...current, runtime: items.find(item => item.state === 'ready')?.id ?? items[0]?.id ?? '' }))
+      loaded = true
+    }
+    const unsubscribe = window.perkos.onEvent(event => {
+      if (event.type === 'node/event' && event.nodeId === computerId && event.event.type === 'runtimes') update(event.event.runtimes)
     })
-    return () => { active = false }
-  }, [computerId])
+    void window.perkos.nodes.call<RuntimeStatus[]>(computerId, 'runtimes.list').then(items => {
+      if (active && !loaded) update(items)
+    }, (failure: unknown) => {
+      if (active && !loaded) setError(failure instanceof Error ? failure.message : String(failure))
+    })
+    return () => { active = false; unsubscribe() }
+  }, [computerId, editing])
   // Until the person picks a face, a new agent wears its role's; an existing agent keeps its own.
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
@@ -170,8 +179,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
           <label htmlFor="bot-model">Model</label>
           {bot && <small>Last run: {agentModel(bot)}</small>}
           <select id="bot-model" value={draft.model} onChange={event => set({ model: event.target.value })}>
-            <option value="">Default{runtime?.defaultModel ? ` (${runtime.defaultModel})` : ''}</option>
-            {runtime?.models.map(model => <option key={model} value={model}>{model}</option>)}
+            <RuntimeModelOptions runtime={runtime} runtimeId={draft.runtime} value={draft.model} />
           </select>
         </div>
         <div className="field">

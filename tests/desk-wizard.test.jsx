@@ -10,7 +10,11 @@ import { DeskPicker, DeskWizard } from '../src/renderer/src/desks/DeskWizard'
 
 const desk = readDesk(JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/builtin/development.json'), 'utf8')))
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
-const runtimes = [runtime('codex'), runtime('claude-code'), runtime('ollama', { state: 'needs-setup', detail: 'Start Ollama first.' })]
+const runtimes = [
+  runtime('codex', { modelCatalog: [{ slug: 'm1', displayName: 'Codex Model One', contextWindow: 500_000 }] }),
+  runtime('claude-code'),
+  runtime('ollama', { state: 'needs-setup', detail: 'Start Ollama first.' }),
+]
 const bot = (id, more = {}) => ({ id, name: id, role: 'builder', orgId: 'o1', runtime: 'codex', model: '', instructions: '', createdAt: 1, ...more })
 const sparky = bot('sparky', { name: 'Sparky', role: '', avatar: 'sparky', orgId: undefined })
 const look = { folder: '/Users/me/cafe', name: 'cafe', repo: true, github: 'example/cafe-site', branch: 'main', changed: 0, setup: { label: 'Setup', command: 'npm ci', runsInAskFirst: true }, checks: [{ label: 'Tests', command: 'npm test', runsInAskFirst: true }, { label: 'End to end', command: 'npm run e2e && ./deploy.sh', runsInAskFirst: false }] }
@@ -189,6 +193,7 @@ describe('the wizard in the window', () => {
 
     // The team: a new builder is proposed; the reviewer's seat is empty and offers only what can review.
     expect([...container.querySelectorAll('.desk-seat header b')].map(each => each.textContent)).toEqual(['Builder', 'Reviewer', 'Second builder'])
+    expect([...container.querySelector('#seat-model-builder').options].map(option => option.textContent)).toEqual(['Default (m1)', 'Codex Model One', 'm2'])
     await type('select[aria-label="Who sits as Reviewer"]', 'new')
     expect([...container.querySelectorAll('#seat-runtime-reviewer option')].map(each => each.value)).toEqual(['claude-code', 'ollama'])
     // Every new agent's instructions are shown, the reviewer's too: nothing a desk tells an agent goes unseen.

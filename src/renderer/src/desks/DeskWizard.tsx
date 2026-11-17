@@ -1,3 +1,4 @@
+import { RuntimeModelOptions } from '../RuntimeModelOptions'
 import { type KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, FolderOpen, TriangleAlert } from 'lucide-react'
 import type { Bot, Org, Project, RuntimeStatus } from '../../../shared/contract'
@@ -359,8 +360,7 @@ function Seat({ seat, choice, candidates, runtimes, onChange }: { seat: DeskSeat
           <div className="field">
             <label htmlFor={`seat-model-${seat.id}`}>Model</label>
             <select id={`seat-model-${seat.id}`} value={choice.model} onChange={event => onChange({ ...choice, model: event.target.value })}>
-              <option value="">Default{runtime?.defaultModel ? ` (${runtime.defaultModel})` : ''}</option>
-              {runtime?.models.map(model => <option key={model} value={model}>{model}</option>)}
+              <RuntimeModelOptions runtime={runtime} runtimeId={choice.runtime} value={choice.model} />
             </select>
           </div>
           <div className="field">

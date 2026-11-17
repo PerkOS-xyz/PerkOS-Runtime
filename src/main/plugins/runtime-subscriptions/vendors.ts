@@ -7,7 +7,7 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { field } from '../../core/json'
-import type { AccessMode, ToolView } from '../../../shared/contract'
+import type { AccessMode, RuntimeModel, ToolView } from '../../../shared/contract'
 import type { RuntimeChunk } from '../../core/runtime'
 import { describeTool, shortOutput } from '../../engine/tools'
 import { runCli } from '../../core/cli'
@@ -20,6 +20,7 @@ export interface Account {
   fix?: string
   models: string[]
   defaultModel: string
+  modelCatalog?: RuntimeModel[]
 }
 
 export interface ChatInput {
@@ -223,7 +224,8 @@ export interface Vendor {
   /**
    * @param env - variables for the vendor's program, such as its home folder when the agents have their own.
    */
-  account(binary: string, env?: NodeJS.ProcessEnv): Promise<Account>
+  account(binary: string, env?: NodeJS.ProcessEnv, readModels?: boolean): Promise<Account>
+  modelCatalog?(binary: string, env?: NodeJS.ProcessEnv): Promise<RuntimeModel[]>
   /** Arguments for one answer, and the text sent on stdin so a message is never read as a flag. */
   chat(input: ChatInput): { args: string[]; stdin?: string }
   /** Arguments for one turn of the vendor's own agent in a folder, when it has one. */
@@ -553,6 +555,31 @@ const CODEX_FEATURE_FLAGS: string[] = [
   '-c', 'features.skill_mcp_dependency_install=false',
 ]
 
+async function codexModelCatalog(binary: string, env?: NodeJS.ProcessEnv): Promise<RuntimeModel[]> {
+  try {
+    const result = await runCli(binary, ['debug', 'models'], 10_000, env)
+    if (result.code !== 0) return []
+    const models = field(JSON.parse(result.stdout), 'models')
+    if (!Array.isArray(models)) return []
+    const listed: Array<RuntimeModel & { priority: number }> = []
+    for (const model of models) {
+      const visibility = field(model, 'visibility')
+      if (visibility === 'hide') continue
+      const slug = text(field(model, 'slug'))
+      const displayName = text(field(model, 'display_name'))
+      const contextWindow = field(model, 'context_window')
+      const priority = field(model, 'priority')
+      if (visibility !== 'list' || slug === undefined || displayName === undefined
+        || typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0
+        || typeof priority !== 'number' || !Number.isSafeInteger(priority)) return []
+      listed.push({ slug, displayName, contextWindow, priority })
+    }
+    return listed.sort((a, b) => a.priority - b.priority).map(({ slug, displayName, contextWindow }) => ({ slug, displayName, contextWindow }))
+  } catch {
+    return []
+  }
+}
+
 export const CODEX: Vendor = {
   // CLI model catalog windows (rather than larger optional API windows).
   contextWindows: {
@@ -563,6 +590,7 @@ export const CODEX: Vendor = {
     'gpt-5.6-sol': 272_000, 'gpt-5.6-terra': 272_000, 'gpt-5.6-luna': 272_000,
     'gpt-6-sol': 272_000, 'gpt-6-astra': 272_000, 'gpt-6-luna': 272_000,
     'gpt-6.1-sol': 500_000, 'gpt-6.1-terra': 500_000,
+    'gpt-6.2-sol': 500_000, 'gpt-6.2-astra': 272_000,
   },
   id: 'codex',
   label: 'Codex',
@@ -577,16 +605,19 @@ export const CODEX: Vendor = {
   // A Codex set up with another provider names its key's variable in its own settings: that one is not known here.
   signInEnv: () => ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'],
   home: 'CODEX_HOME',
-  async account(binary, env) {
+  modelCatalog: codexModelCatalog,
+  async account(binary, env, readModels = true) {
     const result = await runCli(binary, ['login', 'status'], undefined, env)
     const output = `${result.stdout}\n${result.stderr}`
     if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && /logged in/i.test(output) && !/not logged in/i.test(output)
+    const modelCatalog = readModels ? await codexModelCatalog(binary, env) : []
     return {
       signedIn,
       detail: !signedIn ? '' : /chatgpt/i.test(output) ? 'Signed in with ChatGPT.' : 'Signed in with an OpenAI API key, billed by use.',
-      models: [],
-      defaultModel: '',
+      models: modelCatalog.map(model => model.slug),
+      defaultModel: modelCatalog[0]?.slug ?? '',
+      ...(modelCatalog.length === 0 ? {} : { modelCatalog }),
     }
   },
   chat: ({ system, prompt, model, cwd }) => ({
