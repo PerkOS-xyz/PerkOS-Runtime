@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskChanges } from '../src/renderer/src/work/Dialogs'
@@ -21,6 +22,86 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 const click = text => act(async () => [...container.querySelectorAll('button')].find(button => button.textContent.includes(text)).click())
+
+it('visibly styles the active Changes or All files side', async () => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([])
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  const pressed = () => container.querySelector('.task-changes .ghost[aria-pressed="true"]').textContent
+  expect(pressed()).toBe('Changes')
+  await click('All files')
+  expect(pressed()).toBe('All files')
+  await click('Changes')
+  expect(pressed()).toBe('Changes')
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.task-changes \.ghost\[aria-pressed='true'\]\s*\{[^}]*color: var\(--text\);[^}]*border-color: var\(--line-strong\);[^}]*background: var\(--surface\);/)
+})
+
+it('shows file sizes without directory metadata sizes', async () => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([
+    { name: 'src', path: 'src', kind: 'folder', size: 384 },
+    { name: 'one.txt', path: 'one.txt', kind: 'file', size: 5 },
+  ])
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  await click('All files')
+  const buttons = [...container.querySelectorAll('nav button')]
+  expect(buttons.find(button => button.textContent.includes('src')).textContent).not.toMatch(/384|bytes/)
+  expect(buttons.find(button => button.textContent.includes('one.txt')).textContent).toContain('5 bytes')
+})
+
+it('loads folders on demand and opens files read only with changed lines marked', async () => {
+  const folder = vi.fn().mockResolvedValueOnce([
+    { name: 'src', path: 'src', kind: 'folder', size: 0 },
+    { name: '.env', path: '.env', kind: 'file', size: 6, reason: 'Protected' },
+  ]).mockResolvedValueOnce([{ name: 'one.txt', path: 'src/one.txt', kind: 'file', size: 5 }])
+  const file = vi.fn().mockResolvedValue({ path: 'src/one.txt', text: 'hello', changedLines: [1] })
+  window.perkos.tasks = { diff, folder, file }
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  expect(folder).not.toHaveBeenCalled()
+  await click('All files')
+  expect(folder).toHaveBeenCalledTimes(1)
+  const folderButton = () => [...container.querySelectorAll('nav button')].find(button => button.textContent.includes('src'))
+  expect(folderButton().textContent).toContain('▸')
+  expect([...container.querySelectorAll('button')].find(button => button.textContent.includes('.env')).disabled).toBe(true)
+  await click('src')
+  expect(folderButton().textContent).toContain('▾')
+  expect(folder).toHaveBeenLastCalledWith('task-one', 'src')
+  await click('one.txt')
+  expect(file).toHaveBeenCalledWith('task-one', 'src/one.txt')
+  expect(container.querySelector('pre [data-line="add"]').textContent).toContain('hello')
+  expect(container.querySelector('textarea')).toBeNull()
+  await click('src')
+  expect(folderButton().textContent).toContain('▸')
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  expect(css).toMatch(/\.changes-browser nav ul \{ list-style: none; margin: 0; padding-left: 0;/)
+  expect(css).toMatch(/\.changes-browser nav ul ul \{ padding-left: 12px;/)
+})
+
+it.each([
+  ['size-limit', 'This file is too large to show.'],
+  ['binary', 'This file is not text and cannot be shown.'],
+  ['protected', 'This file is protected and cannot be shown.'],
+  ['unsupported', 'This type of file cannot be shown.'],
+])('explains %s in plain words', async (reason, message) => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([{ name: 'one.txt', path: 'one.txt', kind: 'file', size: 5 }])
+  window.perkos.tasks.file = vi.fn().mockResolvedValue({ path: 'one.txt', reason })
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  await click('All files')
+  await click('one.txt')
+  expect(container.querySelector('[role="status"]').textContent).toBe(message)
+})
+
+it('shows folder and file errors without the Error prefix', async () => {
+  window.perkos.tasks.folder = vi.fn().mockRejectedValueOnce(new Error('That path cannot be read.'))
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  await click('All files')
+  expect(container.querySelector('[role="alert"]').textContent).toBe('That path cannot be read.')
+  await click('Changes')
+  window.perkos.tasks.folder.mockResolvedValue([{ name: 'one.txt', path: 'one.txt', kind: 'file', size: 5 }])
+  window.perkos.tasks.file = vi.fn().mockRejectedValue(new Error('That path does not exist.'))
+  await click('All files')
+  await click('one.txt')
+  expect(container.querySelector('[role="alert"]').textContent).toBe('That path does not exist.')
+})
 
 it('shows live context, selects individual colored diffs and refreshes', async () => {
   await act(async () => root.render(<TaskChanges taskId="task-one" working />))
