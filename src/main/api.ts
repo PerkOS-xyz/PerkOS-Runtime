@@ -15,7 +15,7 @@ import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, DeviceScope, Project, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
-import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitWorkDiff } from './core/git'
+import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskDiff } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
@@ -454,8 +454,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return png.toString('base64')
     },
     'tasks.diff': id => onOwner(id, 'tasks.diff', [], taskId => {
-      const worktree = ctx.projects.task(taskId)?.worktree
-      return worktree === undefined || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true ? '' : gitWorkDiff(worktree)
+      const task = ctx.projects.task(taskId)
+      if (!task) throw new Error('This task no longer exists.')
+      return gitTaskDiff(task, ctx.projects.project(task.projectId)?.folder)
     }),
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),

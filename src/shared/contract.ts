@@ -136,6 +136,20 @@ export interface ReviewRecord {
   diff?: string
 }
 
+/** Returned on demand; never included in task records or audit exports. */
+export interface TaskDiffVersion {
+  name: string
+  comparedWith: string
+  truncated?: boolean
+  tree?: string
+  reason?: string
+  files: Array<{ path: string; diff: string }>
+}
+export interface TaskDiff {
+  versions: TaskDiffVersion[]
+  reviewedAndMerged?: 'same' | 'different'
+}
+
 export type TaskStatus = 'Backlog' | 'In progress' | 'Review' | 'Done'
 
 export type TaskPriority = 'High' | 'Medium' | 'Low'
@@ -1218,8 +1232,8 @@ export interface PerkosApi {
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
     approve(id: string): Promise<Task>
-    /** What the task's branch changed since it started, as a diff; empty for work outside a repository. */
-    diff(id: string): Promise<string>
+    /** Available task versions and per-version reasons, read on the task’s computer. */
+    diff(id: string): Promise<TaskDiff>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */

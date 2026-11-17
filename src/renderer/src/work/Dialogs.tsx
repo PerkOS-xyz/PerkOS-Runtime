@@ -3,7 +3,7 @@ import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
-import type { Project, Task, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
 import { waitersOf } from '../../../shared/tasks'
@@ -155,29 +155,37 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-function TaskChanges({ taskId }: { taskId: string }) {
-  const [diff, setDiff] = useState<string | undefined>()
-  const [failed, setFailed] = useState<string | undefined>()
+export function TaskChanges({ taskId }: { taskId: string }) {
+  const [diff, setDiff] = useState<TaskDiff>()
+  const [failed, setFailed] = useState<string>()
+  const [selected, setSelected] = useState(0)
   const show = (): void => {
+    setSelected(0)
     setFailed(undefined)
-    window.perkos.tasks.diff(taskId).then(setDiff, (failure: unknown) => setFailed(reason(failure)))
+    window.perkos.tasks.diff(taskId).then(setDiff, (failure: unknown) => {
+      const message = reason(failure)
+      setFailed(message)
+      setDiff({ versions: ['What the reviewer saw', 'What was approved', 'What was merged', 'Now in the folder'].map(name => ({
+        name, comparedWith: 'Unavailable while this computer cannot be reached', reason: message, files: [],
+      })) })
+    })
   }
-  if (diff === undefined) {
-    return (
-      <div className="task-changes">
-        <button type="button" className="ghost" onClick={show}>Show the changes</button>
-        {failed !== undefined && <span className="error-line">{failed}</span>}
-      </div>
-    )
-  }
-  if (diff.trim() === '') return <p className="field-hint task-changes">No file changed.</p>
-  return (
-    <pre className="git-diff task-diff" aria-label="The changes">
-      {diff.split('\n').map((line, index) => (
-        <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
-      ))}
-    </pre>
-  )
+  const version = diff?.versions[selected]
+  return <div className="task-changes">
+    <button type="button" className="ghost" onClick={show}>Show the changes</button>
+    {failed && <p className="error-line">The task’s computer could not show the versions: {failed}</p>}
+    {diff?.reviewedAndMerged && <p>What the reviewer saw and what was merged are {diff.reviewedAndMerged === 'same' ? 'the same' : 'different'}.</p>}
+    {diff && <label>Version <select value={selected} onChange={event => setSelected(Number(event.target.value))}>
+      {diff.versions.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
+    </select></label>}
+    {version && <>
+      <p className="field-hint">Compared with: {version.comparedWith}</p>
+      {version.truncated && <p className="field-hint">This version is too large to show in full. Only the first part is shown.</p>}
+      {version.reason ? <p>{version.name}: {version.reason}</p> : version.files.length === 0 ? <p>No file changed.</p> : version.files.map(file => <details key={file.path}>
+        <summary>{file.path}</summary><pre className="git-diff task-diff">{file.diff.split('\n').map((line, index) => <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : ''}>{line}{'\n'}</span>)}</pre>
+      </details>)}
+    </>}
+  </div>
 }
 
 /** One choice of the agent picker: a computer and one of its agents. */
@@ -426,7 +434,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           </div>)}
         </section>}
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-        {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
+        {run === undefined && away === undefined && task !== undefined && (task.status === 'Review' || task.status === 'Done' || task.worktree !== undefined) && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
         {task && <ManualMerge task={task} sparky={sparky} />}
         {(inReview || merging !== undefined) && task !== undefined && (note === undefined

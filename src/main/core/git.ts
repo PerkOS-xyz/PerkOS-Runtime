@@ -10,7 +10,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import type { GitFile, GitPullRequest, GitStatus } from '../../shared/contract'
+import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiff, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
@@ -948,6 +948,12 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
         throw failure(added, 'Git could not create the worktree.')
       }
     }
+    // Keep an immutable comparison for Done: origin/main and HEAD can move after merge.
+    const start = await git(repoPath, ['config', '--get', `branch.${branch}.perkos-start`])
+    if (start.stdout.trim() === '') {
+      const commit = await git(repoPath, ['rev-parse', '--verify', `${baseRef}^{commit}`])
+      if (commit.code === 0) await git(repoPath, ['config', `branch.${branch}.perkos-start`, commit.stdout.trim()])
+    }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
   })
@@ -989,4 +995,71 @@ export async function hostGithub(args: string[], runner = (command: string[]) =>
   const result = await runner(args)
   if (result.code !== 0) throw new Error('GitHub could not ' + operation + ': ' + failure(result, 'request failed').message)
   return result.stdout
+}
+
+/** Read on demand on the owner computer; no code is saved to audit records. */
+export async function gitTaskDiff(task: Task, projectFolder?: string): Promise<TaskDiff> {
+  const answer: TaskDiff = { versions: [] }
+  const folder = projectFolder && existsSync(projectFolder) ? projectFolder : task.worktree
+  const read = async (name: string, ref?: string, comparison?: string): Promise<TaskDiffVersion> => {
+    const version: TaskDiffVersion = { name, comparedWith: 'The task’s starting commit', files: [] }
+    answer.versions.push(version)
+    try {
+      if (!folder || !existsSync(folder)) throw new Error('The repository folder is unavailable on this computer.')
+      if (!ref) throw new Error('This version was not recorded.')
+      const tree = await git(folder, ['rev-parse', '--verify', `${ref}^{tree}`])
+      if (tree.code !== 0) throw new Error('The recorded commit or tree is no longer available in this repository.')
+      version.tree = tree.stdout.trim()
+      const start = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : ''
+      const base = comparison ?? (start || (task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-base`])).stdout.trim() : ''))
+      if (!base) throw new Error('The task’s starting commit was not recorded.')
+      version.comparedWith = comparison ? 'What the reviewer saw' : start ? `Task’s starting commit ${base.slice(0, 12)}` : `Repository base ${base}`
+      const diff = await git(folder, ['diff', base, ref, '--'])
+      if (diff.code !== 0) throw new Error('The comparison commit or tree is no longer available in this repository.')
+      version.truncated = diff.stdout.length > MOST_DIFF
+      version.files = taskDiffFiles(diff.stdout)
+    } catch (error) { version.reason = error instanceof Error ? error.message : String(error) }
+    return version
+  }
+  const review = [...(task.reviews ?? [])].reverse().find(review => review.state === 'approved')
+  const reviewed = await read('What the reviewer saw', review?.tree)
+  await read('What was approved', task.approvedHead)
+  let merged: TaskDiffVersion
+  try {
+    if (!task.pr) throw new Error('This task has no pull request yet.')
+    const result = await run(ghBinary(), ['pr', 'view', task.pr, '--json', 'state,headRefOid'], tmpdir(), NETWORK_MS)
+    if (result.code !== 0) throw failure(result, 'GitHub could not read the merged version.')
+    const pr = JSON.parse(result.stdout) as { state: string; headRefOid: string }
+    if (pr.state !== 'MERGED') throw new Error('The pull request has not been merged yet.')
+    merged = await read('What was merged', pr.headRefOid)
+  } catch (error) {
+    merged = { name: 'What was merged', comparedWith: 'The task’s starting commit', files: [], reason: error instanceof Error ? error.message : String(error) }
+    answer.versions.push(merged)
+  }
+  if (reviewed.tree && merged.tree) {
+    answer.reviewedAndMerged = reviewed.tree === merged.tree ? 'same' : 'different'
+    if (answer.reviewedAndMerged === 'different') await read('Compare reviewed with merged', merged.tree, reviewed.tree)
+  }
+  const current: TaskDiffVersion = { name: 'Now in the folder', comparedWith: 'The task’s starting commit', files: [] }
+  answer.versions.push(current)
+  if (!task.worktree) current.reason = task.branch ? 'The task’s folder no longer exists.' : 'This task has no folder yet.'
+  else if (!existsSync(task.worktree)) current.reason = 'The task’s folder no longer exists.'
+  else {
+    try {
+      if (!(await gitStatus(task.worktree)).repo) throw new Error('This task’s folder is not a Git repository.')
+      const start = task.branch ? (await git(task.worktree, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : ''
+      const base = start || await workBase(task.worktree)
+      current.comparedWith = base ? `Task’s starting commit ${base.slice(0, 12)}` : 'HEAD'
+      const diff = await gitDiff(task.worktree, undefined, base ?? 'HEAD')
+      current.truncated = diff.length > MOST_DIFF
+      current.files = taskDiffFiles(diff)
+    } catch (error) { current.reason = error instanceof Error ? error.message : String(error) }
+  }
+  return answer
+}
+
+function taskDiffFiles(diff: string): TaskDiffVersion['files'] {
+  return diff.slice(0, MOST_DIFF).split(/(?=^diff --git )/m).filter(part => part.trim()).map(part => ({
+    path: /^diff --git .* b\/(.*)$/m.exec(part)?.[1] ?? 'Changed file', diff: part,
+  }))
 }

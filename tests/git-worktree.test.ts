@@ -35,6 +35,17 @@ afterEach(() => {
 })
 
 describe('worktrees', () => {
+  it('keeps the starting commit for changes viewed after the base branch moves', async () => {
+    const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 't', shortId: 's' })
+    const start = sh(repo, 'rev-parse', 'origin/trunk')
+    expect(sh(repo, 'config', '--get', `branch.${result.branch}.perkos-start`)).toBe(start)
+    commit(repo, 'later.md')
+    sh(repo, 'push', '-q', 'origin', 'trunk')
+    await worktreeRemove({ repoPath: repo, worktreePath: result.worktreePath })
+    await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 't', shortId: 's', branch: result.branch })
+    expect(sh(repo, 'config', '--get', `branch.${result.branch}.perkos-start`)).toBe(start)
+  })
+
   it('cuts the branch from origin\'s default, including commits only on the remote', async () => {
     // Another clone pushes a newer commit; the local repo has not fetched it.
     const other = join(dir, 'other')
