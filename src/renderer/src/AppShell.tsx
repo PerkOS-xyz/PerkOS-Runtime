@@ -20,6 +20,7 @@ const AFTER_TABS: ReadonlySet<string> = new Set(['chats'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
 
 type ShellProps = {
+  boardMaximized?: boolean
   railExpanded: boolean
   onRailExpanded: (expanded: boolean) => void
   /** In a wide window: the sidebar folded into a rail of icons, by the person's choice. */
@@ -43,7 +44,7 @@ type ShellProps = {
 }
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
-export function AppShell({ railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
+export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
     <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
@@ -56,9 +57,9 @@ export function AppShell({ railExpanded, onRailExpanded, railMinimized = false, 
     </button>
   )
   return (
-    <div className="app" data-rail-expanded={railExpanded} data-rail-minimized={railMinimized || undefined} data-shot-ready={shotReady || undefined}>
-      {railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => onRailExpanded(false)} />}
-      <nav id="app-sidebar" className="rail" aria-label="PerkOS Runtime">
+    <div className="app" data-board-maximized={boardMaximized || undefined} data-rail-expanded={railExpanded} data-rail-minimized={railMinimized || undefined} data-shot-ready={shotReady || undefined}>
+      {!boardMaximized && railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => onRailExpanded(false)} />}
+      <nav id="app-sidebar" className="rail" hidden={boardMaximized} aria-label="PerkOS Runtime">
         {/* The PerkOS mark is always the first thing at the top left, and always goes Home. */}
         <div className="rail-head">
           <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /></button>

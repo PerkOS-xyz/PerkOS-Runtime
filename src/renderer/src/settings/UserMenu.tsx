@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { Activity, ChevronUp, Cpu, Mic, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
 import { version as appVersion } from '../../../../package.json'
 import { useComputer } from '../nodes/useComputer'
@@ -74,7 +74,7 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
         </div>
       )}
       <button type="button" className="user-row" title={`${profile.name} · Settings`} aria-label={`${profile.name} · Settings`} aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>
-        <span className="user-face" style={{ background: `radial-gradient(circle at 30% 25%, hsla(${h}, 75%, 66%, 0.9), hsla(${(h + 40) % 360}, 70%, 38%, 0.9))` }} aria-hidden="true">{initials(profile.name)}</span>
+        <span className="user-face" style={{ '--tile-hue': h, '--tile-hue-end': (h + 40) % 360 } as CSSProperties} aria-hidden="true">{initials(profile.name)}</span>
         <span className="user-text">
           <span className="user-name" title={profile.name}>{profile.name}</span>
           <span className="user-meta" title="Settings">Settings</span>

@@ -1,6 +1,7 @@
+import { readTheme } from './theme'
 import { RuntimeModelOptions } from './RuntimeModelOptions'
 import { agentModel } from '../../shared/model'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
@@ -25,7 +26,7 @@ async function readPhoto(file: File): Promise<string> {
     const context = canvas.getContext('2d', { alpha: false })
     if (context === null) throw new Error('This image cannot be read here.')
     const edge = Math.min(bitmap.width, bitmap.height)
-    context.fillStyle = '#15100e'
+    context.fillStyle = readTheme()('--bg-raised')
     context.fillRect(0, 0, 96, 96)
     context.drawImage(bitmap, (bitmap.width - edge) / 2, (bitmap.height - edge) / 2, edge, edge, 0, 0, 96, 96)
     const jpeg = canvas.toDataURL('image/jpeg', 0.76)
@@ -98,14 +99,27 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     setError(undefined)
     const fields = { ...draft, avatar }
     setSaving(true)
-    const task = computer !== undefined ? window.perkos.nodes.call<Bot>(computer.id, 'bots.create', [fields]) : bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
-    task.then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason))).finally(() => setSaving(false))
+    const send = async (): Promise<Bot> => {
+      if (computer === undefined) return bot === undefined ? window.perkos.bots.create(fields) : window.perkos.bots.update(bot.id, fields)
+      if (bot === undefined) return window.perkos.nodes.call<Bot>(computer.id, 'bots.create', [fields])
+      const patch: Partial<BotDraft> = {
+        ...(draft.name !== bot.name ? { name: draft.name } : {}),
+        ...(draft.role !== bot.role ? { role: draft.role } : {}),
+        ...(draft.runtime !== bot.runtime ? { runtime: draft.runtime } : {}),
+        ...(draft.model !== bot.model ? { model: draft.model } : {}),
+        ...(draft.instructions !== bot.instructions ? { instructions: draft.instructions } : {}),
+        ...((draft.dailyTokens ?? 0) !== (bot.dailyTokens ?? 0) ? { dailyTokens: draft.dailyTokens ?? 0 } : {}),
+        ...(picked !== bot.avatar ? { avatar } : {}),
+      }
+      return window.perkos.nodes.call<Bot>(computer.id, 'bots.update', [bot.id, patch])
+    }
+    void send().then(onSaved, (reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason))).finally(() => setSaving(false))
   }
 
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
-        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{computer !== undefined ? `New agent on ${computer.name}` : bot === undefined ? 'New agent' : `Edit ${bot.name}`}</h2>
+        <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}{computer !== undefined && ` on ${computer.name}`}</h2>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
@@ -118,7 +132,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
               const { hue, Icon } = agentVisual({ presetId: choice.id })
               return (
                 <button key={choice.id} type="button" className="role" aria-pressed={draft.role === choice.id} onClick={() => set({ role: choice.id })}>
-                  <Icon style={{ width: 15, height: 15, color: `hsl(${hue} 80% 72%)` }} aria-hidden="true" />
+                  <Icon className="preset-icon" style={{ width: 15, height: 15, '--preset-hue': hue } as CSSProperties} aria-hidden="true" />
                   {choice.label}
                 </button>
               )
