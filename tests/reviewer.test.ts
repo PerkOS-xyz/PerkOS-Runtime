@@ -139,6 +139,8 @@ it.each([
 })
 it('chooses an incoming linked reviewer only while online and runs on that computer', async () => {
   const a = await machine(); const b = await machine()
+  const waiting = { updating: true, applying: false, beforeWork: async (drain = false) => !drain }
+  a.nodes.updater = b.nodes.updater = waiting as never
   const { task: t, project } = task(a, 'reviewer'); const remote = reviewer(b)
   b.projects.adopt(project)
   await b.roster.announce()
@@ -155,6 +157,8 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
   expect(asked[0]?.bot.id).toBe(remote.id)
+  a.oplog.apply(scope, b.oplog.since(scope, {}))
+  await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   expect(a.nodes.reachable().has(b.nodes.self().id)).toBe(false)
 })
@@ -423,6 +427,40 @@ it('reviewers from another business are excluded', async () => {
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviews).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+})
+it('prefers a free reviewer over one on a computer whose update waits', async () => {
+  const ctx = await machine(); const { task: t, project, author } = task(ctx)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  // On every other rule the waiting computer's reviewer would win: it runs on another runtime than the author.
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] },
+    { nodeId: 'free', name: 'Free', busy: 0, agents: [{ id: 'f', name: 'F', role: 'reviewer', runtime: 'ollama', contextWindow: 60000 }] },
+  ])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
+  expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'free', agentId: 'f' })
+  // A review no other reviewer can take still goes to the computer whose update waits.
+  list.mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }] as ReturnType<typeof ctx.nodes.list>)
+  const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', prompt: 'Do the second change', agentId: author.id })
+  ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(2)
+  expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toMatchObject({ nodeId: 'waiting', agentId: 'w' })
+})
+it('falls back to a free reviewer before one whose update waits when the diff is cut', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx)
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'small', state: 'online' }, { id: 'free', state: 'online' }, { id: 'waiting', state: 'online', updatingTo: 'abc1234' }] as ReturnType<typeof ctx.nodes.list>)
+  // The small reviewer is picked first and cuts the diff; the waiting computer has the largest window.
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    { nodeId: 'small', name: 'Small', busy: 0, agents: [{ id: 's', name: 'S', role: 'reviewer', runtime: 'builtin', contextWindow: 8192 }] },
+    { nodeId: 'free', name: 'Free', busy: 0, agents: [{ id: 'f', name: 'F', role: 'reviewer', runtime: 'ollama', contextWindow: 60000 }] },
+    { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 131072 }] },
+  ])
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(20_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
+  const record = ctx.projects.reviews(project.id)[0]!
+  expect(record).toMatchObject({ nodeId: 'free', agentId: 'f' })
+  expect(reviewDiffWasCut(record.prompt)).toBe(false)
 })
 it('review endpoint checks the role', async () => {
   const ctx = await machine(); const { author } = task(ctx)

@@ -652,6 +652,7 @@ export class Projects extends Service {
       ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
+      ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
     })
     this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
