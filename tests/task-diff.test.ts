@@ -20,6 +20,19 @@ const write = (name: string, value: string): void => writeFileSync(join(repo, na
 const handlers = (local = true) => createApi(ctx, { local, scope: 'view', pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const read = (id: string, local = true) => handlers(local)['tasks.diff']!(id)
 
+it('marks the correct line when a hunk function heading contains +digits', async () => {
+  const value = task()
+  const lines = ['total = base +9', ...Array.from({ length: 11 }, (_, i) => `  line ${i + 2}`)]
+  write('heading.txt', lines.join('\n') + '\n')
+  git(repo, 'add', '.')
+  git(repo, 'commit', '-qm', 'heading fixture')
+  git(repo, 'config', 'branch.main.perkos-base', git(repo, 'rev-parse', 'HEAD'))
+  lines[9] = 'changed line 10'
+  write('heading.txt', lines.join('\n') + '\n')
+  expect(git(repo, 'diff', '--', 'heading.txt')).toContain('@@ -7,6 +7,6 @@ total = base +9')
+  expect(await handlers(false)['tasks.file']!(value.id, 'heading.txt')).toMatchObject({ changedLines: [10] })
+})
+
 it('lists folders first and sorts each kind by name', async () => {
   const value = task()
   mkdirSync(join(repo, 'z-folder'))

@@ -66,7 +66,7 @@ async function readFile(folder: string, value: unknown): Promise<TaskFileRead> {
   const changedLines: number[] = []
   let line = 0
   for (const row of diff.split('\n')) {
-    const hunk = /^@@ .* \+(\d+)/.exec(row)
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(row)
     if (hunk) line = Number(hunk[1])
     else if (line && row.startsWith('+')) { changedLines.push(line); line++ }
     else if (line && row.startsWith(' ')) line++

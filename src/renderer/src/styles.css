@@ -2608,6 +2608,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px rgba(255, 106, 43, 0.4)
 .changes-context { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
 .changes-browser { display: grid; grid-template-columns: minmax(120px, 30%) minmax(0, 1fr); gap: 8px; }
 .changes-browser nav { max-height: 360px; overflow: auto; }
+.changes-browser nav ul { list-style: none; margin: 0; padding-left: 0; }
+.changes-browser nav ul ul { padding-left: 12px; }
 .changes-browser nav button { display: flex; flex-direction: column; width: 100%; text-align: left; overflow-wrap: anywhere; }
 .changes-browser nav button[aria-pressed="true"] { background: var(--surface-raised, #303640); }
 .changes-browser .task-diff { max-height: 360px; min-width: 0; }
