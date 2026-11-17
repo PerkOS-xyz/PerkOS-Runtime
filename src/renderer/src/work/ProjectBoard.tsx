@@ -1,6 +1,5 @@
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
-import { ProjectComputers } from './ProjectComputers'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
@@ -240,7 +239,6 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
         <div className="board-area">
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {!gitOpen && !knowledge && <SparkyNotes key={project.id} projectId={project.id} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />}
-          {!gitOpen && !knowledge && <ProjectComputers key={`computers:${project.id}`} project={project} tasks={tasks} work={work} crews={crews} />}
           {gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : knowledge

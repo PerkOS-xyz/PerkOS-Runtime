@@ -642,6 +642,7 @@ export function App() {
       projectsWaiting={allProjects.filter(item => item.waiting).length}
       projects={(
         <RailProjects
+          tasks={tasks} work={work} crews={crews}
           projects={allProjects}
           orgs={orgs}
           openProjectId={inProject ? project.id : view === 'remote-project-chat' ? remoteChat?.projectId : undefined}

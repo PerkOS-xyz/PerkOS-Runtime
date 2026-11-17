@@ -27,6 +27,8 @@ it('renders the screenshot board without console errors', async () => {
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('false')
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
+    expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
+    expect(host.querySelector('.room .project-computers')).toBeNull()
     // Use the real Conversation: its fragment must leave these as direct siblings.
     const conversation = host.querySelector('.room-conversation')
     const transcript = conversation.querySelector(':scope > .transcript')

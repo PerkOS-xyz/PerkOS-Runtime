@@ -23,7 +23,7 @@ if (!size || !option('--out') || option('--view') !== 'board' || (option('--chat
     window.webContents.on('render-process-gone', (_, details) => { console.error('Renderer exited:', details.reason); finish(1) })
     const timeout = setTimeout(() => { console.error('Screenshot timed out'); finish(1) }, 30000)
     try {
-      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: 'board', chat: option('--chat') || 'open' } })
+      await window.loadFile(resolve('out/renderer/index.html'), { query: { shot: 'board', chat: option('--chat') || 'open', team: option('--team') || 'closed' } })
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector('[data-shot-ready]')) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
       if (rendererErrors.length) throw new Error(`Board renderer errors: ${rendererErrors.join('\n')}`)
       if (option('--chat') !== 'closed') {
