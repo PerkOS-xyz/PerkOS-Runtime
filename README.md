@@ -13,6 +13,34 @@ npm install
 npm run dev
 ```
 
+## Local coordinator (MCP)
+
+With Node 24 and dependencies installed, add this checkout to Claude Code (replace the path with its absolute path):
+
+```sh
+claude mcp add --transport stdio perkos -- npm --silent --prefix /absolute/path/to/perkos run coordinator
+```
+
+The coordinator speaks MCP over stdio and connects only to `127.0.0.1:3170`.
+In PerkOS Settings → Devices, enable access (choose **This computer only** for local use)
+and open a pairing code. Ask Claude to call `pair` with that six-digit code; its default
+device name is “Claude coordinator”. The person pairs it and can remove it in Settings → Devices.
+A coordinator cannot approve work or merge it; approval and merge tools are never offered,
+and its device permission refuses approvals on the server too.
+
+The token is saved with mode `600` in `$XDG_CONFIG_HOME/perkos/coordinator.json`
+(default `~/.config/perkos/coordinator.json`) and never returned in MCP output.
+Start with `list_projects`, `list_agents`, and `board`. Use project, agent, and computer
+IDs; task arguments and `waits` accept board codes or IDs. `task_result` reads the
+agent's result and `tasks.diff`. `sparky_answer` acts on an existing proposed question;
+it does not supply free-form text or approve work.
+
+`wait_for` accepts `codes`, `milestones`, and `timeout_ms` (default 60 seconds, maximum
+10 minutes). Empty filters or `any` match all. It returns queued matching milestones
+once, including events replayed with `?since` after reconnection. If the app restarts
+or its retained history expires, read the board to reconcile before waiting again.
+Event cursors live for this coordinator process; a new process starts with the current board.
+
 ## Board screenshots
 
 To capture the board for a layout change, run `npm run build`, then:

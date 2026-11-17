@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/main/**/*", "src/server/**/*", "src/preload/**/*", "src/shared/**/*", "tests/**/*", "scripts/**/*", "electron.vite.config.ts"]
+  "include": ["src/main/**/*", "src/server/**/*", "src/coordinator/**/*", "src/preload/**/*", "src/shared/**/*", "tests/**/*", "scripts/**/*", "electron.vite.config.ts"]
 }
