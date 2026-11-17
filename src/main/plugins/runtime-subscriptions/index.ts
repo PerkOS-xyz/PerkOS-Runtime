@@ -305,8 +305,10 @@ class SubscriptionRuntime implements BotRuntime {
         this.cliVersion = undefined
         if (binary !== undefined) {
           const version = await runCli(binary, ["--version"], 10_000, this.env()).catch(() => undefined)
+          if (this.switched !== round || this.stopped) return
           this.cliVersion = version?.code === 0 ? /\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version.stdout)?.[0] : undefined
           if (read !== undefined) catalog = await read(binary, this.env())
+          if (this.switched !== round || this.stopped) return
           if (this.vendor.id === CLAUDE_CODE.id && this.cliVersion !== undefined) {
             if (this.aliasVersion !== this.cliVersion) {
               this.aliasVersion = this.cliVersion
@@ -327,7 +329,7 @@ class SubscriptionRuntime implements BotRuntime {
                   const models = typeof usage === "object" && usage !== null ? Object.keys(usage) : []
                   if (models.length === 1 && models[0] !== "") detected = models[0]
                 }
-                if (detected !== undefined && !abort.signal.aborted) this.remember(alias, detected)
+                if (detected !== undefined && !abort.signal.aborted && this.switched === round) this.remember(alias, detected)
               } catch { /* Retry on the next catalog read. */ }
               finally { clearTimeout(timer); this.probeAbort = undefined }
             }
@@ -421,7 +423,7 @@ class SubscriptionRuntime implements BotRuntime {
       models: catalog.map(model => model.slug), defaultModel: catalog[0]?.slug ?? '',
       ...(catalog.length === 0 ? {} : { modelCatalog: catalog }),
     }
-    const check = [{ id: 'check', label: 'Check again' }]
+    const check = vendor.modelCatalog === undefined ? [] : [{ id: 'check', label: 'Check again' }]
     if (binary === undefined) {
       const actions: RuntimeAction[] = [
         { id: 'check', label: 'Check again' },
@@ -535,6 +537,10 @@ class SubscriptionRuntime implements BotRuntime {
       this.switched += 1
       this.modelCatalog = []
       this.probeAbort?.abort()
+      const previousCatalog = this.catalogReading
+      this.cliVersion = undefined
+      this.aliasVersion = undefined
+      this.aliases = {}
       this.accountReading = undefined
       const signingIn = this.login
       this.login = undefined
@@ -545,6 +551,9 @@ class SubscriptionRuntime implements BotRuntime {
       this.lapsed = false
       this.limited = undefined
       this.loginError = undefined
+      // Drain the cancelled round before probing the new sign-in environment.
+      await previousCatalog
+      await this.refreshCatalog()
       return
     }
     if (actionId === 'test') {

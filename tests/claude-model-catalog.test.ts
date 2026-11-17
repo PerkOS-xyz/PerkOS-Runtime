@@ -90,6 +90,55 @@ it.each(["Studio", "Mini"])("resolves modelUsage and caches versions separately 
   } finally { vi.useRealTimers(); await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+it.each(["version", "probe"])("refreshes the new home when switching during a pending %s read", async phase => {
+  const dir = mkdtempSync(join(tmpdir(), "perkos-claude-switch-"))
+  const ctx = new Context()
+  let release!: () => void
+  let entered!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const started = new Promise<void>(resolve => { entered = resolve })
+  let hold = false
+  let currentVersion = "2.1.326"
+  vi.mocked(runCli).mockImplementation(async (_binary, args) => {
+    if (args[0] !== "--version") return { code: 0, stdout: JSON.stringify({ loggedIn: true }), stderr: "" }
+    if (hold && phase === "version") {
+      hold = false
+      entered()
+      await pending
+      return { code: 0, stdout: "2.1.327", stderr: "" }
+    }
+    return { code: 0, stdout: hold ? "2.1.327" : currentVersion, stderr: "" }
+  })
+  vi.mocked(cliLines).mockImplementation(async function* (_binary, args) {
+    if (hold && phase === "probe") {
+      hold = false
+      entered()
+      await pending
+      yield { modelUsage: { "claude-stale": {} } }
+    } else yield { modelUsage: { [`claude-${args[2]}-current`]: {} } }
+  })
+  try {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(subscriptions, { dataDir: dir, vendors: [CLAUDE_CODE] })
+    const runtime = ctx.runtimes.get("claude-code")!
+    await runtime.status()
+    currentVersion = "2.1.328"
+    hold = true
+    const refresh = runtime.act!("check")
+    await started
+    const switching = runtime.act!("own-home")
+    release()
+    await Promise.all([refresh, switching])
+    expect(await runtime.status()).toMatchObject({
+      cliVersion: "2.1.328",
+      aliasModels: { sonnet: "claude-sonnet-current", opus: "claude-opus-current", haiku: "claude-haiku-current" },
+    })
+    const lastProbes = vi.mocked(cliLines).mock.calls.slice(-3)
+    expect(lastProbes.map(([, args]) => args[2])).toEqual(["sonnet", "opus", "haiku"])
+    for (const [, , options] of lastProbes) expect(options.env?.CLAUDE_CONFIG_DIR).toBe(join(dir, "accounts", "claude-code"))
+  } finally { release(); await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 it("shows the notice only for an older valid CLI version", () => {
   const runtime = { id: "claude-code", label: "Claude Code", cliVersion: "2.1.126" } as any
   const peers = [{ name: "Mini", runtimes: [{ ...runtime, cliVersion: "2.1.319" }] }]
