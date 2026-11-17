@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
@@ -42,25 +43,83 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('scope generations and board review caches', () => {
-  it('keeps project caches across unrelated writes and invalidates only the changed project', async () => {
+  it('refreshes only changed reviews and keeps evidence out of board and task reads', async () => {
     const ctx = await core()
     try {
       const a = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'A' })
       const b = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'B' })
-      ctx.projects.board(a.id)
+      const scope = 'project:' + a.id
+      const owner = ctx.nodes.self().id
+      const task = (id: string) => ctx.oplog.write(scope, 'task', id, { name: id, status: 'Backlog', createdAt: 1, ownerNode: owner })
+      task('one')
+      task('two')
+      const prompt = 'evidence '.repeat(50_000)
+      ctx.oplog.write(scope, 'review', 'r1', { taskId: 'one', nodeId: 'reviewer', createdAt: 1, round: 1, prompt, diff: '+change' })
+      ctx.oplog.write(scope, 'review', 'r2', { taskId: 'two', nodeId: owner, createdAt: 2, round: 1, prompt })
+      expect(ctx.projects.board(a.id)[0]?.reviews?.[0]).not.toHaveProperty('prompt')
       ctx.projects.board(b.id)
       const list = vi.spyOn(ctx.oplog, 'list')
-      const reads = (id: string) => list.mock.calls.filter(([scope, entity]) => scope === 'project:' + id && entity === 'review').length
+      const authored = vi.spyOn(ctx.oplog, 'authored')
+
       ctx.oplog.write('global', 'test', 'global', { value: 1 })
+      ctx.oplog.write(scope, 'task', 'one', { name: 'Renamed' })
       ctx.projects.board(a.id)
       ctx.projects.board(b.id)
-      expect(reads(a.id)).toBe(0)
-      expect(reads(b.id)).toBe(0)
-      ctx.oplog.write('project:' + a.id, 'test', 'local', { value: 1 })
-      ctx.projects.board(a.id)
-      ctx.projects.board(b.id)
-      expect(reads(a.id)).toBe(1)
-      expect(reads(b.id)).toBe(0)
+      expect(ctx.projects.task('one')?.reviews).toHaveLength(1)
+      expect(authored).not.toHaveBeenCalled()
+
+      const remote = otherComputer('reviewer')
+      remote.write(scope, 'review', 'r1', { state: 'approved', note: 'Looks good' })
+      const batch = remote.since(scope, {})
+      ctx.oplog.apply(scope, batch)
+      expect(ctx.projects.task('one')?.reviews?.[0]).toMatchObject({ state: 'approved', note: 'Looks good' })
+      expect(authored.mock.calls.map(([, , id, node, fields]) => [id, node, fields])).toEqual([
+        ['r1', owner, 'summary'], ['r1', 'reviewer', 'summary'],
+      ])
+      authored.mockClear()
+      ctx.oplog.apply(scope, batch)
+      expect(authored).not.toHaveBeenCalled()
+
+      ctx.oplog.write(scope, 'review', 'r2', { state: 'reviewing' })
+      expect(ctx.projects.task('two')?.reviews?.[0]).toMatchObject({ id: 'r2', state: 'reviewing' })
+      expect(authored.mock.calls.map(([, , id, node, fields]) => [id, node, fields])).toEqual([
+        ['r2', owner, 'summary'],
+      ])
+      authored.mockClear()
+
+      const { handlers } = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+      expect(await handlers['tasks.reviewEvidence']!('one', 'r1')).toEqual({ prompt, diff: '+change' })
+      expect(authored.mock.calls.map(([, , id, , fields]) => [id, fields])).toEqual([['r1', 'evidence']])
+
+      ctx.oplog.write(scope, 'task', 'one', { ownerNode: 'reviewer' })
+      expect(ctx.projects.task('one')?.reviews).toEqual([])
+      expect(ctx.projects.task('two')?.reviews).toHaveLength(1)
+      ctx.oplog.write(scope, 'task', 'one', { ownerNode: owner })
+      expect(ctx.projects.task('one')?.reviews?.[0]).toMatchObject({ id: 'r1', state: 'approved' })
+      expect(list.mock.calls.filter(([, entity]) => entity === 'review')).toEqual([])
+      ctx.oplog.forget(scope)
+      expect(ctx.projects.reviewSummaries(a.id)).toEqual([])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('refreshes cached timestamps for the changed entity and field', async () => {
+    const ctx = await core()
+    try {
+      const { oplog: log } = ctx
+      const remote = otherComputer()
+      const scope = 'project:a'
+      expect(log.changedAt(scope, 'task')).toEqual(new Map())
+      expect(log.changedAt(scope, 'task', 'name')).toEqual(new Map())
+      const name = remote.write(scope, 'task', 'one', { name: 'Task' })[0]!
+      const priority = remote.write(scope, 'task', 'one', { priority: 'High' })[0]!
+      const namedAt = '2026-11-17T10:00:00.000Z'
+      const prioritizedAt = '2026-11-17T11:00:00.000Z'
+      log.apply(scope, [{ ...name, at: namedAt }, { ...priority, at: prioritizedAt }])
+      expect(log.changedAt(scope, 'task')).toEqual(new Map([['one', prioritizedAt]]))
+      expect(log.changedAt(scope, 'task', 'name')).toEqual(new Map([['one', namedAt]]))
+      log.forget(scope)
+      expect(log.changedAt(scope, 'task')).toEqual(new Map())
+      expect(log.changedAt(scope, 'task', 'name')).toEqual(new Map())
     } finally { await ctx.fiber.dispose() }
   })
 

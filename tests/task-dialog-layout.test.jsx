@@ -82,6 +82,23 @@ it('footer holds Cancel and Add task for a new task (no delete)', async () => {
   expect(texts.some(t => t === 'Add task')).toBe(true)
 })
 
+it('loads and displays the saved prompt and full diff only when review evidence opens', async () => {
+  const review = { id: 'r1', round: 1, agentName: 'Claude', nodeName: 'Here', state: 'approved', note: 'Ready', createdAt: Date.now() }
+  await mount({ id: 't1', name: 'Fix', status: 'Review', projectId: 'p1', reviews: [review] })
+  const evidence = { prompt: 'Review this exact change', diff: '+'.repeat(40_000) }
+  const load = vi.fn(async () => evidence)
+  window.perkos.tasks.reviewEvidence = load
+  expect(load).not.toHaveBeenCalled()
+  const disclosure = [...node.querySelectorAll('details')].find(detail => detail.querySelector('summary')?.textContent === 'Review evidence')
+  expect(disclosure).toBeDefined()
+  await act(async () => {
+    disclosure.open = true
+    disclosure.dispatchEvent(new Event('toggle'))
+  })
+  expect(load).toHaveBeenCalledWith('t1', 'r1')
+  expect([...disclosure.querySelectorAll('pre')].map(pre => pre.textContent)).toEqual([evidence.prompt, evidence.diff])
+})
+
 it('older review rounds are folded in details, the latest round is open', async () => {
   const reviews = [
     { id: 'r1', round: 1, agentName: 'Claude', nodeName: 'Here', state: 'sent back', note: 'First attempt', createdAt: Date.now() },

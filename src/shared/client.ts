@@ -113,6 +113,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approve: id => call('tasks.approve', id),
       diff: id => call('tasks.diff', id),
+      reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
