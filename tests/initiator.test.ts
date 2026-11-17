@@ -272,6 +272,63 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   if (!linked) await expect(call(host, 'nodes.call', 'other', 'tasks.approve', [task.id])).rejects.toThrow('A coordinator cannot approve: the person approves.')
 })
 
+const approvalCalls = [
+  { method: 'chats.answer', rest: [true], spy: () => vi.spyOn(ctx.chats, 'answer') },
+  { method: 'projects.setReview', rest: ['reviewer'], spy: () => vi.spyOn(ctx.projects, 'setReview') },
+  { method: 'projects.setMergePolicy', rest: [[], 10_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
+]
+
+it.each(approvalCalls)('refuses a paired coordinator calling $method', async ({ method, rest, spy }) => {
+  const target = spy()
+  try {
+    await expect(call({ ...tablet, scope: 'coordinate' }, method, 'id', ...rest)).rejects.toThrow('A coordinator cannot approve: the person approves.')
+    expect(target).not.toHaveBeenCalled()
+  } finally {
+    target.mockRestore()
+  }
+})
+
+it.each(approvalCalls)('refuses a linked coordinator calling $method', async ({ method, rest, spy }) => {
+  const target = spy()
+  try {
+    const host: ApiHost = { ...studio, asking: { for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' } }
+    await expect(call(host, method, 'id', ...rest)).rejects.toThrow('A coordinator cannot approve: the person approves.')
+    expect(target).not.toHaveBeenCalled()
+  } finally {
+    target.mockRestore()
+  }
+})
+
+it.each(approvalCalls)('refuses coordinator nodes.call forwarding for $method', async ({ method, rest }) => {
+  const forward = vi.spyOn(ctx.nodes, 'call')
+  try {
+    const hosts: ApiHost[] = [
+      { ...tablet, scope: 'coordinate' },
+      { ...studio, asking: { for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' } },
+    ]
+    for (const host of hosts) {
+      await expect(call(host, 'nodes.call', 'node-studio', method, ['id', ...rest])).rejects.toThrow('A coordinator cannot approve: the person approves.')
+    }
+    expect(forward).not.toHaveBeenCalled()
+  } finally {
+    forward.mockRestore()
+  }
+})
+
+it.each(approvalCalls)('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approvals', goal: '' })
+  const target = spy()
+  try {
+    for (const host of [tablet, windowHost]) {
+      await call(host, method, project.id, ...rest)
+      expect(target).toHaveBeenLastCalledWith(project.id, ...rest)
+    }
+    expect(target).toHaveBeenCalledTimes(2)
+  } finally {
+    target.mockRestore()
+  }
+})
+
 it.each([false, true])('allows coordination reads, acknowledgments, drop-wait and review-again (linked: %s)', async linked => {
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)

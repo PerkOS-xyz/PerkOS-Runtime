@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -11,6 +11,7 @@ import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
+import type { TaskFolderEntry } from '../src/shared/contract'
 
 const cli = vi.hoisted(() => ({ gh: '' }))
 vi.mock('../src/main/core/cli', async (importOriginal) => {
@@ -25,6 +26,90 @@ const git = (cwd: string, ...args: string[]): string => execFileSync('git', args
 const write = (name: string, value: string): void => writeFileSync(join(repo, name), value)
 const handlers = (local = true) => createApi(ctx, { local, scope: 'view', pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const read = (id: string, local = true) => handlers(local)['tasks.diff']!(id)
+
+it('marks the correct line when a hunk function heading contains +digits', async () => {
+  const value = task()
+  const lines = ['total = base +9', ...Array.from({ length: 11 }, (_, i) => `  line ${i + 2}`)]
+  write('heading.txt', lines.join('\n') + '\n')
+  git(repo, 'add', '.')
+  git(repo, 'commit', '-qm', 'heading fixture')
+  git(repo, 'config', 'branch.main.perkos-base', git(repo, 'rev-parse', 'HEAD'))
+  lines[9] = 'changed line 10'
+  write('heading.txt', lines.join('\n') + '\n')
+  expect(git(repo, 'diff', '--', 'heading.txt')).toContain('@@ -7,6 +7,6 @@ total = base +9')
+  expect(await handlers(false)['tasks.file']!(value.id, 'heading.txt')).toMatchObject({ changedLines: [10] })
+})
+
+it('lists folders first and sorts each kind by name', async () => {
+  const value = task()
+  mkdirSync(join(repo, 'z-folder'))
+  mkdirSync(join(repo, 'a-folder'))
+  write('a-file', 'text')
+  const listing = await handlers(false)['tasks.folder']!(value.id, '') as TaskFolderEntry[]
+  const folders = listing.filter(entry => entry.kind === 'folder')
+  const files = listing.filter(entry => entry.kind === 'file')
+  expect(listing).toEqual([...folders, ...files])
+  expect(folders.map(entry => entry.name)).toEqual(['.git', 'a-folder', 'z-folder'])
+  expect(files.map(entry => entry.name)).toEqual(['a-file', 'changed', 'deleted', 'old'])
+})
+
+it('returns plain filesystem errors to paired viewers without owner paths', async () => {
+  const value = task()
+  const api = handlers(false)
+  for (const [method, path, reason] of [
+    ['tasks.folder', 'changed', 'That is a file, not a folder.'],
+    ['tasks.folder', 'missing', 'That path does not exist.'],
+    ['tasks.file', 'missing', 'That path does not exist.'],
+    ['tasks.file', 'changed/child', 'That is a file, not a folder.'],
+  ] as const) {
+    await expect(api[method]!(value.id, path)).rejects.toThrow(new Error(reason))
+    try { await api[method]!(value.id, path) }
+    catch (error) { expect(String(error)).not.toContain(dir) }
+  }
+})
+
+it('browses only the requested directory and refuses escapes and protected content', async () => {
+  const value = task()
+  mkdirSync(join(repo, 'nested'))
+  write('nested/plain.txt', 'hello\n')
+  write('.env', 'secret')
+  write('private.pem', 'secret')
+  write('large.txt', 'x'.repeat(200_001))
+  write('binary', 'a\0b')
+  symlinkSync(dir, join(repo, 'outside'))
+  const api = handlers(false)
+  const listing = await api['tasks.folder']!(value.id, '')
+  expect(listing).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'nested', kind: 'folder' }),
+    expect.objectContaining({ name: '.env', reason: 'Protected' }),
+    expect.objectContaining({ name: 'private.pem', reason: 'Protected' }),
+  ]))
+  expect(JSON.stringify(listing)).not.toContain('plain.txt')
+  expect(await api['tasks.folder']!(value.id, 'nested')).toEqual([
+    expect.objectContaining({ name: 'plain.txt', kind: 'file', state: 'added', size: 6 }),
+  ])
+  for (const path of ['../repo/changed', join(repo, 'changed'), 'outside']) {
+    await expect(api['tasks.folder']!(value.id, path)).rejects.toThrow('inside')
+    await expect(api['tasks.file']!(value.id, path)).rejects.toThrow('inside')
+  }
+  for (const path of ['.env', 'private.pem']) expect(await api['tasks.file']!(value.id, path)).toMatchObject({ reason: 'protected' })
+  expect(await api['tasks.file']!(value.id, 'large.txt')).toMatchObject({ reason: 'size-limit' })
+  expect(await api['tasks.file']!(value.id, 'binary')).toMatchObject({ reason: 'binary' })
+  expect(await api['tasks.file']!(value.id, 'nested/plain.txt')).toMatchObject({ text: 'hello\n', changedLines: [1] })
+  symlinkSync(join(repo, '.env'), join(repo, 'alias'))
+  expect(await api['tasks.file']!(value.id, 'alias')).toMatchObject({ reason: 'protected' })
+})
+
+it('routes folder and file reads through the owner for a paired viewer', async () => {
+  const value = task()
+  vi.spyOn(ctx.projects, 'task').mockReturnValue({ ...value, ownerNode: 'away' })
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'away', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]])
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ text: 'remote' })
+  for (const method of ['tasks.folder', 'tasks.file']) {
+    expect(await handlers(false)[method]!(value.id, 'nested')).toEqual({ text: 'remote' })
+    expect(call).toHaveBeenLastCalledWith('away', method, [value.id, 'nested'], expect.objectContaining({ scope: 'view' }))
+  }
+})
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-task-diff-'))

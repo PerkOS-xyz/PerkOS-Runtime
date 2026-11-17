@@ -92,6 +92,13 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX state_entity ON state (entity, entity_id);
     `,
   },
+  {
+    version: 3,
+    sql: `
+      -- Reading what one node wrote to one entity without walking all of that node's changes.
+      CREATE INDEX ops_entity ON ops (scope, entity, entity_id, node, seq);
+    `,
+  },
 ]
 
 /**

@@ -12,6 +12,7 @@ import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, promptContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
+import { Knowledge } from '../src/main/core/knowledge'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
 import { sharedData } from './shared-data'
@@ -71,8 +72,35 @@ async function machine() {
   ctx.effect(() => ctx.runtimes.add(runtime))
   const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: runtime.id, model: 'm', instructions: 'Keep these instructions.' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: 'g'.repeat(20000) })
-  return { ctx, bot, project, requests, runtime }
+  return { ctx, bot, project, requests, runtime, dataDir }
 }
+
+it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches for a %s turn and journals the sent titles', async kind => {
+  const { ctx, bot, project, requests, runtime, dataDir } = await machine()
+  runtime.contextWindow = () => 131072
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  ctx.knowledge.write(`project:${project.id}`, { title: 'Runbook', body: 'Quasar rollback restores project snapshots.' })
+  ctx.knowledge.write('global', { title: 'Shared procedure', body: 'Quasar rollback requires a second reviewer.' })
+  if (kind === 'task') {
+    const task = ctx.projects.createTask({ projectId: project.id, agentId: bot.id, name: 'Quasar rollback', prompt: 'Describe the procedure.' })
+    ctx.work.start(task.id)
+  } else if (kind === 'own') ctx.chats.send(bot.id, 'Explain quasar rollback.')
+  else {
+    const sparky = sparkyOf(ctx.bots.list())!
+    ctx.bots.update(sparky.id, { runtime: runtime.id })
+    ctx.projectChat.send(project.id, 'Explain quasar rollback.', kind === 'member' ? bot.id : undefined)
+  }
+  await expect.poll(() => requests.length).toBe(1)
+  const sent = requests[0]!
+  const text = [sent.bot.instructions, ...sent.messages.map(message => message.content)].join('\n\n')
+  expect(text).toContain('Quasar rollback requires a second reviewer.')
+  if (kind !== 'own') expect(text).toContain('Quasar rollback restores project snapshots.')
+  const entries = ctx.log.query({ eventPrefix: 'knowledge.sent' })
+  expect(entries).toHaveLength(1)
+  if (kind === 'task') expect(entries[0]!.taskId).toBeTruthy()
+  expect(entries[0]!.data).toMatchObject({ titles: expect.arrayContaining(['Shared procedure']) })
+  expect(JSON.stringify(entries)).not.toContain('second reviewer')
+})
 
 it('budgets chat history and knowledge and records one journal line without prompt bodies', async () => {
   const { ctx, bot, requests } = await machine()

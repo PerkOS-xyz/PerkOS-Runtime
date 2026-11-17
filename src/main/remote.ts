@@ -14,7 +14,7 @@ import { networkInterfaces } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
-import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../shared/contract'
+import type { CoreEvent, DeviceScope, DeviceView, RemoteReach, RemoteStatus } from '../shared/contract'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
@@ -186,6 +186,7 @@ interface Session {
 
 export class RemoteAccess {
   private server: Server | undefined
+  private readonly servers = new Set<Server>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
   private pairing: { code: string; expiresAt: number; tries: number } | undefined
@@ -389,12 +390,37 @@ export class RemoteAccess {
     return typeof value === 'object' && value !== null && (value as Record<string, unknown>)['enabled'] === true
   }
 
+  private reach(): RemoteReach {
+    if (this.options.forceOn === true) return 'network'
+    const value = readJson(this.settingsFile, {}) as { reach?: unknown }
+    return value?.reach === 'local' ? 'local' : 'network'
+  }
+
+  private allows(address: string | undefined): boolean {
+    if (this.reach() === 'network') return nearby(address)
+    const ip = address?.replace(/^::ffff:/, '')
+    return ip === '::1' || /^127\./.test(ip ?? '')
+  }
+
+  /** Restart the listener so every connection follows the new reachability. */
+  async setReach(reach: RemoteReach): Promise<RemoteStatus> {
+    if (reach !== 'local' && reach !== 'network') throw new Error('Choose this computer or your network.')
+    if (this.options.forceOn === true) throw new Error('Reachability is managed by perkos serve.')
+    const enabled = this.enabledSetting()
+    writeJson(this.settingsFile, { enabled, reach })
+    await this.stop()
+    if (enabled) await this.listen()
+    this.changed()
+    return this.status()
+  }
+
   /** @returns what the Settings screen shows. */
   status(): RemoteStatus {
     const enabled = this.server !== undefined
     const urls = enabled ? this.urls() : []
     return {
       enabled,
+      reach: this.reach(),
       port: this.port,
       urls,
       ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
@@ -415,6 +441,7 @@ export class RemoteAccess {
   }
 
   private urls(): string[] {
+    if (this.reach() === 'local') return [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`]
     const urls: string[] = []
     for (const entries of Object.values(networkInterfaces())) {
       for (const entry of entries ?? []) {
@@ -432,14 +459,14 @@ export class RemoteAccess {
 
   /** Let other devices in, and remember it. */
   async enable(): Promise<RemoteStatus> {
-    writeJson(this.settingsFile, { enabled: true })
+    writeJson(this.settingsFile, { enabled: true, reach: this.reach() })
     await this.listen()
     return this.status()
   }
 
   /** Stop serving and close every device's connection; paired devices stay paired. */
   async disable(): Promise<RemoteStatus> {
-    writeJson(this.settingsFile, { enabled: false })
+    writeJson(this.settingsFile, { enabled: false, reach: this.reach() })
     await this.stop()
     this.changed()
     return this.status()
@@ -497,44 +524,50 @@ export class RemoteAccess {
 
   private async listen(): Promise<void> {
     if (this.server !== undefined) return
-    const server = createServer((request, response) => void this.handle(request, response))
-    server.on('upgrade', (request, socket, head) => {
-      const params = new URL(request.url ?? '/', 'http://local').searchParams
-      const admitted = this.admit(request, params)
-      if (admitted === undefined) {
-        socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
-        return
-      }
-      if (admitted.reload) {
-        // A page loaded before this version: it gets nothing but the word to load the page again, which then asks
-        // for a ticket. Refusing it would read there as "unpaired", and the device would forget its token.
-        this.sockets.handleUpgrade(request, socket, head, client => {
-          client.send(JSON.stringify({ reset: true, seq: this.seq, boot: this.boot }))
-          client.close(4426, 'Load the page again')
+    const hosts = this.reach() === 'local' ? ['127.0.0.1', '::1'] : ['0.0.0.0']
+    try {
+      for (const host of hosts) {
+        const server = createServer((request, response) => void this.handle(request, response))
+        server.on('upgrade', (request, socket, head) => {
+          const params = new URL(request.url ?? '/', 'http://local').searchParams
+          const admitted = this.admit(request, params)
+          if (admitted === undefined) {
+            socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
+            return
+          }
+          if (admitted.reload) {
+            // A page loaded before this version: it gets nothing but the word to load the page again, which then asks
+            // for a ticket. Refusing it would read there as "unpaired", and the device would forget its token.
+            this.sockets.handleUpgrade(request, socket, head, client => {
+              client.send(JSON.stringify({ reset: true, seq: this.seq, boot: this.boot }))
+              client.close(4426, 'Load the page again')
+            })
+            return
+          }
+          const deviceId = admitted.deviceId
+          const since = Number(params.get('since'))
+          const boot = params.get('boot') ?? undefined
+          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
         })
-        return
+        await new Promise<void>((done, fail) => {
+          server.once('error', fail)
+          server.listen(this.port, host, () => {
+            server.off('error', fail)
+            done()
+          })
+        })
+        this.servers.add(server)
+        this.server = server
       }
-      const deviceId = admitted.deviceId
-      const since = Number(params.get('since'))
-      const boot = params.get('boot') ?? undefined
-      this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
-    })
-    await new Promise<void>((done, fail) => {
-      server.once('error', fail)
-      server.listen(this.port, '0.0.0.0', () => {
-        server.off('error', fail)
-        done()
-      })
-    }).then(() => {
-      this.server = server
       this.problem = undefined
       this.ticker = setInterval(() => this.tick(), TICK_MS)
       this.ticker.unref()
-    }, (error: unknown) => {
+    } catch (error: unknown) {
+      await this.stop()
       this.problem = (error as NodeJS.ErrnoException).code === 'EADDRINUSE'
         ? `Port ${this.port} is already in use on this computer.`
         : `Could not start: ${error instanceof Error ? error.message : String(error)}`
-    })
+    }
     this.changed()
   }
 
@@ -564,19 +597,19 @@ export class RemoteAccess {
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()
-    for (const client of this.sockets.clients) client.close(1001, 'Closed on the computer')
+    for (const client of this.sockets.clients) client.terminate()
     for (const [deviceId, session] of this.sessions) {
       if (session.idle !== undefined) clearTimeout(session.idle)
       session.api.dispose()
       this.sessions.delete(deviceId)
     }
-    const server = this.server
     this.server = undefined
-    if (server === undefined) return
-    const closed = new Promise<void>(done => server.close(() => done()))
-    // Browsers keep idle connections open; close them so the port frees now.
-    server.closeAllConnections()
-    await closed
+    await Promise.all([...this.servers].map(async server => {
+      const closed = new Promise<void>(done => server.close(() => done()))
+      server.closeAllConnections()
+      await closed
+    }))
+    this.servers.clear()
   }
 
   private deviceOf(token: string | null | undefined): Device | undefined {
@@ -631,7 +664,7 @@ export class RemoteAccess {
 
   /** The device a request names with its token, whether or not it is served right now. */
   private named(request: IncomingMessage): Device | undefined {
-    if (!nearby(request.socket.remoteAddress)) return undefined
+    if (!this.allows(request.socket.remoteAddress)) return undefined
     const header = request.headers.authorization
     return this.deviceOf(header?.startsWith('Bearer ') === true ? header.slice(7).trim() : undefined)
   }
@@ -655,7 +688,7 @@ export class RemoteAccess {
    *   undefined when it may not connect.
    */
   private admit(request: IncomingMessage, params: URLSearchParams): { deviceId: string; reload: boolean } | undefined {
-    if (!nearby(request.socket.remoteAddress)) return undefined
+    if (!this.allows(request.socket.remoteAddress)) return undefined
     const ticket = params.get('ticket')
     if (ticket !== null && ticket !== '') {
       const key = hash(ticket)
@@ -756,7 +789,7 @@ export class RemoteAccess {
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!nearby(request.socket.remoteAddress)) {
+    if (!this.allows(request.socket.remoteAddress)) {
       response.writeHead(403).end('Only devices on this network can reach PerkOS Runtime.')
       return
     }

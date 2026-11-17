@@ -1,3 +1,4 @@
+import { taskFolder, taskFile } from './core/task-files'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -78,7 +79,8 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
- * Approval decisions belong to the person, including internal merge forwarding.
+ * Approval decisions belong to the person, including chat approvals, delegating
+ * review to an agent, changing merge safeguards, and internal merge forwarding.
  * Coordination currently has no approval/merge action: coordination.get reads,
  * coordination.done acknowledges a message, and coordination.act supports only
  * drop-wait (remove a dependency) and review-again (request a review).
@@ -86,6 +88,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit',
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'chats.answer', 'projects.setReview', 'projects.setMergePolicy',
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
@@ -122,7 +125,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'proof.image', 'checks.list',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
@@ -469,6 +472,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       await writeFile(path, png)
       return png.toString('base64')
     },
+    'tasks.folder': (id, path) => onOwner(id, 'tasks.folder', [path], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      return taskFolder(task.worktree, path)
+    }),
+    'tasks.file': (id, path) => onOwner(id, 'tasks.file', [path], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      return taskFile(task.worktree, path)
+    }),
     'tasks.diff': async id => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
@@ -680,6 +693,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))
     },
     'remote.status': () => remoteOf(host).status(),
+    'remote.setReach': reach => {
+      if (reach !== 'local' && reach !== 'network') throw new Error('Choose this computer or your network.')
+      return remoteOf(host).setReach(reach)
+    },
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),

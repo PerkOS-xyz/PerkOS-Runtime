@@ -1677,3 +1677,96 @@ it('stops after two timed out reviewers and leaves the change for the person', a
     expect(record.note).toContain('Deadline: 3 minutes; 100 changed lines.')
   }
 })
+
+// Helpers shared by the reviewer-ordering tests below.
+function remoteRosterNode(nodeId: string, agentId: string, name: string, runtime = 'builtin') {
+  return { nodeId, name, busy: 0, agents: [{ id: agentId, name, role: 'reviewer', runtime, contextWindow: 60000 }] }
+}
+function remoteOnline(ctx: Context, ...nodeIds: string[]): void {
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(nodeIds))
+}
+function addBusyReview(ctx: Context, project: ReturnType<typeof task>['project'], author: ReturnType<typeof task>['author'], nodeId: string, nodeName: string, agentId: string, agentName: string, reviewId: string): void {
+  const carrier = ctx.projects.createTask({ projectId: project.id, name: `Carrier ${reviewId}`, agentId: author.id })
+  ctx.projects.record(carrier.id, { status: 'Review', result: 'Result', reviewAttempt: reviewId })
+  ctx.projects.createReview({ id: reviewId, projectId: project.id, taskId: carrier.id, round: 1, agentId, agentName, nodeId, nodeName, source: reviewSource(ctx.projects.task(carrier.id)!), prompt: 'Review', createdAt: Date.now(), state: 'queued', note: '' })
+}
+
+it('chooses a free reviewer on another computer over a free reviewer on the task\'s own computer', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx, 'Local')
+  remoteOnline(ctx, 'remote')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote', 'remote-r', 'Remote reviewer')])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote', agentId: 'remote-r' })
+})
+it('among other-computer reviewers chooses the one with fewer waiting reviews', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  remoteOnline(ctx, 'remote1', 'remote2')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    remoteRosterNode('remote1', 'r1', 'Reviewer1'),
+    remoteRosterNode('remote2', 'r2', 'Reviewer2'),
+  ])
+  addBusyReview(ctx, project, author, 'remote1', 'Remote1', 'r1', 'Reviewer1', 'busy-r1-a')
+  addBusyReview(ctx, project, author, 'remote1', 'Remote1', 'r1', 'Reviewer1', 'busy-r1-b')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote2', agentId: 'r2' })
+})
+it('puts every other-computer reviewer before the task\'s own computer even when they are busier', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  reviewer(ctx, 'Local')
+  remoteOnline(ctx, 'remote')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote', 'remote-r', 'Remote reviewer')])
+  addBusyReview(ctx, project, author, 'remote', 'Remote', 'remote-r', 'Remote reviewer', 'busy-remote-a')
+  addBusyReview(ctx, project, author, 'remote', 'Remote', 'remote-r', 'Remote reviewer', 'busy-remote-b')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote', agentId: 'remote-r' })
+})
+it('never chooses the author as reviewer even when the author is free and another computer has a reviewer', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx, 'reviewer')
+  remoteOnline(ctx, 'remote')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote', 'remote-r', 'Remote reviewer')])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  const review = ctx.projects.reviews(project.id).find(r => r.taskId === t.id)!
+  expect(review.agentId).not.toBe(author.id)
+  expect(review).toMatchObject({ nodeId: 'remote', agentId: 'remote-r' })
+})
+it('the avoid rule pushes a remote reviewer last even when capacity-first ordering would choose it', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx, 'Local')
+  remoteOnline(ctx, 'remote')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote', 'remote-r', 'Remote reviewer')])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', repair: { avoid: 'remote:remote-r', version: '', count: 0, done: [], times: [], note: '' } })
+  await settled(ctx, t.id)
+  expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: ctx.nodes.self().id })
+})
+it('never chooses a reviewer from an offline computer', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  remoteOnline(ctx)
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('offline', 'offline-r', 'Offline reviewer')])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+})
+it('breaks ties between equal remote reviewers by preferring a different runtime from the author', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)  // author uses 'ollama'
+  remoteOnline(ctx, 'remote1', 'remote2')
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    remoteRosterNode('remote1', 'r-same', 'Same runtime', 'ollama'),
+    remoteRosterNode('remote2', 'r-diff', 'Diff runtime', 'builtin'),
+  ])
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.reviews(project.id).some(r => r.taskId === t.id)).toBe(true)
+  expect(ctx.projects.reviews(project.id).find(r => r.taskId === t.id)).toMatchObject({ nodeId: 'remote2', agentId: 'r-diff' })
+})

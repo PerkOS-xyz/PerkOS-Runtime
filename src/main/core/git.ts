@@ -744,7 +744,7 @@ export async function gitWorkDiff(folder: string): Promise<string> {
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
-export async function gitTaskDiff(folder: string, limit = MOST_DIFF, version?: { base: string; head: string }): Promise<{
+export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string, version?: { base: string; head: string }): Promise<{
   branch: string; base: string; head: string; uncommitted: boolean; files: TaskDiffFile[]; omitted: string[]
 }> {
   const checked = async (args: string[]): Promise<string> => {
@@ -780,6 +780,8 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF, version?: {
   const omitted: string[] = []
   let used = 0
   for (const entry of entries) {
+    if (onlyPath !== undefined && entry.path !== onlyPath) continue
+    if (metadataOnly) { files.push({ ...entry, diff: '' }); continue }
     const result = await git(folder, untracked.includes(entry.path)
       ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
       : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])
@@ -1045,6 +1047,24 @@ export async function hostGithub(args: string[], runner = (command: string[]) =>
   return result.stdout
 }
 
+/** Keep immutable comparison commits before branch cleanup; no code is stored. */
+export async function gitTaskComparisonPoints(task: Task, folder: string): Promise<{ diffStart?: string; diffBase?: string }> {
+  const start = task.diffStart ?? (task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : '')
+  if (task.diffBase) return { diffStart: start || undefined, diffBase: task.diffBase }
+  const stored = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-base`])).stdout.trim() : ''
+  const head = task.approvedHead ?? task.branch
+  // Main's first-parent history excludes the task merge. Find the latest
+  // main commit already incorporated into the task before it was merged.
+  if (stored && head) {
+    const history = await git(folder, ['rev-list', '--first-parent', stored])
+    if (history.code === 0) for (const commit of history.stdout.trim().split('\n').filter(Boolean)) {
+      if ((await git(folder, ['merge-base', '--is-ancestor', head, commit])).code === 0) continue
+      if ((await git(folder, ['merge-base', '--is-ancestor', commit, head])).code === 0) return { diffStart: start || undefined, diffBase: commit }
+    }
+  }
+  return { diffStart: start || undefined, diffBase: start || undefined }
+}
+
 /** Read on demand on the owner computer; no code is saved to audit records. */
 export async function gitTaskVersions(task: Task, projectFolder?: string, github: typeof hostGithub = hostGithub): Promise<{ current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' }> {
   const answer: { current?: Awaited<ReturnType<typeof gitTaskDiff>>; versions: TaskDiffVersion[]; reviewedAndMerged?: 'same' | 'different' } = { versions: [] }
@@ -1058,19 +1078,11 @@ export async function gitTaskVersions(task: Task, projectFolder?: string, github
       const tree = await git(folder, ['rev-parse', '--verify', `${ref}^{tree}`])
       if (tree.code !== 0) throw new Error('The recorded commit or tree is no longer available in this repository.')
       version.tree = tree.stdout.trim()
-      const start = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-start`])).stdout.trim() : ''
-      const stored = task.branch ? (await git(folder, ['config', '--get', `branch.${task.branch}.perkos-base`])).stdout.trim() : ''
-      const ancestry = name === 'What the reviewer saw' || name === 'What was merged' ? task.approvedHead ?? task.branch : ref
-      const baseResult = !comparison && stored && ancestry ? await git(folder, ['merge-base', ancestry, stored]) : undefined
-      let base = comparison ?? (baseResult?.code === 0 ? baseResult.stdout.trim() : start)
-      // Main may already contain this task, including a squash of its tree.
-      if (!comparison && base) {
-        const baseTree = await git(folder, ['rev-parse', `${base}^{tree}`])
-        if (start && baseTree.stdout.trim() === version.tree) base = start
-      }
-      if (!base) throw new Error('The comparison commit is no longer available in this repository.')
+      const points = await gitTaskComparisonPoints(task, folder)
+      const base = comparison ?? points.diffBase ?? points.diffStart
+      if (!base || (await git(folder, ['rev-parse', '--verify', base + '^{tree}'])).code !== 0) throw new Error('The comparison commit is no longer available in this repository.')
       version.comparedWith = comparison ? 'What the reviewer saw' : `Task base ${base.slice(0, 12)}`
-      const result = await gitTaskDiff(folder, MOST_DIFF, { base, head: ref })
+      const result = await gitTaskDiff(folder, MOST_DIFF, false, undefined, { base, head: ref })
       version.files = result.files
       version.omitted = result.omitted
       if (result.omitted.length) version.reason = 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ')
@@ -1105,7 +1117,7 @@ export async function gitTaskVersions(task: Task, projectFolder?: string, github
   }
   const current: TaskDiffVersion = { name: 'Now in the folder', comparedWith: 'The task’s starting commit', files: [], omitted: [] }
   answer.versions.push(current)
-  if (!task.worktree) current.reason = task.branch ? 'The task’s folder no longer exists.' : 'This task has no folder yet.'
+  if (!task.worktree) current.reason = task.branch || task.pr || task.approvedHead || task.reviews?.length ? 'The task’s folder no longer exists.' : 'This task has no folder yet.'
   else if (!existsSync(task.worktree)) current.reason = 'The task’s folder no longer exists.'
   else {
     try {
