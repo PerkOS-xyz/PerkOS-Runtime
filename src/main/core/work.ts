@@ -1,5 +1,6 @@
 import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { checkLine } from './check-line'
+import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
@@ -53,6 +54,9 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
+const MERGE_FIRST_MS = 10_000
+const MERGE_RETRY_MS = 5_000
+type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
 const TIDY_FIRST_MS = 90_000
@@ -224,6 +228,8 @@ export class Work extends Service {
   private readonly runtimeGraceMs: number
   private lastPush = 0
   private checking: Promise<number> | undefined
+  private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
+  private readonly reconciling = new Map<string, Promise<PullRequestState>>()
 
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
@@ -255,9 +261,16 @@ export class Work extends Service {
     const noted = readJson(this.journal, [])
     this.unfinished = Array.isArray(noted) ? noted.filter((id): id is string => typeof id === 'string') : []
     ctx.effect(() => {
-      const timer = setInterval(() => void this.checkMerges().catch(() => undefined), config.mergeCheckMs ?? MERGE_MS)
+      const check = (): void => { void this.checkMerges().catch(() => undefined) }
+      const first = setTimeout(check, MERGE_FIRST_MS)
+      const timer = setInterval(check, config.mergeCheckMs ?? MERGE_MS)
+      first.unref()
       timer.unref()
-      return () => clearInterval(timer)
+      return () => {
+        clearTimeout(first)
+        clearInterval(timer)
+        for (const retry of this.mergeRetries) clearTimeout(retry)
+      }
     })
     const tidyEvery = config.tidyMs ?? TIDY_MS
     if (tidyEvery > 0) {
@@ -567,7 +580,6 @@ export class Work extends Service {
    * @returns how many tasks became Done.
    */
   async checkMerges(): Promise<number> {
-    if (await this.ctx.nodes.updater?.beforeWork()) return 0
     // One look at a time; a look asked for during one shares it.
     this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
@@ -598,7 +610,7 @@ export class Work extends Service {
     const project = this.ctx.projects.project(task.projectId)!
     if (automatic && (!project.mergeAfterApproval || task.approvalBy !== 'person')) return
     const request = task.mergeRequest
-    if (!request || request.id !== requestId) return
+    if (!request || request.id !== requestId || ownerMergeLine(project, task) !== undefined) return
     if (!accept && request.state === 'dismissed') {
       this.ctx.projects.recordMerge(task, { ...request, state: 'retry' }, by)
       await this.prepareMerge(project, this.ctx.projects.task(taskId)!)
@@ -635,7 +647,7 @@ export class Work extends Service {
   }
 
   private async prepareMerge(project: Project, task: Task): Promise<void> {
-    if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id)) return
+    if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
     this.mergeBusy.add(task.id)
     try {
       const pr = JSON.parse(await this.github(['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]))
@@ -643,6 +655,7 @@ export class Work extends Service {
         if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt } : {}) }, LOOKING)
         return
       }
+      if (await this.ctx.nodes.updater?.beforeWork()) return
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
       const permanentBlock = old?.state === 'blocked' && /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
@@ -679,23 +692,48 @@ export class Work extends Service {
           } catch { /* The summary is optional; the gates above decide readiness. */ }
         }
       } catch (error) { request.state = 'blocked'; request.reason = error instanceof Error ? error.message : String(error) }
-      this.ctx.projects.recordMerge(task, request, LOOKING)
-      this.ctx.get('projectChat')?.manualMerge(task, request.reason)
+      const current = this.ctx.projects.task(task.id)
+      if (!current || current.dispatchState !== 'awaiting_merge' || current.pr !== task.pr || ownerMergeLine(project, current) !== undefined) return
+      this.ctx.projects.recordMerge(current, request, LOOKING)
+      this.ctx.get('projectChat')?.manualMerge(current, request.reason)
     } finally { this.mergeBusy.delete(task.id) }
   }
 
+  private async reconcileReviewerMerge(task: Task): Promise<void> {
+    if (await this.reconcilePullRequest(task) !== 'OPEN') return
+    const retry = setTimeout(() => {
+      this.mergeRetries.delete(retry)
+      const current = this.ctx.projects.task(task.id)
+      if (current && current.status !== 'Done' && current.pr === task.pr) {
+        void this.reconcilePullRequest(current).catch(() => undefined)
+      }
+    }, MERGE_RETRY_MS)
+    this.mergeRetries.add(retry)
+    retry.unref()
+  }
+
   /** Read a PR and finish merged work before any repair or merge preparation. */
-  async reconcilePullRequest(task: Task): Promise<'OPEN' | 'CLOSED' | 'MERGED' | undefined> {
+  async reconcilePullRequest(task: Task): Promise<PullRequestState> {
     if (task.pr === undefined) return 'OPEN'
+    if (!this.ctx.projects.owns(task)) return undefined
+    const key = JSON.stringify([task.id, task.pr])
+    const pending = this.reconciling.get(key)
+    if (pending !== undefined) return pending
+    const check = this.readPullRequest(task, task.pr).finally(() => { this.reconciling.delete(key) })
+    this.reconciling.set(key, check)
+    return check
+  }
+
+  private async readPullRequest(task: Task, url: string): Promise<PullRequestState> {
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) return undefined
-    if (!this.ctx.projects.owns(task)) return undefined
     const folder = [project.folder, task.worktree].find(each => each !== undefined && statSync(each, { throwIfNoEntry: false })?.isDirectory() === true)
     if (folder === undefined) return undefined
-    const pr = await this.pullRequests.view(folder, task.pr).catch(() => undefined)
+    const pr = await this.pullRequests.view(folder, url).catch(() => undefined)
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
       if (current === undefined) return 'MERGED'
+      if (current.pr !== url || !this.ctx.projects.owns(current)) return undefined
       this.ctx.projects.recordPullRequestMerged(current, pr)
       if (current.status === 'Done') return 'MERGED'
       this.stop(task.id, LOOKING)
@@ -721,7 +759,7 @@ export class Work extends Service {
       }
       if (project.folder) this.ctx.projects.record(task.id, await gitTaskComparisonPoints(current, project.folder))
       this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
-      if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
+      if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: url, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
       // Remove the working copy only after confirming all its work was merged.
       if (kept === undefined && project.folder !== undefined && task.worktree !== undefined) {
@@ -940,9 +978,13 @@ export class Work extends Service {
                 const settings = this.ctx.projects.project(project.id)
                 return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current) && reviewSource(current) === source && current.reviewedAt === record.finishedAt && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
               }, undefined, options))
-              this.ctx.get('log')?.write((/^(Merged|Already merged)/.test(notice)) ? 'info' : 'warn', (/^(Merged|Already merged)/.test(notice)) ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
-              this.ctx.projects.record(task.id, { reviewNotice: notice, ...(/^(Merged|Already merged)/.test(notice) ? { mergeCheckOutput: null } : {}) })
+              const merged = notice.startsWith('Merged by') || notice === 'Already merged'
+              this.ctx.get('log')?.write(merged ? 'info' : 'warn', merged ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
+              const current = this.ctx.projects.task(task.id)
+              if (current === undefined || current.status === 'Done' || (merged && current.pr !== shipped.pr)) return
+              const recorded = this.ctx.projects.record(task.id, { reviewNotice: notice, ...(merged ? { mergeCheckOutput: null } : {}) })
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
+              if (merged) await this.reconcileReviewerMerge(recorded).catch(() => undefined)
             }
           } catch (error) {
             this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })

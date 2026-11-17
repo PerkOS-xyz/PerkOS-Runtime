@@ -14,7 +14,9 @@ import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readPlan } from '../src/main/core/work'
+import { Work, readPlan, reviewSource } from '../src/main/core/work'
+import { AutoUpdate } from '../src/main/core/auto-update'
+import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 
 let dataDir: string
@@ -41,7 +43,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -49,7 +51,7 @@ async function core(pullRequests?: PullRequests): Promise<Context> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, pullRequests, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir, pullRequests, github })
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }
@@ -228,6 +230,105 @@ describe('agents working their tasks', () => {
       expect(lines.filter(line => line.event === 'task.done')).toHaveLength(1)
       expect(lines.find(line => line.event === 'task.done')?.by).toBe(status === 'Done' ? 'person:window' : 'sparky')
       expect(lines.filter(line => line.event === 'task.pr_merged')).toEqual([expect.objectContaining({ data: { pr: pr.url, mergedAt: pr.mergedAt, mergedBy: pr.mergedBy } })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Merged by the owner', 'Already merged'])('reconciles the owner notice %s', async notice => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const pr = { number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Feature', state: 'MERGED' }
+    const view = vi.fn(async () => pr)
+    if (notice === 'Already merged') view.mockResolvedValueOnce({ ...pr, state: 'OPEN' })
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const item = setup(ctx).task('Feature')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.setReview(item.projectId, 'reviewer')
+      const current = ctx.projects.record(item.id, { status: 'Review', worktree: join(dataDir, 'absent-worktree'), pushRepo: 'test/repo', reviewAttempt: 'review' })
+      // Isolate reconciliation from Git transport and the merge checks.
+      vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.record(item.id, { pr: pr.url, dispatchState: 'awaiting_merge', approvalBy: 'reviewer' }))
+      vi.spyOn(ctx.work as unknown as { inMergeLine(): Promise<string> }, 'inMergeLine').mockResolvedValue(notice)
+      const record = { id: 'review', projectId: item.projectId, taskId: item.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(current), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+      ctx.projects.createReview(record)
+      ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+      await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(view).toHaveBeenCalledTimes(1)
+      if (notice === 'Already merged') {
+        await vi.advanceTimersByTimeAsync(4_999)
+        expect(ctx.projects.task(item.id)?.status).toBe('Review')
+        expect(view).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(view).toHaveBeenCalledTimes(2)
+      }
+      expect(ctx.projects.task(item.id)?.status).toBe('Done')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles on startup and unblocks a dependent task', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
+    const view = vi.fn(async () => pr)
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      await ctx.plugin(Scheduler)
+      const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+      const { task } = setup(ctx)
+      const parent = task('Merged before restart')
+      const child = task('After the merge')
+      ctx.projects.setFolder(parent.projectId, dataDir)
+      ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      ctx.projects.updateTask(child.id, { parents: [parent.id] })
+      ctx.projects.setAutoRun(parent.projectId, true)
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(view).not.toHaveBeenCalled()
+      expect(start).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(view).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(300)
+      vi.useRealTimers()
+      await expect.poll(() => ctx.projects.task(parent.id)?.status).toBe('Done')
+      expect(start).toHaveBeenCalledWith(child.id, { kind: 'sparky' })
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles merged work while an update waits', async () => {
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    try {
+      const parent = setup(ctx).task('Merged during an update')
+      ctx.projects.setFolder(parent.projectId, dataDir)
+      ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      ctx.nodes.updater = { updating: true, beforeWork: async () => true } as AutoUpdate
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(ctx.projects.task(parent.id)?.status).toBe('Done')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
+    const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const remote = task('Owned elsewhere')
+      ctx.projects.setMerger(remote.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.reassign(remote.id, { ownerNode: 'another-computer', ownerName: 'Laptop', agentId: 'other-agent', agentName: 'Other agent' })
+      const recordFromOwner = (record: Parameters<Projects['record']>[1]): void => {
+        const owns = vi.spyOn(ctx.projects, 'owns').mockReturnValue(true)
+        try { ctx.projects.record(remote.id, record) } finally { owns.mockRestore() }
+      }
+      recordFromOwner({ status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/test/repo/pull/1' })
+      await ctx.work.checkMerges()
+      expect(github).not.toHaveBeenCalled()
+      // Apply the owner's notice as it would arrive from the other computer.
+      recordFromOwner({ reviewNotice: 'Waiting for you: GitHub is unavailable' })
+      await ctx.work.checkMerges()
+      expect(github).toHaveBeenCalledTimes(1)
     } finally { await ctx.fiber.dispose() }
   })
 
