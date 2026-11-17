@@ -359,7 +359,7 @@ it('reviewer errors leave the task for the person', async () => {
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Offline')
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
-it('reviewer timeout retries and stops before a fourth attempt', async () => {
+it('reviewer timeout retries and stops before a third attempt', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   let started = false
   answer = () => { started = true; return new Promise(() => {}) }
@@ -369,7 +369,7 @@ it('reviewer timeout retries and stops before a fourth attempt', async () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(started).toBe(true)
     await vi.advanceTimersByTimeAsync(365_001)
-    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('timed out')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
     expect(ctx.projects.task(t.id)?.status).toBe('Review')
   } finally { vi.useRealTimers() }
 })
@@ -677,14 +677,14 @@ it('owner never writes progress fields when creating a request', async () => {
 })
 it.each(['queued', 'reviewing'] as const)('expires an offline reviewer that stays %s', async state => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const record = pending(ctx, t, { createdAt: Date.now() - 601_000 })
+  const record = pending(ctx, t, { createdAt: Date.now() - 961_000 })
   if (state === 'reviewing') {
     const scope = `project:${t.projectId}`
     const remote = await machine()
     // The assigned reviewer goes offline after publishing its start.
     ctx.oplog.write(scope, 'review', record.id, { nodeId: remote.nodes.self().id })
     remote.oplog.apply(scope, ctx.oplog.since(scope, {}))
-    remote.projects.recordReview({ ...record, nodeId: remote.nodes.self().id }, { state: 'reviewing', startedAt: Date.now() - 601_000 })
+    remote.projects.recordReview({ ...record, nodeId: remote.nodes.self().id }, { state: 'reviewing', startedAt: Date.now() - 961_000 })
     ctx.oplog.apply(scope, remote.oplog.since(scope, ctx.oplog.vector(scope)))
   }
   await ctx.work.reviewTasks()
@@ -992,7 +992,7 @@ it('caps the round label at three', async () => {
 })
 it.each(['future start', 'total wait'] as const)('expires a reviewing record at the deadline despite %s', async kind => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id, createdAt: Date.now() - (kind === 'future start' ? 15 : 31) * 60_000 })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id, createdAt: Date.now() - (kind === 'future start' ? 17 : 31) * 60_000 })
   ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() + (kind === 'future start' ? 60 * 60_000 : -1000) })
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
@@ -1587,3 +1587,31 @@ it('reads the third verdict, and offers it only to a reviewer with room for it',
   expect(small).toContain('VERDICT: approve or VERDICT: send back')
 })
 
+
+it.each([
+  [10, 2, 5], [60, 2, 5], [100, 3, 6], [200, 6, 9], [2000, 15, 15],
+])('sizes review deadlines for %i changed lines', async (lines, local, hosted) => {
+  const { reviewTimeout } = await import('../src/shared/review')
+  expect(reviewTimeout('builtin', lines)).toBe(local * 60_000)
+  expect(reviewTimeout('grok', lines)).toBe(hosted * 60_000)
+  expect(reviewTimeout('claude-code', lines)).toBe(hosted * 60_000)
+})
+
+it('stops after two timed out reviewers and leaves the change for the person', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const first = reviewer(ctx, 'First'); const second = reviewer(ctx, 'Second')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/a b/a\n--- a/a\n+++ b/a\n' + '+added\n'.repeat(100))
+  answer = async () => { throw new Error('Reviewer timed out.') }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time (100 changed lines)')
+  await ctx.work.reviewTasks()
+  await ctx.work.reviewTasks()
+  expect(asked.map(request => request.bot.id)).toEqual([first.id, second.id])
+  expect(ctx.projects.task(t.id)?.status).toBe('Review')
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(reviewExit(ctx.projects.task(t.id)?.reviewNotice).kind).toBe('person')
+  expect(noticeLine(ctx.projects.task(t.id)!.reviewNotice!)).toContain('100 changed lines')
+  for (const record of ctx.projects.reviews(t.projectId)) {
+    expect(record.note).toContain('Deadline: 3 minutes; 100 changed lines.')
+  }
+})

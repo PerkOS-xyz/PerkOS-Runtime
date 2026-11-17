@@ -63,7 +63,14 @@ export function reviewerModelWarning(role: string, runtime: string, label: strin
 /** Review turn deadlines by runtime, in milliseconds. */
 export const REVIEW_TIMEOUTS: Readonly<Record<string, number>> = { grok: 300_000, 'claude-code': 300_000, default: 120_000 }
 
-export function reviewTimeout(runtime: string): number { return REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default! }
+export function reviewTimeout(runtime: string, changedLines = 0): number {
+  return Math.min(900_000, (REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default!) + Math.ceil(Math.max(0, changedLines - 60) / 40) * 60_000)
+}
+
+/** Added and removed lines, excluding unified diff file headers. */
+export function changedLineCount(diff: string): number {
+  return diff.split('\n').filter(line => (line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))).length
+}
 
 /** The same refusal line on the board, in the dialog and in project chat. */
 export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'>): string | undefined {

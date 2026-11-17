@@ -123,6 +123,7 @@ export interface ReviewRecord {
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
   /** Owner-selected reader budget; retained for the host merge gate. */
+  changedLines?: number
   diffLimit?: number
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
