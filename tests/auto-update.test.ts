@@ -58,10 +58,42 @@ async function setup(lockChanged = false, computerBusy?: () => boolean) {
   return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
 
+// Policy checks use the injected command boundary. setup() retains real-Git
+// coverage of fetching, failed builds, activation, rollback and cleanliness.
+async function policySetup(current = 'old') {
+  const root = await mkdtemp(join(tmpdir(), 'perkos-update-policy-'))
+  folders.push(root)
+  let target = 'target-commit'
+  const run = vi.fn(async (_cwd: string, command: string, args: string[]) => {
+    if (command === 'npm' && args.join(' ') === 'run build') throw new Error('compiler failed')
+    if (command === 'git') {
+      switch (args[0]) {
+        case 'branch': return 'main'
+        case 'status': return ''
+        case 'fetch': return ''
+        case 'ls-remote': return 'ref: refs/heads/main\tHEAD'
+        case 'rev-parse': return args[1] === 'HEAD' ? current : target
+        case 'merge-base': return ''
+        case 'diff': return ''
+        case 'pull': return ''
+        case 'worktree':
+          if (args[1] === 'add' && args[3]) await mkdir(args[3])
+          else if (args[1] !== 'remove') throw new Error(`Unexpected worktree command: ${args}`)
+          return ''
+      }
+    }
+    throw new Error(`Unexpected update command: ${command} ${args.join(' ')}`)
+  })
+  const log = vi.fn()
+  const relaunch = vi.fn()
+  const updater = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, busy: () => false, changed: vi.fn(), relaunch, run, log })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
+  return { updater, run, log, relaunch, newer: () => { target = 'newer-commit'; return target } }
+}
+
 describe('idle source updates', () => {
   it('journals only the first of ten checks that find no update', async () => {
-    const f = await setup()
-    await f.git('reset', '--hard', f.target)
+    const f = await policySetup('target-commit')
     for (let check = 0; check < 10; check++) {
       vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000)
       await f.updater.check()
@@ -191,26 +223,19 @@ describe('idle source updates', () => {
     expect(fetches()).toHaveLength(3)
   })
   it('retries a failed update when origin has a newer commit', async () => {
-    const f = await setup()
-    f.fail()
+    const f = await policySetup()
     await f.updater.beforeWork()
     const builds = () => f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')
     expect(builds()).toHaveLength(1)
-    await f.git('checkout', '-b', 'newer', f.target)
-    await writeFile(join(f.root, 'source'), 'newer')
-    await f.git('add', 'source')
-    await f.git('commit', '-m', 'newer')
-    const newer = await f.git('rev-parse', 'HEAD')
-    await f.git('push', 'origin', 'HEAD:main')
-    await f.git('checkout', 'main')
+    const newer = f.newer()
     vi.mocked(Date.now).mockReturnValue(Date.now() + 60_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(builds()).toHaveLength(2)
+    expect(f.relaunch).not.toHaveBeenCalled()
     expect(f.updater.status.updateError).toContain(newer.slice(0, 7))
   })
   it('retries the same failed commit after 30 minutes', async () => {
-    const f = await setup()
-    f.fail()
+    const f = await policySetup()
     await f.updater.beforeWork()
     const failedAt = Date.now()
     const builds = () => f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')
@@ -221,6 +246,7 @@ describe('idle source updates', () => {
     vi.mocked(Date.now).mockReturnValue(failedAt + 30 * 60_000)
     expect(await f.updater.beforeWork()).toBe(false)
     expect(builds()).toHaveLength(2)
+    expect(f.relaunch).not.toHaveBeenCalled()
   })
   it('allows dispatch without checking when the setting is off', async () => {
     const f = await setup()
