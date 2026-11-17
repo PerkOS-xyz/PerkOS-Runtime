@@ -276,6 +276,12 @@
   --radius: 14px;
   --font-display: 'Bricolage Grotesque', ui-sans-serif, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --code-keyword: #c9a7ff;
+  --code-string: #9be3b8;
+  --code-number: #ffc27a;
+  --code-name: #8fc4ff;
+  --code-type: #ffd479;
+  --code-search-match: rgba(255, 196, 80, 0.3);
   color-scheme: dark;
 }
 
@@ -1154,6 +1160,12 @@ button { cursor: pointer; }
 .proof-list [data-status='skipped'] .proof-output { color: var(--text-muted); }
 .task-changes { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }
 .task-diff { max-height: 280px; margin: 0 0 12px; }
+.code-frame { min-width: 0; margin: 0 0 12px; }
+.code-view { max-height: 360px; display: flex; flex-direction: column; overflow: hidden; border-radius: 12px; border: 1px solid var(--line); background: var(--diff-bg); }
+.code-view .cm-editor { max-height: 360px; min-height: 0; }
+.git-changes .code-frame { flex: 1; min-height: 0; margin: 0; display: flex; flex-direction: column; }
+.git-changes .code-view { flex: 1; min-height: 0; max-height: none; }
+.git-changes .code-view .cm-editor { max-height: none; flex: 1; min-height: 0; }
 .review-actions.merge-wait > span { display: inline-flex; align-items: center; gap: 7px; }
 .review-actions.merge-wait > span svg { width: 15px; height: 15px; flex: none; }
 .board-card-waits { font-family: var(--font-mono); font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--text); }
