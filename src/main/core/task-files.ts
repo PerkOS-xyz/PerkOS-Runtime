@@ -1,0 +1,75 @@
+import { constants } from 'node:fs'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep, win32 } from 'node:path'
+import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
+import { gitTaskDiff } from './git'
+
+export const TASK_FILE_LIMIT = 200_000
+const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
+  /^(?:\.git|\.perkos|\.env.*|\.npmrc|\.pypirc|\.netrc|secrets\..*|credentials.*|id_.*)$/i.test(name)
+  || /\.(pem|key|p12|pfx|p8|der|crt|cer)$/i.test(name))
+
+async function locate(folder: string, value: unknown): Promise<{ path: string; target: string; blocked: boolean }> {
+  if (typeof value !== 'string' || value.includes('\0') || isAbsolute(value) || win32.isAbsolute(value)
+    || value.split(/[\\/]/).includes('..')) throw new Error('Path must stay inside the task folder.')
+  const root = await realpath(folder)
+  const path = value.replaceAll('\\', '/')
+  const target = await realpath(resolve(root, path))
+  const rel = relative(root, target)
+  if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw new Error('Path must stay inside the task folder.')
+  return { path, target, blocked: protectedPath(path) || protectedPath(rel) }
+}
+
+export async function taskFolder(folder: string, value: unknown): Promise<TaskFolderEntry[]> {
+  const location = await locate(folder, value)
+  if (location.blocked) throw new Error('This folder is protected.')
+  const changes = await gitTaskDiff(folder, undefined, true)
+  const entries: TaskFolderEntry[] = []
+  for (const name of await readdir(location.target)) {
+    const path = location.path ? location.path + '/' + name : name
+    const info = await lstat(resolve(location.target, name))
+    let reason: string | undefined
+    if (protectedPath(path)) reason = 'Protected'
+    else {
+      try { if ((await locate(folder, path)).blocked) reason = 'Protected' }
+      catch { reason = 'Outside task folder or unavailable' }
+    }
+    if (info.isSymbolicLink()) reason ??= 'Symbolic link'
+    if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) reason ??= 'Unsupported file'
+    entries.push({ name, path, kind: info.isDirectory() ? 'folder' : 'file', size: info.size,
+      state: changes.files.find(file => file.path === path)?.state, ...(reason ? { reason } : {}) })
+  }
+  return entries.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name))
+}
+
+export async function taskFile(folder: string, value: unknown): Promise<TaskFileRead> {
+  const { path, target, blocked } = await locate(folder, value)
+  if (blocked) return { path, reason: 'protected' }
+  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  let text: string
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) return { path, reason: 'unsupported' }
+    if (info.size > TASK_FILE_LIMIT) return { path, reason: 'size-limit' }
+    const buffer = Buffer.alloc(TASK_FILE_LIMIT + 1)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    if (bytesRead > TASK_FILE_LIMIT) return { path, reason: 'size-limit' }
+    const bytes = buffer.subarray(0, bytesRead)
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
+    catch { return { path, reason: 'binary' } }
+    if (/[\x00-\x08\x0e-\x1f]/.test(text)) return { path, reason: 'binary' }
+  } finally { await handle.close() }
+  const entry = (await gitTaskDiff(folder, undefined, true)).files.find(file => file.path === path)
+  // A rename can have a protected source even when its current name is ordinary.
+  const diff = entry?.oldPath && protectedPath(entry.oldPath) ? ''
+    : (await gitTaskDiff(folder, undefined, false, path)).files[0]?.diff ?? ''
+  const changedLines: number[] = []
+  let line = 0
+  for (const row of diff.split('\n')) {
+    const hunk = /^@@ .* \+(\d+)/.exec(row)
+    if (hunk) line = Number(hunk[1])
+    else if (line && row.startsWith('+')) { changedLines.push(line); line++ }
+    else if (line && row.startsWith(' ')) line++
+  }
+  return { path, text, changedLines }
+}

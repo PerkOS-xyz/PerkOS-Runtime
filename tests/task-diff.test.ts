@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -18,6 +18,49 @@ const git = (cwd: string, ...args: string[]): string => execFileSync('git', args
 const write = (name: string, value: string): void => writeFileSync(join(repo, name), value)
 const handlers = (local = true) => createApi(ctx, { local, scope: 'view', pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const read = (id: string, local = true) => handlers(local)['tasks.diff']!(id)
+
+it('browses only the requested directory and refuses escapes and protected content', async () => {
+  const value = task()
+  mkdirSync(join(repo, 'nested'))
+  write('nested/plain.txt', 'hello\n')
+  write('.env', 'secret')
+  write('private.pem', 'secret')
+  write('large.txt', 'x'.repeat(200_001))
+  write('binary', 'a\0b')
+  symlinkSync(dir, join(repo, 'outside'))
+  const api = handlers(false)
+  const listing = await api['tasks.folder']!(value.id, '')
+  expect(listing).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: 'nested', kind: 'folder' }),
+    expect.objectContaining({ name: '.env', reason: 'Protected' }),
+    expect.objectContaining({ name: 'private.pem', reason: 'Protected' }),
+  ]))
+  expect(JSON.stringify(listing)).not.toContain('plain.txt')
+  expect(await api['tasks.folder']!(value.id, 'nested')).toEqual([
+    expect.objectContaining({ name: 'plain.txt', kind: 'file', state: 'added', size: 6 }),
+  ])
+  for (const path of ['../repo/changed', join(repo, 'changed'), 'outside']) {
+    await expect(api['tasks.folder']!(value.id, path)).rejects.toThrow('inside')
+    await expect(api['tasks.file']!(value.id, path)).rejects.toThrow('inside')
+  }
+  for (const path of ['.env', 'private.pem']) expect(await api['tasks.file']!(value.id, path)).toMatchObject({ reason: 'protected' })
+  expect(await api['tasks.file']!(value.id, 'large.txt')).toMatchObject({ reason: 'size-limit' })
+  expect(await api['tasks.file']!(value.id, 'binary')).toMatchObject({ reason: 'binary' })
+  expect(await api['tasks.file']!(value.id, 'nested/plain.txt')).toMatchObject({ text: 'hello\n', changedLines: [1] })
+  symlinkSync(join(repo, '.env'), join(repo, 'alias'))
+  expect(await api['tasks.file']!(value.id, 'alias')).toMatchObject({ reason: 'protected' })
+})
+
+it('routes folder and file reads through the owner for a paired viewer', async () => {
+  const value = task()
+  vi.spyOn(ctx.projects, 'task').mockReturnValue({ ...value, ownerNode: 'away' })
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'away', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]])
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ text: 'remote' })
+  for (const method of ['tasks.folder', 'tasks.file']) {
+    expect(await handlers(false)[method]!(value.id, 'nested')).toEqual({ text: 'remote' })
+    expect(call).toHaveBeenLastCalledWith('away', method, [value.id, 'nested'], expect.objectContaining({ scope: 'view' }))
+  }
+})
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-task-diff-'))

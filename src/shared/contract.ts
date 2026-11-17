@@ -181,6 +181,21 @@ export interface TaskDiffFile {
   diff: string
 }
 
+export interface TaskFolderEntry {
+  name: string
+  path: string
+  kind: 'file' | 'folder'
+  size: number
+  state?: TaskDiffFile['state']
+  reason?: string
+}
+export interface TaskFileRead {
+  path: string
+  text?: string
+  reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
+  changedLines?: number[]
+}
+
 export interface TaskDiff {
   computer: { id: string; name: string }
   agent?: { id: string; name: string }
@@ -1243,6 +1258,8 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    folder(id: string, path: string): Promise<TaskFolderEntry[]>
+    file(id: string, path: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     sendBack(id: string, note: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */

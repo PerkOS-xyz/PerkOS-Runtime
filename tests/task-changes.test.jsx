@@ -22,6 +22,26 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 const click = text => act(async () => [...container.querySelectorAll('button')].find(button => button.textContent.includes(text)).click())
 
+it('loads folders on demand and opens files read only with changed lines marked', async () => {
+  const folder = vi.fn().mockResolvedValueOnce([
+    { name: 'src', path: 'src', kind: 'folder', size: 0 },
+    { name: '.env', path: '.env', kind: 'file', size: 6, reason: 'Protected' },
+  ]).mockResolvedValueOnce([{ name: 'one.txt', path: 'src/one.txt', kind: 'file', size: 5 }])
+  const file = vi.fn().mockResolvedValue({ path: 'src/one.txt', text: 'hello', changedLines: [1] })
+  window.perkos.tasks = { diff, folder, file }
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  expect(folder).not.toHaveBeenCalled()
+  await click('All files')
+  expect(folder).toHaveBeenCalledTimes(1)
+  expect([...container.querySelectorAll('button')].find(button => button.textContent.includes('.env')).disabled).toBe(true)
+  await click('src')
+  expect(folder).toHaveBeenLastCalledWith('task-one', 'src')
+  await click('one.txt')
+  expect(file).toHaveBeenCalledWith('task-one', 'src/one.txt')
+  expect(container.querySelector('pre [data-line="add"]').textContent).toContain('hello')
+  expect(container.querySelector('textarea')).toBeNull()
+})
+
 it('shows live context, selects individual colored diffs and refreshes', async () => {
   await act(async () => root.render(<TaskChanges taskId="task-one" working />))
   expect(container.textContent).toContain('Work in progress')

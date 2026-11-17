@@ -744,7 +744,7 @@ export async function gitWorkDiff(folder: string): Promise<string> {
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
-export async function gitTaskDiff(folder: string, limit = MOST_DIFF): Promise<{
+export async function gitTaskDiff(folder: string, limit = MOST_DIFF, metadataOnly = false, onlyPath?: string): Promise<{
   branch: string; base: string; head: string; uncommitted: boolean; files: TaskDiffFile[]; omitted: string[]
 }> {
   const checked = async (args: string[]): Promise<string> => {
@@ -780,6 +780,8 @@ export async function gitTaskDiff(folder: string, limit = MOST_DIFF): Promise<{
   const omitted: string[] = []
   let used = 0
   for (const entry of entries) {
+    if (onlyPath !== undefined && entry.path !== onlyPath) continue
+    if (metadataOnly) { files.push({ ...entry, diff: '' }); continue }
     const result = await git(folder, untracked.includes(entry.path)
       ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
       : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])

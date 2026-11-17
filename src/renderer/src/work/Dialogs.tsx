@@ -1,6 +1,7 @@
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
+import { TaskFiles } from './TaskFiles'
 import { type ReactNode, useEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
@@ -156,6 +157,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
 export function TaskChanges({ taskId, working = false }: { taskId: string; working?: boolean }) {
+  const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
   const [failed, setFailed] = useState<string | undefined>()
@@ -170,6 +172,9 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
   }
   const file = diff?.files.find(each => each.path === selected)
   return <section className="task-changes" aria-label="Task changes">
+    <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
+    <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
+    {allFiles ? <TaskFiles taskId={taskId} /> : <>
     <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
     {working && <span className="field-hint">Work in progress</span>}
     {failed && <p role="alert" className="error-line">{failed}</p>}
@@ -191,6 +196,7 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
           ))}
         </pre>}
       </div>}
+    </>}
     </>}
   </section>
 }
