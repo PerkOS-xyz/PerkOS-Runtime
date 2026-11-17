@@ -16,6 +16,7 @@ import { setHostFolder } from './git'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
+import { loadCheckSlots } from './check-line'
 import { Connections } from './connections'
 import { Engine } from './engine'
 import { Home } from './home'
@@ -83,6 +84,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
+  loadCheckSlots(options.dataDir)
   await ctx.plugin(Oplog)
   await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })

@@ -409,7 +409,7 @@ export class Work extends Service {
     const about = { taskId: task.id, taskCode: task.code, projectId: task.projectId }
     return {
       checkTurn: {
-        code: task.code ?? task.id, signal: controller.signal, log: this.ctx.get('log'), fields: about,
+        code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
         waiting: code => { this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` }) },
         ready: () => { this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' }) },
       },
@@ -1459,15 +1459,16 @@ export class Work extends Service {
     const task = this.ctx.projects.task(run.state.taskId)
     const onFinished = checkJournal(this.ctx.get('log'), { taskId: run.state.taskId, taskCode: task?.code })
     return checkLine.run({
-      code: task?.code ?? run.state.taskId, signal: run.controller.signal,
+      code: task?.code ?? run.state.taskId, kind: 'build', signal: run.controller.signal,
       log: this.ctx.get('log'), fields: { taskId: run.state.taskId, taskCode: task?.code },
       waiting: code => { this.movement(run, `Waiting for checks on ${code}`); this.push(true) },
       ready: () => { this.movement(run, 'Checking work'); this.push(true) },
-    }, async () => {
+    }, async ({ workers }) => {
       let proof: TaskProof[]
       try {
         proof = await runChecks({
           folder: worktree,
+          workers,
           onFinished,
           ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
           full: (project.access ?? 'ask') === 'full',

@@ -156,11 +156,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
     const merged = await git(temporary, ['merge', '--no-commit', '--no-ff', head])
     if (merged.code !== 0) manual('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
-    const checks = await checkLine.run(options.checkTurn ?? { code: task.code ?? task.id }, async () => {
+    const checks = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge' }, async ({ workers }) => {
       if (!stillApproved()) wait('task or project changed during checks')
       const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
-      return runChecks({ folder: temporary!, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal })
+      return runChecks({ folder: temporary!, checks: checksToRun, full: project.access === 'full', workers, signal: options.checkTurn?.signal })
     })
     options.checkTurn?.signal?.throwIfAborted()
     const failed = checks.filter(check => check.status !== 'passed')
