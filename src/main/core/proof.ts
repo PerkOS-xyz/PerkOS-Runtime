@@ -268,10 +268,10 @@ export async function runShots(folder: string, dataDir: string, signal?: AbortSi
       const label = `Screenshot ${index + 1}`
       let command = 'npm run shot'
       try {
-        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat)) || (raw.team !== undefined && !['open', 'closed', 'minimized'].includes(raw.team))) throw new Error('Invalid shot options')
+        if (!raw || typeof raw !== 'object' || typeof raw.size !== 'string' || !/^\d{1,4}x\d{1,4}$/.test(raw.size) || raw.size.split('x').some((n: string) => +n < 1 || +n > 8192) || typeof raw.view !== 'string' || !/^[a-zA-Z0-9_-]{1,60}$/.test(raw.view) || (raw.chat !== undefined && !['open', 'closed'].includes(raw.chat)) || (raw.team !== undefined && !['open', 'closed', 'minimized'].includes(raw.team)) || (raw.density !== undefined && !['full', 'compact'].includes(raw.density))) throw new Error('Invalid shot options')
         if (buildError) throw new Error(buildError)
         const name = `.perkos/proof/shot-${randomUUID()}.png`
-        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''}${raw.team ? ` --team ${raw.team}` : ''} --out ${name}`
+        command = `npm run shot -- --size ${raw.size} --view ${raw.view}${raw.chat ? ` --chat ${raw.chat}` : ''}${raw.team ? ` --team ${raw.team}` : ''}${raw.density ? ` --density ${raw.density}` : ''} --out ${name}`
         const result = await run(command)
         if (result.code !== 0 || result.timedOut) throw new Error(`${result.timedOut ? 'Capture timed out. ' : ''}${noteOf(result.output)}`)
         names.push(name)
