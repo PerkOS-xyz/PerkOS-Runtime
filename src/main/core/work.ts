@@ -678,7 +678,7 @@ export class Work extends Service {
           files = changes.stdout.split('\0').filter(Boolean).length
         } catch { /* Keep the folder when its comparison cannot be completed. */ }
         if (files !== 0) {
-          kept = { status: 'passed', label: 'Work kept', note: files === undefined ? `Folder kept because its work could not be compared with the merge. ${current.worktree}` : `Folder has work that is not in the merge (${files} files). ${current.worktree}`, at: Date.now() }
+          kept = { status: 'passed', label: 'Work kept', note: files === undefined ? `Folder kept because its work could not be compared with the merge. ${current.worktree}` : `Folder has work that is not in the merge (${files} ${files === 1 ? 'file' : 'files'}). ${current.worktree}`, at: Date.now() }
           this.ctx.get('log')?.write('info', 'task.work_kept', { taskId: task.id, taskCode: task.code, projectId: project.id, by: LOOKING, msg: kept.note, data: { files: files ?? null, folder: current.worktree } })
         }
       }

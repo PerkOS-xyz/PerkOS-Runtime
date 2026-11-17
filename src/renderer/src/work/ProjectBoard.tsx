@@ -317,7 +317,10 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                               </span>
                             )}
                             {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
-                            {task.proof?.filter(line => line.label === 'Work kept').map(line => <span key={line.label} className="board-card-done">{line.note}</span>)}
+                            {task.proof?.filter(line => line.label === 'Work kept').map(line => {
+                              const files = line.note?.match(/\((\d+) files?\)/)?.[1]
+                              return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
+                            })}
                             {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
                             {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
                             <ManualMerge task={task} />
