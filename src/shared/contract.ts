@@ -902,7 +902,10 @@ export interface NodeView extends ComputerVersion {
 }
 
 /** Whether other devices can reach this computer, and how. */
+export type RemoteReach = 'local' | 'network'
+
 export interface RemoteStatus {
+  reach?: RemoteReach
   enabled: boolean
   port: number
   /** Addresses other devices on this network (or the person's Tailscale network) can open. */
@@ -1316,6 +1319,7 @@ export interface PerkosApi {
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
     status(): Promise<RemoteStatus>
+    setReach(reach: RemoteReach): Promise<RemoteStatus>
     enable(): Promise<RemoteStatus>
     disable(): Promise<RemoteStatus>
     /** Open a one-time pairing code for a new device. */

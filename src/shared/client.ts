@@ -161,6 +161,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     remote: {
       status: () => call('remote.status'),
+      setReach: reach => call('remote.setReach', reach),
       enable: () => call('remote.enable'),
       disable: () => call('remote.disable'),
       pair: () => call('remote.pair'),

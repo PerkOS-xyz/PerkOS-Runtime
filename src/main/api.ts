@@ -671,6 +671,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))
     },
     'remote.status': () => remoteOf(host).status(),
+    'remote.setReach': reach => {
+      if (reach !== 'local' && reach !== 'network') throw new Error('Choose this computer or your network.')
+      return remoteOf(host).setReach(reach)
+    },
     'remote.enable': () => remoteOf(host).enable(),
     'remote.disable': () => remoteOf(host).disable(),
     'remote.pair': () => remoteOf(host).pair(),
