@@ -30,9 +30,9 @@ describe('project reminders', () => {
     expect(waitingNotice({ ...input, tasks: tasks.map(task => ({ ...task, status: 'Done' })) }).notice).toBeUndefined()
   })
 
-  it('tells why the board is held only when all Review tasks need the person', () => {
-    const tasks = ['a', 'b', 'c'].map(task)
-    expect(waitingNotice({ ...input, tasks, autoRun: true, reviewLimit: 3 })).toMatchObject({ held: true, notice: { body: 'New tasks are on hold: all 3 tasks in Review wait for you (limit 3).' } })
+  it('explains a review hold when every task needing review waits for the person', () => {
+    const tasks = [...['a', 'b', 'c'].map(task), { ...task('d'), dispatchState: 'awaiting_merge' as const }]
+    expect(waitingNotice({ ...input, tasks, autoRun: true, reviewLimit: 3 })).toMatchObject({ held: true, notice: { body: 'New tasks wait: 3 in review (limit 3), 1 awaiting merge (limit 6)' } })
     expect(waitingNotice({ ...input, tasks, autoRun: false, reviewLimit: 3 }).held).toBe(false)
     tasks[0] = { ...tasks[0]!, dispatchState: 'awaiting_merge' }
     expect(waitingNotice({ ...input, tasks, autoRun: true, reviewLimit: 3 }).held).toBe(false)

@@ -171,6 +171,28 @@ describe('a board that runs on its own', () => {
     await ctx.fiber.dispose()
   })
 
+  it.each([
+    { inReview: 3, awaitingMerge: 2, starts: true },
+    { inReview: 0, awaitingMerge: 10, starts: false },
+  ])('starts=$starts with $inReview needing review and $awaitingMerge awaiting merge', async ({ inReview, awaitingMerge, starts }) => {
+    const ctx = await core()
+    try {
+      const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Review and merge queues' })
+      for (let index = 0; index < inReview + awaitingMerge; index++) {
+        const task = ctx.projects.createTask({ projectId: project.id, name: `Finished task ${index}`, agentId: bot.id })
+        ctx.projects.record(task.id, { status: 'Review', ...(index >= inReview ? { dispatchState: 'awaiting_merge' } : {}) })
+      }
+      const next = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual(starts ? [next.id] : [])
+      if (starts) await expect.poll(() => took).toEqual(['Next task'])
+      else expect(ctx.projects.task(next.id)?.status).toBe('Backlog')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('refuses to send a task back while the computer updates, without leaving it half sent back', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

@@ -56,6 +56,15 @@ const MAX_TICKETS = 256
 const MAX_BODY = 4096
 /** Events kept so a device that drops can catch up when it reconnects. */
 const RECENT_EVENTS = 4000
+const SEQUENCE_BLOCK = 1000
+
+type ReplayItem = { seq: number; event: CoreEvent; key?: string }
+type SavedReplay = { boot: string; seq: number; dropped: number; recent: ReplayItem[] }
+
+function keepAcrossRestart(event: CoreEvent): boolean {
+  return event.type === 'task/milestone' || event.type === 'node/reset'
+    || (event.type === 'node/event' && event.event.type === 'task/milestone')
+}
 
 /**
  * What a full-snapshot event is a snapshot of, or undefined for events that add to what came before
@@ -204,11 +213,19 @@ export class RemoteAccess {
   readonly port: number
   /** Every core event gets the next number; devices name the last one they saw when they reconnect. */
   private seq = 0
-  /** This run of the app: numbers from another run mean nothing here, so a device that brings one starts over. */
-  private readonly boot = randomUUID()
-  private readonly recent: Array<{ seq: number; event: CoreEvent; key?: string }> = []
+  /** Persisted before sending cursors, so a restart skips any numbers a client might have seen. */
+  private reservedThrough: number
+  /** Identifies this history across restarts. */
+  private readonly boot: string
+  private readonly run = randomUUID()
+  private readonly replayFile: string
+  private readonly sequenceFile: string
+  private readonly recent: ReplayItem[]
+  private stopWatchingChats: (() => void) | undefined
   /** The last event the limit dropped from `recent`: a device that saw less than this reloads. */
   private dropped = 0
+  /** The last evicted event that would otherwise survive a restart. */
+  private replayDropped = 0
   private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
   private readonly sessions = new Map<string, Session>()
@@ -220,6 +237,17 @@ export class RemoteAccess {
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
+    this.replayFile = join(options.dataDir, 'remote-events.json')
+    this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
+    const saved = readJson(this.replayFile, undefined) as SavedReplay | undefined
+    const checkpoint = readJson(this.sequenceFile, undefined) as { boot: string; seq: number } | undefined
+    this.boot = saved?.boot ?? randomUUID()
+    this.reservedThrough = checkpoint?.boot === this.boot ? checkpoint.seq : 0
+    this.seq = Math.max(saved?.seq ?? 0, this.reservedThrough)
+    this.dropped = this.replayDropped = saved?.dropped ?? 0
+    this.recent = saved?.recent ?? []
+    this.trimReplay()
+    this.saveReplay()
     this.port = options.port ?? REMOTE_PORT
     this.stopEvents = forwardEvents(ctx, event => this.publish(event))
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
@@ -240,9 +268,6 @@ export class RemoteAccess {
         for (const device of this.devices()) if (device.account !== undefined) this.close(device, 'signed-out')
       }),
     ]
-    // A connected device that may act, or a linked computer, can answer an approval asked on this one.
-    const chats = ctx.get('chats')
-    if (chats !== undefined) this.stopAccount.push(chats.watching(() => this.someoneMayAct()))
   }
 
   /** @returns true while a paired device that may act, or a linked computer, is connected. One that may only look cannot answer an approval. */
@@ -310,10 +335,34 @@ export class RemoteAccess {
       }
       this.recent.push({ seq, event, ...(key === undefined ? {} : { key }) })
     }
-    const keep = this.options.recentEvents ?? RECENT_EVENTS
-    // Only what the limit drops is lost to a device catching up; a replaced snapshot is not.
-    if (this.recent.length > keep) this.dropped = this.recent.splice(0, this.recent.length - keep).at(-1)?.seq ?? this.dropped
+    const previousReplayFloor = this.replayDropped
+    this.trimReplay()
+    if (keepAcrossRestart(event) || this.replayDropped !== previousReplayFloor) this.saveReplay()
+    // A client can only save a position that we have sent it.
+    if (this.listeners.size > 0) this.reserveSequence()
     for (const listener of this.listeners) listener(seq, event)
+  }
+
+  private trimReplay(): void {
+    const keep = this.options.recentEvents ?? RECENT_EVENTS
+    // A replaced snapshot does not count as an eviction.
+    if (this.recent.length <= keep) return
+    for (const item of this.recent.splice(0, this.recent.length - keep)) {
+      this.dropped = item.seq
+      if (keepAcrossRestart(item.event)) this.replayDropped = item.seq
+    }
+  }
+
+  private saveReplay(): void {
+    const recent = this.recent.filter(item => keepAcrossRestart(item.event))
+    writeJson(this.replayFile, { boot: this.boot, seq: this.seq, dropped: this.replayDropped, recent } satisfies SavedReplay)
+  }
+
+  private reserveSequence(): void {
+    if (this.seq < this.reservedThrough) return
+    const ceiling = this.seq + SEQUENCE_BLOCK
+    writeJson(this.sequenceFile, { boot: this.boot, seq: ceiling })
+    this.reservedThrough = ceiling
   }
 
   private session(deviceId: string): Session {
@@ -461,14 +510,21 @@ export class RemoteAccess {
 
   /** Start serving when the saved setting (or `forceOn`) says so. */
   async start(): Promise<void> {
+    this.watchChats()
     if (this.options.forceOn === true || this.enabledSetting()) await this.listen()
   }
 
   /** Let other devices in, and remember it. */
   async enable(): Promise<RemoteStatus> {
+    this.watchChats()
     writeJson(this.settingsFile, { enabled: true, reach: this.reach() })
     await this.listen()
     return this.status()
+  }
+
+  private watchChats(): void {
+    // A connected device that may act, or a linked computer, can answer an approval.
+    this.stopWatchingChats ??= this.ctx.get('chats')?.watching(() => this.someoneMayAct())
   }
 
   /** Stop serving and close every device's connection; paired devices stay paired. */
@@ -576,6 +632,7 @@ export class RemoteAccess {
             // A page loaded before this version: it gets nothing but the word to load the page again, which then asks
             // for a ticket. Refusing it would read there as "unpaired", and the device would forget its token.
             this.sockets.handleUpgrade(request, socket, head, client => {
+              this.reserveSequence()
               client.send(JSON.stringify({ reset: true, seq: this.seq, boot: this.boot }))
               client.close(4426, 'Load the page again')
             })
@@ -611,6 +668,7 @@ export class RemoteAccess {
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
     this.stopEvents()
+    this.stopWatchingChats?.()
     for (const stop of this.stopAccount) stop()
     await this.stop()
   }
@@ -764,15 +822,15 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
-    // or when the app restarted since (its numbers then belong to another run).
-    const hello = { seq: this.seq, boot: this.boot }
+    // A device names the last event it saw. Reset when its cursor cannot be replayed.
+    this.reserveSequence()
+    const hello = { seq: this.seq, boot: this.boot, run: this.run }
     if (since === undefined) send({ hello })
-    else if (boot !== this.boot) send({ reset: true, ...hello })
-    else if (since >= this.seq) send({ hello })
-    else if (since >= this.dropped) {
+    else if (boot !== this.boot || since < this.dropped || since > this.seq) send({ reset: true, ...hello })
+    else {
       for (const item of this.recent) if (item.seq > since) send({ seq: item.seq, event: item.event })
-    } else send({ reset: true, ...hello })
+      send({ hello })
+    }
     const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
     this.listeners.add(listener)
     for (const run of this.ctx.get('work')?.states() ?? []) {

@@ -1,0 +1,134 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { AgentsView } from '../src/renderer/src/agents/AgentsView'
+import { agentActivity } from '../src/renderer/src/agents/agentActivity'
+import { useNodeAgentActivity } from '../src/renderer/src/agents/useNodeAgentActivity'
+import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { OnDevice } from '../src/renderer/src/remote/device'
+
+const studio = { id: 'studio', name: 'Mac Studio', url: 'http://studio', state: 'online', linkedAt: 0, queued: [] }
+const mini = { id: 'mini', name: 'Mac mini', url: 'http://mini', state: 'offline', lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime(), linkedAt: 0, queued: [] }
+const nodes = [studio, mini]
+const bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
+const runtime = { id: 'codex', state: 'ready', label: 'Codex' }
+const local = { agents: [{ ...bot, name: 'Local Codex' }], runtimes: [runtime], activity: { loads: [], work: [], live: new Set() } }
+const teams = {
+  studio: { bots: [{ ...bot, name: 'Studio Codex' }], runtimes: [runtime] },
+  mini: { bots: [{ ...bot, name: 'Mini Codex' }], runtimes: [runtime] },
+}
+const load = { botId: bot.id, current: 'Fix the board', backlog: 3, working: 1, review: 2, done: 7 }
+const work = [{ agentId: bot.id, state: 'working' }]
+const onEdit = vi.fn()
+const onChat = vi.fn()
+const noop = () => {}
+let container, root, call
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  call = vi.fn(async (_nodeId, method) => {
+    if (method === 'home.summary') return { agents: [load] }
+    if (method === 'tasks.work') return work
+    return []
+  })
+  vi.stubGlobal('perkos', { nodes: { call, self: async () => ({ id: 'local' }) }, onEvent: () => noop })
+  container = document.createElement('div')
+  root = createRoot(container)
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.clearAllMocks()
+})
+
+function Page({ page, paired, nodes }) {
+  const activity = useNodeAgentActivity(nodes, page === 'agents')
+  return <OnDevice.Provider value={paired}>
+    {page === 'agents' && <AgentsView {...{ local, nodes, teams, activity, onEdit, onChat }} onNew={noop} />}
+    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} />}
+  </OnDevice.Provider>
+}
+
+const render = (page, paired = false, computers = nodes) => act(async () => root.render(<Page page={page} paired={paired} nodes={computers} />))
+const section = name => container.querySelector(`section[aria-label="${name}"]`)
+const button = (within, label) => [...within.querySelectorAll('button')].find(item => item.textContent.trim() === label)
+
+it('groups the computers and shows each agent’s activity and counts from its own computer', async () => {
+  await render('agents')
+  expect([...container.querySelectorAll('section')].map(item => item.getAttribute('aria-label'))).toEqual(['This computer', 'Mac Studio', 'Mac mini'])
+  expect(container.querySelector('.source').textContent).toBe('3 agents on 3 computers · 1 working now')
+  expect(section('This computer').querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+  const online = section('Mac Studio')
+  expect(online.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
+  expect([...online.querySelectorAll('dd')].map(item => item.textContent)).toEqual(['3', '1', '2', '7'])
+  const offline = section('Mac mini')
+  expect(offline.querySelector('.agent-card').dataset.offline).toBe('true')
+  expect(offline.textContent).toContain('Offline since 14:32')
+  expect(offline.querySelector('.agent-card-load')).toBeNull()
+  expect(button(offline, 'Edit').disabled).toBe(true)
+  act(() => button(online, 'Edit').click())
+  act(() => button(online, 'Chat').click())
+  expect(onEdit).toHaveBeenCalledWith(teams.studio.bots[0], studio)
+  expect(onChat).toHaveBeenCalledWith(bot.id, studio)
+  expect(call.mock.calls.every(([id]) => id === studio.id)).toBe(true)
+})
+
+it('filters by computer and keeps the working counts visible on paired devices', async () => {
+  await render('agents', true)
+  const filters = container.querySelector('.agents-filters')
+  expect([...filters.querySelectorAll('button')].map(item => item.textContent)).toEqual(['All 1 working', 'This computer 0 working', 'Mac Studio 1 working', 'Mac mini 0 working'])
+  act(() => button(filters, 'Mac Studio 1 working').click())
+  expect(section('This computer')).toBeNull()
+  expect(section('Mac mini')).toBeNull()
+  expect(section('Mac Studio').textContent).toContain('Studio Codex')
+  expect(button(section('Mac Studio'), 'Edit')).toBeUndefined()
+  expect(button(container, '+ New agent')).toBeUndefined()
+  act(() => button(filters, 'All 1 working').click())
+  expect(section('This computer')).not.toBeNull()
+})
+
+it('refreshes no more than every five seconds and makes no activity calls while Agents is closed', async () => {
+  const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  await render('home')
+  await advance(10000)
+  expect(call).not.toHaveBeenCalled()
+  await render('agents')
+  expect(call).toHaveBeenCalledTimes(3)
+  await advance(4999)
+  expect(call).toHaveBeenCalledTimes(3)
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [{ ...load, current: 'The next task', done: 8 }] } : method === 'tasks.work' ? work : [])
+  await advance(1)
+  expect(call).toHaveBeenCalledTimes(6)
+  expect(section('Mac Studio').textContent).toContain('Working on The next task')
+  expect(section('Mac Studio').querySelector('[data-stage="done"] dd').textContent).toBe('8')
+  await render('home')
+  await advance(15000)
+  expect(call).toHaveBeenCalledTimes(6)
+})
+
+it('uses the same status line in both views for the same agent activity', async () => {
+  const reviewing = [{ ...work[0], activity: 'Reviewing Fix the board' }]
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [load] } : method === 'tasks.work' ? reviewing : [])
+  const expected = agentActivity(bot.id, { loads: [load], work: reviewing, live: new Set() }, runtime, studio).doing
+  expect(expected).toBe('Reviewing Fix the board')
+  await render('agents')
+  expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
+  await render('nodes')
+  expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
+})
+
+it('waits for the reconnected computer’s answer before showing work again', async () => {
+  await render('agents')
+  await render('agents', false, [{ ...studio, state: 'offline', lastSeenAt: 1 }, mini])
+  expect(section('Mac Studio').querySelector('.agent-card-load')).toBeNull()
+  await render('agents', false, [{ ...studio, lastSeenAt: 2 }, mini])
+  expect(section('Mac Studio').textContent).toContain('Waiting for activity…')
+  expect(container.querySelector('.source').textContent).toContain('0 working now')
+  expect(call).toHaveBeenCalledTimes(3)
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
+})

@@ -82,7 +82,7 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
-  /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+  /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
@@ -1211,7 +1211,7 @@ export interface PerkosApi {
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
-    /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+    /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>

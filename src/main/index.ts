@@ -20,7 +20,6 @@ import { restartAfterUpdate } from './update-restart'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { accountName } from './core/account-name'
-import { RemoteAccess } from './remote'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -56,9 +55,11 @@ async function main(): Promise<void> {
   await app.whenReady()
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
-  const ctx = await startCore({ dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url) })
   // Other devices get the same window, built next to this file.
-  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(import.meta.dirname, '../renderer') })
+  const { ctx, remote } = await startCore({
+    dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
+    remote: { webRoot: join(import.meta.dirname, '../renderer') },
+  })
   void remote.start()
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())

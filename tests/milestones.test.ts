@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { Milestones, type TaskMilestone } from '../src/main/milestones'
+import { Milestones, watchMilestones, type TaskMilestone } from '../src/main/milestones'
 import { forwardEvents } from '../src/main/events'
 import type { Project, Task, CoreEvent, CoordinationMessage } from '../src/shared/contract'
 
@@ -18,6 +18,31 @@ function setup() {
   const events: TaskMilestone[] = []
   return { file, events, detector: new Milestones(file, 'self', e => events.push(e)) }
 }
+
+it('publishes startup changes after seeding the first board', async () => {
+  const { file } = setup()
+  let current = { ...task, status: 'In progress' } as Task
+  const events: TaskMilestone[] = []
+  async function start() {
+    const ctx = new Context()
+    ctx.provide('nodes')
+    ctx.provide('projects')
+    ctx.provide('coordinator')
+    ctx.set('nodes', { self: () => ({ id: 'self' }) })
+    ctx.set('projects', { list: () => [project], board: () => [current] })
+    ctx.set('coordinator', { messages: () => [] })
+    ctx.on('task/milestone', event => { events.push(event) })
+    watchMilestones(ctx, dirname(file))
+    await Promise.resolve()
+    await ctx.fiber.dispose()
+  }
+  await start()
+  expect(events).toEqual([])
+  current = { ...current, status: 'Review', result: 'result', updatedAt: 2 }
+  await start()
+  await start()
+  expect(events).toEqual([{ type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 2 }])
+})
 
 it('announces lifecycle moments once, in order, with only card metadata', async () => {
   const { detector, events, file } = setup()
