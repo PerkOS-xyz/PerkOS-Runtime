@@ -1,3 +1,6 @@
+import { callTool } from '../src/coordinator/tools'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -217,6 +220,57 @@ it('send back reruns the author and counts rounds', async () => {
   // The builder is told it was the reviewer, not the person.
   expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
+})
+
+it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.'])('retries a Git-only verdict without a send-back: %s', async note => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const diff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-export const count = 0\n+export const count = 1'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  const acceptance = 'Done means: the change is in a pull request'
+  ctx.projects.updateTask(t.id, { acceptance })
+  let reviews = 0
+  answer = async request => {
+    const prompt = request.messages[0]!.content
+    expect(prompt).toContain(acceptance)
+    expect(prompt).toContain(APP_OWNS_GIT)
+    expect(prompt).toContain('"status":"passed"')
+    expect(prompt).toContain('+export const count = 1')
+    return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  expect(ctx.projects.reviews(t.projectId)).toEqual([
+    expect.objectContaining({ round: 1, state: 'failed' }),
+    expect.objectContaining({ round: 1, state: 'approved' }),
+  ])
+})
+
+it('keeps a send-back that also identifies a real defect', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  let reviews = 0
+  answer = async () => ++reviews === 1 ? 'No pull request was opened. Add the missing test.\nVERDICT: send back' : 'Checked the diff and test.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
+  expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
+})
+
+it('returns Git requirement warnings from coordinator task_create and task_update', async () => {
+  const ctx = await machine(); const { project, author } = task(ctx)
+  const api = createApi(ctx, { local: false, scope: 'coordinate', pickFolder: async () => undefined, openExternal: async () => {} })
+  const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
+  try {
+    const made = await callTool(client, 'task_create', {
+      project: project.id, name: 'Change', prompt: 'Set count to 1', agent: author.id, computer: ctx.nodes.self().id,
+      acceptance: 'Done means: the change is in a pull request',
+    }) as { id: string; warning?: string }
+    expect(made.warning).toBe(APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Commit the change' })).toHaveProperty('warning', APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Tests pass' })).not.toHaveProperty('warning')
+  } finally { api.dispose() }
 })
 
 it('tells the builder what the task is done when', async () => {
