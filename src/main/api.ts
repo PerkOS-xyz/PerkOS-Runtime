@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { isAgentAvatar } from '../shared/avatars'
+import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import type { BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -121,7 +122,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
+  'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
@@ -292,6 +293,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       console.info('[notice] Test requested')
       host.testNotice()
     },
+    'notices.prefs': () => ctx.profile.noticePrefs(),
+    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),

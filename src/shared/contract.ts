@@ -1,5 +1,6 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { NoticePrefs } from './notice-prefs'
 
 /**
  * The contract between the core (Electron main) and every client (the window
@@ -1082,6 +1083,8 @@ export interface AccountStatus {
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
+  /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
+  | { type: 'work/open'; projectId: string; taskIds: string[] }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
@@ -1139,7 +1142,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
-  notices: { test(): Promise<void> }
+  notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
     create(draft: BotDraft): Promise<Bot>

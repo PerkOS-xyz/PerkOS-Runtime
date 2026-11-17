@@ -5,6 +5,7 @@
  * person's own) tells about all of them; any other tells about its own.
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
@@ -16,21 +17,49 @@ export interface Notice {
   projectId: string
 }
 
+/** Why a task waits for the person. */
+export type WaitingKind = 'review' | 'questions' | 'stopped' | 'conflicts'
+
 /** The current work only the person can settle, grouped into one project notice. */
-export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined }): { notice: Notice | undefined; count: number; held: boolean } {
-  const waiting = input.tasks.filter(task => task.status === 'Review' && reviewNotices({ ...input, tasks: [task], told: new Told(), seeding: false }).some(notice => !notice.body.startsWith('Merged by PerkOS Runtime')))
-  const ids = new Set(waiting.map(task => task.id))
-  const questions = input.messages.filter(message => message.to === 'person' && message.ok !== true && (input.hub || message.from === input.self))
-  for (const message of questions) {
-    if (message.taskId !== undefined && input.tasks.some(task => task.id === message.taskId && task.status !== 'Done')) ids.add(message.taskId)
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind }> } {
+  const prefs = input.prefs ?? DEFAULT_NOTICE_PREFS
+  const mine = (task: Task): boolean => input.hub || task.ownerNode === undefined || task.ownerNode === input.self
+  // Each waiting task once, by id, whatever makes it wait; the first reason found is the one told.
+  const found = new Map<string, { kind: WaitingKind; reason: string }>()
+  const add = (id: string, kind: WaitingKind, reason: string): void => { if (!found.has(id)) found.set(id, { kind, reason }) }
+  for (const task of input.tasks) {
+    if (prefs.conflicts && task.conflicts !== undefined && task.conflicts.length > 0 && mine(task)) add(task.id, 'conflicts', 'Changed on two computers')
   }
-  const questionsCount = questions.filter(message => message.taskId === undefined).length
+  // A stop is the lead Sparky's to decide while its escalation is open; it is the person's after that, as a question or not.
+  const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true && message.taskId !== undefined).map(message => message.taskId))
+  for (const task of input.tasks) {
+    if (prefs.stopped && task.dispatchState === 'failed' && task.status !== 'Done' && mine(task) && !deciding.has(task.id)) add(task.id, 'stopped', `Stopped trying: ${task.error ?? 'no reason given'}`.slice(0, 240))
+  }
+  const questions = input.messages.filter(message => message.to === 'person' && message.ok !== true && (input.hub || message.from === input.self))
+  const reviewing = input.tasks.filter(task => task.status === 'Review' && reviewNotices({ ...input, tasks: [task], told: new Told(), seeding: false }).some(notice => !notice.body.startsWith('Merged by PerkOS Runtime')))
+  const waiting = prefs.review ? reviewing : []
+  for (const task of waiting) add(task.id, 'review', task.reviewNotice === undefined ? 'Ready for your review' : noticeLine(task.reviewNotice, input.sparky ?? true, task.repair).slice(0, 240))
+  if (prefs.questions) {
+    for (const message of questions) {
+      if (message.taskId !== undefined && input.tasks.some(task => task.id === message.taskId && task.status !== 'Done')) add(message.taskId, 'questions', message.text.slice(0, 240))
+    }
+  }
+  const ids = new Set(found.keys())
+  const questionsCount = prefs.questions ? questions.filter(message => message.taskId === undefined).length : 0
   const count = ids.size + questionsCount
   const hold = reviewHold(input, input.tasks)
   const held = input.autoRun === true && hold.held && input.tasks.filter(task => task.status === 'Review').every(task => ids.has(task.id))
-  if (count === 0) return { notice: undefined, count, held: false }
-  const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
-  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? `New tasks are on hold: all ${hold.inReview} tasks in Review wait for you (limit ${hold.limit}).` : 'Open the project to review the waiting work.' } }
+  const taskIds = [...ids]
+  const items = [...found].map(([id, { kind }]) => ({ id, kind }))
+  if (count === 0) return { notice: undefined, count, held: false, taskIds, items }
+  const holdLine = held ? `New tasks are on hold: all ${hold.inReview} tasks in Review wait for you (limit ${hold.limit}).` : undefined
+  // One task waits: its code and the reason, and nothing else.
+  const only = count === 1 && ids.size === 1 ? input.tasks.find(task => task.id === taskIds[0]) : undefined
+  if (only !== undefined) {
+    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' ') } }
+  }
+  const summary =[ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
+  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: holdLine ?? 'Open the project to review the waiting work.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */
