@@ -70,7 +70,7 @@ const FOLLOWERS = 3
  * @returns the text the speaker reads.
  */
 export function transcript(messages: readonly ChatMessage[], nameOf: (botId: string | undefined) => string, speaker: string): string {
-  const lines = messages.slice(-HISTORY_WINDOW).map(message => `${message.role === 'user' ? 'The person' : nameOf(message.botId)}: ${message.content}`)
+  const lines = messages.map(message => `${message.role === 'user' ? 'The person' : nameOf(message.botId)}: ${message.content}`)
   return ['The conversation so far:', '', ...lines, '', `Write ${speaker}'s next message now: only your own words, without your name in front.`].join('\n')
 }
 
@@ -440,7 +440,7 @@ export class Chats extends Service {
       const brief = thread.brief?.(botId, runtime.id) ?? ''
       let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
       const history = this.history(chatId)
-      const recent = history.slice(-HISTORY_WINDOW)
+      const recent = shared ? history : history.slice(-HISTORY_WINDOW)
       const nameOf = (id: string | undefined): string => this.ctx.bots.get(id ?? '')?.name ?? 'An agent'
       const asMessages = (texts: string[]): ChatMessage[] => recent.map((message, i) => ({ ...message, content: texts[i]! }))
       const messagesOf = (texts: string[]): ChatMessage[] => shared

@@ -10,7 +10,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, REVIEW_INSTRUCTIONS, reviewPrompt } from '../src/main/core/work'
+import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, promptContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
@@ -125,6 +125,59 @@ it('budgets reviews and journals trimmed evidence', async () => {
   expect(requests[0]!.bot.instructions).toBe(REVIEW_INSTRUCTIONS)
   expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + requests[0]!.messages[0]!.content)).toBeLessThanOrEqual(4096)
   expect(ctx.log.query({ eventPrefix: 'context.trimmed' }).length).toBeGreaterThan(0)
+})
+
+it.each([undefined, 131072])('keeps the full shared transcript with window %s', async window => {
+  const { ctx, project, requests, runtime } = await machine()
+  runtime.contextWindow = () => window
+  const sparky = sparkyOf(ctx.bots.list())!
+  ctx.bots.update(sparky.id, { runtime: runtime.id, instructions: 'Coordinate.' })
+  for (let i = 0; i < 45; i++) ctx.chats.post(projectChatId(project.id), sparky.id, `Earlier message ${i}.`)
+  ctx.projectChat.send(project.id, 'Answer now.')
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0]!.messages[0]!.content).toContain('Earlier message 0.')
+  expect(requests[0]!.messages[0]!.content).toContain('Earlier message 44.')
+  expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(0)
+})
+
+it('fits an auxiliary turn while keeping its command and reply format', () => {
+  const prompt = `Plan this project.\nGoal: ${'g'.repeat(50000)}\nReply with tasks.`
+  const parts = promptContext(prompt)
+  expect(parts.map(part => part.text).join('')).toBe(prompt)
+  const fitted = buildContext(parts, 8192, texts => texts.join(''))
+  expect(fitted[0]).toBe(parts[0]!.text)
+  expect(fitted.at(-1)).toBe(parts.at(-1)!.text)
+  expect(contextSize(fitted.join(''))).toBeLessThanOrEqual(4096)
+})
+
+it.each([undefined, 131072, 8192])('budgets auxiliary ask calls using window %s', async window => {
+  const { ctx, requests, runtime } = await machine()
+  runtime.contextWindow = () => window
+  const sparky = sparkyOf(ctx.bots.list())!
+  ctx.bots.update(sparky.id, { runtime: runtime.id, instructions: 'Coordinate.' })
+  const prompt = `Summarize the diff.\n\n${'evidence'.repeat(8000)}\n\nReturn one sentence.`
+  await ctx.work.consult(prompt)
+  expect(requests).toHaveLength(1)
+  const sent = requests[0]!
+  if (window === 8192) {
+    expect(contextSize(sent.bot.instructions + '\n\n' + sent.messages[0]!.content)).toBeLessThanOrEqual(4096)
+    expect(sent.messages[0]!.content).toContain('left out:')
+    expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(1)
+  } else expect(sent.messages[0]!.content).toBe(prompt)
+})
+
+it('sends a review after the shared budget cuts its diff and acceptance', async () => {
+  const { ctx, bot, project, requests } = await machine()
+  ctx.bots.update(bot.id, { role: 'reviewer' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Review', prompt: 'Check the change.', agentId: bot.id })
+  // Build the queued prompt without knowing the eventual runtime window.
+  const prompt = reviewPrompt({ ...task, acceptance: 'a'.repeat(20000) }, 'd'.repeat(30000))
+  await ctx.work.reviewAnswer(bot.id, prompt, undefined, undefined, false, 'd'.repeat(30000))
+  expect(requests).toHaveLength(1)
+  const sent = requests[0]!
+  expect(sent.messages[0]!.content).toContain(task.prompt)
+  expect(contextSize(sent.bot.instructions + '\n\n' + sent.messages[0]!.content)).toBeLessThanOrEqual(4096)
+  expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(1)
 })
 
 it('uses route metadata when a runtime has no direct window', async () => {

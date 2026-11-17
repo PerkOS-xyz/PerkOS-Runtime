@@ -111,6 +111,17 @@ export function workContext(input: { project: Project; business: string; task: T
   })).filter(part => part.text !== '')
 }
 
+/** Auxiliary turns put their command first, context in the middle, and response format last. */
+export function promptContext(prompt: string): ContextPart[] {
+  const paragraphs = prompt.match(/[^\n]*(?:\n|$)/g)?.filter(Boolean) ?? [prompt]
+  return paragraphs.map((text, index) => ({
+    name: index === 0 || index === paragraphs.length - 1 ? 'Current request' : 'Briefs',
+    priority: index === 0 || index === paragraphs.length - 1 ? 1 : 3,
+    required: index === 0 || index === paragraphs.length - 1,
+    text,
+  }))
+}
+
 export function workPrompt(input: Parameters<typeof workContext>[0]): string {
   return workContext(input).map(part => part.text).join('\n\n')
 }
@@ -829,7 +840,7 @@ export class Work extends Service {
           prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
         }
         // The exact model is only known once the runtime reports it, so the notice does not guess one.
-        if (reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
+        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
       }
       this.ctx.bots.observe(agent.id, { model: 'default model' })
       const reviewParts = buildContext([
@@ -1482,8 +1493,9 @@ export class Work extends Service {
     const persona = workspace !== undefined && this.ctx.get('engine')?.serves(picked.runtime)
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
-    const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? [{ name: 'Current request', priority: 1, required: true, text: prompt }])], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id, taskId: workspace?.taskId }))
-    prompt = fitted.slice(1).join('\n\n')
+    const separator = context === undefined ? '' : '\n\n'
+    const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? promptContext(prompt))], await modelWindow(picked.runtime, picked.model), texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), journalTrim(this.ctx.get('log'), { agentId: agent.id, taskId: workspace?.taskId }))
+    prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
       const result = await engine.turn({
@@ -1611,6 +1623,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const third = contextWindow === undefined || contextWindow >= 8192
   const omitted = (): number => Math.max(0, diff.length - evidence.diff.length) + Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     + Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
+    + (contextWindow === undefined ? 0 : Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0)))
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
     PROOF_IS_THE_APPS,
@@ -1642,7 +1655,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       }
     }
   }
-  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result'] as const)) {
+  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result', 'acceptance'] as const)) {
     while (render().length > limit && evidence[key]) {
       evidence[key] = evidence[key]!.slice(0, Math.floor(evidence[key]!.length * 0.8))
     }
@@ -1665,6 +1678,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     // same budget as every other turn. Render JSON on each measurement so
     // escaping and omission notices are included in the estimate.
     const legacyDiffCut = Math.max(0, diff.length - evidence.diff.length)
+    const legacyAcceptanceCut = Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0))
     const legacyResultCut = Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     const legacyProofCut = Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
     const proof = JSON.stringify(evidence.proof)
@@ -1674,15 +1688,18 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       { name: 'Review request', priority: 1, required: true, text: task.prompt },
       { name: 'Review result', priority: 3, text: evidence.result ?? '' },
       { name: 'Review proof', priority: 3, text: proof },
-      { name: 'Review diff', priority: 4, text: evidence.diff },
+      { name: 'Review diff', priority: 2, text: evidence.diff },
+      { name: 'Review acceptance', priority: 3, text: evidence.acceptance ?? '' },
     ], contextWindow, texts => {
       evidence.result = texts[2]!
       try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
       evidence.diff = texts[4]!
+      evidence.acceptance = task.acceptance === undefined ? undefined : texts[5]!
       return texts[0] + '\n\n' + render()
     }, data => { sharedCut = data.cut })
     const cut = [
       ...sharedCut,
+      { name: 'Review acceptance', characters: legacyAcceptanceCut },
       { name: 'Review diff', characters: legacyDiffCut },
       { name: 'Review result', characters: legacyResultCut },
       { name: 'Review proof', characters: legacyProofCut },
