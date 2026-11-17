@@ -1,3 +1,4 @@
+import { watchMilestones } from '../milestones'
 /**
  * Builds the core: one Cordis context with the core services, then the
  * built-in plugins in a fixed order. Person-installed plugins and settings
@@ -96,6 +97,7 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
+  watchMilestones(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.plugin(Plans)

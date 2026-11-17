@@ -6,6 +6,7 @@
  * answers and the context it answers with. In a shared conversation several
  * agents speak: the first one answers, then the ones it hands over to.
  */
+import { buildContext, contextBriefs, journalTrim, modelWindow } from './context-budget'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -69,7 +70,7 @@ const FOLLOWERS = 3
  * @returns the text the speaker reads.
  */
 export function transcript(messages: readonly ChatMessage[], nameOf: (botId: string | undefined) => string, speaker: string): string {
-  const lines = messages.slice(-HISTORY_WINDOW).map(message => `${message.role === 'user' ? 'The person' : nameOf(message.botId)}: ${message.content}`)
+  const lines = messages.map(message => `${message.role === 'user' ? 'The person' : nameOf(message.botId)}: ${message.content}`)
   return ['The conversation so far:', '', ...lines, '', `Write ${speaker}'s next message now: only your own words, without your name in front.`].join('\n')
 }
 
@@ -437,11 +438,25 @@ export class Chats extends Service {
     try {
       // The conversation's context goes after the agent's own instructions.
       const brief = thread.brief?.(botId, runtime.id) ?? ''
-      const speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
+      let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
       const history = this.history(chatId)
-      const messages = shared
-        ? [{ role: 'user' as const, content: transcript(history, id => this.ctx.bots.get(id ?? '')?.name ?? 'An agent', bot.name), at: Date.now() }]
-        : history.slice(-HISTORY_WINDOW)
+      const recent = history.slice(-HISTORY_WINDOW)
+      const nameOf = (id: string | undefined): string => this.ctx.bots.get(id ?? '')?.name ?? 'An agent'
+      const asMessages = (texts: string[]): ChatMessage[] => recent.map((message, i) => ({ ...message, content: texts[i]! }))
+      const messagesOf = (texts: string[]): ChatMessage[] => shared
+        ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
+        : asMessages(texts)
+      const briefs = contextBriefs(brief)
+      const offset = 1 + briefs.length
+      const parts = [
+        { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
+        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
+        ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
+      ]
+      const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
+      const fitted = buildContext(parts, await modelWindow(runtime, model), render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
+      const messages = messagesOf(fitted.slice(offset))
       this.ctx.bots.observe(botId, { model: 'default model' })
       const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
@@ -523,14 +538,13 @@ export class Chats extends Service {
       'The person\'s new message:',
     ].join('\n')
     const access = turn.access
-    const persona = [
+    let persona = [
       `You are ${bot.name}, an agent in PerkOS Runtime. You work in the person's folder ${turn.folder}: read and change files there and run commands, and check your work before you say it is done.`,
       access === 'full'
         ? 'You have full access to this computer: run any command the task needs, inside or outside the folder, without asking. Be careful with anything that cannot be undone.'
         : 'Inside the folder you can run any command. A command that writes outside it needs the person\'s approval: request it with a short reason.',
       'When a command needs the person themselves (a sign-in, a password, an interactive prompt), ask them to run it in the terminal of this chat.',
       bot.instructions,
-      turn.brief,
     ].filter(part => part.trim() !== '').join('\n\n')
 
     let answer = ''
@@ -539,6 +553,16 @@ export class Chats extends Service {
     let failure: string | undefined
     let stopped = false
     try {
+      const briefs = contextBriefs(turn.brief)
+      const offset = 1 + briefs.length
+      const fitted = buildContext([
+        { name: 'Instructions', priority: 0, required: true, text: persona },
+        ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
+        { name: 'Older messages', priority: 5, count: before.length, text: earlier },
+        { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
+      ], await modelWindow(turn.runtime, turn.model), undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
+      persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, turn.brief].filter(part => part.trim() !== '').join('\n\n')
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
@@ -546,8 +570,8 @@ export class Chats extends Service {
         model: turn.model,
         persona,
         access,
-        text: latest?.role === 'user' ? latest.content : '',
-        earlier,
+        text: fitted[offset + 1]!,
+        earlier: fitted[offset]!,
         signal: turn.controller.signal,
         onStatus: text => emit({ type: 'turn/status', botId, chatId, turnId, text }),
         onText: delta => {
