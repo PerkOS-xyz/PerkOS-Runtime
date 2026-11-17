@@ -13,6 +13,7 @@ import { readJson, writeJson } from './store'
 const SILENCE_MS = 25_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
+const POSITION_SAVE_MS = 5_000
 /** The longest a call may take before it fails. */
 const CALL_MS = 60_000
 
@@ -62,6 +63,7 @@ export class NodeLink {
   private attempt = 0
   private retry: NodeJS.Timeout | undefined
   private watchdog: NodeJS.Timeout | undefined
+  private positionSave: NodeJS.Timeout | undefined
   private nextId = 1
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
   private stopped = false
@@ -83,9 +85,17 @@ export class NodeLink {
   }
 
   private savePosition(): void {
+    clearTimeout(this.positionSave)
+    this.positionSave = undefined
     if (this.options.positionFile !== undefined && this.boot !== undefined) {
       writeJson(this.options.positionFile, { seq: this.lastSeq, boot: this.boot })
     }
+  }
+
+  private schedulePositionSave(): void {
+    if (this.positionSave !== undefined || this.options.positionFile === undefined || this.boot === undefined) return
+    this.positionSave = setTimeout(() => this.savePosition(), POSITION_SAVE_MS)
+    this.positionSave.unref()
   }
 
   /** @returns whether calls can go now. */
@@ -115,6 +125,7 @@ export class NodeLink {
   /** Close the link and fail the calls still waiting. */
   stop(): void {
     this.stopped = true
+    if (this.positionSave !== undefined) this.savePosition()
     if (this.retry !== undefined) clearTimeout(this.retry)
     if (this.watchdog !== undefined) clearInterval(this.watchdog)
     this.retry = undefined
@@ -286,7 +297,12 @@ export class NodeLink {
         this.lastSeq = data.seq
       }
       this.on.event(data.event)
-      if (data.seq !== undefined) this.savePosition()
+      if (data.seq !== undefined) {
+        const event = data.event
+        if (event.type === 'task/milestone' || event.type === 'node/reset'
+          || (event.type === 'node/event' && event.event.type === 'task/milestone')) this.savePosition()
+        else this.schedulePositionSave()
+      }
       return
     }
     if (typeof data.id !== 'number') return
