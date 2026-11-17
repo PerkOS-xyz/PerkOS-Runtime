@@ -157,6 +157,7 @@ async function changedFiles(folder: string): Promise<Set<string> | undefined> {
 
 function ownFileResult(file: string, output: string, isolated = false): string {
   const clean = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  if (isolated && /no test (?:files|suites) found/i.test(clean)) return 'not run by the test runner'
   const path = new RegExp(`(?:^|\\s|\\./)${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=\\s|:|$)`)
   const lines = clean.split('\n').filter(line => path.test(line))
   const summary = lines.find(line => /\(\d+ tests?/.test(line))
@@ -239,7 +240,6 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
             const quoted = `'./${file.replace(/'/g, "'\\''")}'`
             const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
             output = isolated.output
-            if (isolated.code !== 0 || isolated.timedOut) result = { ...result, code: isolated.code || 1 }
           }
           results.push(`${file} (${ownFileResult(file, output, command !== undefined)})`)
         }

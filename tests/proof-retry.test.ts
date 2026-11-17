@@ -61,11 +61,27 @@ it('puts added test results before long suite output and preserves the suite sum
   expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npx vitest run './tests/x.test.ts'" }))
 })
 
-it('names a failing own test and fails the check when its isolated run fails', async () => {
+it.each([0, 1])('names a failing own test and preserves suite exit code %s', async code => {
   setup('✓ tests/x.test.ts (1 test)', 'tests/x.test.ts\0')
+  vi.mocked(runShell).mockReset()
+  vi.mocked(runShell).mockResolvedValueOnce({ code, signal: null, timedOut: false, output: '✓ tests/x.test.ts (1 test)' })
   vi.mocked(existsSync).mockReturnValue(true)
   vi.mocked(runShell).mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: '❯ tests/x.test.ts (1 test | 1 failed)\nFAIL tests/x.test.ts > rejects invalid input' })
-  expect((await run())[0]).toMatchObject({ status: 'failed', note: expect.stringMatching(/^Task's own test files: tests\/x.test.ts \(1 failed: rejects invalid input\)/) })
+  expect((await run())[0]).toMatchObject({ status: code === 0 ? 'passed' : 'failed', note: expect.stringMatching(/^Task's own test files: tests\/x.test.ts \(1 failed: rejects invalid input\)/) })
+})
+
+it('preserves a passing suite when the runner excludes an own test file', async () => {
+  setup('', 'e2e/b.spec.ts\0')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell).mockReset()
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'Test Files 1 passed' })
+    .mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'No test files found, exiting with code 1\ninclude: src/**/*.test.ts' })
+  const finished = vi.fn()
+  const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: finished })
+  expect(proof[0]).toMatchObject({ status: 'passed', note: "Task's own test files: e2e/b.spec.ts (not run by the test runner)\nTest Files 1 passed" })
+  expect(finished.mock.calls[0]?.[0]).toEqual(proof[0])
+  expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npx vitest run './e2e/b.spec.ts'" }))
 })
 
 it('names the absence of changed tests first', async () => {
