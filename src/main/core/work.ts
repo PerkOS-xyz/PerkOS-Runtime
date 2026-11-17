@@ -1560,13 +1560,13 @@ export function reviewDiffWasCut(prompt: string): boolean {
 }
 
 /**
- * Task fields alone, excluding review history, the owner's pending pointer, the merge request and what a failed
- * merge check printed. Those are written while a review or a merge of the same task is under way: counted as the
+ * Task fields alone, excluding review history, the owner's pending pointer, progress notices, the merge request
+ * and what a failed merge check printed. Those are written while a review or a merge is under way: counted as the
  * work, they cancelled it.
  */
 export function reviewSource(task: Task): string {
   // `updatedAt` moves with every write, even one that changes nothing a reviewer looked at.
-  const { reviews: _history, reviewAttempt: _pending, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, ...source } = task
+  const { reviews: _history, reviewAttempt: _pending, reviewNotice: _notice, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, ...source } = task
   return createHash('sha256').update(JSON.stringify(source)).digest('hex')
 }
 

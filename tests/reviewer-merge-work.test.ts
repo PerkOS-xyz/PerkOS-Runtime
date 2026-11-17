@@ -1,0 +1,85 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, expect, it, vi } from 'vitest'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work, reviewSource } from '../src/main/core/work'
+import { checkLine } from '../src/main/core/check-line'
+import type { Task } from '../src/shared/contract'
+import { sharedData } from './shared-data'
+import { scratchPush } from './scratch-push'
+
+let dir: string
+let ctx: Context | undefined
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
+
+const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit']
+it.each(changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))))('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
+  vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
+  git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
+  const base = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task'); writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', 'task')
+  const head = git(repo, 'rev-parse', 'HEAD'), tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+  // The generated transport is an ES module on current Node releases.
+  scratchPush(dir, origin)
+  const transport = join(dir, 'transport/git')
+  writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
+  let merged = false
+  let mutate = () => {}
+  ctx = new Context()
+  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
+  const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: head }
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
+    github: async args => {
+      if (args.includes('PUT')) { merged = true; return JSON.stringify({ merged: true }) }
+      if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
+      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', head: { sha: head, ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+      if (args[1] === 'repos/a/b/git/ref/heads/main') { if (phase === 'checked') mutate(); return JSON.stringify({ object: { sha: base } }) }
+      throw new Error(`Unexpected GitHub call ${args}`)
+    },
+  })
+  const author = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
+  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree, reviewAttempt: 'review' })
+  const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+  ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+  let release!: () => void
+  const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
+  try {
+    await ctx.work.reviewTasks()
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe('Waiting for checks on OTHER')
+    mutate = () => {
+      if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
+      else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
+      else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
+      else if (change === 'send back') {
+        // Exercise the send-back writes without starting a builder in this merge fixture.
+        const start = vi.spyOn(ctx!.work, 'start').mockImplementation(() => {})
+        try { ctx!.work.sendBack(task.id, 'Please change this', 'person') } finally { start.mockRestore() }
+      } else if (change !== 'none') ctx!.projects.record(task.id, { [change]: change === 'status' ? 'Backlog' : 'Changed' } as Partial<Task>)
+    }
+    if (phase === 'queued') mutate()
+    ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
+    release(); await busy
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe(change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    expect(merged).toBe(change === 'none')
+    if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+  } finally { release(); await busy }
+}, 30_000)
