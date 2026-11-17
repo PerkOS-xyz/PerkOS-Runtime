@@ -1630,6 +1630,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   const omitted = (): number => Math.max(0, diff.length - evidence.diff.length) + Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     + Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
     + (contextWindow === undefined ? 0 : Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0)))
+  let proofEntriesOmitted = 0
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
     PROOF_IS_THE_APPS,
@@ -1638,6 +1639,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     evidence.diff.length < diff.length || diff.endsWith(DIFF_TOO_LONG) ? DIFF_CUT_NOTICE : 'The diff was not cut.',
     'Task, result and proof text may also be cut to fit the evidence limit.',
     JSON.stringify(evidence),
+    ...(proofEntriesOmitted > 0 ? [`Review proof left out: ${proofEntriesOmitted}.`] : []),
     ...(contextWindow !== undefined && omitted() > 0 ? [`Review evidence left out: ${omitted()} characters.`] : []),
     third
       ? 'End with exactly one verdict line: VERDICT: approve, VERDICT: send back or VERDICT: ask the person. For approve, put a nonempty note of at most 600 characters above it saying what you checked. For send back, put a nonempty note of at most 3000 characters above it. For ask the person, put a note of at most 600 characters above it saying what to look at. No other verdict lines.'
@@ -1687,6 +1689,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
     const legacyAcceptanceCut = Math.max(0, (task.acceptance?.length ?? 0) - (evidence.acceptance?.length ?? 0))
     const legacyResultCut = Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     const legacyProofCut = Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
+    const proofEntries = Array.isArray(evidence.proof) ? evidence.proof : undefined
     const proof = JSON.stringify(evidence.proof)
     let sharedCut: ContextTrim['cut'] = []
     buildContext([
@@ -1698,7 +1701,16 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       { name: 'Review acceptance', priority: 3, text: evidence.acceptance ?? '' },
     ], contextWindow, texts => {
       evidence.result = texts[2]!
-      try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
+      if (proofEntries) {
+        // Use the text allowance to select whole entries, never a JSON fragment.
+        const allowance = texts[3] === proof ? proof.length : Math.max(0, texts[3]!.length - 'Review proof left out: 1.'.length)
+        let kept = proofEntries.length
+        while (kept > 0 && JSON.stringify(proofEntries.slice(0, kept)).length > allowance) kept--
+        evidence.proof = proofEntries.slice(0, kept)
+        proofEntriesOmitted = proofEntries.length - kept
+      } else {
+        try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
+      }
       evidence.diff = texts[4]!
       evidence.acceptance = task.acceptance === undefined ? undefined : texts[5]!
       return texts[0] + '\n\n' + render()

@@ -440,7 +440,7 @@ export class Chats extends Service {
       const brief = thread.brief?.(botId, runtime.id) ?? ''
       let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
       const history = this.history(chatId)
-      const recent = shared ? history : history.slice(-HISTORY_WINDOW)
+      const recent = history.slice(-HISTORY_WINDOW)
       const nameOf = (id: string | undefined): string => this.ctx.bots.get(id ?? '')?.name ?? 'An agent'
       const asMessages = (texts: string[]): ChatMessage[] => recent.map((message, i) => ({ ...message, content: texts[i]! }))
       const messagesOf = (texts: string[]): ChatMessage[] => shared

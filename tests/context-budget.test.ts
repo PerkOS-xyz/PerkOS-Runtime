@@ -127,7 +127,7 @@ it('budgets reviews and journals trimmed evidence', async () => {
   expect(ctx.log.query({ eventPrefix: 'context.trimmed' }).length).toBeGreaterThan(0)
 })
 
-it.each([undefined, 131072])('keeps the full shared transcript with window %s', async window => {
+it.each([undefined, 131072])('keeps the last 40 shared messages with window %s', async window => {
   const { ctx, project, requests, runtime } = await machine()
   runtime.contextWindow = () => window
   const sparky = sparkyOf(ctx.bots.list())!
@@ -135,7 +135,7 @@ it.each([undefined, 131072])('keeps the full shared transcript with window %s', 
   for (let i = 0; i < 45; i++) ctx.chats.post(projectChatId(project.id), sparky.id, `Earlier message ${i}.`)
   ctx.projectChat.send(project.id, 'Answer now.')
   await expect.poll(() => requests.length).toBe(1)
-  expect(requests[0]!.messages[0]!.content).toContain('Earlier message 0.')
+  expect(requests[0]!.messages[0]!.content).not.toContain('Earlier message 0.')
   expect(requests[0]!.messages[0]!.content).toContain('Earlier message 44.')
   expect(ctx.log.query({ eventPrefix: 'context.trimmed' })).toHaveLength(0)
 })
@@ -216,7 +216,10 @@ it('fits escaped review evidence and reports a diff-only omission', async () => 
   expect(trimmed).toHaveBeenCalledOnce()
   const metadata = reviewPrompt({ ...task, proof: [{ status: 'passed', label: 'p'.repeat(25000), command: 'test', note: '', at: 1 }] }, 'diff', 8192, undefined, trimmed)
   expect(metadata).toContain(task.prompt)
-  expect(metadata).toContain('Review proof left out:')
+  expect(metadata).toContain('Review proof left out: 1.')
+  const evidence = JSON.parse(metadata.split('\n\n').find(part => part.startsWith('{'))!)
+  expect(Array.isArray(evidence.proof)).toBe(true)
+  expect(evidence.proof).toEqual([])
   expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + metadata)).toBeLessThanOrEqual(4096)
   const diffOnly = reviewPrompt(task, 'd'.repeat(100000), 8192)
   expect(diffOnly).toMatch(/Review evidence left out: [1-9]\d* characters/)
