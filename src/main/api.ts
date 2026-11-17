@@ -78,7 +78,8 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
- * Approval decisions belong to the person, including internal merge forwarding.
+ * Approval decisions belong to the person, including chat approvals, delegating
+ * review to an agent, changing merge safeguards, and internal merge forwarding.
  * Coordination currently has no approval/merge action: coordination.get reads,
  * coordination.done acknowledges a message, and coordination.act supports only
  * drop-wait (remove a dependency) and review-again (request a review).
@@ -86,6 +87,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit',
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'chats.answer', 'projects.setReview', 'projects.setMergePolicy',
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
