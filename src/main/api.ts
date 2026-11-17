@@ -77,7 +77,13 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
-/** Approval decisions belong to the person, including internal merge forwarding. */
+/**
+ * Approval decisions belong to the person, including internal merge forwarding.
+ * Coordination currently has no approval/merge action: coordination.get reads,
+ * coordination.done acknowledges a message, and coordination.act supports only
+ * drop-wait (remove a dependency) and review-again (request a review).
+ * Any future coordination method that approves or merges belongs in this list.
+ */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
 ])

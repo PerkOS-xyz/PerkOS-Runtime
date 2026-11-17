@@ -7,6 +7,8 @@ import { WebSocket } from 'ws'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
+import { Roster } from '../src/main/core/roster'
 import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
@@ -268,6 +270,42 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   }
   await expect(call(host, 'bots.remove', cook.id)).rejects.toThrow('on the computer itself')
   if (!linked) await expect(call(host, 'nodes.call', 'other', 'tasks.approve', [task.id])).rejects.toThrow('A coordinator cannot approve: the person approves.')
+})
+
+it.each([false, true])('allows coordination reads, acknowledgments, drop-wait and review-again (linked: %s)', async linked => {
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  const host: ApiHost = linked
+    ? { ...studio, asking: { for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' } }
+    : { ...tablet, scope: 'coordinate', device: 'Helper' }
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coordination', goal: '' })
+  const parent = ctx.projects.createTask({ projectId: project.id, name: 'Dependency' })
+  ctx.projects.record(parent.id, { status: 'Review' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting task', parents: [parent.id] })
+  const drop = ctx.coordinator.ask(task, 'Drop the wait?', { kind: 'drop-wait', parentId: parent.id, label: 'Drop wait' })
+  const acknowledge = ctx.coordinator.ask(task, 'Already handled elsewhere')
+  const result = await call(host, 'coordination.get', project.id) as { messages: Array<{ id: string }> }
+  expect(result.messages.map(message => message.id)).toEqual(expect.arrayContaining([drop, acknowledge]))
+
+  await call(host, 'coordination.done', project.id, acknowledge)
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === acknowledge)?.ok).toBe(true)
+  const update = vi.spyOn(ctx.projects, 'updateTask')
+  await call(host, 'coordination.act', project.id, drop)
+  expect(update).toHaveBeenCalledWith(task.id, { parents: [] }, linked
+    ? { kind: 'computer', nodeId: 'node-studio', for: { kind: 'coordinator', name: 'Helper' } }
+    : { kind: 'coordinator', name: 'Helper' })
+  update.mockRestore()
+  expect(ctx.projects.task(task.id)?.parents ?? []).toEqual([])
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === drop)).toMatchObject({ ok: true, answer: expect.stringContaining('no longer waits') })
+
+  ctx.projects.record(task.id, { status: 'Review' })
+  const review = ctx.coordinator.ask(ctx.projects.task(task.id)!, 'Review again?', { kind: 'review-again', label: 'Review again' })
+  await call(host, 'coordination.act', project.id, review)
+  // Without a local repair service, the request is carried to the owner for review.
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === review)).toMatchObject({ ok: true, answer: expect.stringContaining('reviewing') })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', review)?.['carry']).toBe(true)
+  expect(ctx.projects.task(task.id)?.status).toBe('Review')
+  expect(steps(task).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
 })
 
 it('carries a coordinator statement to a linked computer without widening its rights', async () => {
