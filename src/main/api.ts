@@ -76,7 +76,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -599,6 +599,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const project = ctx.projects.project(text(id, 'project'))
       if (project === undefined) throw new Error('That project no longer exists.')
       return openTerminal(project.folder, cols, rows)
+    },
+    'terminal.openTask': (id, cols, rows) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      if (task === undefined) throw new Error('That task no longer exists.')
+      if (!ctx.projects.owns(task)) {
+        const name = ctx.nodes.list().find(node => node.id === task.ownerNode)?.name ?? task.ownerName ?? 'Another computer'
+        throw new Error(`Open this task’s terminal on ${name}.`)
+      }
+      if (!task.worktree) throw new Error('This task has no working folder yet.')
+      if (statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        throw new Error('This task no longer has a working folder on this computer.')
+      }
+      return openTerminal(task.worktree, cols, rows)
     },
     'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
     'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
