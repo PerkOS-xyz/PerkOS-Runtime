@@ -14,6 +14,8 @@ export class Coordinator {
   private id = 0
   private stopped = false
   private retry?: NodeJS.Timeout
+  private delay = 500
+  private unauthorized = false
   private pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
   private events: Milestone[] = []
   private listeners = new Set<() => void>()
@@ -61,7 +63,12 @@ export class Coordinator {
       const cursor = this.boot ? `?since=${this.seq}&boot=${encodeURIComponent(this.boot)}` : ''
       const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws${cursor}`, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 })
       this.socket = socket
-      socket.once('open', resolve)
+      socket.once('open', () => { this.delay = 500; this.unauthorized = false; resolve() })
+      socket.on('unexpected-response', (_request, response) => {
+        this.unauthorized = response.statusCode === 401 || response.statusCode === 403
+        response.resume()
+        socket.terminate()
+      })
       socket.on('error', () => reject(new Error('Open PerkOS and enable access in Settings, Devices; pair again if removed.')))
       socket.on('message', raw => {
         let msg: Record<string, any>
@@ -88,11 +95,20 @@ export class Coordinator {
         reject(new Error('Connection closed. Open PerkOS and pair again in Settings, Devices.'))
         for (const p of this.pending.values()) p.reject(new Error('Connection lost. Read the board before retrying a change.'))
         this.pending.clear()
-        if (!this.stopped) this.retry = setTimeout(() => { void this.connect().catch(() => {}) }, 500)
+        this.scheduleRetry()
       })
     })
   }
+  private scheduleRetry(): void {
+    clearTimeout(this.retry)
+    if (this.stopped || this.unauthorized || !this.listeners.size) return
+    this.retry = setTimeout(() => {
+      if (this.listeners.size) void this.connect().catch(() => {})
+    }, this.delay)
+    this.delay = Math.min(this.delay * 2, 30000)
+  }
   async call<T = unknown>(method: string, args: unknown[] = []): Promise<T> {
+    this.unauthorized = false
     await this.connect()
     const id = ++this.id
     return new Promise<T>((resolve, reject) => {
@@ -102,10 +118,16 @@ export class Coordinator {
     })
   }
   async wait(codes: string[] = [], milestones: string[] = [], timeout = 60000): Promise<unknown> {
+    this.unauthorized = false
     await this.connect()
     const reset = this.reset
     return new Promise(resolve => {
-      const finish = (value: unknown): void => { clearTimeout(timer); this.listeners.delete(check); resolve(value) }
+      const finish = (value: unknown): void => {
+        clearTimeout(timer)
+        this.listeners.delete(check)
+        if (!this.listeners.size) clearTimeout(this.retry)
+        resolve(value)
+      }
       const check = (): void => {
         if (this.stopped) return finish('Coordinator stopped.')
         if (this.reset !== reset) return finish('Event history expired. Read the board, then wait again.')

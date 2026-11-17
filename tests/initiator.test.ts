@@ -250,6 +250,17 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(host, 'tasks.create', { projectId: project.id, name: 'Menu', agentId: cook.id }) as Task
   await call(host, 'tasks.update', task.id, { name: 'New menu' })
+  await call(host, 'tasks.update', task.id, { priority: 'High' })
+  for (const status of ['Done', 'Backlog']) {
+    ctx.projects.updateTask(task.id, { status: 'Review' })
+    await expect(call(host, 'tasks.update', task.id, { status })).rejects.toThrow("A coordinator cannot change a task's column: start, stop or send it back instead.")
+    expect(ctx.projects.task(task.id)?.status).toBe('Review')
+  }
+  for (const allowed of [tablet, windowHost]) {
+    await call(allowed, 'tasks.update', task.id, { status: 'Done' })
+    expect(ctx.projects.task(task.id)?.status).toBe('Done')
+    await call(allowed, 'tasks.update', task.id, { status: 'Backlog' })
+  }
   hold = new Promise(resolve => { release = resolve })
   await call(host, 'tasks.start', task.id)
   await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
@@ -376,6 +387,9 @@ it('carries a coordinator statement to a linked computer without widening its ri
     const task = await call(host, 'nodes.call', 'node-studio', 'tasks.create', [{ projectId: project.id, name: 'Menu' }]) as Task
     expect(task.createdBy).toBe('computer:node-studio/coordinator:Helper')
     expect(steps(task)).toEqual(['task.created computer:node-studio/coordinator:Helper'])
+    ctx.projects.updateTask(task.id, { status: 'Review' })
+    await expect(call(host, 'nodes.call', 'node-studio', 'tasks.update', [task.id, { status: 'Done' }])).rejects.toThrow("A coordinator cannot change a task's column: start, stop or send it back instead.")
+    expect(ctx.projects.task(task.id)?.status).toBe('Review')
   } finally {
     forward.mockRestore()
   }
