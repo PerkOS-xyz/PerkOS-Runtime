@@ -11,6 +11,6 @@ it('places merge approval below the PR inside the card and suppresses the review
   const board = readFileSync(new URL('../src/renderer/src/work/ProjectBoard.tsx', import.meta.url), 'utf8')
   const card = board.slice(board.indexOf('className="board-card"'), board.indexOf('</li>', board.indexOf('className="board-card"')))
   expect(card.indexOf('<MergeApproval')).toBeGreaterThan(card.indexOf('className="board-card-pr"'))
-  expect(card.indexOf('<MergeApproval')).toBeLessThan(card.indexOf('className="board-card-foot"'))
+  expect(card.indexOf('<MergeApproval')).toBeLessThan(card.indexOf('{foot}'))
   expect(card).toContain("!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined)")
 })

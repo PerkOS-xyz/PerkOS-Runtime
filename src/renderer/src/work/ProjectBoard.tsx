@@ -284,7 +284,6 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <ul className="board-cards">
                     {rows.map((task, index) => {
-                      if (compact) return <li key={task.id}><CompactTask task={task} state={states.get(task.id)!} onOpen={() => setDialog({ task })} /></li>
                       const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
                       const repairNote = repairLine(task, questions)
                       const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
@@ -302,6 +301,34 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                       const blockers = task.status === 'Backlog' ? waiting.get(task.id) ?? [] : []
                       const failed = checks.filter(line => line.status === 'failed').length
                       const steps = taskSteps(project.review, task, pendingReview)
+                      const foot = (
+                        <span className="board-card-foot">
+                          <span className="priority" data-priority={task.priority}>{task.priority}</span>
+                          {/* With other computers on the project, or a task one of them does, the card says which computer. */}
+                          {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
+                          {agentName === undefined
+                            ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
+                            : (
+                              <span className="board-card-agent">
+                                <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
+                                {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
+                                {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
+                              </span>
+                            )}
+                        </span>
+                      )
+                      if (compact) {
+                        const state = states.get(task.id)!
+                        const quiet = run === undefined && away === undefined
+                        const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
+                          : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
+                          : state.kind === 'attention' ? <span className="board-card-repair" title={repairNote ?? task.reviewNotice ?? state.label}>{state.label}</span>
+                          : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
+                          : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
+                          : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+                          : undefined
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention'} steps={steps !== undefined && <TaskSteps steps={steps} />} status={status} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                      }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
                           <div
@@ -349,20 +376,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
                             {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
                             {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
-                            <span className="board-card-foot">
-                              <span className="priority" data-priority={task.priority}>{task.priority}</span>
-                              {/* With other computers on the project, or a task one of them does, the card says which computer. */}
-                              {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
-                              {agentName === undefined
-                                ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
-                                : (
-                                  <span className="board-card-agent">
-                                    <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
-                                    {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
-                                    {agentName}{task.status === 'In progress' ? ` · ${identityLabel(task.observedRuntime)}` : ''}
-                                  </span>
-                                )}
-                            </span>
+                            {foot}
                           </div>
                         </BoardCardMotion>
                       )
