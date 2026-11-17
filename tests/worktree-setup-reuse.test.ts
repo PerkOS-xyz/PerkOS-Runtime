@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -42,11 +42,11 @@ function locks(name = 'package-lock.json', worktree = 'same lockfile\n'): void {
 }
 const run = () => runWorktreeSetup({ projectRoot, worktreePath })
 
-it.skipIf(process.platform !== 'darwin').each(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'])('clones dependencies and skips setup for an identical %s', async name => {
+it.each(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'])('links dependencies and skips setup for an identical %s', async name => {
   locks(name)
   await expect(run()).resolves.toBe('done')
-  expect(lstatSync(join(worktreePath, 'node_modules')).isSymbolicLink()).toBe(false)
-  expect(lstatSync(join(worktreePath, 'node_modules')).isDirectory()).toBe(true)
+  expect(lstatSync(join(worktreePath, 'node_modules')).isSymbolicLink()).toBe(true)
+  expect(realpathSync(join(worktreePath, 'node_modules'))).toBe(realpathSync(join(projectRoot, 'node_modules')))
   expect(git('status', '--porcelain')).toBe('')
   expect(readFileSync(join(worktreePath, '.git', 'info', 'exclude'), 'utf8')).toContain('/node_modules')
   git('add', '.')
@@ -70,14 +70,14 @@ it('runs setup when the project has no node_modules', async () => {
   expect(runShell).toHaveBeenCalledOnce()
 })
 
-it.skipIf(process.platform !== 'darwin')('keeps project dependencies when the worktree is removed', async () => {
+it('keeps project dependencies when the worktree is removed', async () => {
   locks()
   await run()
   rmSync(worktreePath, { recursive: true, force: true })
   expect(readFileSync(join(projectRoot, 'node_modules', 'keep'), 'utf8')).toBe('project dependency')
 })
 
-it.skipIf(process.platform !== 'darwin')('reports a passed Setup proof with the reuse note in Ask first', async () => {
+it('reports a passed Setup proof with the reuse note in Ask first', async () => {
   locks()
   const onFinished = vi.fn()
   await runWorktreeSetup({ projectRoot, worktreePath, allow: () => false, onFinished })
@@ -96,20 +96,19 @@ it('runs setup when the worktree is missing the project lockfile', async () => {
   expect(runShell).toHaveBeenCalledOnce()
 })
 
-it.skipIf(process.platform !== 'darwin')('isolates deletion and reinstalling dependencies inside the task folder', async () => {
+it('preserves an existing dependency folder and runs setup', async () => {
   locks()
+  mkdirSync(join(worktreePath, 'node_modules'))
+  writeFileSync(join(worktreePath, 'node_modules', 'local'), 'keep')
   await run()
-  const modules = join(worktreePath, 'node_modules')
-  writeFileSync(join(modules, 'keep'), 'changed in task')
-  expect(readFileSync(join(projectRoot, 'node_modules', 'keep'), 'utf8')).toBe('project dependency')
-  writeFileSync(join(worktreePath, 'package.json'), JSON.stringify({ name: 'reuse-test', version: '1.0.0' }))
-  writeFileSync(join(worktreePath, 'package-lock.json'), JSON.stringify({ name: 'reuse-test', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'reuse-test', version: '1.0.0' } } }))
-  execFileSync('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: worktreePath })
-  expect(existsSync(join(modules, 'keep'))).toBe(false)
-  expect(readFileSync(join(projectRoot, 'node_modules', 'keep'), 'utf8')).toBe('project dependency')
-  rmSync(modules, { recursive: true, force: true })
-  mkdirSync(modules)
-  writeFileSync(join(modules, 'replacement'), 'reinstalled')
-  expect(readFileSync(join(projectRoot, 'node_modules', 'keep'), 'utf8')).toBe('project dependency')
-  expect(existsSync(join(projectRoot, 'node_modules', 'replacement'))).toBe(false)
+  expect(runShell).toHaveBeenCalledOnce()
+  expect(readFileSync(join(worktreePath, 'node_modules', 'local'), 'utf8')).toBe('keep')
+})
+
+it('does not replace custom setup with dependency reuse in Ask first', async () => {
+  locks()
+  writeFileSync(join(projectRoot, 'perkos.json'), JSON.stringify({ setup: 'npm run prepare' }))
+  await expect(runWorktreeSetup({ projectRoot, worktreePath, allow: () => false })).resolves.toBe('skipped')
+  expect(existsSync(join(worktreePath, 'node_modules'))).toBe(false)
+  expect(runShell).not.toHaveBeenCalled()
 })
