@@ -134,8 +134,9 @@ export class Home extends Service {
       const tasks = this.ctx.projects.board(project.id)
       const working = threads.filter(thread => thread.state === 'working').length + work.filter(run => run.projectId === project.id && run.state === 'working').length
       const items = this.waiting(project, tasks)
-      const waiting = items.length
-      const waitingSince = items[0]?.since
+      const waitingThreads = threads.filter(thread => thread.state === 'waiting')
+      const waiting = items.length + waitingThreads.length
+      const waitingSince = waiting === 0 ? undefined : Math.min(items[0]?.since ?? Infinity, ...waitingThreads.map(thread => thread.at))
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
       return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
     })

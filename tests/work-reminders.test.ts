@@ -44,7 +44,7 @@ describe('project reminders', () => {
     expect(waitingNotice({ ...input, tasks, review: 'reviewer', sparky: false }).count).toBe(1)
     const messages = [{ id: 'q', kind: 'question' as const, from: 'local', fromName: 'Sparky', to: 'person' as const, text: 'Help', ts: 0, taskId: 'a' }]
     expect(waitingNotice({ ...input, tasks: [task('a')], messages }).count).toBe(1)
-    expect(waitingNotice({ ...input, tasks: [{ ...task('a'), status: 'Done' }], messages: messages.map(message => ({ ...message, ok: true })) }).notice).toBeUndefined()
+    expect(waitingNotice({ ...input, tasks: [{ ...task('a'), status: 'Done' }], messages }).notice).toBeUndefined()
     expect(waitingNotice({ ...input, tasks: [{ ...task('a'), reviewNotice: 'Merged by PerkOS Runtime' }] }).notice).toBeUndefined()
   })
 })

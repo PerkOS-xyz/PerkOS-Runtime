@@ -69,6 +69,10 @@ it('joins questions to their task and attributes each waiting item to one comput
   expect(needsYou(project, tasks, messages, { owner: 'studio' }).map(item => item.taskId)).toEqual(['asked', 'far', 'unassigned'])
 })
 
+it('leaves open questions about Done tasks for the coordinator', () => {
+  expect(needsYou(project, [task('done', { status: 'Done' })], [question('open', { taskId: 'done' })])).toEqual([])
+})
+
 it('uses the latest status, latest review finish, or question time and falls back to updatedAt', () => {
   const reviews = [review({ round: 2, finishedAt: 30 }), review({ round: 1, finishedAt: 70 })]
   const notices = [question('later', { taskId: 'question', ts: 50 }), question('earlier', { taskId: 'question', ts: 40 })]

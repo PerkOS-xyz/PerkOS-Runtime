@@ -85,7 +85,7 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
                   <span className="project-card-stats">
                     <span>{total === 0 ? 'No tasks yet' : `${done} of ${total} done`}{(item?.doneToday ?? 0) > 0 && <span className="done-today"> +{item?.doneToday} today</span>}</span>
                     {(item?.working ?? 0) > 0 && <span data-stage="working">{item?.working} in progress</span>}
-                    {(item?.review ?? 0) > 0 && <span data-stage="review">{item?.review} in review</span>}
+                    {(item?.review ?? 0) > 0 && <span data-stage="review">{item?.review} to review</span>}
                     {/* On any computer it lives on: an agent asks for something, or one is at work beyond the board here. */}
                     <NeedsYouChip waiting={states[project.id]?.waiting ?? 0} waitingSince={states[project.id]?.waitingSince} />
                     {states[project.id]?.working === true && (item?.working ?? 0) === 0 && <span data-stage="working">Working now</span>}

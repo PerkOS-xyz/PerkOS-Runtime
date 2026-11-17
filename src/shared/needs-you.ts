@@ -51,6 +51,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair'>, tasks: rea
   for (const message of messages) {
     if (message.to !== 'person' || message.ok === true) continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
+    if (task?.status === 'Done') continue
     if (task !== undefined) {
       const previous = questions.get(task.id)
       if (previous === undefined || previous.ts < message.ts) questions.set(task.id, message)
