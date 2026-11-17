@@ -17,7 +17,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "evals": "tsx evals/runner.ts",
-    "shot": "node scripts/shot-launch.cjs"
+    "shot": "node scripts/shot-launch.cjs",
+    "coordinator": "tsx src/coordinator/index.ts"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.1.0",

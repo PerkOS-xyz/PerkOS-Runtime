@@ -545,9 +545,9 @@ export class RemoteAccess {
             return
           }
           const deviceId = admitted.deviceId
-          const since = Number(params.get('since'))
+          const since = params.has('since') ? Number(params.get('since')) : NaN
           const boot = params.get('boot') ?? undefined
-          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isFinite(since) && since > 0 ? since : undefined, boot))
+          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot))
         })
         await new Promise<void>((done, fail) => {
           server.once('error', fail)
@@ -840,11 +840,13 @@ export class RemoteAccess {
         return
       }
     }
+    let coordinate = false
     let code = ''
     let name = ''
     let node: { id: string; name: string } | undefined
     try {
-      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown }
+      const parsed = JSON.parse(body) as { code?: unknown; name?: unknown; node?: unknown; scope?: unknown }
+      coordinate = parsed.scope === 'coordinate'
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
       // Another computer with PerkOS Runtime says which node it is.
@@ -867,7 +869,7 @@ export class RemoteAccess {
       return
     }
     this.pairing = undefined
-    json(200, this.letIn(node, name))
+    json(200, this.letIn(node, name, undefined, undefined, coordinate))
   }
 
   /**
@@ -877,9 +879,9 @@ export class RemoteAccess {
    * @param accountDeviceId - its id in the account, when it is let in by the account and not by a code.
    * @returns what it is answered: its token, and which node this is.
    */
-  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk): Record<string, unknown> {
+  private letIn(node: { id: string; name: string } | undefined, name: string, accountDeviceId?: string, key?: PublicJwk, coordinate = false): Record<string, unknown> {
     const token = randomBytes(32).toString('base64url')
-    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
+    const device: Device = { id: randomUUID(), name: node?.name ?? (name === '' ? 'A device' : name), tokenHash: hash(token), pairedAt: Date.now(), ...(coordinate && node === undefined ? { scope: 'coordinate' as const } : {}), ...(node === undefined ? {} : { nodeId: node.id }), ...(accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }), ...(key === undefined ? {} : { key }) }
     // A computer that links again replaces its old link.
     // By id: each reading of the file makes its own objects, so the old link is not found by comparing them.
     const replaced = node === undefined ? [] : this.devices().filter(each => each.nodeId === node.id)

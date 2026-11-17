@@ -125,6 +125,23 @@ describe('remote access', () => {
     expect(((remote as unknown as { server: Server }).server.address() as { address: string }).address).toBe('0.0.0.0')
   })
 
+  it('pairs a coordinator with restricted scope from its first connection', async () => {
+    await remote.enable()
+    const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Claude coordinator', scope: 'coordinate' }) })
+    expect(response.status).toBe(200)
+    const { token } = await response.json() as { token: string }
+    expect(remote.status().devices).toMatchObject([{ name: 'Claude coordinator', scope: 'coordinate' }])
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${token}` } })
+    const denied = new Promise<{ error: string }>(resolve => socket.on('message', raw => {
+      const message = JSON.parse(String(raw))
+      if (message.id === 1) resolve(message)
+    }))
+    await new Promise(resolve => socket.once('open', resolve))
+    socket.send(JSON.stringify({ id: 1, method: 'tasks.approve', args: ['task'] }))
+    expect((await denied).error).toMatch(/cannot approve|can't approve|person/i)
+    socket.close()
+  })
+
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {
     const status = await remote.enable()
     expect(status.enabled).toBe(true)
@@ -266,6 +283,12 @@ describe('remote access', () => {
     ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'free', model: '', instructions: '' })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 1 })
     ctx.emit('task/milestone', { type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'needs-you', at: 2 })
+
+    const fromZero = await open(0, boot)
+    await settle()
+    expect(fromZero.messages.some(message => 'hello' in message || message['reset'])).toBe(false)
+    expect(fromZero.messages.some(message => (message['event'] as { type?: string } | undefined)?.type === 'task/milestone')).toBe(true)
+    fromZero.socket.close()
 
     const back = await open(start, boot)
     await settle()
