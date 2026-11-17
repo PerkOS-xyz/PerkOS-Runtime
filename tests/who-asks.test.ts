@@ -73,7 +73,7 @@ describe('what a computer says of who asks', () => {
 
   it('writes a linked computer in the journal with who was behind it there, when that is known', () => {
     expect(initiatorText({ kind: 'computer', nodeId: 'studio' })).toBe('computer:studio')
-    expect(initiatorText({ kind: 'computer', nodeId: 'studio', for: { kind: 'person' } })).toBe('computer:studio/person')
+    expect(initiatorText({ kind: 'computer', nodeId: 'studio', for: { kind: 'person' } })).toBe('computer:studio/person:window')
     expect(initiatorText({ kind: 'computer', nodeId: 'studio', for: { kind: 'person', device: 'Phone' } })).toBe('computer:studio/person:Phone')
     expect(initiatorText({ kind: 'computer', nodeId: 'studio', for: { kind: 'agent', agentId: 'builder-1' } })).toBe('computer:studio/agent:builder-1')
     expect(initiatorText({ kind: 'computer', nodeId: 'studio', for: { kind: 'sparky' } })).toBe('computer:studio/sparky')
@@ -197,7 +197,7 @@ describe('the computer that is asked', () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const made = async (asking: Asking | undefined, name: string): Promise<string | undefined> => (await call(asked(asking), 'tasks.create', { projectId: project.id, name }) as { createdBy?: string }).createdBy
     expect(await made(undefined, 'One')).toBe('computer:linked-node')
-    expect(await made(AT_THE_WINDOW, 'Two')).toBe('computer:linked-node/person')
+    expect(await made(AT_THE_WINDOW, 'Two')).toBe('computer:linked-node/person:window')
     expect(await made(PHONE, 'Three')).toBe('computer:linked-node/person:Phone')
     expect(await made(BY_ITSELF, 'Four')).toBe('computer:linked-node/sparky')
   })

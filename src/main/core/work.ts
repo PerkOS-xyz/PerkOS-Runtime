@@ -653,9 +653,11 @@ export class Work extends Service {
     const pr = await this.pullRequests.view(folder, task.pr).catch(() => undefined)
     if (pr?.state === 'MERGED') {
       const current = this.ctx.projects.task(task.id)
-      if (current === undefined || current.status === 'Done') return 'MERGED'
+      if (current === undefined) return 'MERGED'
+      this.ctx.projects.recordPullRequestMerged(current, pr)
+      if (current.status === 'Done') return 'MERGED'
       this.stop(task.id, LOOKING)
-      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }))
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: task.pr, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
       // The work is in the base branch now: its working copy goes; the branch stays.
