@@ -1249,7 +1249,7 @@ export class Work extends Service {
 
   private async work(run: Run): Promise<void> {
     const { taskId } = run.state
-    const task = this.ctx.projects.task(taskId)
+    let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     const agent = task?.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
     if (task === undefined || project === undefined || agent === undefined) return
@@ -1272,6 +1272,19 @@ export class Work extends Service {
         // The app's notes in the worktree (its setup's log) and the agents' proof files never show as the work's changes.
         await gitExclude(folder, '.perkos/')
         await gitExclude(folder, 'proof/')
+        if (task.feedback !== undefined) {
+          try {
+            const current = await gitMergeBase(folder, true)
+            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, data: current })
+            if (current.kind === 'conflicts') {
+              const note = current.kept === true ? resolveConflictsNote(current.files) : mergeMainNote(current.files)
+              this.ctx.projects.record(taskId, { feedback: `${task.feedback}\n\n${note}` })
+              task = this.ctx.projects.task(taskId)!
+            }
+          } catch (error) {
+            this.ctx.get('log')?.write('warn', 'task.merge_main_unavailable', { taskId, taskCode: task.code, projectId: project.id, msg: 'Could not update from main. Starting the builder on its existing branch.', data: error instanceof Error ? error.message : String(error) })
+          }
+        }
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder
