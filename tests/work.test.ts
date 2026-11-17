@@ -106,6 +106,42 @@ it('starts immediately after the person drops an unfinished wait', async () => {
   }
 })
 
+describe('automatic agent selection', () => {
+  it.each(['reviewer reply', 'unknown reply', 'sole builder', 'no builders', 'manual reviewer'])('%s respects the allowed candidates', async scenario => {
+    const ctx = await core()
+    try {
+      ctx.bots.update(ctx.bots.list().find(bot => bot.name === 'Sparky')!.id, { runtime: 'fake', model: '' })
+      const reviewer = ctx.bots.create({ name: 'Grok Reviewer', role: '  ReViEwEr  ', runtime: 'fake', model: '', instructions: '' })
+      const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+      if (scenario.endsWith('reply')) ctx.bots.create({ name: 'Other Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build', goal: '' })
+      const item = ctx.projects.createTask({ projectId: project.id, name: 'Build it', prompt: '', ownerNode: ctx.nodes.self().id, ...(scenario === 'manual reviewer' ? { agentId: reviewer.id } : {}) })
+      const prompts: string[] = []
+      reply = async function* (request) {
+        prompts.push(request.messages.map(message => message.content).join('\n'))
+        yield scenario === 'unknown reply' ? 'Unknown agent' : reviewer.name
+      }
+      if (scenario === 'no builders') {
+        await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow('No agent on this computer can build it: add a builder here or choose another computer.')
+        expect(ctx.projects.task(item.id)?.status).toBe('Backlog')
+        expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()
+        expect(ctx.projects.task(item.id)?.agentName).toBeUndefined()
+        expect(ctx.work.states()).toEqual([])
+      } else {
+        const chosen = scenario === 'manual reviewer' ? reviewer : builder!
+        expect(await ctx.work.pickAgent(item.id)).toMatchObject({ agentId: chosen.id, agentName: chosen.name })
+        expect(ctx.projects.task(item.id)?.agentId).toBe(chosen.id)
+      }
+      expect(prompts).toHaveLength(scenario.endsWith('reply') ? 1 : 0)
+      if (prompts.length > 0) {
+        expect(prompts[0]).toContain('- Builder: developer')
+        expect(prompts[0]).toContain('- Other Builder: developer')
+        expect(prompts[0]).not.toContain(reviewer.name)
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+})
+
 describe('agents working their tasks', () => {
   it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
