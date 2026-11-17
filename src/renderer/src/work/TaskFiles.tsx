@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { CodeView } from './CodeView'
 import type { TaskFileRead, TaskFolderEntry } from '../../../shared/contract'
 
 const readError = (failure: unknown): string =>
@@ -43,9 +44,7 @@ export function TaskFiles({ taskId }: { taskId: string }) {
     <div className="changes-browser">
       <nav aria-label="All files">{tree('')}</nav>
       {file && <div><strong>{file.path} · Read only</strong>
-        {file.reason ? <p role="status">{unavailable[file.reason] ?? 'This file cannot be shown.'}</p> : <pre className="git-diff task-diff" aria-label={'Contents of ' + file.path}>
-          {file.text?.split('\n').map((line, index) => <span key={index} data-line={file.changedLines?.includes(index + 1) ? 'add' : ''}>{line}{'\n'}</span>)}
-        </pre>}
+        {file.reason ? <p role="status">{unavailable[file.reason] ?? 'This file cannot be shown.'}</p> : <CodeView text={file.text ?? ''} path={file.path} changedLines={file.changedLines} label={'Contents of ' + file.path} />}
       </div>}
     </div>
   </div>
