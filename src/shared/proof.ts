@@ -5,7 +5,7 @@
  */
 import type { TaskProof } from './contract'
 
-const SHIPPING = /^(Pull request|Committed|Merged)\b/
+const SHIPPING = /^(Pull request|Committed|Merged|Work kept)\b/
 
 /** @returns whether a proof line is about shipping the work, not a check of it. */
 export const isShipping = (line: Pick<TaskProof, 'label'>): boolean => SHIPPING.test(line.label)

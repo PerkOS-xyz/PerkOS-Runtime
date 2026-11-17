@@ -66,6 +66,60 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
 }
 
 describe('agents working their tasks', () => {
+  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
+    const repo = join(dataDir, 'repo')
+    mkdirSync(repo)
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(repo, 'file.txt'), 'merged\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Merged work')
+    const headRefOid = git(repo, 'rev-parse', 'HEAD')
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', headRefOid: scenario === 'unavailable' ? undefined : headRefOid }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    await ctx.plugin(Log, { dataDir })
+    try {
+      const item = setup(ctx).task('Merge correction')
+      ctx.projects.setFolder(item.projectId, repo)
+      const folder = join(dataDir, 'worktrees', item.projectId, item.id)
+      mkdirSync(join(dataDir, 'worktrees', item.projectId), { recursive: true })
+      git(repo, 'worktree', 'add', '-qb', 'correction', folder)
+      if (scenario === 'changed' || scenario === 'committed') writeFileSync(join(folder, 'file.txt'), 'correction\n')
+      if (scenario === 'committed') git(folder, 'commit', '-qam', 'Correction after merge')
+      if (scenario === 'new') writeFileSync(join(folder, 'new.txt'), 'new correction\n')
+      if (scenario === 'multiple') {
+        writeFileSync(join(folder, 'file.txt'), 'correction\n')
+        writeFileSync(join(folder, 'new.txt'), 'new correction\n')
+      }
+      if (scenario === 'removed') rmSync(join(folder, 'file.txt'))
+      mkdirSync(join(folder, '.perkos'))
+      writeFileSync(join(folder, '.perkos', 'agent.txt'), 'internal\n')
+      const before = git(folder, 'status', '--porcelain')
+      ctx.projects.record(item.id, { status: 'Review', worktree: folder, branch: 'correction', pr: pr.url })
+      await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
+      const saved = ctx.projects.task(item.id)!
+      expect(saved.status).toBe('Done')
+      const keep = !['equal', 'perkos'].includes(scenario)
+      expect(existsSync(folder)).toBe(keep)
+      expect(saved.worktree).toBe(keep ? folder : undefined)
+      const line = saved.proof?.find(line => line.label === 'Work kept')
+      const journal = ctx.log.query({ eventPrefix: 'task.work_kept' })
+      if (keep) {
+        expect(line?.note).toContain(folder)
+        expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
+        if (scenario !== 'unavailable') expect(line?.note).toContain(`work that is not in the merge (${scenario === 'multiple' ? '2 files' : '1 file'}).`)
+        expect(git(folder, 'status', '--porcelain')).toBe(before)
+        await ctx.work.tidy(Date.now() + 24 * 60 * 60_000)
+        expect(existsSync(folder)).toBe(true)
+      } else {
+        expect(line).toBeUndefined()
+        expect(journal).toEqual([])
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each([
     [{ kind: 'current' }, 'Already had the latest main.'],
     [{ kind: 'merged' }, 'Brought the latest main.'],
