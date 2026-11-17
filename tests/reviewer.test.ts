@@ -369,7 +369,7 @@ it('reviewer timeout retries and stops before a third attempt', async () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(started).toBe(true)
     await vi.advanceTimersByTimeAsync(365_001)
-    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('The reviewer ran out of time twice')
     expect(ctx.projects.task(t.id)?.status).toBe('Review')
   } finally { vi.useRealTimers() }
 })
@@ -1595,6 +1595,43 @@ it.each([
   expect(reviewTimeout('builtin', lines)).toBe(local * 60_000)
   expect(reviewTimeout('grok', lines)).toBe(hosted * 60_000)
   expect(reviewTimeout('claude-code', lines)).toBe(hosted * 60_000)
+})
+
+it('gives a new version of the work two fresh timeout attempts', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx, 'First'); reviewer(ctx, 'Second')
+  answer = async () => { throw new Error('Reviewer timed out.') }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Old result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
+  ctx.projects.record(t.id, { result: 'New result', reviewNotice: null })
+  await expect.poll(() => asked.length).toBe(4)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
+  expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(2)
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(4)
+})
+
+it('names a lone reviewer accurately and stops after its second timeout', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const only = reviewer(ctx)
+  answer = async () => { throw new Error('Reviewer timed out.') }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('The reviewer ran out of time twice (0 changed lines)')
+  await ctx.work.reviewTasks()
+  expect(asked.map(request => request.bot.id)).toEqual([only.id, only.id])
+  expect(ctx.projects.task(t.id)?.status).toBe('Review')
+  expect(reviewExit(ctx.projects.task(t.id)?.reviewNotice).kind).toBe('person')
+})
+
+it('preserves a non-timeout failure after old timed out reviews', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx, 'First'); reviewer(ctx, 'Second')
+  answer = async () => { throw new Error('Reviewer timed out.') }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Old result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Both reviewers ran out of time')
+  answer = async () => { throw new Error('Offline') }
+  ctx.projects.record(t.id, { reviewNotice: null })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Offline')
+  expect(asked).toHaveLength(3)
 })
 
 it('stops after two timed out reviewers and leaves the change for the person', async () => {

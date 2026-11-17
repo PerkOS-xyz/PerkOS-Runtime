@@ -887,9 +887,13 @@ export class Work extends Service {
           this.ctx.get('coordinator')?.ask(task, 'The reviewer asks you to look at it', undefined, record.note)
           this.ctx.get('log')?.write('info', 'review.asked_person', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: record.note })
         } else if (record.state === 'failed' && record.finishedAt !== undefined) {
-          const timeouts = this.ctx.projects.reviews(project.id).filter(each => each.taskId === task.id && each.state === 'failed' && /timed out|before the deadline/i.test(each.note))
-          const notice = timeouts.length >= 2 ? `Both reviewers ran out of time (${record.changedLines ?? 0} changed lines). The person needs to review this task.` : record.note
-          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          const timedOut = /timed out|before the deadline/i.test(record.note)
+          const retry = task.reviewRetry
+          const timeoutReviewers = [...(retry?.source === retrySource(task) ? retry.timeoutReviewers ?? [] : []), ...(timedOut ? [`${record.nodeId}:${record.agentId}`] : [])]
+          const notice = timedOut && timeoutReviewers.length >= 2
+            ? `${new Set(timeoutReviewers).size >= 2 ? 'Both reviewers ran out of time' : 'The reviewer ran out of time twice'} (${record.changedLines ?? 0} changed lines). The person needs to review this task.`
+            : record.note
+          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
       if (project.review !== 'reviewer') continue
@@ -913,7 +917,7 @@ export class Work extends Service {
   }
 
   private retryableReview(task: Task): boolean {
-    if (task.reviewNotice?.startsWith('Both reviewers ran out of time')) return false
+    if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (/stopped|cancelled|Person decided/i.test(task.reviewNotice ?? '')) return false
     if (reviewSignedOut(task.reviewNotice ?? '')) {
       const last = this.ctx.projects.reviews(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
@@ -998,7 +1002,7 @@ export class Work extends Service {
         if (task.reviewNotice === undefined) this.ctx.projects.record(task.id, { reviewNotice: 'Stopped after 3 review attempts. The person needs to review this task.' })
         return
       }
-      this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, model: picked?.model, contextWindow: window } })
+      this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, model: picked?.model, contextWindow: window } })
       source = reviewSource(this.ctx.projects.task(task.id)!)
       const budget = diffBudget(window)
       if (reviewSource(this.ctx.projects.task(task.id) ?? task) !== source) return

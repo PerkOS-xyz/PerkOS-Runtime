@@ -122,8 +122,9 @@ export interface ReviewRecord {
   source: string
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
+  /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
@@ -215,7 +216,7 @@ export interface Task {
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   reviewNotice?: string
