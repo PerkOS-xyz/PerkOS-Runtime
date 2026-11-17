@@ -107,7 +107,8 @@ export class Engine extends Service {
    * @returns how it ended and the tools it used.
    */
   async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
-    if (this.ctx.get('nodes')?.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
+    // Only an update being installed stops a turn: while one only waits, queued work and chats still run.
+    if (this.ctx.get('nodes')?.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
     const runtime = turn.runtime
     if (runtime.route === undefined || runtime.chatOnly === true) throw new Error('This agent\'s model cannot work in a folder yet.')
     let route = await runtime.route(turn.model)
@@ -191,6 +192,15 @@ export class Engine extends Service {
       text = 'Please answer my last message.'
     }
     return { outcome, tools: [...tools.values()] }
+  }
+
+  /** Accept steering only while this conversation has a running driver. */
+  async steer(chatId: string, text: string): Promise<boolean> {
+    const kernel = await this.kernel
+    const current = this.live.get(chatId)
+    if (kernel === undefined || current === undefined || current.agent.status !== 'running') return false
+    kernel.steer(current.agent, text)
+    return true
   }
 
   private async ask(request: { tool: string; reason: string; signal: AbortSignal | undefined }, turn: EngineTurn): Promise<boolean> {

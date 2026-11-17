@@ -21,7 +21,7 @@ export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['queued', 'working', 'awaiting_merge', 'held', 'failed']
+const DISPATCH: readonly DispatchState[] = ['after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */
@@ -86,6 +86,13 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
+  }
+  if (Array.isArray(fields['notes'])) {
+    optional.notes = fields['notes'].filter((note): note is import('../../shared/contract').TaskNote =>
+      typeof note === 'object' && note !== null &&
+      typeof note.id === 'string' && typeof note.text === 'string' &&
+      typeof note.author === 'string' && typeof note.at === 'number' &&
+      ['queued', 'delivered'].includes(note.state))
   }
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   const identity = fields['observedRuntime']
