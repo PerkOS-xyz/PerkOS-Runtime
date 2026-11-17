@@ -1138,15 +1138,18 @@ it('merge gates do not block reconciliation and reviewer approval preserves the 
 
 it('handles a shipping failure after the review owner shuts down', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const shipping = Promise.withResolvers<Awaited<ReturnType<Work['approve']>>>()
-  const approve = vi.spyOn(ctx.work, 'approve').mockReturnValue(shipping.promise)
+  let rejectShipping!: (reason: Error) => void
+  const shipping = new Promise<Awaited<ReturnType<Work['approve']>>>((_, reject) => {
+    rejectShipping = reject
+  })
+  const approve = vi.spyOn(ctx.work, 'approve').mockReturnValue(shipping)
   ctx.projects.record(t.id, { worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
   ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   await ctx.work.reviewTasks()
   expect(approve).toHaveBeenCalledWith(t.id, true)
   await ctx.fiber.dispose()
-  shipping.reject(new Error('Shipping stopped during shutdown.'))
+  rejectShipping(new Error('Shipping stopped during shutdown.'))
   // Let the background approval finish so Vitest can detect an unhandled rejection.
   await new Promise(resolve => setImmediate(resolve))
 })
