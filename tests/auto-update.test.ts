@@ -1,15 +1,23 @@
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterAll, beforeAll, afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { Work } from '../src/main/core/work'
 import { AutoUpdate, runUpdateCommand, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
 
 const folders: string[] = []
+const realNow = Date.now
+beforeEach(() => {
+  expect(Date.now).toBe(realNow)
+  expect(vi.isFakeTimers()).toBe(false)
+})
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
+  vi.unstubAllEnvs()
+  expect(Date.now).toBe(realNow)
   await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true })))
 })
 
@@ -201,8 +209,8 @@ describe('idle source updates', () => {
     folders.push(dataDir)
     const work = new Work(ctx, { dataDir })
     const runs = (work as unknown as { runs: Map<string, { state: { state: string } }> }).runs
-    const f = await setup(false, () => work.computerBusy())
     try {
+      const f = await setup(false, () => work.computerBusy())
       runs.set('first', { state: { state: 'working' } })
       runs.set('second', { state: { state: 'queued' } })
       expect(await f.updater.beforeWork(true)).toBe(false)
@@ -219,7 +227,10 @@ describe('idle source updates', () => {
       expect(f.relaunch).toHaveBeenCalledOnce()
     } finally {
       runs.clear()
-      vi.mocked(Date.now).mockRestore()
+      // Restore even if setup fails before installing its clock spy. Work's
+      // disposal must see real time, rather than waiting for afterEach.
+      vi.restoreAllMocks()
+      vi.useRealTimers()
       await ctx.fiber.dispose()
     }
   })
@@ -329,7 +340,6 @@ it('cleans inherited npm configuration case insensitively', () => {
   vi.stubEnv('NPM_CONFIG_OMIT', 'dev')
   vi.stubEnv('npm_execpath', '/old/npm')
   expect(Object.keys(updateEnvironment()).some(key => /^npm_/i.test(key))).toBe(false)
-  vi.unstubAllEnvs()
 })
 
 it('rejects skipped install scripts before activation', async () => {
