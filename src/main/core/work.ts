@@ -24,7 +24,7 @@ import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, T
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { mergeMainNote, resolveConflictsNote } from '../../shared/review-exits'
@@ -1188,7 +1188,7 @@ export class Work extends Service {
     // A merge is left open only when the builder can be started on it right away: the folder never waits half merged.
     const result = await gitMergeBase(task.worktree, keepConflicts && !this.braked() && this.ctx.nodes.updater?.updating !== true)
     if (result.kind === 'merged') await gitPush(task.worktree, { github: task.pushRepo, branch: task.branch })
-    this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, data: result })
+    this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: task.projectId, msg: mergeBaseMessage(result), data: result })
     return result
   }
 
@@ -1324,14 +1324,22 @@ export class Work extends Service {
         await gitExclude(folder, 'proof/')
         if (task.feedback !== undefined) {
           try {
-            const current = await gitMergeBase(folder, true)
-            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, data: current })
+            let current: MergeBaseResult | undefined
+            try {
+              if (task.branch === undefined) throw new Error('The task has no recorded branch')
+              await gitRecordTaskWork(folder, task.branch)
+            } catch (error) {
+              current = { kind: 'dirty', reason: error instanceof Error ? error.message : String(error) }
+            }
+            current ??= await gitMergeBase(folder, true)
+            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, msg: mergeBaseMessage(current), data: current })
             if (current.kind === 'conflicts') {
               const note = current.kept === true ? resolveConflictsNote(current.files) : mergeMainNote(current.files)
               this.ctx.projects.record(taskId, { feedback: `${task.feedback}\n\n${note}` })
               task = this.ctx.projects.task(taskId)!
             }
           } catch (error) {
+            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, msg: `Left as it was: ${error instanceof Error ? error.message : String(error)}.`, data: { kind: 'unavailable' } })
             this.ctx.get('log')?.write('warn', 'task.merge_main_unavailable', { taskId, taskCode: task.code, projectId: project.id, msg: 'Could not update from main. Starting the builder on its existing branch.', data: error instanceof Error ? error.message : String(error) })
           }
         }

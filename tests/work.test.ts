@@ -15,6 +15,7 @@ import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, readPlan } from '../src/main/core/work'
+import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 
 let dataDir: string
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
@@ -65,7 +66,7 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
 }
 
 describe('agents working their tasks', () => {
-  it.each(['equal', 'changed', 'new', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
+  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
     mkdirSync(repo)
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -88,6 +89,10 @@ describe('agents working their tasks', () => {
       if (scenario === 'changed' || scenario === 'committed') writeFileSync(join(folder, 'file.txt'), 'correction\n')
       if (scenario === 'committed') git(folder, 'commit', '-qam', 'Correction after merge')
       if (scenario === 'new') writeFileSync(join(folder, 'new.txt'), 'new correction\n')
+      if (scenario === 'multiple') {
+        writeFileSync(join(folder, 'file.txt'), 'correction\n')
+        writeFileSync(join(folder, 'new.txt'), 'new correction\n')
+      }
       if (scenario === 'removed') rmSync(join(folder, 'file.txt'))
       mkdirSync(join(folder, '.perkos'))
       writeFileSync(join(folder, '.perkos', 'agent.txt'), 'internal\n')
@@ -103,8 +108,8 @@ describe('agents working their tasks', () => {
       const journal = ctx.log.query({ eventPrefix: 'task.work_kept' })
       if (keep) {
         expect(line?.note).toContain(folder)
-        expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : 1, folder } })])
-        if (scenario !== 'unavailable') expect(line?.note).toContain('work that is not in the merge')
+        expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
+        if (scenario !== 'unavailable') expect(line?.note).toContain(`work that is not in the merge (${scenario === 'multiple' ? '2 files' : '1 file'}).`)
         expect(git(folder, 'status', '--porcelain')).toBe(before)
         await ctx.work.tidy(Date.now() + 24 * 60 * 60_000)
         expect(existsSync(folder)).toBe(true)
@@ -113,6 +118,17 @@ describe('agents working their tasks', () => {
         expect(journal).toEqual([])
       }
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    [{ kind: 'current' }, 'Already had the latest main.'],
+    [{ kind: 'merged' }, 'Brought the latest main.'],
+    [{ kind: 'dirty' }, 'Left as it was: the folder has unrecorded work.'],
+    [{ kind: 'dirty', reason: 'Recording failed' }, 'Left as it was: Recording failed.'],
+    [{ kind: 'conflicts', files: ['a', 'b'], kept: true }, 'Conflicts in 2 files left for the builder.'],
+    [{ kind: 'conflicts', files: ['a', 'b'] }, 'Conflicts in 2 files, undone.'],
+  ] satisfies [MergeBaseResult, string][])('explains the main update result %j', (result, message) => {
+    expect(mergeBaseMessage(result)).toBe(message)
   })
 
   it.each(['Backlog', 'In progress', 'Review', 'Done'] as const)('journals a merge once from %s, separately from closing and approval', async status => {
@@ -222,7 +238,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.error).toBeUndefined()
     } finally { release?.(); await ctx.fiber.dispose() }
   })
-  it.each(['moved', 'conflicts', 'offline'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
+  it.each(['moved', 'conflicts', 'offline', 'dirty-moved', 'dirty-conflicts', 'current', 'cannot-record'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -231,6 +247,7 @@ describe('agents working their tasks', () => {
     git(repo, 'config', 'user.name', 'Test')
     git(repo, 'config', 'user.email', 'test@example.com')
     writeFileSync(join(repo, 'shared.txt'), 'original\n')
+    writeFileSync(join(repo, 'tracked.txt'), 'initial tracked work')
     git(repo, 'add', '.')
     git(repo, 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -244,20 +261,39 @@ describe('agents working their tasks', () => {
       await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
       const saved = ctx.projects.task(item.id)!
       expect(saved.pr).toBeUndefined()
-      if (scenario === 'conflicts') {
+      if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
         writeFileSync(join(saved.worktree!, 'shared.txt'), 'task change\n')
-        git(saved.worktree!, 'commit', '-qam', 'Task change')
+        if (scenario === 'conflicts') git(saved.worktree!, 'commit', '-qam', 'Task change')
       }
+      if (scenario.startsWith('dirty') || scenario === 'cannot-record') {
+        writeFileSync(join(saved.worktree!, 'new.txt'), 'new work')
+        writeFileSync(join(saved.worktree!, 'tracked.txt'), 'changed tracked work')
+        git(saved.worktree!, 'add', 'tracked.txt')
+        mkdirSync(join(saved.worktree!, '.perkos'), { recursive: true })
+        writeFileSync(join(saved.worktree!, '.perkos', 'private.txt'), 'private proof')
+      }
+      if (scenario === 'cannot-record') writeFileSync(join(saved.worktree!, 'secret.txt'), ['OPENAI_API_KEY=', 'sk', '-', 'abcdefghijklmnopqrstuvwxyz0123456789'].join(''))
       writeFileSync(join(repo, 'shared.txt'), 'main change\n')
-      git(repo, 'commit', '-qam', 'Main moved')
+      git(repo, '-c', 'user.email=test@example.com', 'commit', '-qam', 'Main moved')
       git(repo, 'push', '-q', 'origin', 'main')
       const main = git(repo, 'rev-parse', 'HEAD')
       if (scenario === 'offline') git(repo, 'remote', 'set-url', 'origin', join(dataDir, 'missing.git'))
+      if (scenario === 'current') git(saved.worktree!, 'merge', '--ff-only', 'main')
       let content = ''
       let prompt = ''
       let head = ''
       reply = async function* (request) {
         content = readFileSync(join(request.workspace!.folder, 'shared.txt'), 'utf8')
+        if (scenario.startsWith('dirty') || scenario === 'cannot-record') {
+          expect(readFileSync(join(request.workspace!.folder, 'new.txt'), 'utf8')).toBe('new work')
+          expect(readFileSync(join(request.workspace!.folder, 'tracked.txt'), 'utf8')).toBe('changed tracked work')
+          if (scenario === 'cannot-record') {
+            expect(git(request.workspace!.folder, 'diff', '--cached', '--name-only')).toBe('tracked.txt')
+            expect(readFileSync(join(request.workspace!.folder, 'secret.txt'), 'utf8')).toContain('OPENAI_API_KEY=')
+          }
+          expect(readFileSync(join(request.workspace!.folder, '.perkos', 'private.txt'), 'utf8')).toBe('private proof')
+          expect(git(request.workspace!.folder, 'ls-files', '.perkos')).toBe('')
+        }
         prompt = request.messages.at(-1)!.content
         head = git(request.workspace!.folder, 'rev-parse', 'HEAD')
         yield 'Finished'
@@ -265,20 +301,24 @@ describe('agents working their tasks', () => {
       ctx.work.sendBack(item.id, 'Try again')
       await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: 10_000 }).toBe(true)
       expect(prompt).toContain('Try again')
-      if (scenario === 'moved') {
-        expect(head).toBe(main)
+      if (scenario === 'moved' || scenario === 'dirty-moved' || scenario === 'current') {
+        if (scenario !== 'dirty-moved') expect(head).toBe(main)
+        else expect(git(saved.worktree!, 'merge-base', '--is-ancestor', main, head)).toBe('')
         expect(content).toBe('main change\n')
-      } else if (scenario === 'conflicts') {
+      } else if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
         expect(content).toContain('<<<<<<<')
         expect(prompt).toContain('shared.txt')
         expect(prompt).toContain('conflict')
       } else {
         expect(content).toBe('original\n')
         expect(head).not.toBe(main)
-        expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
+        if (scenario === 'offline') expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
           expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
         ])
       }
+      expect(ctx.log.query({ eventPrefix: 'task.merged_main' })).toEqual([
+        expect.objectContaining({ msg: scenario === 'offline' ? expect.stringContaining('Left as it was:') : scenario === 'current' ? 'Already had the latest main.' : scenario === 'cannot-record' ? expect.stringContaining('Left as it was:') : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
+      ])
     } finally {
       await ctx.fiber.dispose()
     }
