@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { runShell } from './shell'
 import type { CheckFinished } from './proof'
 
@@ -35,6 +35,27 @@ export async function readSetup(folder: string): Promise<string | undefined> {
   return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
 }
 
+async function reuseDependencies(projectRoot: string, worktreePath: string): Promise<boolean> {
+  for (const lockfile of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
+    if (!existsSync(join(projectRoot, lockfile))) continue
+    try {
+      const [projectLock, worktreeLock, modules] = await Promise.all([
+        readFile(join(projectRoot, lockfile)),
+        readFile(join(worktreePath, lockfile)),
+        stat(join(projectRoot, 'node_modules')),
+      ])
+      if (!projectLock.equals(worktreeLock) || !modules.isDirectory()) return false
+      await symlink(resolve(projectRoot, 'node_modules'), join(worktreePath, 'node_modules'), 'dir')
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'EEXIST') return false
+      throw error
+    }
+  }
+  return false
+}
+
 /**
  * Run the repository's optional setup once for this worktree. Failed setups can be retried.
  * The command comes from the repository, so `allow` decides whether it may run here.
@@ -67,7 +88,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   if (typeof command !== 'string' || command.trim() === '') return 'none'
 
   const started = performance.now()
-  const finish = (status: 'passed' | 'failed' | 'skipped', output = '') => onFinished?.({ label: 'Setup', command, status, at: Date.now() }, Math.round(performance.now() - started), output)
+  const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => onFinished?.({ label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }, Math.round(performance.now() - started), output)
   await mkdir(markers, { recursive: true })
   if (allow !== undefined && !allow(command)) {
     await writeFile(join(markers, 'setup-skipped'), `${command}\nNot run: only plain dependency installs run without the person's OK. Give the project Full access to run it.\n`)
@@ -78,6 +99,13 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   await writeFile(join(markers, 'setup-running'), command + '\n')
   let output = ''
   try {
+    signal?.throwIfAborted()
+    if (await reuseDependencies(projectRoot, worktreePath)) {
+      const note = "Reused the project's installed dependencies (same lockfile)."
+      await writeFile(join(markers, 'setup-done'), note + '\n')
+      finish('passed', note, note)
+      return 'done'
+    }
     const result = await runShell({ command, cwd: worktreePath, env: { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }, ...(signal === undefined ? {} : { signal }) })
     output = result.output
     if (result.code !== 0) throw new Error(`Worktree setup failed (${result.signal ?? `exit ${result.code}`}).`)
