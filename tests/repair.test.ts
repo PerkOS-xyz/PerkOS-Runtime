@@ -353,6 +353,42 @@ it.each(['MERGED', 'OPEN', 'unreadable'] as const)('checks the PR before repairi
   }
 })
 
+it.each([
+  ['Waiting for you: task or project changed during checks', 'MERGED'],
+  ['Waiting for you: task or project changed during checks', 'OPEN'],
+  ['Waiting for you: task or project changed during checks', 'CLOSED'],
+  ['Waiting for you: task or project changed during checks', 'unreadable'],
+  ['Reviewer returned an invalid verdict. The person needs to review this task.', 'MERGED'],
+] as const)('checks the PR before repairing %s: %s', async (notice, state) => {
+  const view = vi.fn(async () => {
+    if (state === 'unreadable') throw new Error('GitHub unavailable')
+    return { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state }
+  })
+  const ctx = await machine(view); const { project, task } = board(ctx)
+  ctx.projects.record(task.id, { pr: 'https://github.com/a/b/pull/1', worktree: machines.at(-1)!.dir, dispatchState: 'awaiting_merge' })
+  const review = vi.spyOn(ctx.work, 'repairReview')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(view).toHaveBeenCalledOnce()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  if (state === 'OPEN' || state === 'unreadable') {
+    expect(review).toHaveBeenCalledOnce()
+    await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+    expect(ctx.projects.task(task.id)?.repair?.count).toBe(1)
+  } else {
+    expect(review).not.toHaveBeenCalled()
+    expect(asked).toHaveLength(0)
+    const current = ctx.projects.task(task.id)!
+    expect(current.status).toBe(state === 'MERGED' ? 'Done' : 'Review')
+    expect(current.dispatchState).toBeUndefined()
+    expect(current.repair).toBeUndefined()
+    if (state === 'MERGED') expect(current.proof).toContainEqual(expect.objectContaining({ label: 'Merged', status: 'passed' }))
+    else expect(current.error).toContain('closed without merging')
+  }
+})
+
 it('finishes an already merged PR without preparing its merge or checks', async () => {
   const ctx = await machine(async () => ({ number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state: 'MERGED' }))
   const { task } = board(ctx)
