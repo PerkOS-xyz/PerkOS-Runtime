@@ -6,6 +6,7 @@
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { noticeLine, reviewExit } from '../shared/review-exits'
+import { reviewHold } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 
 export interface Notice {
@@ -13,6 +14,23 @@ export interface Notice {
   title: string
   body: string
   projectId: string
+}
+
+/** The current work only the person can settle, grouped into one project notice. */
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined }): { notice: Notice | undefined; count: number; held: boolean } {
+  const waiting = input.tasks.filter(task => task.status === 'Review' && reviewNotices({ ...input, tasks: [task], told: new Told(), seeding: false }).some(notice => !notice.body.startsWith('Merged by PerkOS Runtime')))
+  const ids = new Set(waiting.map(task => task.id))
+  const questions = input.messages.filter(message => message.to === 'person' && message.ok !== true && (input.hub || message.from === input.self))
+  for (const message of questions) {
+    if (message.taskId !== undefined && input.tasks.some(task => task.id === message.taskId && task.status !== 'Done')) ids.add(message.taskId)
+  }
+  const questionsCount = questions.filter(message => message.taskId === undefined).length
+  const count = ids.size + questionsCount
+  const hold = reviewHold(input, input.tasks)
+  const held = input.autoRun === true && hold.held && input.tasks.filter(task => task.status === 'Review').every(task => ids.has(task.id))
+  if (count === 0) return { notice: undefined, count, held: false }
+  const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
+  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? `New tasks are on hold: all ${hold.inReview} tasks in Review wait for you (limit ${hold.limit}).` : 'Open the project to review the waiting work.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */

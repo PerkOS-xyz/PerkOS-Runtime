@@ -1004,6 +1004,7 @@ export interface AccountStatus {
 }
 
 export type CoreEvent =
+  | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
