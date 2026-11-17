@@ -234,6 +234,8 @@ export class Work extends Service {
   constructor(ctx: Context, config: WorkConfig) {
     super(ctx, 'work')
     ctx.effect(() => () => this.activity.dispose())
+    // Merges still waiting for (or running) checks stop with this service, so none starts after it is gone.
+    ctx.effect(() => () => { for (const stop of this.mergeCheckStops.values()) stop.abort(); this.mergeCheckStops.clear() })
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
     // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
@@ -416,8 +418,8 @@ export class Work extends Service {
     return {
       checkTurn: {
         code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
-        waiting: code => { this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` }) },
-        ready: () => { this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' }) },
+        waiting: code => { this.noteMerge(task.id, `Waiting for checks on ${code}`) },
+        ready: () => { this.noteMerge(task.id, 'Running merge checks') },
       },
       retried: (reason, attempt) => this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } }),
       failed: checks => {
@@ -427,6 +429,17 @@ export class Work extends Service {
         if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { mergeCheckOutput: output })
       },
     }
+  }
+
+  /**
+   * Show a merge's progress on its own task. A merge parked in the check line can start after this computer has
+   * stopped (its projects are gone): the notice is then dropped instead of failing the merge.
+   */
+  private noteMerge(taskId: string, reviewNotice: string): void {
+    try {
+      const current = this.ctx.projects.task(taskId)
+      if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(taskId, { reviewNotice })
+    } catch { /* the projects service has stopped */ }
   }
 
   private available(): void {
@@ -651,7 +664,7 @@ export class Work extends Service {
       }
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
-      const permanentBlock = old?.state === 'blocked' && /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
+      const permanentBlock = old?.state === 'blocked' && (/^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason) || / does this task, so only it records the work\.$/.test(old.reason))
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)
@@ -951,8 +964,11 @@ export class Work extends Service {
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
             }
           } catch (error) {
-            this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
-            this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
+            // A merge parked in the check line may end after this computer stopped: nothing is left to record then.
+            try {
+              this.ctx.get('log')?.write('warn', 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, data: error })
+              this.ctx.projects.record(task.id, { reviewNotice: `Waiting for you: ${error instanceof Error ? error.message : String(error)}` })
+            } catch { /* the projects service has stopped */ }
           } finally { this.merging.delete(task.id) } })()
 
         } else if (record.state === 'sent back' && record.finishedAt !== undefined) {
