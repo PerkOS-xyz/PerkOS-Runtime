@@ -92,6 +92,45 @@ it('shows the remote refusal and keeps the draft for retry', async () => {
   expect(container.querySelector('[role="dialog"]')).toBeNull()
 })
 
+it('shows the linked computer’s Codex catalog and its default', async () => {
+  const local = { ...runtime, id: 'codex', models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
+  let receive
+  window.perkos.onEvent = listener => { receive = listener; return () => {} }
+  call.mockResolvedValueOnce([{
+    ...local,
+    models: ['gpt-6.1-sol', 'gpt-6.2-sol'],
+    defaultModel: 'gpt-6.1-sol',
+    modelCatalog: [
+      { slug: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol on Studio', contextWindow: 500_000 },
+      { slug: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol on Studio', contextWindow: 500_000 },
+    ],
+  }])
+  await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[local]} onClose={() => {}} onSaved={() => {}} />))
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect([...container.querySelector('#bot-model').options].map(option => [option.value, option.textContent])).toEqual([
+    ['', 'Default (gpt-6.1-sol)'],
+    ['gpt-6.1-sol', 'GPT-6.1-Sol on Studio'],
+    ['gpt-6.2-sol', 'GPT-6.2-Sol on Studio'],
+  ])
+  await change('#bot-model', 'gpt-6.1-sol')
+  await act(async () => receive({ type: 'node/event', nodeId: 'studio', event: { type: 'runtimes', runtimes: [local] } }))
+  const select = container.querySelector('#bot-model')
+  expect(select.options[0].textContent).toBe('Default (gpt-6.2-sol)')
+  expect(select.selectedOptions[0].textContent).toBe("gpt-6.1-sol (not in this CLI's list)")
+})
+
+it('retains a saved Codex model that the CLI no longer lists', async () => {
+  const codex = { ...runtime, id: 'codex', models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
+  const bot = { id: 'existing', name: 'Builder', role: 'builder', runtime: 'codex', model: 'older-model', instructions: '', createdAt: 1 }
+  window.perkos.bots.update = vi.fn().mockResolvedValue(bot)
+  await act(async () => root.render(<BotDialog bot={bot} runtimes={[codex]} onClose={() => {}} onSaved={() => {}} />))
+  const selected = container.querySelector('#bot-model').selectedOptions[0]
+  expect(selected.value).toBe('older-model')
+  expect(selected.textContent).toBe("older-model (not in this CLI's list)")
+  await click('Save')
+  expect(window.perkos.bots.update).toHaveBeenCalledWith('existing', expect.objectContaining({ model: 'older-model' }))
+})
+
 it('shows a runtime-list failure in the dialog and prevents saving without target runtimes', async () => {
   call.mockRejectedValueOnce(new Error('Studio Mac is no longer connected.'))
   await render()
