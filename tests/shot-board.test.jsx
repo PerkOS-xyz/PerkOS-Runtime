@@ -3,8 +3,8 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 
-it('renders the screenshot board without console errors', async () => {
-  history.replaceState({}, '', '/?shot=board')
+it.each([undefined, 'closed', 'open', 'minimized'])('renders screenshot board with team %s', async (team) => {
+  history.replaceState({}, '', `/?shot=board${team ? `&team=${team}` : ''}`)
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -20,15 +20,29 @@ it('renders the screenshot board without console errors', async () => {
   document.body.append(host)
   const root = createRoot(host)
   try {
+    vi.resetModules()
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
-    expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe('false')
+    expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
-    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
     expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
     expect(host.querySelector('.room .project-computers')).toBeNull()
+    expect(host.querySelector('.app').dataset.railMinimized).toBe(team === 'minimized' ? 'true' : undefined)
+    const section = host.querySelector('.project-computers')
+    const total = '1 working · 1 waiting · 0 reviewing · 2 free'
+    expect(section.querySelector('[role="status"]').textContent).toBe(total)
+    expect(section.querySelectorAll('button')).toHaveLength(2)
+    expect(section.querySelectorAll('.rail-team-agents')).toHaveLength(team === 'open' ? 2 : 0)
+    if (team === 'open') {
+      const offline = section.querySelector('[data-offline="true"]')
+      expect(offline.textContent).toContain('Offline')
+      expect(offline.querySelector('.rail-team-agents li').title).toBe('Codex with a long agent name: free')
+    }
+    expect(host.querySelector('.rail-team-badge').textContent).toBe('1')
+    expect(host.querySelector('.rail-project-head').title).toContain(total)
     // Use the real Conversation: its fragment must leave these as direct siblings.
     const conversation = host.querySelector('.room-conversation')
     const transcript = conversation.querySelector(':scope > .transcript')
