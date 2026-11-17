@@ -15,6 +15,7 @@ declare module '@deepseek-ai/cordis' {
 /** Persist only hashes; no results, notice bodies or question text. */
 export class Milestones {
   private state: Record<string, string>
+  private pending = new Map<string, TaskMilestone>()
   constructor(private readonly file: string, private readonly self: string, private readonly send: (event: TaskMilestone) => void) {
     this.state = readJson(file, {}) as Record<string, string>
   }
@@ -25,8 +26,12 @@ export class Milestones {
     writeJson(this.file, this.state)
     return !seed
   }
-  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string): void {
-    this.send({ type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) })
+  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string): TaskMilestone {
+    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) }
+    // Board writes and their journal entries are synchronous. Publish afterwards
+    // so a journal's actor can fill the same event, preserving lifecycle order.
+    queueMicrotask(() => this.send(event))
+    return event
   }
   board(project: Project, tasks: readonly Task[], seed = false): void {
     for (const task of tasks) {
@@ -44,8 +49,8 @@ export class Milestones {
         if (this.change(task.id + ':' + milestone, value, seed) && active) this.emit(project.id, task, milestone as TaskMilestone['milestone'], task.updatedAt, milestone === 'started' ? task.startedBy : undefined)
       }
       // Shared board fields cover decisions made by reviewers and mergers on other computers.
-      if (task.approvedHead !== undefined || task.dispatchState === 'awaiting_merge') this.decision(task, 'approved', task.updatedAt, task.approvalBy, seed)
-      if (task.mergeRequest?.state === 'merged' || task.proof?.some(p => p.label === 'Merged' && p.status === 'passed') || task.reviewNotice?.startsWith('Merged by PerkOS Runtime')) this.decision(task, 'merged', task.mergeRequest?.mergedAt ?? task.updatedAt, task.mergeRequest?.mergedBy, seed)
+      this.edge(task, 'approved', task.approvedHead !== undefined || task.dispatchState === 'awaiting_merge', task.updatedAt, task.approvalBy, seed)
+      this.edge(task, 'merged', task.mergeRequest?.state === 'merged' || task.proof?.some(p => p.label === 'Merged' && p.status === 'passed') === true || task.reviewNotice?.startsWith('Merged by PerkOS Runtime') === true, task.mergeRequest?.mergedAt ?? task.updatedAt, task.mergeRequest?.mergedBy, seed)
       if (this.change(task.id + ':done', task.status === 'Done', seed) && task.status === 'Done') this.emit(project.id, task, 'done', task.updatedAt)
     }
   }
@@ -58,8 +63,22 @@ export class Milestones {
     }
   }
   decision(task: Task, milestone: 'approved' | 'merged', at: number, by?: string, seed = false): void {
+    this.edge(task, milestone, true, at, by, seed)
+  }
+  private edge(task: Task, milestone: 'approved' | 'merged', active: boolean, at: number, by?: string, seed = false): void {
     if (task.ownerNode !== this.self) return
-    if (this.change(task.id + ':' + milestone, [task.cycleId ?? task.createdAt, task.approvedHead ?? null, milestone === 'merged' ? task.pr ?? null : null], seed)) this.emit(task.projectId, task, milestone, at, by)
+    // The edge identifies the moment. Heads and PR URLs may arrive later.
+    const key = task.id + ':' + milestone
+    const changed = this.change(key, active, seed)
+    if (!active) this.pending.delete(key)
+    else if (changed) {
+      const event = this.emit(task.projectId, task, milestone, at, by)
+      this.pending.set(key, event)
+      queueMicrotask(() => { if (this.pending.get(key) === event) this.pending.delete(key) })
+    } else if (by !== undefined) {
+      const event = this.pending.get(key)
+      if (event !== undefined && event.by === undefined) event.by = by
+    }
   }
 }
 
