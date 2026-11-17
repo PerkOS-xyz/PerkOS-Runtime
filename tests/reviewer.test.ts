@@ -794,12 +794,16 @@ it('waits for a reviewer runtime that is still starting, and gives up on it once
 it('resumes a review that a restart cut, once, and fails it the second time', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
-  ctx.projects.recordReview(record, { state: 'reviewing' })
+  const firstStart = Date.now() - 1000
+  ctx.projects.recordReview(record, { state: 'reviewing', startedAt: firstStart })
   ctx.work.recover()
   // Back in this computer's queue instead of failed: the owner does not spend another attempt on it.
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'queued', note: REVIEW_RESUMED })
   // Cut again while it ran the second time: now it is a failure.
-  ctx.projects.recordReview(ctx.projects.reviews(t.projectId)[0]!, { state: 'reviewing' })
+  const secondStart = Date.now()
+  // Use the original snapshot too: persistence must retain earlier starts.
+  ctx.projects.recordReview(record, { state: 'reviewing', startedAt: secondStart })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ starts: [firstStart, secondStart], startedAt: secondStart })
   ctx.work.recover()
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'failed', note: expect.stringContaining('Review was interrupted') })
 })
@@ -815,6 +819,17 @@ it('createReview cannot overwrite an existing request', async () => {
   ctx.projects.createReview({ ...record, prompt: 'Replacement', agentName: 'Replacement' })
   expect(ctx.projects.reviews(t.projectId)[0]?.prompt).toBe('Review')
   expect(ctx.projects.reviews(t.projectId)[0]?.agentName).toBe('Assigned')
+})
+it('reads legacy records and retains their last start when resumed', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.oplog.write(`project:${t.projectId}`, 'review', record.id, { startedAt: 100 })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ startedAt: 100, prompt: 'Review' })
+  expect(ctx.projects.reviews(t.projectId)[0]?.tree).toBeUndefined()
+  expect(ctx.projects.reviews(t.projectId)[0]?.deadlineMs).toBeUndefined()
+  expect(ctx.projects.reviews(t.projectId)[0]?.starts).toBeUndefined()
+  ctx.projects.recordReview(record, { startedAt: 200 })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ starts: [100, 200], startedAt: 200 })
 })
 it('a person decision immediately clears the pending pointer', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); pending(ctx, t)
@@ -1049,7 +1064,11 @@ it('records the owner captured tree in the review request', async () => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
   expect(ctx.projects.task(t.id)?.reviewTree).toBe('review-tree')
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
   expect(ctx.projects.reviews(t.projectId)[0]?.source).toBe(reviewSource(ctx.projects.task(t.id)!))
+  // Later task updates must not rewrite the evidence captured by this attempt.
+  ctx.projects.record(t.id, { reviewTree: 'later-tree' })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
 })
 it('reviewer shipping without an origin keeps the branch in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
@@ -1614,10 +1633,16 @@ it('gives a new version of the work two fresh timeout attempts', async () => {
 it('names a lone reviewer accurately and stops after its second timeout', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); const only = reviewer(ctx)
   answer = async () => { throw new Error('Reviewer timed out.') }
-  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('The reviewer ran out of time twice (0 changed lines)')
   await ctx.work.reviewTasks()
   expect(asked.map(request => request.bot.id)).toEqual([only.id, only.id])
+  const records = ctx.projects.reviews(t.projectId)
+  expect(records).toHaveLength(2)
+  expect(records[0]?.tree).toBe('review-tree')
+  expect(records[1]?.tree).toBe(records[0]?.tree)
+  expect(records[1]?.source).not.toBe(records[0]?.source)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(reviewExit(ctx.projects.task(t.id)?.reviewNotice).kind).toBe('person')
 })
