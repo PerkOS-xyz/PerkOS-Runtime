@@ -9,6 +9,7 @@ export interface ContextPart {
   priority: number
   text: string
   required?: boolean
+  count?: number
 }
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
@@ -17,26 +18,39 @@ export async function modelWindow(runtime: BotRuntime, model: string): Promise<n
 }
 
 /** Reserve a quarter for the answer and a quarter for tool output. */
-export function buildContext(parts: readonly ContextPart[], window: number | undefined, render: (texts: string[]) => string = texts => texts.filter(Boolean).join('\n\n'), trimmed?: (data: ContextTrim) => void): string[] {
+export function buildContext(parts: readonly ContextPart[], window: number | undefined, render: (texts: string[]) => string = texts => texts.join('\n\n'), trimmed?: (data: ContextTrim) => void): string[] {
   const texts = parts.map(part => part.text)
   if (window === undefined || !Number.isFinite(window) || window <= 0) return texts
   const budget = Math.floor(window / 2)
   const cut: ContextTrim['cut'] = []
   const order = parts.map((part, index) => ({ ...part, index })).filter(part => !part.required).sort((a, b) => b.priority - a.priority || a.index - b.index)
+  const removed = new Map<number, number>()
+  const notices = (): void => {
+    const groups = new Map<string, number[]>()
+    for (const index of removed.keys()) groups.set(parts[index]!.name, [...(groups.get(parts[index]!.name) ?? []), index])
+    for (const [name, indices] of groups) {
+      const count = indices.reduce((sum, index) => sum + (parts[index]!.count ?? 1), 0)
+      for (const index of indices) texts[index] = parts[index]!.text.slice(0, removed.get(index)!)
+      const first = indices[0]!
+      texts[first] = [texts[first], `${name} left out: ${count}.`].filter(Boolean).join('\n')
+    }
+  }
   for (const part of order) {
     if (contextSize(render(texts)) <= budget) break
     if (!part.text) continue
-    const notice = `${part.name} left out: 1.`
-    texts[part.index] = notice
+    removed.set(part.index, 0)
+    notices()
     if (contextSize(render(texts)) <= budget) {
       let low = 0, high = part.text.length
       while (low < high) {
         const mid = Math.ceil((low + high) / 2)
-        texts[part.index] = `${part.text.slice(0, mid)}\n${notice}`
+        removed.set(part.index, mid)
+        notices()
         if (contextSize(render(texts)) <= budget) low = mid
         else high = mid - 1
       }
-      texts[part.index] = low ? `${part.text.slice(0, low)}\n${notice}` : notice
+      removed.set(part.index, low)
+      notices()
       cut.push({ name: part.name, characters: part.text.length - low })
     } else cut.push({ name: part.name, characters: part.text.length })
   }
@@ -49,3 +63,10 @@ export function journalTrim(log: Log | undefined, fields: { agentId?: string; ta
   return data => log?.write('info', 'context.trimmed', { ...fields, data })
 }
 
+
+/** Keep all paragraphs of the knowledge brief at the same priority. */
+export function contextBriefs(brief: string): string[] {
+  const paragraphs = brief.split('\n\n').filter(Boolean)
+  const knowledge = paragraphs.findIndex(text => /knowledge notes/.test(text))
+  return knowledge < 0 ? paragraphs : [...paragraphs.slice(0, knowledge), paragraphs.slice(knowledge).join('\n\n')]
+}

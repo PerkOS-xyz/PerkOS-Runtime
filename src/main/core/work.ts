@@ -1609,7 +1609,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   }
   // A reviewer with a very small window keeps to two verdicts: the third costs words its diff needs.
   const third = contextWindow === undefined || contextWindow >= 8192
-  const omitted = (): number => Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
+  const omitted = (): number => Math.max(0, diff.length - evidence.diff.length) + Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
     + Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
   const render = (): string => [
     'Review whether the change does what the task asked. Check every claim in the result against the diff or a proof. Check that tests would fail without the change. Missing evidence means send back.',
@@ -1659,6 +1659,36 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       else high = mid - 1
     }
     evidence.diff = remaining.slice(0, low)
+  }
+  if (contextWindow !== undefined) {
+    // Keep the request and review rules; let optional evidence yield to the
+    // same budget as every other turn. Render JSON on each measurement so
+    // escaping and omission notices are included in the estimate.
+    const legacyDiffCut = Math.max(0, diff.length - evidence.diff.length)
+    const legacyResultCut = Math.max(0, (task.result?.length ?? 0) - (evidence.result?.length ?? 0))
+    const legacyProofCut = Math.max(0, JSON.stringify(task.proof ?? []).length - JSON.stringify(evidence.proof).length)
+    const proof = JSON.stringify(evidence.proof)
+    let sharedCut: ContextTrim['cut'] = []
+    buildContext([
+      { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
+      { name: 'Review request', priority: 1, required: true, text: task.prompt },
+      { name: 'Review result', priority: 3, text: evidence.result ?? '' },
+      { name: 'Review proof', priority: 3, text: proof },
+      { name: 'Review diff', priority: 4, text: evidence.diff },
+    ], contextWindow, texts => {
+      evidence.result = texts[2]!
+      try { evidence.proof = JSON.parse(texts[3]!) } catch { evidence.proof = texts[3]! }
+      evidence.diff = texts[4]!
+      return texts[0] + '\n\n' + render()
+    }, data => { sharedCut = data.cut })
+    const cut = [
+      ...sharedCut,
+      { name: 'Review diff', characters: legacyDiffCut },
+      { name: 'Review result', characters: legacyResultCut },
+      { name: 'Review proof', characters: legacyProofCut },
+    ].filter(part => part.characters > 0)
+    if (cut.length) trimmed?.({ window: contextWindow, budget: Math.floor(contextWindow / 2), cut })
+    return render()
   }
   const fitted = buildContext([
     { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },

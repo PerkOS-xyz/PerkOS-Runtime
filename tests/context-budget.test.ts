@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
-import { buildContext, contextSize, journalTrim, modelWindow } from '../src/main/core/context-budget'
+import { buildContext, contextBriefs, contextSize, journalTrim, modelWindow } from '../src/main/core/context-budget'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -132,4 +132,39 @@ it('uses route metadata when a runtime has no direct window', async () => {
   runtime.contextWindow = undefined
   runtime.route = async () => ({ id: 'test', label: 'Test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
   expect(await modelWindow(runtime, 'm')).toBe(8192)
+})
+
+it('aggregates 23 omitted messages into one notice with their real count', () => {
+  const result = buildContext([
+    { name: 'Request', priority: 1, required: true, text: 'Keep this.' },
+    ...Array.from({ length: 23 }, () => ({ name: 'Older messages', priority: 5, text: 'x'.repeat(20000) })),
+  ], 8192)
+  expect(result.join('\n')).toContain('Older messages left out: 23.')
+  expect(result.join('\n').match(/Older messages left out:/g)).toHaveLength(1)
+  expect(contextSize(result.join('\n\n'))).toBeLessThanOrEqual(4096)
+})
+
+it('keeps every knowledge paragraph at knowledge priority', () => {
+  const brief = 'Project brief\n\nWhat you know (knowledge notes):\nHeader\n\nLater knowledge paragraph'
+  expect(contextBriefs(brief)).toEqual([
+    'Project brief',
+    'What you know (knowledge notes):\nHeader\n\nLater knowledge paragraph',
+  ])
+})
+
+it('fits escaped review evidence and reports a diff-only omission', async () => {
+  const { ctx, bot, project } = await machine()
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Review', prompt: 'Keep this request.', agentId: bot.id })
+  const trimmed = vi.fn()
+  const prompt = reviewPrompt({ ...task, result: 'r'.repeat(12000) }, '\"'.repeat(50000), 8192, undefined, trimmed)
+  expect(prompt).toContain(task.prompt)
+  expect(prompt).toContain('left out:')
+  expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + prompt)).toBeLessThanOrEqual(4096)
+  expect(trimmed).toHaveBeenCalledOnce()
+  const metadata = reviewPrompt({ ...task, proof: [{ status: 'passed', label: 'p'.repeat(25000), command: 'test', note: '', at: 1 }] }, 'diff', 8192, undefined, trimmed)
+  expect(metadata).toContain(task.prompt)
+  expect(metadata).toContain('Review proof left out:')
+  expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + metadata)).toBeLessThanOrEqual(4096)
+  const diffOnly = reviewPrompt(task, 'd'.repeat(100000), 8192)
+  expect(diffOnly).toMatch(/Review evidence left out: [1-9]\d* characters/)
 })

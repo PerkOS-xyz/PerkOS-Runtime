@@ -6,7 +6,7 @@
  * answers and the context it answers with. In a shared conversation several
  * agents speak: the first one answers, then the ones it hands over to.
  */
-import { buildContext, journalTrim, modelWindow } from './context-budget'
+import { buildContext, contextBriefs, journalTrim, modelWindow } from './context-budget'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
@@ -446,7 +446,7 @@ export class Chats extends Service {
       const messagesOf = (texts: string[]): ChatMessage[] => shared
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
-      const briefs = brief.split('\n\n').filter(Boolean)
+      const briefs = contextBriefs(brief)
       const offset = 1 + briefs.length
       const parts = [
         { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
@@ -553,12 +553,12 @@ export class Chats extends Service {
     let failure: string | undefined
     let stopped = false
     try {
-      const briefs = turn.brief.split('\n\n').filter(Boolean)
+      const briefs = contextBriefs(turn.brief)
       const offset = 1 + briefs.length
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
         ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
-        { name: 'Older messages', priority: 5, text: earlier },
+        { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], await modelWindow(turn.runtime, turn.model), undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
       const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
