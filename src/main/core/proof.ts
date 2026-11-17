@@ -130,25 +130,32 @@ async function fileCommand(folder: string, command: string): Promise<string | un
   return command + (script && command.startsWith('npm ') ? ' --' : '')
 }
 
-async function failedTestFiles(folder: string, output: string): Promise<FailedFiles | undefined> {
+async function failedTestFiles(folder: string, output: string, base?: string): Promise<FailedFiles | undefined> {
   // Unlike the journal preview, classification must include every failed file.
   const files = [...new Set(output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').flatMap(line => {
     const match = /^\s*(?:FAIL(?:ED)?|[×✕❯])\s+((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))(?=\s|:|$)/.exec(line)
     return match ? [match[1]!.replace(/^\.\//, '')] : []
   }))]
   if (!files.length) return undefined
-  const changed = await changedFiles(folder)
+  const changed = await changedFiles(folder, base)
   if (!changed) return undefined
-  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+  const own = files.filter(file => changed.has(file))
+  // Partial output cannot establish that every failed file was untouched.
+  const count = /Test Files\s+(\d+) failed/.exec(output)
+  if (!own.length && count && Number(count[1]) !== files.length) return undefined
+  return { own, untouched: files.filter(file => !changed.has(file)) }
 }
 
-async function changedFiles(folder: string): Promise<Set<string> | undefined> {
-  const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
-  const base = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
-  if (!base) return undefined
-  const ancestor = await git(folder, ['merge-base', 'HEAD', base])
-  if (ancestor.code !== 0) return undefined
-  const diff = await git(folder, ['diff', '--no-renames', '--name-only', '-z', ancestor.stdout.trim()])
+async function changedFiles(folder: string, base?: string): Promise<Set<string> | undefined> {
+  if (base === undefined) {
+    const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
+    const configured = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
+    if (!configured) return undefined
+    const ancestor = await git(folder, ['merge-base', 'HEAD', configured])
+    if (ancestor.code !== 0) return undefined
+    base = ancestor.stdout.trim()
+  }
+  const diff = await git(folder, ['diff', '--no-renames', '--name-only', '-z', base])
   const added = await git(folder, ['ls-files', '--others', '--exclude-standard', '-z'])
   if (diff.code !== 0 || added.code !== 0) return undefined
   const changed = new Set((diff.stdout + added.stdout).split('\0'))
@@ -190,8 +197,8 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
-  const { folder, projectRoot, full, signal, onCheck } = options
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
+  const { folder, projectRoot, base, full, signal, onCheck } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
     const started = performance.now()
@@ -212,13 +219,12 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     let prefix = ''
     const suiteNote = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
     if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
-      failedFiles = await failedTestFiles(folder, result.output)
+      failedFiles = await failedTestFiles(folder, result.output, base)
+      if (result.timedOut && !failedFiles?.own.length) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
         const command = await fileCommand(folder, check.command)
-        // A truncated failure summary must never turn a partial retry into a pass.
-        const count = /Test Files\s+(\d+) failed/.exec(result.output)
-        if (!failedFiles.own.length && !result.timedOut && command && (!count || Number(count[1]) === failedFiles.untouched.length)) {
+        if (!failedFiles.own.length && !result.timedOut && command) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           result = await runShell({ command: `${command} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
           prefix += result.code === 0 && !result.timedOut
@@ -228,7 +234,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       }
     }
     if (check.label.toLowerCase() === 'tests') {
-      const changed = await changedFiles(folder)
+      const changed = await changedFiles(folder, base)
       const own = [...changed ?? []].filter(file => /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py)$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && existsSync(join(folder, file)))
       let ownLine = "Task's own test files: none changed"
       if (own.length) {

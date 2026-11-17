@@ -55,6 +55,8 @@ export function resolveConflictsNote(files: readonly string[]): string {
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
+  { match: /^Waiting for you: checks: unclassified failures in /, kind: 'person', reason: 'merge check failures could not be attributed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -124,6 +126,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'it changes a sensitive path': 'Look at that change and merge it yourself.',
   'it may add a secret': 'Take the secret out, then start it again.',
   'it is larger than the merge limit': 'Merge it yourself, or raise the limit in Project settings.',
+  'merge check failures could not be attributed': 'Inspect the merge check output.',
   'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',

@@ -396,10 +396,15 @@ export class Work extends Service {
   private inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> {
     const controller = new AbortController()
     this.mergeCheckStops.set(task.id, controller)
-    const start = () => job(this.mergeOptions(task, controller))
-    const run = this.mergeLine.then(start, start).finally(() => { this.mergeCheckStops.delete(task.id) })
-    this.mergeLine = run.catch(() => undefined)
-    return run
+    const runAttempt = <Result>(run: () => Promise<Result>): Promise<Result> => {
+      const attempt = this.mergeLine.then(run, run)
+      this.mergeLine = attempt.catch(() => undefined)
+      return attempt
+    }
+    return job({ ...this.mergeOptions(task, controller), runAttempt })
+      .finally(() => {
+        if (this.mergeCheckStops.get(task.id) === controller) this.mergeCheckStops.delete(task.id)
+      })
   }
 
   private readonly mergeCheckStops = new Map<string, AbortController>()
@@ -407,12 +412,17 @@ export class Work extends Service {
   /** What a merge reports while waiting, running checks, or retrying. */
   private mergeOptions(task: Task, controller: AbortController): MergeOptions {
     const about = { taskId: task.id, taskCode: task.code, projectId: task.projectId }
+    const showNotice = (reviewNotice: string): void => {
+      const current = this.ctx.projects.task(task.id)
+      if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { reviewNotice })
+    }
     return {
       checkTurn: {
         code: task.code ?? task.id, signal: controller.signal, log: this.ctx.get('log'), fields: about,
-        waiting: code => { this.ctx.projects.record(task.id, { reviewNotice: `Waiting for checks on ${code}` }) },
-        ready: () => { this.ctx.projects.record(task.id, { reviewNotice: 'Running merge checks' }) },
+        waiting: code => showNotice(`Waiting for checks on ${code}`),
+        ready: () => showNotice('Running merge checks'),
       },
+      waitingToRetry: showNotice,
       retried: (reason, attempt) => this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } }),
       failed: checks => {
         const output = checks.map(check => `${check.label}${check.command === undefined ? '' : ` (${check.command})`}\n${(check.note ?? '').slice(-2_000)}`).join('\n\n').slice(-4_000)
@@ -623,7 +633,13 @@ export class Work extends Service {
         const notice = await this.inMergeLine(task, options => mergeReviewedTask(temporary, project, task, review, this.ctx.nodes.self().id, this.github, () => {
           const fresh = this.ctx.projects.task(taskId)
           return fresh?.approvedHead === request.head && fresh.dispatchState === 'awaiting_merge' && fresh.pr === request.pr && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging' && JSON.stringify(this.ctx.projects.project(project.id)?.merger) === JSON.stringify(project.merger)
-        }, request.head, options))
+        }, request.head, {
+          ...options,
+          waitingToRetry: reason => {
+            this.ctx.projects.recordMerge(task, { ...request, state: 'merging', reason }, by)
+            options.waitingToRetry?.(reason)
+          },
+        }))
         this.ctx.get('projectChat')?.manualMerge(task, notice)
         const merged = notice.startsWith('Merged by') || notice === 'Already merged'
         this.ctx.projects.recordMerge(task, { ...request, state: merged ? 'merged' : 'blocked', reason: merged ? '' : notice.replace('Waiting for you: ', ''), ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automatic ? ' after your approval' : ' after you clicked Merge'}` } : {}) }, by)
@@ -645,7 +661,7 @@ export class Work extends Service {
       }
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
-      const permanentBlock = old?.state === 'blocked' && /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch)/.test(old.reason)
+      const permanentBlock = old?.state === 'blocked' && /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
       if (old?.state === 'ready' && !sameHead && task.approvedHead === pr.head.sha) {
         this.ctx.projects.recordMerge(task, { ...old, state: 'blocked', reason: 'The pull request changed after you looked at it' }, LOOKING)

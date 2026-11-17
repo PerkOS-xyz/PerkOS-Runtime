@@ -6,11 +6,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { git } from '../src/main/core/git'
 import { runShell } from '../src/main/core/shell'
+import { mergeReviewedTask } from '../src/main/core/reviewer-merge'
+import { reviewExit } from '../src/shared/review-exits'
+import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 
-vi.mock('../src/main/core/git', () => ({ git: vi.fn() }))
+vi.mock('../src/main/core/git', () => ({ git: vi.fn(), hostGithub: vi.fn() }))
 vi.mock('../src/main/core/shell', () => ({ runShell: vi.fn() }))
 vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof import('node:fs')>(), existsSync: vi.fn(() => false) }))
-afterEach(() => vi.resetAllMocks())
+vi.mock('../src/main/core/worktree-setup', () => ({ runWorktreeSetup: vi.fn(async () => 'ready') }))
+afterEach(() => { vi.useRealTimers(); vi.resetAllMocks() })
 
 function setup(output: string, changed = '', added = '') {
   vi.mocked(git).mockImplementation(async (_folder, args) => ({ code: 0, stderr: '', stdout:
@@ -140,4 +144,68 @@ it.each(['vitest run', 'node custom-tests.cjs'])('checks npm script support befo
     expect(runShell).toHaveBeenCalledTimes(script === 'vitest run' ? 2 : 1)
     if (script === 'vitest run') expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npm test -- './tests/quiet.test.ts'" }))
   } finally { rmSync(folder, { recursive: true, force: true }) }
+})
+
+it('uses the explicit base in a detached worktree for retries and proof', async () => {
+  setup('FAIL tests/quiet.test.ts\nTest Files 1 failed', 'tests/own.test.ts\0')
+  vi.mocked(existsSync).mockReturnValue(true)
+  vi.mocked(runShell)
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/quiet.test.ts (1 test)' })
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/own.test.ts (2 tests)' })
+  const proof = await runChecks({ folder: '/detached', base: 'merge-base-sha', full: true, checks: [{ label: 'Tests', command: 'npx vitest run' }] })
+  expect(proof[0]).toMatchObject({ status: 'passed', note: expect.stringContaining("Task's own test files: tests/own.test.ts (2 passed)") })
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: "npx vitest run './tests/quiet.test.ts'" }))
+  expect(vi.mocked(git).mock.calls.map(([, args]) => args)).toEqual([
+    ['diff', '--no-renames', '--name-only', '-z', 'merge-base-sha'], ['ls-files', '--others', '--exclude-standard', '-z'],
+    ['diff', '--no-renames', '--name-only', '-z', 'merge-base-sha'], ['ls-files', '--others', '--exclude-standard', '-z'],
+  ])
+})
+
+function failingMerge(file: string) {
+  const project = { access: 'full', review: 'reviewer' } as Project
+  const task = { id: 'task', ownerNode: 'owner', agentId: 'builder', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', reviewTree: 'tree' } as Task
+  const review = { state: 'approved', finishedAt: 1, agentId: 'reviewer' } as ReviewRecord
+  const stillApproved = vi.fn(() => review.state === 'approved')
+  const github = vi.fn(async ([, route]: string[]) => route?.endsWith('/pulls/1')
+    ? JSON.stringify({ number: 1, state: 'open', head: { ref: 'task', sha: 'head', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+    : '{"default_branch":"main"}')
+  vi.mocked(git).mockImplementation(async (_folder, args) => {
+    let stdout = ''
+    if (args[0] === 'rev-parse') stdout = args[1] === 'HEAD' ? 'head' : args[1] === 'head^{tree}' ? 'tree' : 'base'
+    if (args[0] === 'merge-base') stdout = 'base'
+    if (args[0] === 'show' && args[1] === 'base:perkos.json') stdout = '{"checks":[{"label":"Tests","command":"npx vitest run"}]}'
+    if (args[0] === 'diff' && args.includes('--name-only')) stdout = 'tests/own.test.ts\0'
+    return { code: 0, stderr: '', stdout }
+  })
+  vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output: `FAIL ${file}\nTest Files 1 failed` })
+  return { project, task, review, stillApproved, github }
+}
+
+it('keeps an untouched-only merge failure approved and away from repair, with one delayed retry', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const { project, task, review, stillApproved, github } = failingMerge('tests/quiet.test.ts')
+  const notice = 'Merge checks failed in tests this task did not change: tests/quiet.test.ts'
+  let waiting!: (value: string) => void
+  const scheduled = new Promise<string>(resolve => { waiting = resolve })
+  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting })
+  expect(await scheduled).toBe(`${notice}. Retrying in 10 minutes.`)
+  expect(reviewExit(`${notice}. Retrying in 10 minutes.`).kind).toBe('none')
+  expect(review.state).toBe('approved')
+  expect(runShell).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(599_999)
+  expect(runShell).toHaveBeenCalledTimes(2)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await merge).toBe(notice)
+  expect(reviewExit(notice).kind).toBe('none')
+  expect(review.state).toBe('approved')
+  expect(runShell).toHaveBeenCalledTimes(4)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('routes a merge failure in a changed file to repair', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('tests/own.test.ts')
+  const waitingToRetry = vi.fn()
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
+  expect(reviewExit(notice).kind).toBe('send back')
+  expect(waitingToRetry).not.toHaveBeenCalled()
 })
