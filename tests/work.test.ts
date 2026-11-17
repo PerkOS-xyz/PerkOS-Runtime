@@ -538,6 +538,7 @@ describe('agents working their tasks', () => {
 
   it('gives an agent one task at a time, and sends work back with the note and the last attempt', async () => {
     const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
     const { task } = setup(ctx)
     let release: () => void = () => undefined
     const prompts: string[] = []
@@ -559,6 +560,7 @@ describe('agents working their tasks', () => {
 
     expect(() => ctx.work.sendBack(first.id, '  ')).toThrow('Say what to change')
     ctx.work.sendBack(first.id, 'Add prices.')
+    expect(ctx.log.query({ eventPrefix: 'task.sent_back' }).at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
     await until(() => prompts.length === 3)
     expect(prompts[2]).toContain('this note: Add prices.')
     expect(prompts[2]).toContain('Your last attempt:\nattempt 1')

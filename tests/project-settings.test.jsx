@@ -31,9 +31,13 @@ async function change(element, value, blur = false) {
 async function click(text) { await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === text).click()) }
 
 it('exports the project audit and reports a saved file', async () => {
-  api.exportAudit = vi.fn().mockResolvedValue(true)
+  let finishSave
+  const saved = new Promise(resolve => { finishSave = resolve })
+  api.exportAudit = vi.fn().mockReturnValue(saved)
   await render()
   await click('Export audit trail')
+  expect(container.textContent).not.toContain('Audit trail saved.')
+  await act(async () => { finishSave(true); await saved })
   expect(api.exportAudit).toHaveBeenCalledWith('p')
   expect(container.textContent).toContain('Audit trail saved.')
 })

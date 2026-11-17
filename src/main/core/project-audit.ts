@@ -47,9 +47,7 @@ export function projectAudit(ctx: Context, projectId: string) {
       const entry: Entry = { at: line.ts, event, source: 'journal', computer: line.nodeId, by: line.by }
       if (event === 'merged') { entry.mergedAt = data['mergedAt'] ?? null; entry.mergedBy = data['mergedBy'] ?? null }
       if (event === 'sent back') {
-        const feedback = history.filter(op => op.field === 'feedback' && op.at <= line.ts && typeof op.value === 'string').sort((a, b) => a.at.localeCompare(b.at)).at(-1)
-        entry.note = typeof feedback?.value === 'string' ? feedback.value.slice(0, 200) : null
-        if (feedback) entry.noteSource = 'board history'
+        entry.note = typeof data['note'] === 'string' ? data['note'].slice(0, 200) : null
       }
       entries.push(entry)
     }

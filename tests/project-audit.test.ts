@@ -1,12 +1,13 @@
 import { expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { projectAudit } from '../src/main/core/project-audit'
+import type { LogEntry } from '../src/main/core/log'
 import { createApi } from '../src/main/api'
 
 function fixture() {
   const at = (n: number) => new Date(n * 1000).toISOString()
   const ops = ['createdAt', 'status', 'status', 'dispatchState', 'pr', 'status'].map((field, i) => ({ node: 'local', seq: i + 1, entity: 'task', entityId: 't', field, value: [1000, 'In progress', 'Review', 'awaiting_merge', 'https://example/pr/1', 'Done'][i], at: at(i + 1) }))
-  const entries = [
+  const entries: Partial<LogEntry>[] = [
     { ts: at(4), event: 'task.approved', by: 'person:Original Device' },
     { ts: at(5), event: 'task.pr_merged', by: null, data: { mergedAt: at(5), mergedBy: 'OriginalAccount', secret: 'excluded' } },
     { ts: at(6), event: 'task.done', by: 'node:original:person' },
@@ -22,7 +23,7 @@ function fixture() {
     oplog: { since: (_scope: string, vector: Record<string, number>) => vector.local ? [] : ops },
     get: (key: string) => key === 'log' ? log : undefined,
   } as unknown as Context
-  return { ctx, at }
+  return { ctx, at, entries, ops }
 }
 
 it('exports ordered task history, both complete review attempts, exact actors and source provenance', () => {
@@ -63,6 +64,24 @@ it('reads every page of board history', () => {
 it('refuses export outside the app window before accessing project data or saving', async () => {
   const saveAudit = vi.fn()
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveAudit })
-  expect(() => handlers['projects.exportAudit']!('p')).toThrow()
+  await expect(Promise.resolve().then(() => handlers['projects.exportAudit']!('p'))).rejects.toThrow('Do this in PerkOS Runtime')
   expect(saveAudit).not.toHaveBeenCalled()
+})
+
+it('keeps sent-back notes from their own journal events and includes stopped events', () => {
+  const { ctx, at, entries, ops } = fixture()
+  const note = 'Event note '.repeat(30)
+  ops.push({ node: 'local', seq: 7, entity: 'task', entityId: 't', field: 'feedback', value: 'Unrelated board feedback', at: at(6) })
+  entries.push(
+    { ts: at(7), event: 'task.sent_back', by: 'person:Exact actor', data: { note }, projectId: 'p', taskId: 't', nodeId: 'local' },
+    { ts: at(8), event: 'task.stopped', by: 'node:Exact computer', projectId: 'p', taskId: 't', nodeId: 'local' },
+    { ts: at(9), event: 'task.sent_back', by: null, projectId: 'p', taskId: 't', nodeId: 'local' },
+  )
+  const exported = projectAudit(ctx, 'p').tasks[0]!.entries
+  expect(exported.slice(-3)).toEqual([
+    { at: at(7), event: 'sent back', source: 'journal', computer: 'local', by: 'person:Exact actor', note: note.slice(0, 200) },
+    { at: at(8), event: 'stopped', source: 'journal', computer: 'local', by: 'node:Exact computer' },
+    { at: at(9), event: 'sent back', source: 'journal', computer: 'local', by: null, note: null },
+  ])
+  expect(exported.at(-3)?.note).toHaveLength(200)
 })
