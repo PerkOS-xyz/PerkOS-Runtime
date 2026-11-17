@@ -107,7 +107,8 @@ export class Engine extends Service {
    * @returns how it ended and the tools it used.
    */
   async turn(turn: EngineTurn): Promise<{ outcome: TurnOutcome; tools: ToolView[] }> {
-    if (this.ctx.get('nodes')?.updater?.updating) throw new Error('This computer is updating. Try again after it restarts.')
+    // Only an update being installed stops a turn: while one only waits, queued work and chats still run.
+    if (this.ctx.get('nodes')?.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
     const runtime = turn.runtime
     if (runtime.route === undefined || runtime.chatOnly === true) throw new Error('This agent\'s model cannot work in a folder yet.')
     let route = await runtime.route(turn.model)

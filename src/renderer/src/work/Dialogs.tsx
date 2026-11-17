@@ -269,7 +269,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
   const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   // A run on a linked computer: its state comes with the board.
-  const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working') ? task.dispatchState : undefined
+  const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
   // Approved work that is a pull request now, waiting for the person to merge it.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
@@ -402,7 +402,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="work-box" data-live="true">
                   <div className="work-head">
                     {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
-                    <span>{away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
+                    <span>{away === 'after_update' ? 'Starts after the update' : away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
                     <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
                   </div>
                 </div>
