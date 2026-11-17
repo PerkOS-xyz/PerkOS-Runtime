@@ -346,6 +346,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
           <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
         </div>
+        {task?.splitFrom !== undefined && (
+          <div className="field">
+            <strong>Part of {task.splitFrom.name}</strong>
+            <p style={{ whiteSpace: 'pre-wrap' }}>{task.splitFrom.prompt}</p>
+          </div>
+        )}
         <div className="field">
           <label htmlFor="task-agent">Agent</label>
           <div className="task-agent">
