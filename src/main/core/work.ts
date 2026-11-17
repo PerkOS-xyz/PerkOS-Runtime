@@ -1,4 +1,5 @@
 import { checkLine } from './check-line'
+import { waitingFor } from '../../shared/tasks'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
  * planning them. A started task goes to In progress, its agent works on it
@@ -425,6 +426,12 @@ export class Work extends Service {
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+    const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(taskId) ?? []
+    if (waits.length > 0) {
+      this.ctx.projects.record(taskId, { status: 'Backlog' })
+      const names = waits.map(parent => parent.code ?? parent.name).join(', ')
+      throw new Error(`Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`)
+    }
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     this.ctx.projects.record(taskId, { startedBy: by === undefined ? null : initiatorText(by), status: 'In progress', error: null, dispatchState: 'queued', reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null })
     this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), ...(by === undefined ? {} : { by }) })
