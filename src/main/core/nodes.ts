@@ -699,6 +699,7 @@ export class Nodes extends Service {
       },
     }, {
       ...this.config.link,
+      positionFile: join(this.folder(nodeId), 'position.json'),
       // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
       // in by the account asks for it.
       prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),
