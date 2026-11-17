@@ -80,7 +80,7 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
       const exit = reviewExit(notice)
       const automaticKey = `merge:${task.id}:${notice}`
       if ((exit.kind === 'person' || (exit.kind !== 'none' && !sparky)) && (hub || task.ownerNode === self) && told.first(automaticKey, seeding)) {
-        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky).slice(0, 240) })
+        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240) })
       }
       continue
     }

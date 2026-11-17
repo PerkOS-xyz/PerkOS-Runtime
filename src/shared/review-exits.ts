@@ -1,3 +1,5 @@
+import type { TaskRepair } from './contract'
+
 /**
  * Every notice a task in Review can show, and its way out. Sparky reads this
  * table to move stuck work on its own; a notice that matches nothing goes to
@@ -23,6 +25,8 @@ export interface ReviewExit {
   reason: string
   /** For a send back: what the builder is asked to do. */
   note?: string
+  /** Delay before repair acts; defaults to 15 minutes. */
+  waitMs?: number
 }
 
 interface Rule extends ReviewExit { match: RegExp }
@@ -31,6 +35,15 @@ interface Rule extends ReviewExit { match: RegExp }
 export function mergeMainNote(files: readonly string[] = []): string {
   return `Merge the latest main into this branch yourself: run \`git fetch origin main\` and \`git merge origin/main\` in this folder, resolve the conflicts${files.length === 0 ? '' : ` in ${files.join(', ')}`} without changing behavior, run the tests, and commit the merge. Do not copy files from main and do not leave changes uncommitted.`
 }
+
+export const REPAIR_PER_TASK = 2
+
+/** Whether automatic repair has tries left for this task. */
+export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>): boolean {
+  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK
+}
+
+export const REVIEW_EXIT_WAIT_MS = 15 * 60_000
 
 const REBASE = mergeMainNote()
 
@@ -66,7 +79,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
-  { match: /The pull request has conflicts|conflict with the default branch|^Needs a manual merge on GitHub: the pull request has conflicts/i, kind: 'send back', reason: 'the pull request has conflicts', note: REBASE },
+  { match: /The pull request has conflicts|conflicts? with the default branch|^Needs a manual merge on GitHub: the pull request has conflicts/i, kind: 'send back', reason: 'the pull request has conflicts', waitMs: 0, note: REBASE },
   { match: /checks changed tracked files/, kind: 'send back', reason: 'the checks changed tracked files', note: 'The project checks changed tracked files. Commit what they generate, or fix the check, without changing behavior.' },
   { match: /^Waiting for you: checks: (?!no project checks|dependency setup)/, kind: 'send back', reason: 'checks failed', note: 'These checks failed before the merge. Fix them without changing behavior.' },
   // Only the person.
@@ -89,7 +102,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   // Failed checks name which ones failed, so the builder knows where to look.
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
   const note = rule.note === undefined ? undefined : checks !== undefined && rule.reason === 'checks failed' ? `${rule.note} Failed: ${checks}.` : rule.note
-  return { kind: rule.kind, reason: rule.reason, ...(note === undefined ? {} : { note }) }
+  return { kind: rule.kind, reason: rule.reason, ...(rule.waitMs === undefined ? {} : { waitMs: rule.waitMs }), ...(note === undefined ? {} : { note }) }
 }
 
 /** What the app does next for each way out, as the card says it. */
@@ -126,11 +139,12 @@ function sentenceCase(text: string): string {
  * @param notice - the task's review notice.
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
-export function noticeLine(notice: string, sparky = true): string {
+export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>): string {
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
+  sparky = canRepairTask(sparky, repair)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
   if (exit.kind === 'person') {
@@ -141,6 +155,9 @@ export function noticeLine(notice: string, sparky = true): string {
     return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
   }
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
+  if (exit.reason === 'the pull request has conflicts') return sparky
+    ? 'Its pull request conflicts with main. Sparky brings the latest main next.'
+    : notice.startsWith('Needs a manual merge on GitHub:') ? notice : `Needs a manual merge on GitHub: ${exit.reason}`
   const cause = checks === undefined ? sentenceCase(exit.reason) : `Checks failed before the merge: ${checks}`
   return `${cause}. ${sparky ? NEXT[exit.kind] : 'Needs you: review it yourself or send it back.'}`
 }

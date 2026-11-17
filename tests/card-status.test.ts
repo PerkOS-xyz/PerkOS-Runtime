@@ -7,7 +7,7 @@ it('says the cause in plain words and what the app does next', () => {
   expect(noticeLine('Reviewer timed out.')).toBe('The reviewer timed out. Sparky tries again by itself.')
   expect(noticeLine('Waiting for you: default branch changed during checks')).toBe('The work changed during the review. Sparky tries again by itself.')
   expect(noticeLine('Waiting for you: diff too large for grok')).toBe('The diff was too large for the reviewer. Sparky asks another reviewer.')
-  expect(noticeLine('Waiting for you: The pull request has conflicts')).toBe('The pull request has conflicts. Sparky sends it back to its builder.')
+  expect(noticeLine('Waiting for you: The pull request has conflicts')).toBe('Its pull request conflicts with main. Sparky brings the latest main next.')
   // Failed checks keep their names.
   expect(noticeLine('Waiting for you: checks: Tests, Typecheck')).toBe('Checks failed before the merge: Tests, Typecheck. Sparky sends it back to its builder.')
   expect(noticeLine('No reachable reviewer other than the author. The person needs to review this task.')).toBe('No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.')

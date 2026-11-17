@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { mergeMainNote, resolveConflictsNote, reviewExit, type ReviewExit } from '../../shared/review-exits'
+import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit } from '../../shared/review-exits'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED } from '../../shared/sparky-notes'
@@ -46,13 +46,13 @@ export interface RepairConfig {
 }
 
 /** How long a notice must stand before Sparky acts on it. */
-export const STUCK_MS = 15 * 60_000
+export const STUCK_MS = REVIEW_EXIT_WAIT_MS
 /** How long nobody may be able to review before the person is asked. */
 export const NO_REVIEWER_MS = 2 * 60 * 60_000
 /** How long a parent may be stuck before its child asks to drop the wait. */
 export const PARENT_STUCK_MS = 2 * 60 * 60_000
 /** Repairs per task in one app version. */
-export const PER_TASK = 2
+export const PER_TASK = REPAIR_PER_TASK
 /** Repairs per project in a day. */
 export const PER_DAY = 20
 const DAY = 24 * 60 * 60_000
@@ -148,7 +148,7 @@ export class Repair extends Service {
       if (now - since < NO_REVIEWER_MS) return
       return this.askPerson(task, repair, signature, `Has had no reviewer for ${hours(now - since)}`, undefined, 'Add a reviewer agent that can review, change what a reviewer runs on, or link a computer that has one.')
     }
-    if (now - since < STUCK_MS) return
+    if (now - since < (exit.waitMs ?? STUCK_MS)) return
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
       return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
     }
@@ -156,8 +156,8 @@ export class Repair extends Service {
     if (prState === 'MERGED' || prState === 'CLOSED') return
     // Sending work back already waits until GitHub confirms the PR is open.
     if (exit.kind === 'send back' && prState !== 'OPEN') return
-    if (repair.count >= PER_TASK || budget.today >= PER_DAY) {
-      const why = repair.count >= PER_TASK ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
+    if (!canRepairTask(true, repair) || budget.today >= PER_DAY) {
+      const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`)
     }
     if (this.act(project, task, exit as ReviewExit & { kind: 'retry' | 'another reviewer' | 'send back' }, repair, signature, now)) budget.today += 1

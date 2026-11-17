@@ -258,7 +258,7 @@ it('asks the builder only to resolve the files when the app left the merge open 
   ctx.projects.record(task.id, { worktree: '/fake', pushRepo: 'owner/repo', branch: 'task' })
   vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue({ kind: 'conflicts', files: ['src/app.ts'], kept: true })
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
-  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1)
+  stuck(ctx, task.id, 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch', 0)
   await ctx.repair.pass()
   await expect.poll(() => sendBack.mock.calls.length).toBe(1)
   const note = sendBack.mock.calls[0]![1]
@@ -413,4 +413,39 @@ it.each(['conflicts', 'failed'] as const)('checks again after merging main retur
   await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Done')
   expect(sendBack).not.toHaveBeenCalled()
   expect(asked).toHaveLength(0)
+})
+
+it('waits 15 minutes for another send back notice', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  stuck(ctx, task.id, 'Waiting for you: checks: Tests', STUCK_MS - 60_000)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000)
+  await ctx.repair.pass()
+  expect(sendBack).toHaveBeenCalledOnce()
+})
+it('does not touch a fresh notice that needs the person', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate')
+  stuck(ctx, task.id, 'Needs a manual merge on GitHub: changes package.json (a sensitive path)', 0)
+  const before = ctx.projects.task(task.id)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(bring).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)).toEqual(before)
+})
+
+it('asks the person immediately when a conflict has exhausted the repair tries', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const version = ctx.nodes.self().version ?? 'unknown'
+  ctx.projects.record(task.id, { repair: { version, count: 2, done: [], times: [], note: '' } })
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  const bring = vi.spyOn(ctx.work, 'bringUpToDate')
+  stuck(ctx, task.id, 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch', 0)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(bring).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)[0]?.detail).toContain('Sparky already moved it 2 times')
 })
