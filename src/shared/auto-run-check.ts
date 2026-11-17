@@ -30,7 +30,7 @@ type CheckTask = Pick<Task, 'id' | 'name' | 'status' | 'agentId' | 'ownerNode' |
 
 /** What an agent's sandbox does not let it do, as tasks tend to ask for it, and what to ask for instead. */
 const BEYOND_AN_AGENT: ReadonlyArray<{ what: string; match: RegExp; instead: string }> = [
-  { what: 'git commands', match: /\bgit (merge|rebase|push|pull|fetch|commit)\b/i, instead: 'The app commits, pushes and merges the work itself: ask only for the change.' },
+  { what: 'git commands', match: /\b(?:git\s+(?:merge|rebase|push|pull|fetch|commit)\b|gh\s+pr\b)/i, instead: 'The app commits, pushes and merges the work itself: ask only for the change.' },
   { what: 'a deploy', match: /\b(re)?deploy(ed|s|ing|ment)?\b/i, instead: 'A deploy is yours to do: ask for the change, and deploy once it is merged.' },
   { what: 'a look at the running app', match: /\b(screenshots?|screen captures?|visual(ly)? (inspection|confirm\w*|check)|by eye|look at the app)\b/i, instead: 'An agent cannot open the app or take a screenshot: ask for the change and a test, and look at it yourself.' },
 ]

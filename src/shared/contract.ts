@@ -251,6 +251,8 @@ export interface Task {
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
+  /** The original task when this task continues as its first part. */
+  splitFrom?: { name: string; prompt: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
