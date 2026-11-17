@@ -557,7 +557,34 @@ export async function gitPush(folder: string, destination?: { github: string; br
 }
 
 /** What bringing a task branch up to date with its base did. */
-export type MergeBaseResult = { kind: 'current' | 'merged' | 'dirty' } | { kind: 'conflicts'; files: string[]; kept?: true }
+export type MergeBaseResult = { kind: 'current' | 'merged' } | { kind: 'dirty'; reason?: string } | { kind: 'conflicts'; files: string[]; kept?: true }
+
+/** Record unfinished work locally, restoring the index if recording fails. */
+export async function gitRecordTaskWork(folder: string, branch: string): Promise<void> {
+  const status = await gitStatus(folder)
+  if (!status.repo || status.branch !== branch || status.branch === status.base) throw new Error('The folder is not on the task’s own branch')
+  if (status.files.length === 0) return
+  const where = await git(folder, ['rev-parse', '--git-path', 'index'])
+  if (where.code !== 0) throw failure(where, 'Git could not find the task index.')
+  const index = resolve(folder, where.stdout.trim())
+  const before = await readFile(index).catch(error => { if (error.code === 'ENOENT') return undefined; throw error })
+  try {
+    await gitCommit(folder, 'Record unfinished task work before updating main')
+  } catch (error) {
+    if (before === undefined) await rm(index, { force: true })
+    else await writeFile(index, before)
+    throw error
+  }
+}
+
+export function mergeBaseMessage(result: MergeBaseResult): string {
+  switch (result.kind) {
+    case 'current': return 'Already had the latest main.'
+    case 'merged': return 'Brought the latest main.'
+    case 'dirty': return `Left as it was: ${result.reason ?? 'the folder has unrecorded work'}.`
+    case 'conflicts': return result.kept ? `Conflicts in ${result.files.length} files left for the builder.` : `Conflicts in ${result.files.length} files, undone.`
+  }
+}
 
 /**
  * Bring a task's branch up to date with its base by merging the latest base into it. A merge, not a rebase: the
