@@ -77,6 +77,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     try {
       return await mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options)
     } catch (error) {
+      if (options.checkTurn?.signal?.aborted) return 'Merge stopped by the person.'
       const reason = error instanceof Error ? error.message : String(error)
       const passing = PASSING.find(each => each.match.test(reason))
       if (passing === undefined || attempt >= limit || (passing.once === true && checksTried)) {
@@ -100,6 +101,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
   }
   let temporary: string | undefined
   try {
+    options.checkTurn?.signal?.throwIfAborted()
     if (!acceptedHead && task.ownerNode !== nodeId) wait('only the owner computer may merge')
     if ((!acceptedHead && review.state !== 'approved') || review.finishedAt === undefined) wait('reviewer approval missing')
     if (!acceptedHead && project.review !== 'reviewer') wait('person review required')
@@ -160,6 +162,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
       return runChecks({ folder: temporary!, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal })
     })
+    options.checkTurn?.signal?.throwIfAborted()
     const failed = checks.filter(check => check.status !== 'passed')
     if (failed.length > 0) {
       options.failed?.(failed)
@@ -172,6 +175,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
     if (!stillApproved()) wait('task or project changed during checks')
     if (await command(['rev-parse', 'HEAD']) !== head) wait('task branch changed during checks')
     if (current.object.sha !== base) wait('default branch changed during checks')
+    options.checkTurn?.signal?.throwIfAborted()
     const result = JSON.parse(await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]))
     if (result.merged !== true) wait('GitHub refused the merge')
     return `Merged by PerkOS Runtime after ${review.agentName}'s review`
