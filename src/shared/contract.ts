@@ -734,6 +734,13 @@ export interface BuiltinModelView {
   unavailable?: 'memory' | 'system'
 }
 
+/** A model advertised by a runtime’s CLI. */
+export interface RuntimeModel {
+  slug: string
+  displayName: string
+  contextWindow: number
+}
+
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
   /** Agents on this runtime can work in a folder with tools. */
@@ -754,7 +761,8 @@ export interface RuntimeStatus {
   /** One sentence a person can act on. */
   detail: string
   models: string[]
-  /** The model new bots on this runtime use. */
+  modelCatalog?: RuntimeModel[]
+  /** The runtime’s advertised default model. */
   defaultModel: string
   actions: RuntimeAction[]
   progress?: { label: string; percent?: number }

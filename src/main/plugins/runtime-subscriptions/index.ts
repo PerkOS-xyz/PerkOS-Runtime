@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ApprovalView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import type { ApprovalView, RuntimeAction, RuntimeModel, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
 import { computerName } from '../../core/computer'
 import { describeTool } from '../../engine/tools'
@@ -32,6 +32,7 @@ export interface Config {
   openUrl?: (url: string) => void
 }
 
+const MODEL_CATALOG_INTERVAL_MS = 6 * 60 * 60_000
 /** How long a sign-in check is reused, since each one starts the vendor's CLI. */
 const ACCOUNT_TTL_MS = 30_000
 /** How long a signed-out check stands before it is read again. */
@@ -190,6 +191,9 @@ class SubscriptionRuntime implements BotRuntime {
   readonly id: string
   readonly worksInFolders: boolean
   private cached: { at: number; account: Account } | undefined
+  private modelCatalog: RuntimeModel[] = []
+  private catalogReading: Promise<void> | undefined
+  private catalogTimer: NodeJS.Timeout | undefined
   private accountReading: Promise<Account> | undefined
   /** How many times the person moved the agents between their own sign-in and a separate one. */
   private switched = 0
@@ -273,7 +277,36 @@ class SubscriptionRuntime implements BotRuntime {
       : [{ id: 'own-home', label: 'Separate sign-in for agents' }]
   }
 
+  start(): void {
+    if (this.vendor.modelCatalog === undefined) return
+    void this.refreshCatalog()
+    this.catalogTimer = setInterval(() => {
+      void this.refreshCatalog().then(this.onChange)
+    }, MODEL_CATALOG_INTERVAL_MS).unref()
+  }
+
+  private async refreshCatalog(): Promise<void> {
+    if (this.catalogReading !== undefined) return this.catalogReading
+    const read = this.vendor.modelCatalog
+    if (read === undefined) return
+    const round = this.switched
+    const reading = (async () => {
+      let catalog: RuntimeModel[] = []
+      try {
+        const binary = findCli(this.vendor.binary)
+        if (binary !== undefined) catalog = await read(binary, this.env())
+      } catch { /* The catalog is optional, even when the sign-in works. */ }
+      if (this.switched === round) this.modelCatalog = catalog
+    })()
+    this.catalogReading = reading
+    try { await reading } finally {
+      if (this.catalogReading === reading) this.catalogReading = undefined
+    }
+  }
+
   contextWindow(model: string): number | undefined {
+    const listed = this.modelCatalog.find(entry => entry.slug === model)
+    if (listed !== undefined) return listed.contextWindow
     const windows = this.vendor.contextWindows
     return windows !== undefined && Object.hasOwn(windows, model) ? windows[model] : undefined
   }
@@ -291,11 +324,11 @@ class SubscriptionRuntime implements BotRuntime {
         return account
       }
       try {
-        let account = await this.vendor.account(binary, this.env())
+        let account = await this.vendor.account(binary, this.env(), false)
         if (previous?.signedIn && !account.signedIn) {
           for (let retry = 0; retry < 2 && !account.signedIn && round === this.switched; retry++) {
             await new Promise(resolve => setTimeout(resolve, 2_000))
-            account = await this.vendor.account(binary, this.env())
+            account = await this.vendor.account(binary, this.env(), false)
           }
         }
         return keep(account)
@@ -322,8 +355,15 @@ class SubscriptionRuntime implements BotRuntime {
   /** What the subscription's card in Settings shows. */
   private async card(): Promise<RuntimeStatus> {
     const { vendor } = this
-    const base = { id: vendor.id, label: vendor.label, where: vendor.where, local: false, subscription: true, models: [] as string[], defaultModel: '' }
+    await this.catalogReading
     const binary = findCli(vendor.binary)
+    const catalog = binary === undefined ? [] : this.modelCatalog
+    const base = {
+      id: vendor.id, label: vendor.label, where: vendor.where, local: false, subscription: true,
+      models: catalog.map(model => model.slug), defaultModel: catalog[0]?.slug ?? '',
+      ...(catalog.length === 0 ? {} : { modelCatalog: catalog }),
+    }
+    const check = vendor.modelCatalog === undefined ? [] : [{ id: 'check', label: 'Check again' }]
     if (binary === undefined) {
       const actions: RuntimeAction[] = [
         { id: 'check', label: 'Check again' },
@@ -347,7 +387,7 @@ class SubscriptionRuntime implements BotRuntime {
     const resting = this.resting()
     if (resting !== undefined) {
       // Not ready: work that would start here waits, and starts by itself when the limit is over.
-      return { ...base, state: 'busy', detail: resting, cooling: [{ label: vendor.label, until: this.limited?.until ?? 0, reason: 'usage limit reached' }], actions: [{ id: 'test', label: 'Test connection' }] }
+      return { ...base, state: 'busy', detail: resting, cooling: [{ label: vendor.label, until: this.limited?.until ?? 0, reason: 'usage limit reached' }], actions: [{ id: 'test', label: 'Test connection' }, ...check] }
     }
     if (this.testing) return { ...base, state: 'busy', detail: `Testing ${vendor.label}: asking it for a one-word answer…`, actions: [] }
     const account = await this.account(binary)
@@ -373,7 +413,7 @@ class SubscriptionRuntime implements BotRuntime {
             : `Not connected. Sign in to ${vendor.label} on this computer, then connect it here.`),
         actions: [
           ...(account.signedIn
-            ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }]
+            ? [{ id: 'connect', label: `Connect ${vendor.label}`, primary: true }, { id: 'logout', label: `Sign out of ${vendor.label}` }, ...check]
             : [{ id: 'login', label: 'Sign in', primary: true }, { id: 'check', label: 'Check again' }]),
           ...(own ? this.homeActions() : []),
         ],
@@ -394,7 +434,7 @@ class SubscriptionRuntime implements BotRuntime {
         ...base,
         state: 'needs-setup',
         detail: `${vendor.label} on this computer is signed out: its sign-in was revoked or expired, though it still reads signed in here. Sign in again; your browser opens to finish.`,
-        actions: [{ id: 'login', label: 'Sign in again', primary: true }, { id: 'test', label: 'Test connection' }],
+        actions: [{ id: 'login', label: 'Sign in again', primary: true }, { id: 'test', label: 'Test connection' }, ...check],
       }
     }
     const update = this.outdated !== undefined && vendor.updateArgs !== undefined
@@ -405,11 +445,12 @@ class SubscriptionRuntime implements BotRuntime {
       detail: this.outdated === undefined
         ? `${account.detail} Answers come from your own ${vendor.label}, not this app.${this.connected.own(vendor.id) ? ' Your agents use a sign-in of their own here, apart from yours.' : ''}${tested}`
         : `${account.detail} ${this.outdated}`,
-      models: account.models,
-      defaultModel: account.defaultModel,
+      models: vendor.modelCatalog === undefined ? account.models : base.models,
+      defaultModel: vendor.modelCatalog === undefined ? account.defaultModel : base.defaultModel,
       actions: [
         ...(update ? [{ id: 'update', label: `Update ${vendor.label}`, primary: true }] : []),
         { id: 'test', label: 'Test connection' },
+        ...check,
         ...this.homeActions(),
         { id: 'disconnect', label: 'Disconnect' },
       ],
@@ -418,7 +459,8 @@ class SubscriptionRuntime implements BotRuntime {
 
   async act(actionId: string): Promise<void> {
     if (actionId === 'check') {
-      if (this.cached !== undefined) this.cached.at = 0
+      if (this.cached !== undefined) this.cached.at = -Infinity
+      await this.refreshCatalog()
       return
     }
     if (actionId === 'connect' || actionId === 'reconnect' || actionId === 'disconnect') {
@@ -433,6 +475,8 @@ class SubscriptionRuntime implements BotRuntime {
       // Another sign-in: what was known of the one before says nothing about it, and neither does what is still
       // on its way: a status read, a turn, a sign-in that had begun for the other one.
       this.switched += 1
+      this.modelCatalog = []
+      this.catalogReading = undefined
       this.accountReading = undefined
       const signingIn = this.login
       this.login = undefined
@@ -545,8 +589,9 @@ class SubscriptionRuntime implements BotRuntime {
     }
   }
 
-  /** Stop a sign-in that is still waiting, and the word that a rest is over, when the plugin unloads. */
+  /** Stop scheduled refreshes, rest notices, and pending sign-in when the plugin unloads. */
   stop(): void {
+    clearInterval(this.catalogTimer)
     clearTimeout(this.rested)
     this.login?.kill()
   }
@@ -770,7 +815,10 @@ export function apply(ctx: Context, config: Config): void {
     const runtime = new SubscriptionRuntime(vendor, workspace, () => {
       void ctx.runtimes.refresh()
     }, config.openUrl, connected, join(config.dataDir, 'accounts'), () => ctx.get('nodes')?.self().name ?? computerName())
-    ctx.effect(() => ctx.runtimes.add(runtime))
-    ctx.effect(() => () => runtime.stop())
+    ctx.effect(() => {
+      runtime.start()
+      const remove = ctx.runtimes.add(runtime)
+      return () => { runtime.stop(); remove() }
+    })
   }
 }
