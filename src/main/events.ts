@@ -2,6 +2,7 @@
  * Core events as the `CoreEvent`s every client receives.
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type {} from './milestones'
 import type { CoreEvent } from '../shared/contract'
 import type {} from './core/account'
 import type {} from './core/knowledge'
@@ -39,6 +40,7 @@ export function forOthers(event: CoreEvent): CoreEvent | undefined {
  */
 export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): () => void {
   const disposers = [
+    ctx.on('task/milestone', event => send(event)),
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('account/changed', account => send({ type: 'account', ...(account === undefined ? {} : { account }) })),
     ctx.on('account/waiting', signingIn => send({ type: 'account/waiting', signingIn })),
