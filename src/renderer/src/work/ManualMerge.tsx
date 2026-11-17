@@ -1,8 +1,8 @@
 import type { Task } from '../../../shared/contract'
 import { manualMergeLine } from '../../../shared/review'
 
-export function ManualMerge({ task }: { task: Task }) {
-  const line = manualMergeLine(task)
+export function ManualMerge({ task, sparky = true }: { task: Task; sparky?: boolean }) {
+  const line = manualMergeLine(task, sparky)
   if (!line || !task.pr || task.status === 'Done') return null
   return <div className="merge-approval" role="status" onClick={event => event.stopPropagation()}>
     <span className="board-card-review">{line}</span>

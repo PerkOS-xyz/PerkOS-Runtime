@@ -323,7 +323,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             })}
                             {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
                             {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
-                            <ManualMerge task={task} />
+                            <ManualMerge task={task} sparky={project.selfRepair !== false} />
                             {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
                             {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
                               <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
@@ -375,6 +375,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
           {...(dialog.status === undefined ? {} : { status: dialog.status })}
           tasks={tasks}
           projectId={project.id}
+          sparky={project.selfRepair !== false}
           crews={crews}
           {...(dialog.task === undefined ? {} : { run: work.find(item => item.taskId === dialog.task?.id) })}
           onOpen={task => setDialog({ task })}

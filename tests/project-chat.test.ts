@@ -220,3 +220,16 @@ it('Sparky says it will bring main for a conflicting pull request', async () => 
     expect(ctx.projectChat.history(project.id)[0]?.content).not.toContain('Needs a manual merge on GitHub')
   } finally { await ctx.fiber.dispose() }
 })
+
+it.each([[0, true], [1, true], [2, true], [0, false], [1, false], [2, false]])('announces the actual conflict owner at count %s with Sparky %s', async (count, selfRepair) => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Conflict owner', goal: '' })
+    ctx.projects.setSelfRepair(project.id, selfRepair)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Update' })
+    const original = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
+    ctx.projectChat.manualMerge({ ...task, repair: { version: 'test', count, done: [], times: [], note: '' }, pr: 'https://github.com/a/b/pull/280' }, original)
+    expect(ctx.projectChat.history(project.id)[0]?.content).toContain(selfRepair && count < 2
+      ? 'Its pull request conflicts with main. Sparky brings the latest main next.' : original)
+  } finally { await ctx.fiber.dispose() }
+})

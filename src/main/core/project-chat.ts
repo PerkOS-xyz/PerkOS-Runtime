@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { groupRepeats, projectChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { noticeLine, reviewExit } from '../../shared/review-exits'
+import { manualMergeLine } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type {} from './knowledge'
@@ -229,7 +229,8 @@ export class ProjectChat extends Service {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
     // Once per task and pull request, whichever computer says it first.
     const id = `manual-merge-${createHash('sha256').update(`${task.id}:${task.pr}`).digest('hex').slice(0, 24)}`
-    this.note(task.projectId, `${taskLabel(task)}: ${reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line) : `${line}.`} ${task.pr}`, id)
+    const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId)) ?? line
+    this.note(task.projectId, `${taskLabel(task)}: ${text}${text.endsWith('.') ? '' : '.'} ${task.pr}`, id)
   }
 
   /**

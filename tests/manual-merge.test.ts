@@ -12,7 +12,7 @@ it('opens the task pull request from the shared card and dialog message', () => 
   const component = readFileSync(new URL('../src/renderer/src/work/ManualMerge.tsx', import.meta.url), 'utf8')
   expect(component).toContain('window.perkos.openExternal(task.pr!)')
   for (const file of ['ProjectBoard', 'Dialogs']) {
-    expect(readFileSync(new URL(`../src/renderer/src/work/${file}.tsx`, import.meta.url), 'utf8')).toContain('<ManualMerge task={task} />')
+    expect(readFileSync(new URL(`../src/renderer/src/work/${file}.tsx`, import.meta.url), 'utf8')).toMatch(/<ManualMerge task=\{task\} sparky=\{[^}]+\} \/>/)
   }
 })
 

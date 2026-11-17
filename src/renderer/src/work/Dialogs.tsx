@@ -198,7 +198,8 @@ export function AsksTooMuch({ text }: { text: string }) {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true }: {
+  sparky?: boolean
   onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
@@ -265,7 +266,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   // A task in Review or Done opens on where it stands; a finished one keeps its fields folded under it.
-  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task)
+  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   return (
@@ -427,7 +428,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
         {run === undefined && away === undefined && task?.worktree !== undefined && task.status !== 'Done' && task.result !== undefined && <TaskChanges key={task.id} taskId={task.id} />}
         {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
-        {task && <ManualMerge task={task} />}
+        {task && <ManualMerge task={task} sparky={sparky} />}
         {(inReview || merging !== undefined) && task !== undefined && (note === undefined
           ? merging !== undefined
             ? (

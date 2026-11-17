@@ -73,9 +73,9 @@ export function changedLineCount(diff: string): number {
 }
 
 /** The same refusal line on the board, in the dialog and in project chat. */
-export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice'>): string | undefined {
+export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair'>, sparky = true): string | undefined {
   const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
-  return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line) : line) : undefined
+  return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' && sparky && (task.repair?.count ?? 0) < 2 ? noticeLine(line) : line) : undefined
 }
 
 /**
