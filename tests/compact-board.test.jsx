@@ -52,12 +52,12 @@ it('switches and remembers each project, counts queues, limits Done, opens tasks
   expect(column('In progress').querySelector('header').textContent).toContain('In progress2· 1 working · 1 queued')
   expect(column('Backlog').querySelector('header').textContent).toContain('2· 1 waiting')
   expect(column('Done').querySelectorAll('.board-compact-task')).toHaveLength(10)
-  expect(column('Done').querySelector('.compact-title').textContent).toBe('Done 36')
+  expect(column('Done').querySelector('.compact-title').textContent).toBe('TASK-42 Done 36')
   expect(column('Done').textContent).toContain('Show all 37')
   expect(column('Review').querySelector('[data-needs-you="true"]').textContent).toContain('needs you')
   const rows = column('Backlog').querySelectorAll('.board-compact-task')
-  expect(rows[0].querySelector('.compact-title').title).toBe(task.name)
-  expect(rows[0].querySelector('.compact-status').dataset.priority).toBe('High')
+  expect(rows[0].querySelector('.compact-title').title).toBe(`${task.code} ${task.name}`)
+  expect(rows[0].querySelector('.priority').dataset.priority).toBe('High')
   rows[0].focus()
   await act(async () => rows[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
   expect(document.activeElement).toBe(rows[1])
@@ -76,4 +76,32 @@ it('switches and remembers each project, counts queues, limits Done, opens tasks
   expect(toggle().getAttribute('aria-pressed')).toBe('true')
   await click(toggle())
   expect(host.querySelectorAll('.board-card')).toHaveLength(42)
+})
+
+it('shows a compact task as a small card: title, the full card\'s stage bar, one status line and the footer, without the description', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const checked = { ...task, id: 'checked', code: 'TASK-56', name: 'Reuse the installed dependencies', prompt: 'SECRET DESCRIPTION', status: 'Review', agentId: 'a', agentName: 'Codex Four', reviewNotice: 'Extra notice line', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'reviewing', agentId: 'a', agentName: 'Codex Four' }],pr: 'https://github.com/a/b/pull/305', proof: [{ label: 'Tests', status: 'passed' }, { label: 'Types', status: 'passed' }] }
+  const asked = { ...task, id: 'asked', code: 'TASK-57', status: 'Review' }
+  const tasks = [checked, asked]
+  const crew2 = [...crews, { nodeId: 'other', short: 'Mac mini', agents: [] }]
+  const render = async () => act(async () => root.render(<ProjectBoard project={{ ...project, id: 'compact-card' }} tasks={tasks.map(t => ({ ...t, projectId: 'compact-card' }))} crews={crew2} agents={[]} work={[]} onEdit={() => {}} />))
+  await render()
+  const full = host.querySelector('.board-card')
+  const fullSteps = [...full.querySelectorAll('.board-card-steps *')].map(el => el.textContent)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  const card = host.querySelector('.board-compact-task')
+  expect(card.querySelector('.compact-title').textContent).toBe('TASK-56 Reuse the installed dependencies')
+  expect([...card.querySelectorAll('.board-card-steps *')].map(el => el.textContent)).toEqual(fullSteps)
+  expect(card.textContent).not.toContain('SECRET DESCRIPTION')
+  expect(card.textContent).not.toContain('Extra notice line')
+  expect(card.querySelector('.board-card-pr')).toBeNull()
+  expect(card.querySelectorAll('.board-card-checks, .board-card-waits, .board-card-review, .board-card-done, .board-card-repair, .board-card-live')).toHaveLength(1)
+  expect(card.querySelector('.board-card-checks').textContent).toBe('All 2 checks passed')
+  expect(card.querySelector('.priority').textContent).toBe('High')
+  expect(card.querySelector('.board-card-foot').textContent).toContain('Codex Four')
+  expect(card.querySelector('.board-card-foot').textContent).toContain('Mac')
+  expect(card.dataset.needsYou).toBe('false')
+  expect(host.querySelectorAll('[data-needs-you="true"]')).toHaveLength(1)
 })

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import type { Project, Task, WorkState } from '../../../shared/contract'
 import { canRepairTask, reviewExit } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
@@ -26,17 +27,20 @@ export function compactTaskState(project: Project, task: Task, crews: Crew[], ru
   return { kind: task.status === 'In progress' ? 'queued' : 'ready', label: task.status === 'In progress' ? 'queued' : 'ready' }
 }
 
-export function CompactTask({ task, state, onOpen }: { task: Task; state: { kind: string; label: string }; onOpen: () => void }) {
-  return <button type="button" className="board-compact-task" data-needs-you={state.kind === 'attention'} onClick={onOpen} onKeyDown={event => {
+/** The full card made shorter: one-line title, the stage bar, one status line and the footer, all built by the board. */
+export function CompactTask({ task, needsYou, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
+  const title = task.code ? `${task.code} ${task.name}` : task.name
+  return <div role="button" tabIndex={0} className="board-card board-compact-task" data-needs-you={needsYou} onClick={onOpen} onKeyDown={event => {
+    if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onOpen(); return }
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-    const rows = Array.from(event.currentTarget.closest('ul')!.querySelectorAll<HTMLButtonElement>('.board-compact-task'))
+    const rows = Array.from(event.currentTarget.closest('ul')!.querySelectorAll<HTMLElement>('.board-compact-task'))
     const next = rows[rows.indexOf(event.currentTarget) + (event.key === 'ArrowDown' ? 1 : -1)]
     event.preventDefault()
     next?.focus()
   }}>
-    <i className="compact-status" data-priority={task.priority} aria-label={`${task.priority} priority`} />
-    {task.code && <span className="compact-code">{task.code}</span>}
-    <span className="compact-title" title={task.name}>{task.name}</span>
-    <span className="compact-state" title={state.label}>{state.label}</span>
-  </button>
+    <span className="board-card-name compact-title" title={title}>{title}</span>
+    {steps}
+    {status}
+    {foot}
+  </div>
 }
