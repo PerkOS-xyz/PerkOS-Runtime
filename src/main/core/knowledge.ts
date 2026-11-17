@@ -26,6 +26,8 @@ import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'n
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
 import type {} from './chats'
+import type {} from './db'
+import type { LogFields } from './log'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from './knowledge/note'
 import type { SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -98,15 +100,25 @@ export class Knowledge extends Service {
 
   readonly dir: string
   private watcher: FSWatcher | undefined
+  private fts = false
   private readonly changedPaths = new Set<string>()
   private timer: NodeJS.Timeout | undefined
 
   constructor(ctx: Context, config: KnowledgeConfig) {
     super(ctx, 'knowledge')
     this.dir = config.dir
+    try {
+      ctx.get('db')?.database.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.knowledge_search USING fts5(scope UNINDEXED, path UNINDEXED, title, body)')
+      this.fts = ctx.get('db') !== undefined
+    } catch { /* SQLite builds without FTS5 use word ranking. */ }
+    this.rebuild()
+    ctx.on('knowledge/changed', scope => {
+      if (scope === '*') this.rebuild()
+      else this.refresh(scope)
+    })
     if (existsSync(this.dir)) this.watchFolder()
     // Every agent's own chat reads the global knowledge.
-    ctx.effect(() => ctx.get('chats')?.brief(() => this.brief(GLOBAL_SCOPE, 'What you know across every business (the global knowledge notes):')) ?? (() => undefined))
+    ctx.effect(() => ctx.get('chats')?.brief((_bot, asked) => this.relevant(asked)) ?? (() => undefined))
     ctx.effect(() => () => {
       this.watcher?.close()
       this.watcher = undefined
@@ -591,16 +603,75 @@ export class Knowledge extends Service {
     return `${parts.join('\n').replace(/\n{3,}/g, '\n\n').trim()}\n`
   }
 
-  /**
-   * A scope's notes as a short list an agent reads with its instructions.
-   * @param scopeId - the scope.
-   * @param heading - the line that introduces it.
-   * @returns the list, or empty when the scope has no notes.
-   */
-  brief(scopeId: string, heading: string): string {
+  private rebuild(): void {
+    if (this.fts) this.ctx.get('db')!.database.exec('DELETE FROM temp.knowledge_search')
+    for (const scope of this.located().keys()) this.refresh(scope)
+  }
+
+  private safe(note: KnowledgeNote): boolean {
+    try {
+      return !looksSecret(`${note.title}\n${note.category}\n${readFileSync(join(this.dir, note.path), 'utf8')}`)
+    } catch { return false }
+  }
+
+  private refresh(scope: string): KnowledgeNote[] {
+    let notes: KnowledgeNote[] = []
+    try { notes = this.all(scope).filter(note => this.safe(note)) } catch { /* Removed scope. */ }
+    if (this.fts) {
+      const db = this.ctx.get('db')!.database
+      db.prepare('DELETE FROM temp.knowledge_search WHERE scope = ?').run(scope)
+      const insert = db.prepare('INSERT INTO temp.knowledge_search(scope, path, title, body) VALUES (?, ?, ?, ?)')
+      for (const note of notes) insert.run(scope, note.path, note.title, note.body)
+    }
+    return notes
+  }
+
+  /** Rank safe notes by their text; refresh also supports computers without file watching. */
+  search(scope: string, request: string): KnowledgeNote[] {
+    const notes = this.refresh(scope)
+    const stop = new Set(['a', 'an', 'to', 'of', 'in', 'is', 'it', 'on', 'as', 'at', 'be', 'by', 'or', 'we', 'do', 'the', 'and', 'for', 'with', 'this', 'that', 'what', 'how', 'can', 'you', 'our', 'are', 'from'])
+    const words = [...new Set(request.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(word => !stop.has(word)).slice(0, 64)
+    if (!words.length) return []
+    if (this.fts) {
+      const rows = this.ctx.get('db')!.database.prepare('SELECT path FROM temp.knowledge_search WHERE knowledge_search MATCH ? AND scope = ? ORDER BY bm25(knowledge_search), path LIMIT 4')
+        .all(words.map(word => `"${word}"`).join(' OR '), scope) as Array<{ path: string }>
+      return rows.flatMap(row => notes.filter(note => note.path === row.path))
+    }
+    return notes.map(note => {
+      const tokens = `${note.title} ${note.body}`.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []
+      const terms = new Set(tokens)
+      const matched = words.filter(word => terms.has(word)).length
+      return { note, score: matched + matched / Math.max(1, tokens.length) }
+    }).filter(row => row.score > 0).sort((a, b) => b.score - a.score || a.note.path.localeCompare(b.note.path)).slice(0, 4).map(row => row.note)
+  }
+
+  /** Project matches, global matches, then the remaining familiar lists. */
+  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):'): string {
+    const scopes = [...(projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []),
+      { id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' }]
+    const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request) }))
+    const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => `### ${note.category} · ${note.title}\n${note.body.slice(0, 2400)}`)] : [])
+    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)))).filter(Boolean)
+    return [...bodies, ...remaining].join('\n\n')
+  }
+
+  /** Record only titles whose heading survived the context budget. */
+  journal(text: string, fields: LogFields): void {
+    const lines = text.split('\n')
+    const titles = [...this.located().keys()].flatMap(scope => {
+      try { return this.all(scope).filter(note => this.safe(note)) } catch { return [] }
+    }).filter(note => {
+      const label = `${note.category} · ${note.title}`
+      return lines.some(line => line === `### ${label}` || line === `- ${label}` || line.startsWith(`- ${label}: `))
+    }).map(note => note.title)
+    this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles } })
+  }
+
+  /** The existing short list, excluding matched notes already supplied with text. */
+  brief(scopeId: string, heading: string, excluded = new Set<string>()): string {
     let notes: KnowledgeNoteView[]
     try {
-      notes = this.notes(scopeId)
+      notes = this.all(scopeId).filter(note => !excluded.has(note.id) && this.safe(note))
     } catch {
       return ''
     }
