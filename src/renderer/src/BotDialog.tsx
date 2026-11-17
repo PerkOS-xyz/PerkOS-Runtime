@@ -1,6 +1,7 @@
+import { readTheme } from './theme'
 import { RuntimeModelOptions } from './RuntimeModelOptions'
 import { agentModel } from '../../shared/model'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
@@ -25,7 +26,7 @@ async function readPhoto(file: File): Promise<string> {
     const context = canvas.getContext('2d', { alpha: false })
     if (context === null) throw new Error('This image cannot be read here.')
     const edge = Math.min(bitmap.width, bitmap.height)
-    context.fillStyle = '#15100e'
+    context.fillStyle = readTheme()('--bg-raised')
     context.fillRect(0, 0, 96, 96)
     context.drawImage(bitmap, (bitmap.width - edge) / 2, (bitmap.height - edge) / 2, edge, edge, 0, 0, 96, 96)
     const jpeg = canvas.toDataURL('image/jpeg', 0.76)
@@ -118,7 +119,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
               const { hue, Icon } = agentVisual({ presetId: choice.id })
               return (
                 <button key={choice.id} type="button" className="role" aria-pressed={draft.role === choice.id} onClick={() => set({ role: choice.id })}>
-                  <Icon style={{ width: 15, height: 15, color: `hsl(${hue} 80% 72%)` }} aria-hidden="true" />
+                  <Icon className="preset-icon" style={{ width: 15, height: 15, '--preset-hue': hue } as CSSProperties} aria-hidden="true" />
                   {choice.label}
                 </button>
               )
