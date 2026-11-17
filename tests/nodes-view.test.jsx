@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { BotDialog } from '../src/renderer/src/BotDialog'
+import { OnDevice } from '../src/renderer/src/remote/device'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null, avatarImage: () => undefined }))
 
@@ -12,6 +13,11 @@ const nodes = [
   { id: 'laptop', name: 'Laptop', state: 'offline', url: 'http://laptop:3170', queued: [] },
 ]
 const runtime = { id: 'remote-model', label: 'Studio model', where: 'Studio Mac', state: 'ready', models: ['studio-large'], defaultModel: 'studio-large' }
+const existing = { id: 'builder', name: 'Builder', role: 'builder', runtime: runtime.id, model: 'studio-large', instructions: 'Build it.', createdAt: 1 }
+const teams = {
+  studio: { bots: [existing], runtimes: [runtime] },
+  laptop: { bots: [{ ...existing, name: 'Laptop builder' }], runtimes: [] },
+}
 let root, container, call
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -20,17 +26,21 @@ beforeEach(() => {
   call = vi.fn(async (_id, method, args) => {
     if (method === 'runtimes.list') return [runtime]
     if (method === 'bots.create') return { id: 'new-agent', ...args[0], createdAt: 1 }
+    if (method === 'bots.update') return { ...existing, ...args[1] }
     throw new Error(`Unexpected method ${method}`)
   })
   window.perkos = {
     nodes: { self: vi.fn().mockResolvedValue({ name: 'Here' }), call },
-    bots: { create: vi.fn().mockResolvedValue({ id: 'local' }) },
+    bots: { create: vi.fn().mockResolvedValue({ id: 'local' }), update: vi.fn() },
     onEvent: () => () => {},
   }
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+const renderAgents = (computers = nodes, current = teams, onDevice = false) => act(async () => root.render(
+  <OnDevice.Provider value={onDevice}><NodesView nodes={computers} teams={current} onChat={() => {}} /></OnDevice.Provider>,
+))
 const button = text => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === text)
 const click = text => act(async () => button(text).click())
 const change = async (selector, value) => {
@@ -50,6 +60,52 @@ it('offers creation on each linked computer, disabling it offline with an explan
   const disabled = [...offline.querySelectorAll('button')].find(item => item.textContent === 'Add an agent')
   expect(disabled.disabled).toBe(true)
   expect(container.querySelector(`[id="${disabled.getAttribute('aria-describedby')}"]`).textContent).toBe('Connect Laptop to add an agent.')
+})
+
+it('offers editing on online linked agent cards and explains when editing is offline', async () => {
+  await renderAgents()
+  const [online, offline] = container.querySelectorAll('.agent-card')
+  const edit = card => [...card.querySelectorAll('button')].find(item => item.textContent === 'Edit')
+  expect(edit(online).disabled).toBe(false)
+  expect(edit(offline).disabled).toBe(true)
+  expect(document.getElementById(edit(offline).getAttribute('aria-describedby')).textContent).toBe('Connect Laptop to edit its agents.')
+  expect(container.querySelector('.computer .agent-card')).toBe(online)
+  expect(container.querySelector('.computer').querySelector('.agent-card')).toBeNull()
+  await renderAgents(nodes, teams, true)
+  expect(button('Edit')).toBeUndefined()
+})
+
+it('edits with the target runtime and catalog, sends only changed fields and replaces the card', async () => {
+  await renderAgents()
+  call.mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
+  await click('Edit')
+  expect(container.querySelector('[role="dialog"] h2').textContent).toBe('Edit Builder on Studio Mac')
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual([runtime.id])
+  expect([...container.querySelector('#bot-model').options].map(item => item.value)).toEqual(['', 'studio-large', 'studio-newest'])
+  expect(container.querySelector('#bot-model').value).toBe('studio-large')
+  await change('#bot-name', 'Updated builder')
+  await change('#bot-model', 'studio-newest')
+  await click('Save')
+  expect(call).toHaveBeenCalledWith('studio', 'bots.update', [existing.id, { name: 'Updated builder', model: 'studio-newest' }])
+  expect(window.perkos.bots.update).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="dialog"]')).toBeNull()
+  const names = () => [...container.querySelectorAll('.agent-card-name')].map(card => card.textContent)
+  expect(names()).toEqual(['Updated builder', 'Laptop builder'])
+  await renderAgents(nodes, { ...teams, studio: { ...teams.studio, bots: [{ ...existing, name: 'Latest from Studio' }] } })
+  expect(names()).toEqual(['Latest from Studio', 'Laptop builder'])
+})
+
+it.each(['Studio Mac went offline.', 'Studio Mac refused the update.'])('keeps remote edits when saving fails: %s', async message => {
+  await renderAgents()
+  await click('Edit')
+  await change('#bot-instructions', 'Keep this edit.')
+  call.mockRejectedValueOnce(new Error(message))
+  if (message.includes('offline')) await renderAgents(nodes.map(node => ({ ...node, state: 'offline' })))
+  await click('Save')
+  expect(container.querySelector('[role="dialog"] [role="alert"]').textContent).toBe(message)
+  expect(container.querySelector('#bot-instructions').value).toBe('Keep this edit.')
+  expect(button('Save').disabled).toBe(false)
 })
 
 it('offers the target computer runtimes, sends the typed fields there, and shows its agent immediately', async () => {
@@ -92,8 +148,9 @@ it('shows the remote refusal and keeps the draft for retry', async () => {
   expect(container.querySelector('[role="dialog"]')).toBeNull()
 })
 
-it('shows the linked computer’s Codex catalog and its default', async () => {
-  const local = { ...runtime, id: 'codex', models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
+it('edits with the linked computer’s Codex catalog and its default', async () => {
+  const local = { ...runtime, id: 'codex', models: ['local-only'], defaultModel: 'local-only' }
+  const remote = { ...local, models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
   let receive
   window.perkos.onEvent = listener => { receive = listener; return () => {} }
   call.mockResolvedValueOnce([{
@@ -105,15 +162,16 @@ it('shows the linked computer’s Codex catalog and its default', async () => {
       { slug: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol on Studio', contextWindow: 500_000 },
     ],
   }])
-  await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[local]} onClose={() => {}} onSaved={() => {}} />))
+  await act(async () => root.render(<BotDialog bot={{ ...existing, runtime: 'codex', model: 'gpt-6.2-sol' }} computer={nodes[0]} runtimes={[local, { ...local, id: 'local-runtime' }]} onClose={() => {}} onSaved={() => {}} />))
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect([...container.querySelector('#bot-runtime').options].map(option => option.value)).toEqual(['codex'])
   expect([...container.querySelector('#bot-model').options].map(option => [option.value, option.textContent])).toEqual([
     ['', 'Default (gpt-6.1-sol)'],
     ['gpt-6.1-sol', 'GPT-6.1-Sol on Studio'],
     ['gpt-6.2-sol', 'GPT-6.2-Sol on Studio'],
   ])
   await change('#bot-model', 'gpt-6.1-sol')
-  await act(async () => receive({ type: 'node/event', nodeId: 'studio', event: { type: 'runtimes', runtimes: [local] } }))
+  await act(async () => receive({ type: 'node/event', nodeId: 'studio', event: { type: 'runtimes', runtimes: [remote] } }))
   const select = container.querySelector('#bot-model')
   expect(select.options[0].textContent).toBe('Default (gpt-6.2-sol)')
   expect(select.selectedOptions[0].textContent).toBe("gpt-6.1-sol (not in this CLI's list)")
