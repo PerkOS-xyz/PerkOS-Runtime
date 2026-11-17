@@ -25,6 +25,9 @@ it('retries untouched failures alone once, keeps their names and reports a pass'
   const finished = vi.fn()
   const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: finished })
   expect(proof[0]).toMatchObject({ status: 'passed', note: expect.stringContaining('Failed first, passed alone: tests/quiet.test.ts, tests/other.test.ts') })
+  // The app attaches this callback's proof, including the original suite summary.
+  expect(finished.mock.calls[0]?.[0]?.note).toMatch(/^Task's own test files: none changed\n/)
+  expect(finished.mock.calls[0]?.[0]?.note).toContain('Test Files 2 failed')
   expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npx vitest run './tests/quiet.test.ts' './tests/other.test.ts'", env: { CI: '1' } }))
   expect(finished.mock.calls[0]?.[3]).toEqual({ own: [], untouched: ['tests/quiet.test.ts', 'tests/other.test.ts'] })
   expect(git).toHaveBeenCalledWith('/task', ['diff', '--no-renames', '--name-only', '-z', 'ancestor'])
