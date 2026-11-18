@@ -186,6 +186,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     logs: {
       query: filter => call('logs.query', filter),
       queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
+      export: (filter, computers) => call('logs.export', filter, computers),
     },
     stats: {
       get: range => call('stats.get', range),

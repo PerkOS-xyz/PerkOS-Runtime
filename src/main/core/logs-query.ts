@@ -28,9 +28,15 @@ export async function localJournal(ctx: Context, value: unknown = {}): Promise<L
   return { ...page, entries: page.entries.map(entry => redact(entry) as LogEntry), ...(filter.manifest ? { files: await log.auditFiles() } : {}) }
 }
 
-export async function queryAll(ctx: Context, value: unknown = {}, computers: unknown = 'all', asking: Asking = AT_THE_WINDOW): Promise<LogResults> {
+export function journalComputers(value: unknown = 'all'): 'all' | string[] {
+  if (value === 'all') return value
+  if (!Array.isArray(value) || !value.every(id => typeof id === 'string')) throw new Error('Choose computers by ID or all.')
+  return value
+}
+
+export async function queryAll(ctx: Context, value: unknown = {}, targets?: unknown, asking: Asking = AT_THE_WINDOW): Promise<LogResults> {
   const filter = journalFilter(value)
-  if (computers !== 'all' && (!Array.isArray(computers) || !computers.every(id => typeof id === 'string'))) throw new Error('Choose computers by ID or all.')
+  const computers = journalComputers(targets)
   const self = ctx.nodes.self()
   const known = [self, ...ctx.nodes.list()]
   let previous: Record<string, string | null> | undefined
@@ -40,7 +46,7 @@ export async function queryAll(ctx: Context, value: unknown = {}, computers: unk
       if (!previous || Array.isArray(previous) || typeof previous !== 'object' || Object.values(previous).some(v => v !== null && typeof v !== 'string')) throw new Error()
     } catch { throw new Error('Invalid journal cursor.') }
   }
-  const ids = previous ? Object.keys(previous) : [...new Set(computers === 'all' ? known.map(node => node.id) : computers as string[])]
+  const ids = previous ? Object.keys(previous) : [...new Set(computers === 'all' ? known.map(node => node.id) : computers)]
   const pages = await Promise.all(ids.map(async id => {
     const status = { id, name: known.find(node => node.id === id)?.name ?? id, answered: false, truncated: false }
     if (previous?.[id] === null) return { status: { ...status, answered: true }, page: { entries: [], truncated: false, cursor: null } as LogPage }
