@@ -984,7 +984,9 @@ describe('agents working their tasks', () => {
     expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
     expect(ctx.work.states()).toEqual([])
 
-    expect((await ctx.work.approve(menu.id)).status).toBe('Done')
+    const approved = await ctx.work.approve(menu.id)
+    expect(approved.status).toBe('Done')
+    expect(approved.changeSummary).toBeUndefined()
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     await ctx.fiber.dispose()
   })
