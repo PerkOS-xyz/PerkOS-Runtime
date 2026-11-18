@@ -7,6 +7,7 @@ export async function restartAfterUpdate(
   app: { relaunch(): void; exit(code: number): void },
   root: string,
   dataDir: string,
+  stopServer: () => Promise<void>,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (env.ELECTRON_RENDERER_URL !== undefined) {
@@ -29,7 +30,11 @@ export async function restartAfterUpdate(
   } else {
     app.relaunch()
   }
-  app.exit(0)
+  try {
+    await stopServer()
+  } finally {
+    app.exit(0)
+  }
 }
 
 /** The detached launcher cannot start Electron until the old process and listener are gone. */
