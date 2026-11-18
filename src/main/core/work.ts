@@ -5,6 +5,7 @@ import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextT
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
+import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
  * planning them. A started task goes to In progress, its agent works on it
@@ -50,7 +51,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A task was queued, started, progressed or finished. */
-    'work/changed'(work: WorkState[]): void
+    'work/changed'(work: WorkState[], assignmentsChanged: boolean): void
     'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
@@ -248,6 +249,7 @@ export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes']
 
+  private publishedAssignments: RunAssignment[] = []
   private readonly runs = new Map<string, Run>()
   private readonly deferred = new Set<string>()
   private readonly journal: string
@@ -2291,7 +2293,11 @@ export class Work extends Service {
     if (this.gone()) return
     if (!now && Date.now() - this.lastPush < PROGRESS_MS) return
     this.lastPush = Date.now()
-    this.ctx.emit('work/changed', this.states())
+    const work = this.states()
+    const assignments = runAssignments(work)
+    const assignmentsChanged = !sameAssignments(this.publishedAssignments, assignments)
+    this.publishedAssignments = assignments
+    this.ctx.emit('work/changed', work, assignmentsChanged)
   }
 }
 
