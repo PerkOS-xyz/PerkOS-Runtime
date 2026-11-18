@@ -1,11 +1,44 @@
 import { expect, it } from 'vitest'
-import { byHuman, type RepairStep, selfRepairScore, selfRepairTotals } from '../src/shared/self-repair'
+import { byHuman, repairStepOf, type RepairStep, selfRepairScore, selfRepairTotals, sizeScore } from '../src/shared/self-repair'
 
 const day = new Date(2026, 10, 17, 12).getTime()
 const range = { from: new Date(2026, 10, 17).getTime(), to: new Date(2026, 10, 17, 23, 59).getTime() }
 const projects = [{ id: 'p', name: 'Project', review: 'reviewer' }, { id: 'q', name: 'Other', review: 'person' }]
 const step = (event: string, patch: Partial<RepairStep> = {}): RepairStep => ({ at: day, event, taskId: 't1', projectId: 'p', taskCode: 'TASK-1', ...patch })
 const score = (steps: RepairStep[], within = range) => selfRepairScore(steps, projects, within).find(each => each.projectId === 'p')?.total
+
+it('reads size measurements and declines without adding to the repair totals', () => {
+  const entry = { ts: new Date(day).toISOString(), projectId: 'p', taskId: 't1' }
+  const measured = repairStepOf({ ...entry, event: 'size.measured', data: { over: false } })
+  const declined = repairStepOf({ ...entry, event: 'size.declined' })
+  expect(measured).toMatchObject({ event: 'size.measured', over: false })
+  expect(declined).toMatchObject({ event: 'size.declined' })
+  expect(score([measured!, declined!])).toBeUndefined()
+})
+
+it('counts size measurements and stops per project within the range', () => {
+  const steps = [
+    step('size.measured', { over: false }),
+    step('size.measured', { taskId: 't2', over: true }),
+    step('size.declined', { taskId: 't2' }),
+    step('size.declined', { taskId: 't2' }),
+    step('repair.size_split', { taskId: 't3' }),
+    step('repair.size_split', { taskId: 't3' }),
+    step('repair.asked', { taskId: 't4', reason: 'it is larger than the merge limit' }),
+    step('repair.asked', { taskId: 't4', reason: 'it is larger than the merge limit', at: day + 1 }),
+    step('repair.asked', { taskId: 't5', reason: 'change size before review', asked: false }),
+    step('repair.asked', { taskId: 't6', reason: 'diff too large for every reviewer', at: day + 1 }),
+    step('repair.size_split', { taskId: 't6' }),
+    step('repair.asked', { taskId: 't7', reason: 'checks failed' }),
+    step('size.measured', { projectId: 'q', over: true }),
+    step('repair.asked', { projectId: 'q', reason: 'change size before review' }),
+    step('size.measured', { projectId: 'q', over: true, at: range.to + 1 }),
+  ]
+  expect(sizeScore(steps, range)).toEqual(new Map([
+    ['p', { measured: 2, over: 1, declined: 1, split: 1, handed: 2 }],
+    ['q', { measured: 1, over: 1, declined: 0, split: 0, handed: 1 }],
+  ]))
+})
 
 it('counts a size split alone as repaired and ignores size_fitted', () => {
   expect(score([step('repair.size_split')])).toMatchObject({ repaired: 1, handed: 0 })
