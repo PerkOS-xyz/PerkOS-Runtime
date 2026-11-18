@@ -96,9 +96,9 @@ describe('knowledge scopes', () => {
     expect(fitted.slice(0, 2)).toEqual([agent.instructions, task.prompt])
     expect(fitted[2]).toContain('Knowledge left out: 1.')
     ctx.knowledge.journal(knowledge, { taskId: task.id })
-    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' })[0]!.data).toEqual({ titles: ['Company procedure', 'Local procedure'] })
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[0]!.data).toEqual({ titles: ['Company procedure', 'Local procedure'] })
     ctx.knowledge.journal('Knowledge left out: 1.', { taskId: task.id })
-    expect(ctx.log.query({ eventPrefix: 'knowledge.sent' })[1]!.data).toEqual({ titles: [] })
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[1]!.data).toEqual({ titles: [] })
   })
 
   it('never sends secret notes or skipped folders, and follows edits, removal and startup', async () => {

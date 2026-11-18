@@ -9,7 +9,7 @@ interface NodeActivitySnapshot {
   activity: AgentActivity
 }
 
-/** Read each linked computer's activity while Agents or Nodes is open. */
+/** Read each linked computer's activity while the Agents or Nodes page is open. */
 export function useNodeAgentActivity(nodes: NodeView[], enabled: boolean): Record<string, AgentActivity> {
   const [snapshots, setSnapshots] = useState<Record<string, NodeActivitySnapshot>>({})
   const requestedAt = useRef(new Map<string, number>())

@@ -30,7 +30,10 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   onTab.mockClear()
   setBuilderLimit.mockClear()
-  vi.stubGlobal('perkos', { nodes: { builderLimit: async () => 'auto', setBuilderLimit } })
+  vi.stubGlobal('perkos', {
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit },
+    runtimes: { refresh: vi.fn(async () => {}) },
+  })
   window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
@@ -39,10 +42,14 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
+  await settings('voice')
+  await settings('models')
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledTimes(2)
   await settings('voice')
   // The model that hears, a test of the microphone, and the voice that answers.
   expect(headings()).toEqual(['Voice model', 'Test the microphone', 'Hear the voice'])
@@ -62,6 +69,18 @@ it('shows Auto and the eight computer-wide builder limits and saves the selected
   })
   expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(3)
   expect(select.value).toBe('3')
+})
+
+it('handles a failed model refresh when Settings opens', async () => {
+  const error = new Error('Runtime unavailable')
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+  window.perkos.runtimes.refresh.mockRejectedValueOnce(error)
+  try {
+    await settings('models')
+    expect(report).toHaveBeenCalledWith(error)
+  } finally {
+    report.mockRestore()
+  }
 })
 
 it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {

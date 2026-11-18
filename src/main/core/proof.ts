@@ -38,10 +38,10 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields): CheckFinished {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { kind?: 'merge'; tree?: string; reused?: true; proofAt?: number } = {}): CheckFinished {
   return (check, durationMs, output = '', failedFiles) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { ...context, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
@@ -270,7 +270,7 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; retryUntouchedInPlace?: boolean; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
@@ -303,7 +303,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (base !== undefined && !failedFiles?.own.length && (result.timedOut || !complete)) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
-        const command = await fileCommand(folder, check.command)
+        const command = options.retryUntouchedInPlace === false ? undefined : await fileCommand(folder, check.command)
         if (!failedFiles.own.length && !result.timedOut && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
@@ -334,7 +334,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       prefix = ownLine + '\n' + prefix
     }
     const note = prefix + suiteNote
-    proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
+    proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
     options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
   }
   return proof

@@ -10,6 +10,7 @@ import { ago, type NodeTeam } from './useNodes'
 import { NodeLoadPanel } from './NodeLoadPanel'
 import type { NodeLoads } from './useNodeLoad'
 import { agentActivity, type AgentActivity } from '../agents/agentActivity'
+import { AgentTaskCounts } from '../agents/AgentTaskCounts'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -37,9 +38,9 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
-  loads?: NodeLoads
-  local?: NodeTeam & { activity: AgentActivity; onChat: (bot: Bot) => void }
-  onChat: (nodeId: string, botId: string) => void
+  loads?: NodeLoads | undefined
+  local?: { team: NodeTeam; activity: AgentActivity; onEdit: (bot: Bot) => void }
+  onChat: (nodeId: string | undefined, botId: string) => void
 }) {
   const computer = useComputer()
   const [adding, setAdding] = useState(false)
@@ -83,9 +84,9 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
               <span>This computer</span>
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
             </div>
-            <NodeLoadPanel load={loads?.local} />
+            {loads !== undefined && <NodeLoadPanel load={loads.local} />}
           </header>
-          {local !== undefined && <AgentList name="This computer" team={local} activity={local.activity} onChat={local.onChat} />}
+          {local !== undefined && <AgentList team={local.team} activity={local.activity} onChat={onChat} onEdit={onDevice ? undefined : local.onEdit} />}
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
@@ -99,13 +100,13 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
-              <NodeLoadPanel load={loads?.linked[node.id]} offline={node.state !== 'online'} />
+              {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
             </header>
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
               {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
-            <AgentList name={node.name} node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={bot => onChat(node.id, bot.id)} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
+            <AgentList node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>
         ))}
       </div>
@@ -119,14 +120,13 @@ export function NodesView({ nodes, teams, loads, activity, local, onChat }: {
   )
 }
 
-function AgentList({ name, node, team, activity, saved, onChat, onEdit }: {
-  name: string
+function AgentList({ node, team, activity, saved, onChat, onEdit }: {
   node?: NodeView
   team: NodeTeam | undefined
   activity: AgentActivity | undefined
   saved?: SavedAgent[] | undefined
-  onChat: (bot: Bot) => void
-  onEdit?: ((bot: Bot) => void) | undefined
+  onChat: (nodeId: string | undefined, botId: string) => void
+  onEdit: ((bot: Bot) => void) | undefined
 }) {
   const editHint = useId()
   const online = node === undefined || node.state === 'online'
@@ -136,19 +136,19 @@ function AgentList({ name, node, team, activity, saved, onChat, onEdit }: {
   }
   if (bots.size === 0 && team === undefined) return <p className="computer-empty">Loading its agents…</p>
   if (bots.size === 0) {
-    return <p className="computer-empty">{node === undefined ? 'No agents on this computer yet.' : online ? `No agents on ${name} yet. Add an agent here.` : `Nothing saved from ${name} yet. Its agents show once it is online.`}</p>
+    return <p className="computer-empty">{node === undefined ? 'No agents on this computer yet.' : online ? `No agents on ${node.name} yet. Add an agent here.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
   }
   return (
     <ul className="overview-grid computer-agents">
       {[...bots.values()].map(bot => {
         const runtime = team?.runtimes.find(item => item.id === bot.runtime)
-        const { busy, doing } = agentActivity(bot.id, activity, runtime, node)
+        const { busy, doing, load } = agentActivity(bot.id, activity, runtime, node)
         const model = agentModel(bot)
         const waiting = node?.queued.filter(item => item.botId === bot.id).length ?? 0
         return (
           <li key={bot.id}>
             <article className="agent-card computer-agent">
-              <button type="button" className="agent-card-main" onClick={() => onChat(bot)} aria-label={`Chat with ${bot.name} on ${name}`}>
+              <button type="button" className="agent-card-main" onClick={() => onChat(node?.id, bot.id)} aria-label={`Chat with ${bot.name}${node === undefined ? '' : ` on ${node.name}`}`}>
                 <AgentOrb name={bot.name} role={bot.role} {...(bot.avatar === undefined ? {} : { avatar: bot.avatar })} size={52} status={online && runtime?.state === 'ready' ? 'available' : null} thinking={busy} />
                 <span className="agent-card-text">
                   <span className="agent-card-name">{bot.name}</span>
@@ -160,10 +160,11 @@ function AgentList({ name, node, team, activity, saved, onChat, onEdit }: {
                 </span>
               </button>
               <p className="agent-card-doing" data-busy={busy}>{doing}</p>
-              {onEdit !== undefined && !online && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {name} to edit its agents.</p>}
+              {online && (node === undefined || activity !== undefined) && <AgentTaskCounts load={load} />}
+              {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">
                 {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}
-                <button type="button" className="ghost icon-label" onClick={() => onChat(bot)}><MessageSquare aria-hidden="true" />Chat</button>
+                <button type="button" className="ghost icon-label" onClick={() => onChat(node?.id, bot.id)}><MessageSquare aria-hidden="true" />Chat</button>
                 {onEdit !== undefined && <button type="button" className="ghost" disabled={!online} aria-describedby={!online ? `${editHint}-${bot.id}` : undefined} onClick={() => onEdit(bot)}>Edit</button>}
               </footer>
             </article>

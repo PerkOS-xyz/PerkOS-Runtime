@@ -112,7 +112,7 @@ describe('builder slots', () => {
       ctx.work.start(third.id)
       await vi.advanceTimersByTimeAsync(60_000)
       expect(ctx.work.states().find(run => run.taskId === third.id)).toMatchObject({ state: 'queued', activity: 'Waits for a free slot on this computer (2 of 2 working)' })
-      const waits = ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === third.id)
+      const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
       expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
       release.get(second.agentId!)!()
       await vi.advanceTimersByTimeAsync(0)
@@ -224,7 +224,7 @@ describe('builder slots', () => {
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(30_000)
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
-      expect(ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === queued.id)).toHaveLength(1)
+      expect((await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === queued.id)).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()
       vi.useRealTimers()
@@ -280,10 +280,10 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
     expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
     expect(ctx.work.computerBusy()).toBe(false)
-    expect(ctx.log.query({ eventPrefix: 'task.start_deferred' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     updater.applying = true
     expect(() => ctx.work.start(item.id)).toThrow('This computer is updating')
-    expect(ctx.log.query({ eventPrefix: 'task.start_refused' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     if (outcome === 'restart') {
       await ctx.fiber.dispose()
       ctx = await core()
@@ -452,7 +452,7 @@ describe('agents working their tasks', () => {
       expect(existsSync(folder)).toBe(keep)
       expect(saved.worktree).toBe(keep ? folder : undefined)
       const line = saved.proof?.find(line => line.label === 'Work kept')
-      const journal = ctx.log.query({ eventPrefix: 'task.work_kept' })
+      const journal = (await ctx.log.query({ eventPrefix: 'task.work_kept' })).entries.reverse()
       if (keep) {
         expect(line?.note).toContain(folder)
         expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
@@ -492,7 +492,7 @@ describe('agents working their tasks', () => {
       }
       await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
       await ctx.work.reconcilePullRequest({ ...item, pr: pr.url })
-      const lines = ctx.log.query({ eventPrefix: 'task.' }).filter(line => line.taskId === item.id)
+      const lines = (await ctx.log.query({ eventPrefix: 'task.' })).entries.reverse().filter(line => line.taskId === item.id)
       expect(lines.filter(line => line.event === 'task.approved')).toHaveLength(status === 'Review' ? 1 : 0)
       expect(lines.find(line => line.event === 'task.approved')?.by).toBe(status === 'Review' ? 'person:window' : undefined)
       expect(lines.filter(line => line.event === 'task.done')).toHaveLength(1)
@@ -760,11 +760,11 @@ describe('agents working their tasks', () => {
       } else {
         expect(content).toBe('original\n')
         expect(head).not.toBe(main)
-        if (scenario === 'offline') expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
+        if (scenario === 'offline') expect((await ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).entries.reverse()).toEqual([
           expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
         ])
       }
-      expect(ctx.log.query({ eventPrefix: 'task.merged_main' })).toEqual([
+      expect((await ctx.log.query({ eventPrefix: 'task.merged_main' })).entries.reverse()).toEqual([
         expect.objectContaining({ msg: scenario === 'offline' ? expect.stringContaining('Left as it was:') : scenario === 'current' ? 'Already had the latest main.' : scenario === 'cannot-record' ? expect.stringContaining('Left as it was:') : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
       ])
     } finally {
@@ -779,6 +779,8 @@ describe('agents working their tasks', () => {
     git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
+    const command = 'node -e "process.exit(0)"'
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -833,6 +835,9 @@ describe('agents working their tasks', () => {
         await until(() => reloaded.work.states().length === 0)
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved.proof).toContainEqual(expect.objectContaining({
+          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+        }))
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
@@ -968,18 +973,19 @@ describe('agents working their tasks', () => {
     const { task } = setup(ctx)
     const menu = task('Write the menu')
     const seen: WorkState[][] = []
-    ctx.on('work/changed', work => {
-      seen.push(work)
-    })
+    ctx.on('work/changed', work => { seen.push(work) })
 
     ctx.work.start(menu.id)
     expect(ctx.projects.task(menu.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(menu.id)?.status === 'Review')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
+    expect(seen.at(-1)).toEqual([])
     expect(ctx.work.states()).toEqual([])
 
-    expect((await ctx.work.approve(menu.id)).status).toBe('Done')
+    const approved = await ctx.work.approve(menu.id)
+    expect(approved.status).toBe('Done')
+    expect(approved.changeSummary).toBeUndefined()
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     await ctx.fiber.dispose()
   })
@@ -1008,7 +1014,7 @@ describe('agents working their tasks', () => {
 
     expect(() => ctx.work.sendBack(first.id, '  ')).toThrow('Say what to change')
     ctx.work.sendBack(first.id, 'Add prices.')
-    expect(ctx.log.query({ eventPrefix: 'task.sent_back' }).at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
+    expect((await ctx.log.query({ eventPrefix: 'task.sent_back' })).entries.reverse().at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
     await until(() => prompts.length === 3)
     expect(prompts[2]).toContain('this note: Add prices.')
     expect(prompts[2]).toContain('Your last attempt:\nattempt 1')

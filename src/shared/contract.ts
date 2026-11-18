@@ -170,9 +170,13 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  ownFailedFiles?: string[]
+  untouchedFailedFiles?: string[]
   image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
+  /** Git tree verified by this passing project check. */
+  tree?: string
   /** The command that ran, such as `npm test`. */
   command?: string
   note?: string
@@ -290,6 +294,8 @@ export interface Task {
   dispatchState?: DispatchState
   /** The pull request the work went to. */
   pr?: string
+  /** Plain summary written for the pull request, at most 600 characters. */
+  changeSummary?: string
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
@@ -304,6 +310,7 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  uncountedReviews?: string[]
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
@@ -1189,7 +1196,7 @@ export interface NodeLoad {
 }
 
 export type CoreEvent =
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1515,8 +1522,8 @@ export interface PerkosApi {
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
-    /** Start or stop sending load events to this window. */
-    watchLoad(open: boolean): Promise<void>
+    /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
+    watchLoad(open: boolean): Promise<void | false>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>

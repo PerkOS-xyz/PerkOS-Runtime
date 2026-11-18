@@ -7,7 +7,7 @@ import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
-export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], attention = needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []) }).length > 0): { kind: string; label: string } {
+export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention = needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []) }).length > 0): { kind: string; label: string } {
   if (attention) return { kind: 'attention', label: 'needs you' }
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
