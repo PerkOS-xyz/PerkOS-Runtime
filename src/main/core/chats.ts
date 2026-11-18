@@ -458,7 +458,7 @@ export class Chats extends Service {
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
-      const selection = { runtime: runtime.id, model, status }
+      const selection = { model, status }
       let identity = resolveRuntimeIdentity(selection)
       this.ctx.bots.observe(botId, identity)
       const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
@@ -601,7 +601,7 @@ export class Chats extends Service {
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: model => this.ctx.bots.observe(botId, { model, modelSource: 'default' }),
+        onIdentity: model => this.ctx.bots.observe(botId, resolveRuntimeIdentity({ model })),
         onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))

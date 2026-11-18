@@ -419,10 +419,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
       const runtime = ctx.runtimes.get('claude-code')!
       await runtime.act?.('own-home')
       await signIn(ctx)
+      expect((await runtime.status()).cliVersion).toBe('2.1.0')
+      expect(runs('every-run')).toContain(`--version  ${own()}`)
       writeFileSync(join(dir, 'every-run.runs'), '')
       expect(await answer(ctx, 'claude-code')).toBe('OK')
-      // The version read and the turn itself.
-      expect(runs('every-run').filter(line => line.startsWith('--version'))).toEqual([`--version  ${own()}`])
+      expect(runs('every-run').some(line => line.startsWith('--version'))).toBe(false)
       expect(runs('every-run').every(line => line.endsWith(` ${own()}`))).toBe(true)
       // Updating is of the program both sign-ins share: it is not sent to look for it in the agents' home.
       await runtime.act?.('update')

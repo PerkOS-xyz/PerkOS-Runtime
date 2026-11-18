@@ -94,41 +94,46 @@ it.each([
   { catalog: 'gpt-x', configured: '', expected: 'gpt-z', source: 'reported', reported: true },
   { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-z', source: 'reported', reported: true },
   { catalog: '', configured: '', expected: '' },
+  { runtime: 'ollama', catalog: 'default-tag', configured: 'custom-tag', expected: 'custom-tag', source: 'flag', fail: true },
+  { runtime: 'builtin', catalog: 'local-tag', configured: 'stale-tag', expected: 'local-tag', source: 'flag', fail: true },
+  { runtime: 'builtin', catalog: '', configured: 'stale-tag', expected: '', unavailable: true },
   { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-y', source: 'flag', fail: true },
   { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', fail: true },
   { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', unavailable: true },
-])('journals the Codex run identity ($source, failure $fail, unavailable $unavailable)', async ({ catalog, configured, expected, source, reported, fail, unavailable }) => {
-  const cliVersion = 'codex-cli 1.2.3'
-  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: configured, instructions: '' })
-  const codex: BotRuntime = {
+])('journals the run identity ($runtime, $source, failure $fail, unavailable $unavailable)', async ({ runtime = 'codex', catalog, configured, expected, source, reported, fail, unavailable }) => {
+  const cliVersion = runtime === 'codex' ? '1.2.3' : undefined
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime, model: configured, instructions: '' })
+  const sent = runtime === 'builtin' ? catalog : configured || (runtime === 'codex' ? '' : catalog)
+  const backend: BotRuntime = {
     ...fake,
-    id: 'codex',
+    id: runtime,
+    oneModel: runtime === 'builtin',
     status: async () => ({
-      ...await fake.status(), id: 'codex', subscription: true, defaultModel: catalog, models: catalog ? [catalog] : [], cliVersion,
-      ...(unavailable ? { state: 'unavailable', detail: 'Codex is unavailable.', local: false } : {}),
+      ...await fake.status(), id: runtime, subscription: runtime === 'codex', defaultModel: catalog, models: catalog ? [catalog] : [], cliVersion,
+      ...(unavailable ? { state: 'unavailable', detail: 'Runtime is unavailable.', local: false } : {}),
     }),
     async *chat(request) {
-      expect(request.model).toBe(configured)
+      expect(request.model).toBe(sent)
       expect(request.cliVersion).toBe(cliVersion)
       ctx.bots.update(cook.id, { model: 'changed-mid-run' })
-      if (fail) throw new Error('Codex exited before output.')
+      if (fail) throw new Error('Runtime exited before output.')
       if (reported) yield* CODEX.read({ type: 'session_config', model: 'gpt-z' }, { streamed: false })
       yield { type: 'text', delta: 'The menu is written.' }
     },
   }
-  ctx.effect(() => ctx.runtimes.add(codex))
+  ctx.effect(() => ctx.runtimes.add(backend))
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
   const data = (event: string) => ctx.log.query({ taskCode: task.code, eventPrefix: event })[0]?.data
-  const reason = unavailable ? 'Codex is unavailable.' : fail ? 'Codex exited before output.' : null
+  const reason = unavailable ? 'Runtime is unavailable.' : fail ? 'Runtime exited before output.' : null
   await expect.poll(() => data('task.run_finished')).toEqual({
-    runtime: 'codex', model: expected, ...(source ? { modelSource: source } : {}), cliVersion,
+    runtime, model: expected, ...(source ? { modelSource: source } : {}), ...(cliVersion ? { cliVersion } : {}),
     durationMs: expect.any(Number), reason,
   })
   expect(data('task.started')).toEqual({
-    runtime: 'codex', model: configured || catalog, cliVersion,
-    ...(configured ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
+    runtime, model: sent || catalog, ...(cliVersion ? { cliVersion } : {}),
+    ...(sent ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
   })
 })
 

@@ -935,7 +935,7 @@ export class Work extends Service {
         picked = await this.ctx.chats.pick(agent)
       }
       if ('error' in picked) throw new Error(picked.error)
-      const selection = { runtime: picked.runtime.id, model: picked.model, status: picked.status }
+      const selection = { model: picked.model, status: picked.status }
       let identity = resolveRuntimeIdentity(selection)
       const observe = (update?: RuntimeIdentity): void => {
         identity = resolveRuntimeIdentity(selection, identity, update)
@@ -1520,7 +1520,10 @@ export class Work extends Service {
         const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
         const ready = picked !== undefined && !('error' in picked) ? picked : undefined
         runtime = ready?.runtime.id ?? agent?.runtime
-        if (runtime !== undefined) identity = resolveRuntimeIdentity({ runtime, model: ready?.model ?? agent?.model ?? '', status: picked?.status })
+        if (runtime !== undefined) {
+          const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
+          identity = resolveRuntimeIdentity({ model, status: picked?.status })
+        }
         this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
         if (agent !== undefined && picked !== undefined) {
           await this.work(run, agent, picked, update => { identity = update })
@@ -1709,7 +1712,7 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const selection = { runtime: picked.runtime.id, model: picked.model, status: picked.status }
+    const selection = { model: picked.model, status: picked.status }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
       identity = resolveRuntimeIdentity(selection, identity, update)
@@ -1736,7 +1739,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
-        onIdentity: model => observe({ model, modelSource: 'default' }),
+        onIdentity: model => observe({ model, modelSource: 'flag' }),
         onStatus: () => onActivity?.(THINKING),
         onText: add,
         onTool: showTool,

@@ -104,14 +104,13 @@ export interface BotRuntime {
 
 const sourcePriority = { default: 0, flag: 1, reported: 2 }
 
-/** Resolve identity from the selected CLI argument, runtime default, and stream updates. */
+/** Resolve identity from the explicit model argument, runtime default, and stream updates. */
 export function resolveRuntimeIdentity(
-  selection: { runtime: string; model: string; status?: RuntimeStatus },
+  selection: { model: string; status?: RuntimeStatus },
   current?: RuntimeIdentity,
   update?: RuntimeIdentity,
 ): RuntimeIdentity {
-  const { runtime, model, status } = selection
-  const flag = ['codex', 'claude-code', 'grok'].includes(runtime) ? model : ''
+  const { model: flag, status } = selection
   const advertised = status?.defaultModel ?? ''
   const aliases = status?.aliasModels
   const fallback = aliases && Object.hasOwn(aliases, advertised) ? aliases[advertised] || advertised : advertised
