@@ -1,6 +1,7 @@
 import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
+import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
 import { X } from 'lucide-react'
 import type { Project, Task } from '../../../shared/contract'
 import type { Crew } from './crews'
@@ -66,6 +67,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     }
   }
   const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
+  const maxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
   return <>
     {!onDevice && <section className="project-settings-section"><h2>Audit</h2>
@@ -109,6 +111,12 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       <details className="project-merge-limits"><summary>Merge limits</summary>
         <Setting label="Sensitive paths" hint="One glob per line. Matching changes require your attention.">{(save, id) => <textarea id={id} key={paths} defaultValue={paths} rows={Math.max(1, paths.split('\n').length)} ref={element => { if (element && element.scrollHeight > 0) element.style.height = `${element.scrollHeight}px` }} onInput={event => { const element = event.currentTarget; element.rows = element.value.split('\n').length; element.style.height = 'auto'; element.style.height = `${element.scrollHeight}px` }} onBlur={event => { const value = event.target.value; if (value !== paths) save(() => window.perkos.projects.setMergePolicy(project.id, value.split('\n'), project.mergeMaxLines ?? 600)) }} />}</Setting>
         <Setting label="Maximum changed lines" hint="Changes above this limit require your attention.">{(save, id) => <input id={id} type="number" min="0" key={project.mergeMaxLines} defaultValue={project.mergeMaxLines ?? 600} onBlur={event => { const value = Number(event.target.value); if (value !== (project.mergeMaxLines ?? 600)) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], value)) }} />}</Setting>
+        <Setting label="Maximum diff size" hint="In characters. A reviewed change above this size waits for you.">{(save, id) =>
+          <input id={id} aria-describedby={`${id}-hint`} type="number" min={MIN_MERGE_MAX_DIFF} max={MAX_MERGE_MAX_DIFF} step={1} key={maxDiff} defaultValue={maxDiff} disabled={onDevice} onBlur={event => {
+            const value = Number(event.target.value)
+            if (value !== maxDiff) save(() => window.perkos.projects.setMergePolicy(project.id, project.mergeSensitivePaths ?? ['.github/**'], project.mergeMaxLines ?? 600, value))
+          }} />}
+        </Setting>
       </details>
     </section>
     <section className="project-settings-section"><h2>Board</h2>

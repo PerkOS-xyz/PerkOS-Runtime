@@ -215,7 +215,8 @@ export class Scheduler extends Service {
         try {
           if (this.ctx.nodes.updater?.updating) return started
           const hasSlot = slotAvailable(task)
-          const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id)).agentId
+          if (!hasSlot && task.agentId === undefined && this.ctx.get('router') !== undefined) continue
+          const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id, true)).agentId
           if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {

@@ -325,10 +325,10 @@ export class Coordinator extends Service {
     let settled = 0
     try {
       for (const message of this.messages(projectId)) {
-        let answer = settledBy(message, id => this.ctx.projects.task(id))
+        let answer = settledBy(message, id => this.ctx.projects.task(id, projectId))
         if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
           && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
-          const task = this.ctx.projects.task(message.taskId)
+          const task = this.ctx.projects.task(message.taskId, projectId)
           const project = this.ctx.projects.project(projectId)
           if (task !== undefined && project !== undefined && this.ctx.projects.owns(task)
             && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
@@ -432,13 +432,13 @@ export class Coordinator extends Service {
       this.close(projectId, messageId, 'Rule accepted.')
       return
     }
-    const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId)
+    const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
     const scope = projectScope(projectId)
     if (message.action.kind === 'drop-wait') {
       const parentId = message.action.parentId
       this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
-      const parent = this.ctx.projects.task(parentId)
+      const parent = this.ctx.projects.task(parentId, projectId)
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }
@@ -847,7 +847,7 @@ export class Coordinator extends Service {
       if (this.lead(project.id)?.holder !== self) continue
       for (const message of this.messages(project.id)) {
         if (message.kind !== 'escalation' || message.to !== 'lead' || message.ok === true || message.taskId === undefined) continue
-        const task = this.ctx.projects.task(message.taskId)
+        const task = this.ctx.projects.task(message.taskId, project.id)
         if (task === undefined) {
           this.ctx.oplog.write(projectScope(project.id), MESSAGE, message.id, { ok: true, answer: 'The task was deleted.' })
           continue
