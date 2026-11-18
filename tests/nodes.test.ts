@@ -460,12 +460,16 @@ describe('who asks, said with each call to a linked computer', () => {
       work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 },
     }
     const history = { latest, series: [{ ...latest, at: latest.at - 2000, cpuBusy: 50 }, latest] }
+    const capacity = { cores: 8, limit: 2, running: 1 }
+    home.ctx.provide('work')
+    home.ctx.set('work', { builderStatus: () => capacity, load: () => latest.work, states: () => [] } as never)
     vi.spyOn(home.ctx.nodeLoad, 'read').mockReturnValue(history)
     const nodeId = await linkTo(laptop, home)
     const device = paired('Tablet', 'view')
     expect(await createApi(home.ctx, device).handlers['nodes.load']!()).toEqual(history)
     const call = createApi(laptop.ctx, device).handlers['nodes.call']!
     expect(await call(nodeId, 'nodes.load', [])).toEqual(history)
+    expect(await call(nodeId, 'nodes.builderStatus', [])).toEqual(capacity)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
   })
 

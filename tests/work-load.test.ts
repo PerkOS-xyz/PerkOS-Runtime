@@ -1,6 +1,12 @@
 import { expect, it } from 'vitest'
 import { Work } from '../src/main/core/work'
 
+it('reports builder capacity using executing builds while queued work waits', () => {
+  const work = { builderLimit: 3, load: () => ({ agents: 1, queued: 9 }) } as unknown as Work
+  expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 3, running: 1 })
+  expect(Work.prototype.builderStatus.call(work).cores).toBeGreaterThan(0)
+})
+
 it('counts executing reviews once even while their dispatch is finishing', () => {
   const work = {
     reviewing: new Set(['task-review', 'still-preparing']),

@@ -76,6 +76,7 @@ export interface Project {
   /** How far its agents may reach in that folder; `ask` when absent. */
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
+  rebalanceWaiting?: boolean
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -310,6 +311,8 @@ export interface Task {
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
+  firstStartedAt?: number
+  rebalanceNotice?: string
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
@@ -1309,6 +1312,7 @@ export interface PerkosApi {
     setAccess(id: string, access: AccessMode): Promise<void>
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     closeCycle(id: string, cycleId: string): Promise<Project>
+    setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
@@ -1512,6 +1516,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
+    builderStatus(): Promise<{ cores: number; limit: number; running: number }>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>

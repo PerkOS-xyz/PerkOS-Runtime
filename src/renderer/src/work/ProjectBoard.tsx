@@ -434,7 +434,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
                       }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
@@ -449,6 +449,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                             onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) setDialog({ task }) }}
                           >
                             <button type="button" className="board-card-name board-card-open" onClick={() => setDialog({ task })}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+                            {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
                             {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
                             {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
                             {steps !== undefined && <TaskSteps steps={steps} />}

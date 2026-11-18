@@ -1,9 +1,11 @@
+import { Log } from '../src/main/core/log'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { AutoUpdate } from '../src/main/core/auto-update'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -305,5 +307,104 @@ describe('a board that runs on its own', () => {
     expect(pickByName('I would give it to Codex, not Claude.', team)?.name).toBe('Codex')
     expect(pickByName('Banana', team)).toBeUndefined()
     expect(pickByName('ana', team)?.name).toBe('Ana')
+  })
+})
+
+describe('waiting task rebalancing', () => {
+  it('hands a waiting task to a free builder on the same computer and starts it', async () => {
+    const ctx = await core()
+    try {
+      const busy = ctx.bots.create({ ...agent, name: 'Busy' })
+      const free = ctx.bots.create({ ...agent, name: 'Free' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: busy.id })
+      vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
+      const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([task.id])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(free.id)
+      expect(start).toHaveBeenCalledWith(task.id, { kind: 'sparky' })
+    } finally {
+      vi.restoreAllMocks()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([
+    { mode: 'cpu', expected: 'studio' },
+    { mode: 'fallback', expected: 'studio' },
+    { mode: 'runtime', expected: 'linux' },
+    { mode: 'merger-runtime', expected: 'studio' },
+    { mode: 'off', expected: undefined },
+    { mode: 'started', expected: undefined },
+    { mode: 'folder', expected: undefined },
+    { mode: 'unrecorded-folder', expected: undefined },
+    { mode: 'blocked', expected: undefined },
+    { mode: 'full', expected: undefined },
+    { mode: 'reviewers', expected: undefined },
+    { mode: 'offline', expected: undefined },
+    { mode: 'other-business', expected: undefined },
+    { mode: 'occupied', expected: undefined },
+  ])('balances safely with $mode', async ({ mode, expected }) => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      await ctx.plugin(ProjectChat)
+      const journal = vi.spyOn(ctx.log, 'write')
+      const busy = ctx.bots.create({ ...agent, name: 'Busy' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Balance' })
+      expect(ctx.projects.project(project.id)?.rebalanceWaiting).toBe(true)
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Ready', agentId: busy.id })
+      ctx.projects.setMerger(project.id, { nodeId: 'merger', agentId: 'merger-agent', name: 'Merger' })
+      const nodes = ['merger', 'studio', 'linux'].map(id => ({ id, name: id, url: '', state: 'online' as const, linkedAt: 0, queued: [] }))
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
+      vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
+      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+        if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
+        if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
+        if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
+        if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
+        if (method === 'nodes.load') {
+          if (mode === 'fallback') throw new Error('No load sampler')
+          return { latest: { at: Date.now(), cpuBusy: id === 'merger' ? 0 : id === 'studio' ? 10 : 40 }, series: [] }
+        }
+        throw new Error('Unexpected call ' + method)
+      })
+      if (mode === 'off') ctx.projects.setRebalanceWaiting(project.id, false)
+      if (mode === 'started') {
+        ctx.work.start(task.id)
+        ctx.work.stop(task.id)
+        ctx.projects.record(task.id, { status: 'Backlog', dispatchState: null, failures: null })
+      }
+      if (mode === 'folder') ctx.projects.record(task.id, { worktree: join(dataDir, 'existing-work') })
+      if (mode === 'unrecorded-folder') mkdirSync(join(dataDir, 'worktrees', project.id, task.id), { recursive: true })
+      if (mode === 'blocked') {
+        const parent = ctx.projects.createTask({ projectId: project.id, name: 'Wait' })
+        ctx.projects.updateTask(task.id, { parents: [parent.id] })
+      }
+      ctx.projects.setAutoRun(project.id, true)
+      await ctx.scheduler.look()
+      const moved = ctx.projects.task(task.id)!
+      expect(moved.ownerNode).toBe(expected ?? ctx.nodes.self().id)
+      const moves = journal.mock.calls.filter(call => call[1] === 'task.rebalanced')
+      const notes = ctx.oplog.list('project:' + project.id, 'chat-note')
+      if (expected) {
+        const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': Busy was busy'
+        expect(moved.rebalanceNotice).toBe(line)
+        expect(moves).toHaveLength(1)
+        expect(ctx.log.query({ eventPrefix: 'task.rebalanced' })).toHaveLength(1)
+        expect(moves[0]![2]?.data).toMatchObject({ from: { agentId: busy.id }, to: { ownerNode: expected }, why: 'Busy was busy' })
+        expect(notes).toHaveLength(1)
+        expect(notes[0]!.fields.text).toContain('to ' + expected + ' builder on ' + expected + ': Busy was busy.')
+        await ctx.scheduler.look()
+        expect(journal.mock.calls.filter(call => call[1] === 'task.rebalanced')).toHaveLength(1)
+      } else {
+        expect(moves).toHaveLength(0)
+        expect(notes).toHaveLength(0)
+      }
+    } finally {
+      vi.restoreAllMocks()
+      await ctx.fiber.dispose()
+    }
   })
 })
