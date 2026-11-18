@@ -1,3 +1,4 @@
+import { UserMenu } from './settings/UserMenu'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
@@ -29,11 +30,11 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
 if (new URLSearchParams(location.search).get('shot') === 'nodes') {
   // This fixture proves the list and its load panels.
   try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
-  window.perkos = { nodes: { self: async () => ({ name: 'MacBook Pro', version: '0.0.1' }) }, onEvent: () => noop } as unknown as PerkosApi
+  window.perkos = { nodes: { self: async () => ({ name: 'MacBook Pro', version: '21843bd', updatingTo: 'abcdef0' }) }, onEvent: () => noop } as unknown as PerkosApi
 }
 
 export function ShotNodes() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady>
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={nodes}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1' }], runtimes: [], activity }}
       onEditLocal={noop}
