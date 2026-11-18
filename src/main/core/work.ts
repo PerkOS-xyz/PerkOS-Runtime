@@ -39,7 +39,7 @@ import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
+import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
@@ -392,6 +392,10 @@ export class Work extends Service {
       this.next()
     })
     ctx.on('nodes/changed', reviewersChanged)
+    ctx.on('roster/reviewCapability', () => {
+      this.reviewerWait.clear()
+      retryReviews()
+    })
     ctx.on('nodes/version', () => {
       if (!this.ctx.nodes.updater?.updating) checkLine.holdForUpdate(false)
       this.deferQueued()
@@ -711,8 +715,9 @@ export class Work extends Service {
   }
 
   private availableReviewCandidates(task: Task, project: Project) {
+    const notice = task.repair?.localReviewNotice
     return this.reviewCandidates(task, project).filter(({ node }) =>
-      task.repair?.localReviewNotice === undefined || node.nodeId === this.ctx.nodes.self().id)
+      notice === undefined || LARGE_REVIEW_STORAGE_NOTICE.test(notice) || node.nodeId === this.ctx.nodes.self().id)
   }
 
   hasReviewer(project: Project, task: Task): boolean {
@@ -2244,12 +2249,13 @@ export class Work extends Service {
         if (project.review !== 'reviewer') continue
         const task = this.ctx.projects.task(snapshot.id)
         if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
+        const waiting = waitingForReviewer(task.reviewNotice) || LARGE_REVIEW_STORAGE_NOTICE.test(task.reviewNotice ?? '')
         if (task.reviewNotice === REVIEW_AGAIN) {
           const edit = this.reviewEdits.get(task.id)
           if (edit === undefined || edit.until > Date.now() || edit.source !== reviewSource(task)) continue
-        } else if (task.reviewAttempt !== undefined || (task.reviewNotice !== undefined && !waitingForReviewer(task.reviewNotice) && !this.retryableReview(task))) continue
+        } else if (task.reviewAttempt !== undefined || (task.reviewNotice !== undefined && !waiting && !this.retryableReview(task))) continue
         // Still inside its pause since it last found no reviewer.
-        if (waitingForReviewer(task.reviewNotice) && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
+        if (waiting && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
         this.reviewing.add(task.id)
         try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
         if (this.gone()) return
@@ -2475,13 +2481,29 @@ export class Work extends Service {
       candidates.sort((a, b) => cancelledNode(a) - cancelledNode(b) || group(a) - group(b))
       const draining = new Set(this.ctx.nodes.list().filter(node => node.updateDraining).map(node => node.id))
       if (this.ctx.nodes.updater?.draining) draining.add(self.id)
+      const localFirst = LARGE_REVIEW_STORAGE_NOTICE.test(localReviewNotice ?? '')
+      if (localFirst) candidates.sort((a, b) => Number(a.node.nodeId !== self.id) - Number(b.node.nodeId !== self.id))
       const available = candidates.filter(candidate => !draining.has(candidate.node.nodeId))
       let eligible = available.filter(candidate => supportsReview(candidate.agent.runtime ?? ''))
-      const chosen = eligible[0]
-      if (chosen === undefined && localReviewNotice !== undefined) throw new Error(localReviewNotice)
-      if (chosen === undefined) this.waitForReviewer(task)
-      else this.reviewerWait.delete(task.id)
-      if (chosen === undefined) throw new Error(available.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
+      const refusedComputers = new Set<string>()
+      let triedReviewers = 0
+      const storageNotice = () => {
+        this.waitForReviewer(task)
+        return new Error(`diff is larger than ${MAX_VALUE / 1024} KB. Tried ${triedReviewers} reviewers on ${refusedComputers.size} computers; none can receive it.`)
+      }
+      if (eligible.length === 0) {
+        if (localReviewNotice !== undefined && !localFirst) throw new Error(localReviewNotice)
+        if (task.worktree !== undefined) {
+          // Silent: an unreadable diff leaves the reviewer availability notice in place.
+          const diff = await gitWorkDiff(task.worktree, Infinity).catch(() => undefined)
+          if (this.gone()) return
+          const size = diff === undefined ? 0 : JSON.stringify(diff).length
+          if (size > MAX_REVIEW_VALUE) throw new Error(`diff is larger than ${MAX_REVIEW_VALUE / 1024} KB.`)
+          if (size > MAX_VALUE) throw storageNotice()
+        }
+        this.waitForReviewer(task)
+        throw new Error(available.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
+      }
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
       if (task.worktree !== undefined && task.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
@@ -2525,17 +2547,17 @@ export class Work extends Service {
       const diffLength = JSON.stringify(diff).length
       if (diffLength > MAX_REVIEW_VALUE) throw new Error(`diff is larger than ${MAX_REVIEW_VALUE / 1024} KB.`)
       const largeDiff = diffLength > MAX_VALUE
-      const reviewerCount = eligible.length
-      const computerCount = new Set(eligible.map(candidate => candidate.node.nodeId)).size
-      const storageNotice = () => new Error(`diff is larger than ${MAX_VALUE / 1024} KB. Tried ${reviewerCount} reviewers on ${computerCount} computers; none can receive it.`)
       if (largeDiff) {
         const currentSource = reviewSource({ ...task, reviewTree: tree })
-        const refused = new Set(records.filter(record => record.taskId === task.id && record.source === currentSource && this.refusedLargeReview(record)).map(record => record.nodeId))
-        const remoteIds = new Set(eligible.filter(candidate => candidate.node.nodeId !== self.id && !refused.has(candidate.node.nodeId)).map(candidate => candidate.node.nodeId))
+        const refused = records.filter(record => record.taskId === task.id && record.source === currentSource && this.refusedLargeReview(record))
+        for (const record of refused) refusedComputers.add(record.nodeId)
+        triedReviewers = new Set(refused.map(record => `${record.nodeId}:${record.agentId}`)).size
+        const remoteIds = new Set(eligible.filter(candidate => candidate.node.nodeId !== self.id && !refusedComputers.has(candidate.node.nodeId)).map(candidate => candidate.node.nodeId))
         const compatible = new Set(await Promise.all([...remoteIds].map(async id => await this.ctx.nodes.supportsLargeReviewDiffs(id) ? id : undefined)))
         eligible = eligible.filter(candidate => candidate.node.nodeId === self.id || compatible.has(candidate.node.nodeId))
         if (eligible.length === 0) throw storageNotice()
       }
+      if (!largeDiff) this.reviewerWait.delete(task.id)
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
         const route = await this.reviewerRoute(candidate)
@@ -2595,16 +2617,20 @@ export class Work extends Service {
         const fresh = this.ctx.projects.task(task.id)
         if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
         if (selected === undefined) {
-          if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
+          if (localReviewNotice !== undefined && !localFirst) throw new Error(localReviewNotice)
           if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
           throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters, ${changedLineCount(diff)} changed lines; ${largest === 0 ? "no reviewer's reading size is known" : `the largest reviewer reads ${diffBudget(largest)} characters in all`}). Split the task or review it yourself.`)
         }
         try {
           queue(selected)
+          this.reviewerWait.delete(task.id)
           return
         } catch (error) {
           if (selected.picked !== undefined || !(error instanceof Error) || !REVIEW_STORAGE_LIMIT.test(error.message)) throw error
           if (largeDiff) {
+            // The rejection applies to the whole computer, including its other reviewers.
+            triedReviewers += 1
+            refusedComputers.add(selected.candidate.node.nodeId)
             eligible = eligible.filter(each => each.node.nodeId !== selected.candidate.node.nodeId)
             continue
           }
