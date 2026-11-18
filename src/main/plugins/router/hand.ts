@@ -1,7 +1,8 @@
 import { statSync } from 'node:fs'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import type { Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
-import { ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { buildersFor } from '../../core/work'
 
 declare module '@deepseek-ai/cordis' {
@@ -35,6 +36,18 @@ export class RouterHand extends Service {
     })
   }
 
+  private builder({ id, name, runtime }: Pick<RouterStatus['builders'][number], 'id' | 'name' | 'runtime'>): RouterStatus['builders'][number] {
+    const idleSince = this.lastEnded.get(id)
+    return { id, name, runtime, free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
+  }
+
+  pick(task: Task) {
+    const project = this.ctx.projects.project(task.projectId)
+    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id) return undefined
+    const { candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
+    return pickBuilder(candidates.map(bot => this.builder(bot)))
+  }
+
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
@@ -57,10 +70,7 @@ export class RouterHand extends Service {
       working: running,
       queued: work.load().queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
-      builders: bots.filter(bot => builderIds.has(bot.id)).map(({ id, name, runtime }) => {
-        const idleSince = this.lastEnded.get(id)
-        return { id, name, runtime, free: !work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
-      }),
+      builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
         folder: hasFolder(project.folder),
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,

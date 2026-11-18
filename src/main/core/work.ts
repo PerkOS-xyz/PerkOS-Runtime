@@ -102,6 +102,7 @@ interface Run {
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
 
 const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
+const NO_BUILDER = 'No agent on this computer can build it: add a builder here or choose another computer.'
 
 export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
   const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
@@ -1173,8 +1174,7 @@ export class Work extends Service {
 
   /**
    * Have the task done, picking its agent first when its computer was chosen
-   * but no agent was: Sparky picks, among this computer's agents of the
-   * project's business, the one whose role fits.
+   * but no agent was. A manual start may queue behind a busy agent.
    * @param taskId - the task.
    * @param by - who has it started, for the journal.
    */
@@ -1195,21 +1195,32 @@ export class Work extends Service {
   }
 
   /**
-   * Pick the agent for a task this computer does and that has none. One
-   * teammate is picked without asking; among several, Sparky picks by role.
+   * Pick a local builder through the router. Without it, Sparky picks by role
+   * when there is more than one candidate.
    * @param taskId - the task.
-   * @returns the task with its agent.
+   * @param freeOnly - let the scheduler wait if the router has no free builder.
+   * @returns the current task, with the agent recorded when picked.
    */
-  async pickAgent(taskId: string): Promise<Task> {
+  async pickAgent(taskId: string, freeOnly = false): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.agentId !== undefined) return task
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const router = this.ctx.get('router')
+    if (router !== undefined) {
+      const picked = router.pick(task)
+      if (freeOnly && picked?.builder.free !== true) return task
+      if (picked === undefined) throw new Error(NO_BUILDER)
+      const { builder, rule } = picked
+      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name })
+      this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
+      return assigned
+    }
     const { sparky, candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
     const first = candidates[0]
-    if (first === undefined) throw new Error('No agent on this computer can build it: add a builder here or choose another computer.')
+    if (first === undefined) throw new Error(NO_BUILDER)
     let chosen = first
     if (candidates.length > 1 && sparky !== undefined) {
       const prompt = [

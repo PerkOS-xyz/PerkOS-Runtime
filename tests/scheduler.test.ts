@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
@@ -17,6 +18,7 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, waitingFor } from '../src/main/core/scheduler'
 import { pickByName, Work } from '../src/main/core/work'
+import * as router from '../src/main/plugins/router'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -328,6 +330,78 @@ describe('a board that runs on its own', () => {
     expect(took).toEqual(['pick', 'Add the booking API'])
     expect(ctx.projects.task('far')?.status).toBe('Backlog')
     await ctx.fiber.dispose()
+  })
+
+  it('routes to the free builder idle longest without asking Sparky', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Brakes)
+      await ctx.plugin(Log, { dataDir })
+      await ctx.plugin(router)
+      const journal = vi.spyOn(ctx.log, 'write')
+      const recent = ctx.bots.create({ ...agent, name: 'Recent' })
+      const idle = ctx.bots.create({ ...agent, name: 'Idle' })
+      const orgId = ctx.orgs.active()
+      ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', orgId })
+      ctx.bots.create({ ...agent, name: 'Outside', orgId: ctx.orgs.create('Other business').id })
+      const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')!
+      ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
+      answer = async (request, task) => task === 'pick' ? recent.name : working(request, task)
+      const project = ctx.projects.create({ orgId, name: 'Router' })
+      const previous = ctx.projects.createTask({ projectId: project.id, name: 'Previous', agentId: recent.id })
+      ctx.work.start(previous.id)
+      await expect.poll(() => releases.has(previous.name)).toBe(true)
+      releases.get(previous.name)!()
+      await expect.poll(() => ctx.work.busy(recent.id)).toBe(false)
+
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', ownerNode: ctx.nodes.self().id })
+      ctx.projects.setAutoRun(project.id, true)
+      await ctx.scheduler.look()
+      await expect.poll(() => took).toEqual(['Previous', 'Next'])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(idle.id)
+      expect(journal).toHaveBeenCalledWith('info', 'router.picked', expect.objectContaining({
+        taskId: task.id, agentId: idle.id, data: { rule: 'idle' },
+      }))
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('waits without an agent when all builders are busy, then routes when one finishes', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Brakes)
+      await ctx.plugin(router)
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Router' })
+      const run = (name: string) => {
+        const bot = ctx.bots.create({ ...agent, name })
+        const task = ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
+        ctx.work.start(task.id)
+        return bot
+      }
+      const first = run('First')
+      const second = run('Second')
+      await expect.poll(() => releases.size).toBe(2)
+      const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', ownerNode: ctx.nodes.self().id })
+      ctx.projects.setAutoRun(project.id, true)
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(waiting.id)).toMatchObject({ status: 'Backlog' })
+      expect(ctx.projects.task(waiting.id)?.agentId).toBeUndefined()
+
+      releases.get('First')!()
+      await expect.poll(() => ctx.work.busy(first.id)).toBe(false)
+      await ctx.scheduler.look()
+      await expect.poll(() => took).toContain('Waiting')
+      expect(ctx.projects.task(waiting.id)?.agentId).toBe(first.id)
+      expect(took).not.toContain('pick')
+
+      const manual = ctx.projects.createTask({ projectId: project.id, name: 'Manual', ownerNode: ctx.nodes.self().id })
+      await ctx.work.assignAndStart(manual.id)
+      expect(ctx.projects.task(manual.id)).toMatchObject({ status: 'In progress', agentId: second.id })
+      expect(ctx.work.states().find(run => run.taskId === manual.id)?.state).toBe('queued')
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 
   it('reads the teammate Sparky names first, as a whole word', () => {
