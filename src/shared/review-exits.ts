@@ -90,7 +90,7 @@ export function commitSecretDetails(notice: string | undefined): string | undefi
 }
 
 export const REVIEW_EXITS: readonly Rule[] = [
-  { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time so no added line holds it whole. Unchanged lines are not checked.' },
+  { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time. Unchanged lines are not checked.' },
   { match: /^Waiting for you: Commit secret check refused changes at\n/, kind: 'person', reason: 'it may add a secret', waitMs: 0 },
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },

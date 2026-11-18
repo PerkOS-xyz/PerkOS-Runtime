@@ -18,6 +18,7 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
+import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
@@ -80,7 +81,7 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
-it.each(['tests', 'source', 'mixed'] as const)('routes a refused task commit containing matches in %s', async scenario => {
+it.each(['tests', 'source', 'mixed', 'across added lines'] as const)('routes a refused task commit containing matches in %s', async scenario => {
   const ctx = await machine()
   vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
   const { project, task } = board(ctx)
@@ -94,9 +95,16 @@ it.each(['tests', 'source', 'mixed'] as const)('routes a refused task commit con
   const fake = ['sk', '-', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('')
   const testFile = 'tests/fixture.test.ts'
   const sourceFile = 'src/settings.ts'
-  for (const file of [...(scenario === 'source' ? [] : [testFile]), ...(scenario === 'tests' ? [] : [sourceFile])]) {
+  const acrossLines = scenario === 'across added lines'
+  const multiline = '// synthetic credential marker\n// synthetic credential value'
+  if (acrossLines) {
+    // Exercise a matcher that needs the joined input without adding a production pattern.
+    vi.spyOn(knowledgeNote, 'looksSecret').mockImplementation(text => text === multiline)
+  }
+  const files = scenario === 'mixed' ? [testFile, sourceFile] : [scenario === 'source' ? sourceFile : testFile]
+  for (const file of files) {
     mkdirSync(join(folder, file.split('/')[0]!), { recursive: true })
-    writeFileSync(join(folder, file), `// fixture\nconst value = "${fake}"\nconst another = "${fake}"\n`)
+    writeFileSync(join(folder, file), acrossLines ? `${multiline}\n` : `// fixture\nconst value = "${fake}"\nconst another = "${fake}"\n`)
   }
   ctx.projects.record(task.id, { status: 'Review', worktree: folder, branch: 'task', reviewRounds: 1 })
   const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
@@ -105,9 +113,11 @@ it.each(['tests', 'source', 'mixed'] as const)('routes a refused task commit con
   expect(approved.reviewNotice).not.toContain(fake)
   await ctx.repair.pass()
   if (scenario !== 'tests') {
+    const location = acrossLines ? `${testFile}:?` : `${sourceFile}:2,3`
     expect(reviewExit(approved.reviewNotice).kind).toBe('person')
-    expect(noticeLine(approved.reviewNotice!)).toContain(`${sourceFile}:2,3`)
-    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(`${sourceFile}:2,3`) })])
+    expect(noticeLine(approved.reviewNotice!)).toContain(location)
+    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(location) })])
+    if (acrossLines) expect(questions(ctx, project.id)[0]?.detail).not.toContain('synthetic credential')
     expect(start).not.toHaveBeenCalled()
     expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
     return

@@ -567,9 +567,13 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
       complete = false
       break
     }
+    const diffLines = staged.stdout.split('\n')
+    const additions = diffLines.filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
+    if (!looksSecret(additions)) continue
+
     let lineNumber = 0
     const lines: number[] = []
-    for (const line of staged.stdout.split('\n')) {
+    for (const line of diffLines) {
       const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
       if (hunk !== null) lineNumber = Number(hunk[1])
       else if (line.startsWith('+') && !line.startsWith('+++')) {
@@ -577,7 +581,7 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
         if (lineNumber > 0) lineNumber += 1
       } else if (lineNumber > 0 && (line.startsWith(' ') || line.startsWith('+++'))) lineNumber += 1
     }
-    if (lines.length > 0) matches.push({ path, lines })
+    matches.push({ path, lines: lines.length > 0 ? lines : [0] })
   }
   if (matches.length > 0) {
     await git(folder, ['reset', '-q', '--', ...stagedSpecs])
