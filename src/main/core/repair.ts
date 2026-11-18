@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
@@ -58,7 +58,7 @@ export const PARENT_STUCK_MS = 2 * 60 * 60_000
 /** Repairs per task in one app version. */
 export const PER_TASK = REPAIR_PER_TASK
 /** Repairs per project in a day. */
-export const PER_DAY = 20
+export { REPAIR_PER_DAY as PER_DAY }
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
 
@@ -144,7 +144,7 @@ export class Repair extends Service {
       await this.ctx.work.recheckBase(project.id)
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
-      const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
+      const budget = { today: repairsToday(board, now) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
@@ -261,8 +261,8 @@ export class Repair extends Service {
     if (prState === 'MERGED' || prState === 'CLOSED') return
     // Sending work back already waits until GitHub confirms the PR is open.
     if (exit.kind === 'send back' && prState !== 'OPEN') return
-    if (!canRepairTask(true, repair) || budget.today >= PER_DAY) {
-      const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
+    if (!canRepairTask(true, repair, budget.today)) {
+      const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${REPAIR_PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`, stood)
     }
     if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now, since)) budget.today += 1

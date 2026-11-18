@@ -104,6 +104,15 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const route = fields['route'] as Task['route'] | null
+  if (route && Number.isInteger(route.moves) && route.moves >= 0 && Number.isFinite(route.at) && Array.isArray(route.last)) {
+    optional.route = {
+      moves: route.moves, at: route.at, last: route.last.filter(move => move && Number.isFinite(move.at)
+        && [move.from, move.fromName, move.to, move.toName, move.rule, move.text].every(value => typeof value === 'string')
+        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3),
+      ...(typeof route.runtime === 'string' ? { runtime: route.runtime } : {}),
+    }
+  }
   const changeSummary = text(fields['changeSummary'])
   if (changeSummary !== undefined) optional.changeSummary = changeSummary.slice(0, 600)
   if (Array.isArray(fields['notes'])) {

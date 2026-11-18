@@ -11,6 +11,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { editedSinceReview, reviewAgainAt, taskSummary } from '../../../shared/review'
+import { repairsToday } from '../../../shared/review-exits'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -414,7 +415,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
-  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
+  const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
+  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
   const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now()) : undefined
   const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
@@ -616,7 +618,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <summary>Failed merge check output</summary>
                 <pre className="proof-output">{mergeOutput}</pre>
               </details>}
-              {task && <ManualMerge task={task} sparky={sparky} />}
+              {task && <ManualMerge task={task} sparky={sparky} today={today} />}
             </div>
 
             <div className="task-dialog-side">
@@ -656,6 +658,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+                {task?.route?.last && [...task.route.last].sort((a, b) => b.at - a.at).map(move =>
+                  <p key={move.at} className="field-hint">Moved from {move.fromName} to {move.toName}{move.agentName === undefined ? '' : `, ${move.agentName}`}: {move.text}</p>
+                )}
               </div>
 
               {task !== undefined && ['Predecessors', 'Successors'].map(label => {

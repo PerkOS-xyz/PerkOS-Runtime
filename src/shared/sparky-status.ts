@@ -10,7 +10,7 @@ import { wasMerged } from './leftover'
 import { mergeCardState, ownerMergeLine } from './merges'
 import { shortNodeName } from './projects-across-nodes'
 import { canReviewAgain, reviewCardLine } from './review'
-import { noticeLine, type ReviewExit, reviewExit } from './review-exits'
+import { noticeLine, repairsToday, type ReviewExit, reviewExit } from './review-exits'
 import { noticeKind, noticeParts } from './sparky-notes'
 import { pullLabel, taskLabel, waitingFor } from './tasks'
 
@@ -147,7 +147,7 @@ const questionGroup = (message: CoordinationMessage): Decision =>
   message.action?.kind === 'drop-wait' ? 'waiting' : noticeKind(message) === 'rounds' ? 'rounds' : 'decide'
 
 /** Where one task stands, when it waits on the person or runs through a review or a merge. */
-function classify(project: Project, task: Task, board: readonly Task[], pending: boolean): { decision: Decision; reason: string; parentId?: string } | undefined {
+function classify(project: Project, task: Task, board: readonly Task[], pending: boolean, today: number): { decision: Decision; reason: string; parentId?: string } | undefined {
   const sparky = project.selfRepair !== false
   if (task.conflicts !== undefined) return { decision: 'decide', reason: 'Changed on two computers. Open it and pick the value to keep.' }
   if (task.dispatchState === 'failed') return { decision: 'decide', reason: `Stopped trying: ${task.error ?? 'its runs failed twice in a row'}.` }
@@ -160,9 +160,9 @@ function classify(project: Project, task: Task, board: readonly Task[], pending:
   if (owner !== undefined) return { decision: 'running', reason: owner }
   if (task.reviewNotice !== undefined && task.reviewNotice !== '') {
     const decision = decisionOf(task.reviewNotice)
-    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair) }
+    return decision === undefined ? undefined : { decision, reason: noticeLine(task.reviewNotice, sparky, task.repair, undefined, today) }
   }
-  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky) }
+  if (pending) return { decision: 'running', reason: reviewCardLine(project.review, task, task.reviews?.find(review => review.id === task.reviewAttempt), sparky, today) }
   if (task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging') return { decision: 'running', reason: 'Approved. Waiting for its merge.' }
   if (task.status === 'Review' && task.result !== undefined && task.dispatchState === undefined) {
     return project.review === 'reviewer' ? { decision: 'running', reason: 'Waiting for its review.' } : { decision: 'look', reason: 'Ready for your review.' }
@@ -218,6 +218,7 @@ export interface StatusInput {
 export function sparkyStatus(input: StatusInput): SparkyStatus {
   const { project, messages, work, now } = input
   const board = input.tasks
+  const today = repairsToday(board, now)
   const tasks = cycleTasks(project, board)
 
   const merged: MergedItem[] = tasks
@@ -243,7 +244,7 @@ export function sparkyStatus(input: StatusInput): SparkyStatus {
   for (const task of tasks) {
     if (task.status === 'Done' || wasMerged(task) || runningIds.has(task.id)) continue
     const pending = task.reviews?.some(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing')) === true
-    const found = classify(project, task, board, pending)
+    const found = classify(project, task, board, pending, today)
     if (found === undefined) continue
     const pr = task.pr ?? task.mergeRequest?.pr
     items.set(task.id, { decision: found.decision, taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name, reason: cut(found.reason), ...(pr === undefined ? {} : { pr }), ...(found.parentId === undefined ? {} : { parentId: found.parentId }) })

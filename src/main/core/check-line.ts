@@ -80,6 +80,7 @@ export class CheckLine {
   private pending: Entry[] = []
 
   get running(): number { return this.active.length }
+  get depth(): number { return this.pending.length }
 
   constructor(private readonly machine: CheckMachine = thisComputer) {}
 

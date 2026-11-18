@@ -6,7 +6,7 @@ export const ERROR_CODES = [
   'main.uncaught', 'main.rejection', 'main.start',
   'work.reconcile', 'work.review', 'work.merge_check', 'work.tidy', 'work.pull_request', 'work.push', 'work.step',
   'merge.prepare',
-  'scheduler.look', 'coordinator.decide',
+  'scheduler.look', 'router.look', 'coordinator.decide',
   'sync.oplog', 'sync.knowledge',
   'link.socket', 'remote.start',
   'app.notify', 'app.lifecycle', 'knowledge.step', 'io.step',

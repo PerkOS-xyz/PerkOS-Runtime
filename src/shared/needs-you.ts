@@ -1,5 +1,5 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, reviewExit } from './review-exits'
+import { canRepairTask, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
@@ -16,7 +16,7 @@ export interface NeedsYouItem {
   action: 'open' | 'open-pull-request'
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean, publicReasons: boolean): string | undefined {
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
   if (task.status === 'Done') return undefined
@@ -34,7 +34,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task,
   const notice = task.reviewNotice
   if (waitingForReviewer(notice)) return undefined
   const exit = reviewExit(notice)
-  if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair)))) return undefined
+  if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair, today)))) return undefined
   if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined
   if (exit.reason === 'diff too large for every reviewer') return 'Diff too large for every reviewer'
   if (publicReasons) return notice && exit.reason !== 'unknown' ? exit.reason[0]!.toUpperCase() + exit.reason.slice(1) : 'Ready for your review'
@@ -48,8 +48,10 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
   activeIds?: ReadonlySet<string>
   /** Use fixed reasons for reports that must omit free-form text. */
   publicReasons?: boolean
+  repairsToday?: number | undefined
 } = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
+  const today = options.repairsToday ?? repairsToday(tasks, Date.now())
   const byId = new Map(tasks.map(task => [task.id, task]))
   const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
   const questions = new Map<string, CoordinationMessage>()
@@ -67,7 +69,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
   }
   for (const task of tasks) {
     const question = questions.get(task.id)
-    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons)
+    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue
@@ -82,7 +84,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>,
       ...(question === undefined ? {} : { questionId: question.id }),
       reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
       since: Number.isFinite(since) ? since : task.updatedAt,
-      action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false) !== undefined ? 'open-pull-request' : 'open',
+      action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? 'open-pull-request' : 'open',
     })
   }
   return items.sort((a, b) => a.since - b.since)

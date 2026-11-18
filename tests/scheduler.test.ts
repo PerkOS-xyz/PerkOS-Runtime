@@ -428,18 +428,24 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
 })
 
 describe('waiting task rebalancing', () => {
-  it('hands a waiting task to a free builder on the same computer and starts it', async () => {
+  it.each([false, true])('starts on a free local builder with router moves = %s', async moves => {
     const ctx = await core()
     try {
       const busy = ctx.bots.create({ ...agent, name: 'Busy' })
       const free = ctx.bots.create({ ...agent, name: 'Free' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const call = vi.spyOn(ctx.nodes, 'call').mockRejectedValue(new Error('Unexpected peer call'))
+      if (moves) {
+        ctx.projects.setRouter(project.id, { nodeId: 'studio', name: 'Studio', moves })
+        vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'studio', name: 'Studio', url: '', state: 'online', linkedAt: 0, queued: [] }])
+      }
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: busy.id })
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
       const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
       ctx.projects.setAutoRun(project.id, true)
       expect(await ctx.scheduler.look()).toEqual([task.id])
-      expect(ctx.projects.task(task.id)?.agentId).toBe(free.id)
+      expect(ctx.projects.task(task.id)).toMatchObject({ agentId: free.id, ownerNode: ctx.nodes.self().id })
+      expect(call).not.toHaveBeenCalled()
       expect(start).toHaveBeenCalledWith(task.id, { kind: 'sparky' })
     } finally {
       vi.restoreAllMocks()
@@ -555,6 +561,9 @@ it('holds new tasks under memory pressure and starts when it passes', async () =
 it('keeps ready tasks in Backlog once builder slots are reserved and records each wait once', async () => {
   const ctx = await core()
   try {
+    // Drive dispatch explicitly so background looks cannot take the newly freed slot.
+    const look = ctx.scheduler.look.bind(ctx.scheduler)
+    vi.spyOn(ctx.scheduler, 'look').mockResolvedValue([])
     ctx.work.setBuilderLimit(1)
     await ctx.plugin(Log, { dataDir })
     const journal = vi.spyOn(ctx.log, 'write')
@@ -565,18 +574,18 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
       return ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
     })
     ctx.projects.setAutoRun(project.id, true)
-    expect(await ctx.scheduler.look()).toEqual([tasks[0]!.id])
+    expect(await look()).toEqual([tasks[0]!.id])
     await expect.poll(() => took).toContain('First')
     for (const task of tasks.slice(1)) expect(ctx.projects.task(task.id)).toMatchObject({
       status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (1 of 1 working)',
     })
-    await ctx.scheduler.look()
-    await ctx.scheduler.look()
+    await look()
+    await look()
     expect(record.mock.calls.filter(([, fields]) => typeof fields.waitNotice === 'string')).toHaveLength(2)
     expect(journal.mock.calls.filter(([, event]) => event === 'scheduler.slot_wait')).toHaveLength(2)
     releases.get('First')!()
     await expect.poll(() => ctx.work.builderStatus().running).toBe(0)
-    expect(await ctx.scheduler.look()).toEqual([tasks[1]!.id])
+    expect(await look()).toEqual([tasks[1]!.id])
     expect(ctx.projects.task(tasks[1]!.id)?.waitNotice).toBeUndefined()
     await expect.poll(() => took).toContain('Second')
     // A person may still put another task in the queue above the limit.

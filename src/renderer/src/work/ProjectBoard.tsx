@@ -1,6 +1,7 @@
 import { boardPace, slowCardLine } from '../../../shared/board-pace'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
-import { ColumnProgress, useProgressClock } from './ColumnProgress'
+import { useProgressClock } from './ColumnProgress'
+import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
@@ -11,7 +12,6 @@ import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
-import { BoardQueue } from './BoardQueue'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
@@ -25,7 +25,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
-import { APPROVE_AFTER_MAIN, REVIEW_AGAIN } from '../../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -120,7 +120,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -144,6 +144,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   knowledge?: boolean
   onToggleKnowledge?: () => void
   onEdit: () => void
+  onOpenNodes?: () => void
   /**
    * The project's desk around the board: its files on the left (with the team's chat as a second tab), the board,
    * the code editor or the project's knowledge in the middle, and Sparky on the right. Each side folds away and the
@@ -250,7 +251,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const settingsId = useId()
   const settingsAnchor = `--project-settings-${settingsId.replace(/[^a-zA-Z0-9-]/g, '')}`
   const settingsRef = useRef<HTMLElement>(null)
+  const openReviewLimit = (): void => {
+    const panel = settingsRef.current
+    if (!panel) return
+    if (panel.showPopover) panel.showPopover()
+    else panel.dataset.reviewLimitFallback = 'true'
+    panel.querySelector<HTMLInputElement>('[data-review-limit]')?.focus()
+  }
   const closeSettings = (): void => {
+    settingsRef.current?.removeAttribute('data-review-limit-fallback')
     settingsRef.current?.hidePopover?.()
     moreRef.current?.hidePopover?.()
   }
@@ -362,7 +371,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
   const projectTasks = tasks.filter(task => task.projectId === project.id)
-  const hasQueue = !readOnly && projectTasks.some(task => task.status === 'In progress' && task.dispatchState === 'queued')
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -373,17 +381,28 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
     && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
-  const attention = needsYou(project, tasks, questions)
+  const today = repairsToday(projectTasks, now)
+  const attention = needsYou(project, tasks, questions, { repairsToday: today })
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const states = new Map(visible.map(task => [task.id, marked.has(task.id) ? { kind: 'attention', label: 'needs you' }
-    : compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))]))
+    : compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id), today)]))
   const progressInput = { project, tasks: visible, states, needsYou: attention }
-  const progressGroups = inProgressLine({ ...progressInput, runs: work,
-    computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] })
+  const workProgressInput = { ...progressInput, runs: work,
+    computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] }
+  const progressGroups = inProgressLine(workProgressInput)
   const reviewProgress = reviewLine(progressInput)
-  const progressClock = useProgressClock(`${project.id}:${shown}`, visible, progressGroups, reviewProgress)
+  const scope = `${project.id}:${shown}`
+  const progressClock = useProgressClock(scope, visible, progressGroups, reviewProgress)
+  const [details, setDetails] = useState<{ scope: string; column: string }>()
+  const detailsOpen = (column: string) => details?.scope === scope && details.column === column
+  const toggleDetails = (column: string, open: boolean) => {
+    setDetails(current => open ? { scope, column } : current?.column === column ? undefined : current)
+  }
   const [pointed, setPointed] = useState<string>()
-  useEffect(() => setPointed(undefined), [project.id, shown])
+  useEffect(() => {
+    setPointed(undefined)
+    setDetails(current => current?.scope === scope ? current : undefined)
+  }, [scope])
   const oldest = attention[0]
   const holding = holdNotice === undefined ? 0 : tasks.filter(task => task.status === 'Backlog').length
   const finishedToday = doneToday(visible)
@@ -466,8 +485,9 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
             <button type="button" className="ghost" onClick={() => { moreRef.current?.hidePopover(); settingsRef.current?.showPopover() }}>Project settings</button>
           </>}
         </section>
-        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
-          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
+        <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings"
+          onKeyDown={event => { if (event.key === 'Escape' && event.currentTarget.dataset.reviewLimitFallback) closeSettings() }}>
+          <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" onClick={() => settingsRef.current?.removeAttribute('data-review-limit-fallback')} aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
           <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
         </section>
@@ -540,18 +560,19 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                     {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
-                  {!readOnly && status === 'In progress' && <ColumnProgress column={status} groups={progressGroups} clock={progressClock}
-                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
-                  {!readOnly && status === 'Review' && <ColumnProgress column={status} review={reviewProgress} clock={progressClock}
-                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
-                  {status === 'In progress' && hasQueue && (
-                    <BoardQueue tasks={projectTasks} crews={crews} work={work} onOpen={task => setDialog({ task })} />
-                  )}
+                  {!readOnly && status === 'In progress' && <InProgressPanel key={scope} input={workProgressInput}
+                    crews={crews} projectTasks={projectTasks} open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
+                    line={{ column: status, groups: progressGroups, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
+                    onOpenTask={openTask} onOpenNodes={onOpenNodes} />}
+                  {!readOnly && status === 'Review' && <ReviewPanel key={scope} input={progressInput}
+                    open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
+                    line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
+                    onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
                     renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
-                        compact={compact} readOnly={readOnly} liveWork={liveWork}
+                        compact={compact} readOnly={readOnly} liveWork={liveWork} today={today}
                         run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)} lit={!readOnly && pointed === task.id}
                         blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
@@ -659,7 +680,7 @@ const CARD_TASK_FIELDS = [
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked,
-  approvalBusy, approvalError, approve, openTask, slowLine, lit,
+  approvalBusy, approvalError, approve, openTask, slowLine, today, lit,
 }: {
   task: Task
   index: number
@@ -676,6 +697,7 @@ const TaskCard = memo(function TaskCard({
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
+  today: number
   lit: boolean
   approve: (task: Task) => Promise<void>
   openTask: (task: Task) => void
@@ -683,7 +705,7 @@ const TaskCard = memo(function TaskCard({
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
-  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
+  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false, today) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
   // A finished card says one thing: that it was merged, where and by whom.
   const finished = task.status === 'Done' ? doneLine(task) : undefined
   const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
@@ -721,7 +743,7 @@ const TaskCard = memo(function TaskCard({
   )
   const mergeOutput = mergeFailureOutput(task)
   if (compact) {
-    const state = compactTaskState(project, task, crews, run, waiting, attention)
+    const state = compactTaskState(project, task, crews, run, waiting, attention, today)
     const quiet = run === undefined && away === undefined
     // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
     const request = task.mergeRequest
@@ -739,7 +761,7 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
       : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
-      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false, today)}</span>
       : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
@@ -789,7 +811,7 @@ const TaskCard = memo(function TaskCard({
         })}
         {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
         {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
-        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} />}
+        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>

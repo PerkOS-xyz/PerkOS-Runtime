@@ -31,6 +31,7 @@ import type {} from './nodes'
 import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
+import { timed } from './perf'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -400,12 +401,12 @@ export class Projects extends Service {
 
   router(id: string): Project['router'] {
     const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['router'] as Project['router']
-    return value && typeof value.nodeId === 'string' && typeof value.name === 'string' ? value : undefined
+    return value && typeof value.nodeId === 'string' && typeof value.name === 'string' ? { ...value, moves: value.moves === true } : undefined
   }
 
   setRouter(id: string, router: NonNullable<Project['router']> | null): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { router })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { router: router === null ? null : { ...router, moves: router.moves === true } })
     return this.project(id)!
   }
 
@@ -635,7 +636,7 @@ export class Projects extends Service {
   remove(id: string): void {
     this.items = this.items.filter(project => project.id !== id)
     this.saveProjects()
-    this.ctx.oplog.forget(projectScope(id))
+    timed('board.write', () => this.ctx.oplog.forget(projectScope(id)), { projectId: id, thresholdMs: 100 })
   }
 
   /**
@@ -643,6 +644,10 @@ export class Projects extends Service {
    * @returns its board from every computer that works on it, oldest first.
    */
   board(projectId: string): Task[] {
+    return timed('board.read', () => this.cachedBoard(projectId), { projectId, thresholdMs: 200 })
+  }
+
+  private cachedBoard(projectId: string): Task[] {
     const scope = projectScope(projectId)
     const generation = this.ctx.oplog.scopeGeneration?.(scope)
     const kept = this.boards.get(projectId)
@@ -957,6 +962,16 @@ export class Projects extends Service {
    * @returns the task, or undefined.
    */
   task(id: string, projectId?: string): Task | undefined {
+    const fields = { projectId, taskCode: undefined as string | undefined, thresholdMs: 200 }
+    return timed('task.read', () => {
+      const task = this.readOneTask(id, projectId)
+      fields.projectId ??= task?.projectId
+      fields.taskCode = task?.code
+      return task
+    }, fields)
+  }
+
+  private readOneTask(id: string, projectId?: string): Task | undefined {
     const found = projectId === undefined ? this.ctx.oplog.find(TASK, id) : undefined
     projectId ??= found === undefined ? undefined : scopeProject(found.scope)
     if (projectId === undefined) return undefined
@@ -1059,10 +1074,10 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string; pin?: null }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 
@@ -1080,7 +1095,7 @@ export class Projects extends Service {
     if (conflict === undefined) throw new Error('That change was already settled.')
     const scope = projectScope(current.projectId)
     this.ctx.db.transaction(() => {
-      this.ctx.oplog.resolve(scope, conflictId, choice)
+      timed('task.write', () => this.ctx.oplog.resolve(scope, conflictId, choice), { projectId: current.projectId, taskCode: current.code, thresholdMs: 100 })
       if (conflict.field === 'status' && conflict[choice] !== current.status) {
         this.ctx.oplog.write(scope, TASK, id, { statusAt: Date.now() })
       }
@@ -1169,7 +1184,7 @@ export class Projects extends Service {
   }
 
   private saveProjects(): void {
-    writeJson(this.projectsFile, this.items)
+    timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
     this.ctx.emit('projects/changed', this.list())
   }
 }

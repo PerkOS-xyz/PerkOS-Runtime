@@ -4,10 +4,11 @@
  * mode and brings its tables up to date with the numbered migrations below,
  * each in its own transaction, tracked by `PRAGMA user_version`.
  */
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { MINUTE_MS, timed } from './perf'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -99,7 +100,25 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX ops_entity ON ops (scope, entity, entity_id, node, seq);
     `,
   },
+  {
+    version: 4,
+    sql: `
+      ALTER TABLE ops ADD COLUMN recorded_at TEXT;
+      CREATE INDEX ops_recorded_at ON ops (COALESCE(recorded_at, at), entity, field);
+    `,
+  },
 ]
+
+const subjects = new Set([
+  'node', 'task', 'project', 'review', 'merge-request', 'cycle', 'plan', 'lead',
+  'coordination', 'rethink', 'chat-note', 'control', 'health', 'computer-watch', 'update-rollback-gap',
+])
+
+/** Keep journal labels independent of arbitrary entity and field names from peers. */
+export function dbSubject(entity: string, field: string): string {
+  if (entity === 'node' && field === 'agents') return 'node/agents'
+  return subjects.has(entity) ? entity : 'other'
+}
 
 /**
  * Open a database and bring it up to date.
@@ -169,6 +188,7 @@ export function transactor(database: DatabaseSync): Transaction {
 
 export class Db extends Service {
   readonly dataDir: string
+  private readonly file: string
   readonly database: DatabaseSync
   /** Run writes together; see `transactor`. */
   readonly transaction: Transaction
@@ -176,10 +196,30 @@ export class Db extends Service {
   constructor(ctx: Context, config: DbConfig) {
     super(ctx, 'db')
     this.dataDir = config.dataDir
-    this.database = openDatabase(config.file ?? join(config.dataDir, 'perkos.db'))
-    this.transaction = transactor(this.database)
+    this.file = config.file ?? join(config.dataDir, 'perkos.db')
+    this.database = openDatabase(this.file)
+    const transact = transactor(this.database)
+    this.transaction = run => timed('db.write', () => transact(run), { thresholdMs: 100 })
     ctx.effect(() => () => {
       if (this.database.isOpen) this.database.close()
     })
+  }
+
+  loadMetrics(now: number) {
+    const size = (file: string): number => this.file === ':memory:' ? 0 : (statSync(file, { throwIfNoEntry: false })?.size ?? 0)
+    const total = this.database.prepare('SELECT COUNT(*) AS count FROM ops').get() as { count: number }
+    // Use local receipt time when available and the original timestamp for pre-migration rows.
+    // The index serves the range and the grouping columns without loading op values.
+    const rows = this.database.prepare(`
+      SELECT entity, field, COUNT(*) AS count FROM ops
+      WHERE COALESCE(recorded_at, at) > ? AND COALESCE(recorded_at, at) <= ?
+      GROUP BY entity, field
+    `).all(new Date(now - 60 * MINUTE_MS).toISOString(), new Date(now).toISOString()) as Array<{ entity: string; field: string; count: number }>
+    const opsWrittenLastHour: Record<string, number> = {}
+    for (const { entity, field, count } of rows) {
+      const subject = dbSubject(entity, field)
+      opsWrittenLastHour[subject] = (opsWrittenLastHour[subject] ?? 0) + count
+    }
+    return { bytes: size(this.file), walBytes: size(this.file + '-wal'), opsRows: total.count, opsWrittenLastHour }
   }
 }
