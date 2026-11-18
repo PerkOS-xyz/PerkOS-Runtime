@@ -20,6 +20,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         console.info('[notice] Sending test notice')
         return call('notices.test')
       },
+      prefs: () => call('notices.prefs'),
+      setPrefs: patch => call('notices.setPrefs', patch),
     },
     bots: {
       list: () => call('bots.list'),
@@ -214,6 +216,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
+      load: () => call('nodes.load'),
+      watchLoad: open => call('nodes.watchLoad', open),
       link: (address, code) => call('nodes.link', address, code),
       unlink: nodeId => call('nodes.unlink', nodeId),
       call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
