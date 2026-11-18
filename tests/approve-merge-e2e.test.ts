@@ -29,10 +29,14 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner'])('Approve through the window respects merge gates: %s', async scenario => {
-  const remoteOwner = scenario === 'automatic remote owner'
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry'])('Approve through the window respects merge gates: %s', async scenario => {
+  const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
-  const failedChecks = scenario === 'automatic failed checks'
+  const failedChecks = scenario.endsWith('failed checks')
+  const isolatedRetry = scenario === 'automatic isolated retry'
+  const tail = 'x'.repeat(4_100) + ' final assertion'
+  const ownFile = 'feature.test.js'
+  const untouchedFile = 'existing.test.js'
   const sensitive = scenario === 'automatic sensitive'
   const latePush = scenario === 'late push' || scenario === 'automatic late push'
   const mergedElsewhere = scenario === 'merged elsewhere'
@@ -46,13 +50,26 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [failedChecks ? 'node -e "process.exit(1)"' : 'node -e "process.exit(0)"'] }))
+  const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
+    : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  if (failedChecks || isolatedRetry) writeFileSync(join(repo, untouchedFile), '')
+  if (isolatedRetry) {
+    writeFileSync(join(dir, 'vitest'), `#!${process.execPath}
+if (!process.argv.includes('./${untouchedFile}')) {
+  console.log('FAIL ${untouchedFile}');
+  process.exitCode = 1;
+}
+`)
+    chmodSync(join(dir, 'vitest'), 0o755)
+  }
   git(repo, 'add', '.')
   git(repo, 'commit', '-qm', 'Initial')
   git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
+  if (failedChecks) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const transport = join(dir, 'transport/git')
   writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
@@ -145,18 +162,27 @@ console.log(JSON.stringify(value));
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
-    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
+    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe(failedChecks ? 'blocked' : 'merged')
     expect(ctx.log.query({ eventPrefix: 'check.started' }).some(line => line.taskId === task.id)).toBe(true)
-    expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
-    // The owner observes the merge and completes the task on its next poll.
-    const self = ctx.nodes.self()
-    const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
-    try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    if (!failedChecks) expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
+    if (!failedChecks) {
+      // The owner observes the merge and completes the task on its next poll.
+      const self = ctx.nodes.self()
+      const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
+      try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    }
   } else await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
     expect(card.state).toBe('blocked')
     expect(card.reason).toMatch(/^checks:/)
+    expect(card.mergeCheckOutput).toBe((tail + '\n').slice(-4_000))
+    if (remoteOwner) expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    const failures = ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    expect(failures.length).toBeGreaterThan(0)
+    for (const failure of failures) expect(failure.data).toEqual({
+      ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
+    })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
@@ -175,6 +201,9 @@ console.log(JSON.stringify(value));
     const code = ctx.projects.task(task.id)!.code
     expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${code} merged. When you have a moment`)).map(message => message.content)).toEqual([`${code} merged. When you have a moment, look at: Open the board and read the new line.`])
   } else if (automatic) {
+    if (isolatedRetry) expect(ctx.log.query({ eventPrefix: 'merge.retried' })).toEqual([
+      expect.objectContaining({ data: { files: [untouchedFile], passed: true } }),
+    ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)

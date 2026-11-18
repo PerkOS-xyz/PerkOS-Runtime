@@ -133,3 +133,14 @@ it.each(['99', '60'])('rejects an unknown or other-project number on a new task:
   expect(create).not.toHaveBeenCalled()
   expect(onClose).not.toHaveBeenCalled()
 })
+
+it.each([undefined, '', 'Owner assertion'])('shows failed merge output with task output %s', async mergeCheckOutput => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'other-computer', dispatchState: 'awaiting_merge',
+    mergeCheckOutput, mergeRequest: { state: 'blocked', reason: 'checks: Tests', mergeCheckOutput: 'Merger assertion' } }
+  const { node } = await mount(task)
+  const summary = [...node.querySelectorAll('summary')].find(item => item.textContent === 'Failed merge check output')
+  expect(summary).toBeDefined()
+  await act(async () => summary.click())
+  expect(summary.parentElement.open).toBe(true)
+  expect(summary.parentElement.querySelector('pre').textContent).toBe(mergeCheckOutput || 'Merger assertion')
+})

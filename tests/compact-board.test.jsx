@@ -183,3 +183,15 @@ it('shows late queued notes on the Review card in full and compact views', async
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task').textContent).toContain('Note queued for the next run')
 })
+
+it('shows shared merge check output on the full and compact board notices', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const blocked = { ...task, status: 'Review', ownerNode: 'other-computer', dispatchState: 'awaiting_merge',
+    mergeRequest: { state: 'blocked', reason: 'checks: Tests', pr: 'https://github.com/a/b/pull/1', mergeCheckOutput: 'Merger assertion' } }
+  await act(async () => root.render(<ProjectBoard project={{ ...project, merger: { nodeId: 'local', name: 'Merger' } }} tasks={[blocked]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card [title="Merger assertion"]').textContent).toContain('Merge blocked')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task [title="Merger assertion"]').textContent).toContain('Merge blocked')
+})

@@ -187,7 +187,8 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   const notice = 'Merge checks failed in tests this task did not change: tests/quiet.test.ts'
   let waiting!: (value: string) => void
   const scheduled = new Promise<string>(resolve => { waiting = resolve })
-  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting })
+  const filesRetried = vi.fn()
+  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, filesRetried })
   expect(await scheduled).toBe(`${notice}. Retrying in 10 minutes.`)
   expect(reviewExit(`${notice}. Retrying in 10 minutes.`).kind).toBe('none')
   expect(review.state).toBe('approved')
@@ -199,6 +200,7 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   expect(reviewExit(notice).kind).toBe('none')
   expect(review.state).toBe('approved')
   expect(runShell).toHaveBeenCalledTimes(4)
+  expect(filesRetried.mock.calls).toEqual([[['tests/quiet.test.ts'], false], [['tests/quiet.test.ts'], false]])
   expect(vi.getTimerCount()).toBe(0)
 })
 

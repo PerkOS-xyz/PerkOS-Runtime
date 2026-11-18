@@ -1,7 +1,7 @@
 import { manualMergeLine } from '../../../shared/review'
 import { useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { mergeCardState } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput } from '../../../shared/merges'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false }: { project: Project; task: Task; named?: boolean }) {
@@ -27,7 +27,7 @@ export function MergeApproval({ project, task, named = false }: { project: Proje
     : request.state === 'dismissed' ? `Waiting to merge ${pr}`
     : `${project.merger?.name ?? 'The merger'} is getting ${pr} ready`
   return <div className="merge-approval" role="group" aria-label="Merge approval" onClick={event => event.stopPropagation()}>
-    <span className="board-card-live" role="status">{named && task.code !== undefined && <strong className="merge-task-code">{task.code}</strong>}{state}{request.state === 'blocked' && reason ? ':' : ''}{reason && <span className="board-card-error merge-reason">{reason}</span>}</span>
+    <span className="board-card-live" role="status" title={mergeFailureOutput(task)}>{named && task.code !== undefined && <strong className="merge-task-code">{task.code}</strong>}{state}{request.state === 'blocked' && reason ? ':' : ''}{reason && <span className="board-card-error merge-reason">{reason}</span>}</span>
     {request.summary && <span className="board-card-prompt">{request.summary}</span>}
     {error && <p role="alert">{error}</p>}
     {request.state === 'ready' && <div className="review-actions"><button className="primary" disabled={busy} onClick={() => void decide(true)}>Merge</button><button disabled={busy} onClick={() => void decide(false)}>Not now</button></div>}
