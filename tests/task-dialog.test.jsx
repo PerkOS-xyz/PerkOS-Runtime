@@ -133,3 +133,8 @@ it.each(['99', '60'])('rejects an unknown or other-project number on a new task:
   expect(create).not.toHaveBeenCalled()
   expect(onClose).not.toHaveBeenCalled()
 })
+
+it('marks an uncounted send-back in Review rounds', async () => {
+  const { node } = await mount({ ...board[0], status: 'Review', uncountedReviews: ['r1'], reviews: [{ id: 'r1', round: 1, state: 'sent back', agentName: 'Reviewer', nodeName: 'Here', createdAt: 1, note: 'Publication only', reasons: ['commit-pr'] }] })
+  expect(node.querySelector('[aria-label="Review rounds"]').textContent).toContain('not counted')
+})

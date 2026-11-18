@@ -169,6 +169,8 @@ export type TaskPriority = 'High' | 'Medium' | 'Low'
 export interface ProofImage { id: string; name: string; width: number; height: number }
 
 export interface TaskProof {
+  ownFailedFiles?: string[]
+  untouchedFailedFiles?: string[]
   image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
@@ -303,6 +305,7 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  uncountedReviews?: string[]
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */

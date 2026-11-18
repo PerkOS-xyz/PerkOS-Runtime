@@ -246,7 +246,7 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
     expect(prompt).toContain(acceptance)
     expect(prompt).toContain('"status":"passed"')
     expect(prompt).toContain('+export const count = 1')
-    return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
+    return ++reviews === 1 ? note + '\nREASON: commit-pr\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
   }
   ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
@@ -260,14 +260,14 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
   expect(retry?.messages[0]?.content).toContain(APP_OWNS_GIT)
   expect(retry?.bot.instructions).toContain(APP_OWNS_GIT)
   expect(ctx.projects.reviews(t.projectId)).toEqual([
-    expect.objectContaining({ round: 1, state: 'failed' }),
+    expect.objectContaining({ round: 1, state: 'sent back' }),
     expect.objectContaining({ round: 1, state: 'approved' }),
   ])
 })
 
 it('stops repeated Git-only verdicts without sending work back to the builder', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
-  answer = async () => 'Open a PR.\nVERDICT: send back'
+  answer = async () => 'Open a PR.\nREASON: commit-pr\nVERDICT: send back'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
   await ctx.work.reviewTasks()
@@ -278,7 +278,7 @@ it('stops repeated Git-only verdicts without sending work back to the builder', 
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
   expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
   expect(ctx.projects.reviews(t.projectId).map(({ round, state }) => ({ round, state }))).toEqual(
-    Array.from({ length: 3 }, () => ({ round: 1, state: 'failed' })),
+    Array.from({ length: 3 }, () => ({ round: 1, state: 'sent back' })),
   )
 })
 
@@ -2173,4 +2173,24 @@ it('strips the reason before checking the note length and preserves valid catego
   expect(readVerdict('Decide whether to pay.\nDECISION: money\nREASON: other\nVERDICT: ask the person')).toEqual({
     kind: 'ask the person', note: 'Decide whether to pay.', decision: 'money',
   })
+})
+
+it.each(['commit-pr', 'untouched-tests'])('records uncounted %s send-backs, retries another reviewer and exhausts attempts without builders', async reason => {
+  const ctx = await machine()
+  const { task: t, author } = task(ctx)
+  const first = reviewer(ctx)
+  const second = reviewer(ctx, 'Second reviewer')
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const write = vi.spyOn(ctx.log, 'write')
+  answer = async () => `Publication only.\nREASON: ${reason}\nVERDICT: send back`
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 1, proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: [], untouchedFailedFiles: ['tests/old.test.ts'] }] })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  const current = ctx.projects.task(t.id)!
+  expect(asked.filter(request => request.reviewOnly).map(request => request.bot.id)).toEqual([first.id, second.id, first.id])
+  expect(current.reviewRounds).toBe(1)
+  expect(current.uncountedReviews).toHaveLength(3)
+  expect(current.reviews?.filter(review => current.uncountedReviews?.includes(review.id))).toHaveLength(3)
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  expect(asked.filter(request => request.reviewOnly)[1]?.messages[0]?.content).toContain('The last review sent the work back only')
+  expect(write).toHaveBeenCalledWith('info', 'review.round_not_counted', expect.objectContaining({ data: expect.objectContaining({ reasons: [reason], untouchedFiles: reason === 'untouched-tests' ? ['tests/old.test.ts'] : [] }) }))
 })
