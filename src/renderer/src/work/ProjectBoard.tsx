@@ -68,8 +68,12 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
+  /** A clicked system notice: one task opens its dialog, several are marked on the board. */
+  open?: { taskIds: string[]; version: number }
+  /** Told once the board acted on the request, so it is not acted on again. */
+  onOpened?: (version: number) => void
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
@@ -207,6 +211,20 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
   }, [work.length, readGit])
   const [selected, setSelected] = useState<string>()
   useEffect(() => { setSelected(undefined); setDialog(undefined) }, [project.id])
+  // A clicked notice, once, when its tasks are on the board.
+  const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
+  const opened = useRef(0)
+  useEffect(() => {
+    if (open === undefined || opened.current === open.version) return
+    const own = tasks.filter(task => task.projectId === project.id)
+    const found = open.taskIds.flatMap(id => own.find(task => task.id === id) ?? [])
+    if (open.taskIds.length === 1 ? found.length === 0 : own.length === 0) return
+    opened.current = open.version
+    onOpened?.(open.version)
+    setSelected(undefined)
+    if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
+    else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
+  }, [open, tasks, project.id, onOpened])
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
@@ -416,7 +434,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                           : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
                           : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
                           : undefined
-                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention'} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
+                        return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked.has(task.id)} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => setDialog({ task })} /></li>
                       }
                       return (
                         <BoardCardMotion key={task.id} id={task.id} status={status} index={index}>
@@ -425,6 +443,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                             data-reviewing={pendingReview !== undefined}
                             data-working={run?.state === 'working' || away === 'working'}
                             data-conflict={task.conflicts !== undefined}
+                            data-needs-you={marked.has(task.id)}
                             draggable={!readOnly}
                             onDragStart={event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
                             onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) setDialog({ task }) }}

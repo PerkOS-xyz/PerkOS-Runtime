@@ -68,6 +68,9 @@ export function App() {
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  /** A clicked system notice: the project and tasks it is about. */
+  const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
+  const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -213,6 +216,10 @@ export function App() {
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
       switch (event.type) {
+        case 'work/open':
+          setOpenRequest(previous => ({ projectId: event.projectId, taskIds: event.taskIds, version: (previous?.version ?? 0) + 1 }))
+          openCurrentProject.current(event.projectId)
+          break
         case 'work/notice':
           setWorkNotices(previous => {
             if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
@@ -462,6 +469,7 @@ export function App() {
     setProjectKnowledge(knowledge)
     setView('project')
   }
+  openCurrentProject.current = id => openProject(id, activeOrgId)
   /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
   const openLocalThread = (id: string, orgId: string, speaker: string | undefined): void => {
     selectProjectBusiness(id, orgId)
@@ -874,6 +882,8 @@ export function App() {
           <ProjectBoard
             key={project.id}
             project={project}
+            {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
+            onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
             tasks={tasks}
             agents={agents}
             crews={crews}
