@@ -519,6 +519,8 @@ it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', a
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   const notice = rounds === 2 ? roundTwoRethinking : roundLimitRethinking(rounds)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: notice, reviewRounds: rounds })
+  // A round-two rethink cut by a restart goes back on the next review pass. This one ended and left the task waiting.
+  if (rounds === 2) ctx.oplog.write(projectScope(project.id), 'rethink', task.id, { at: 1, endedAt: 2 })
   const node = ctx.nodes.self()
   ctx.projects.createReview({
     id: 'send-back', projectId: project.id, taskId: task.id, round: rounds, agentId: reviewer.id, agentName: reviewer.name,

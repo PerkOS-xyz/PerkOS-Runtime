@@ -1389,7 +1389,7 @@ export class Work extends Service {
             // Before a third round, Sparky may fix the task itself instead.
             const thinking = this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null, reviewNotice: roundTwoRethinking })
             const sendBack = (): void => { this.fallBackFromRethink(thinking) }
-            void coordinator.rethink(task.id, note).then(handled => { if (!handled) sendBack() }, sendBack)
+            void coordinator.rethink(task.id, note, sendBack).catch(sendBack)
           } else {
             this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
             this.sendBack(task.id, note, 'reviewer')
@@ -1414,8 +1414,18 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
-      if (project.review !== 'reviewer') continue
+      const coordinator = this.ctx.get('coordinator')
+      if (project.review !== 'reviewer' && coordinator === undefined) continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
+        if (snapshot.status === 'Review' && snapshot.reviewNotice === roundTwoRethinking) {
+          const review = snapshot.reviews?.findLast(each => each.state === 'sent back' && each.finishedAt !== undefined && each.note.trim() !== '')
+          if (review?.finishedAt !== undefined) {
+            const note = withoutPublicationRequests(review.note, snapshot) || review.note
+            coordinator?.recoverRethink(snapshot, review.finishedAt, () => this.sendBack(snapshot.id, note, 'reviewer'))
+          }
+          continue
+        }
+        if (project.review !== 'reviewer') continue
         const task = this.ctx.projects.task(snapshot.id)
         if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
         if (task.reviewNotice === REVIEW_AGAIN) {
