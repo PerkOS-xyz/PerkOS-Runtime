@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewLabel, reviewLine } from '../src/shared/column-progress'
 import { needsYou } from '../src/shared/needs-you'
-import { board, crews, now, project, task, tasks } from './fixtures/column-progress-board'
+import { board, crews, detailsCrews, detailsProject, detailsTasks, now, project, task, tasks } from './fixtures/column-progress-board'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({
   BoardMotion: ({ children }) => children,
@@ -13,9 +13,15 @@ vi.mock('../src/renderer/src/work/BoardMotion', () => ({
 }))
 vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: () => null }))
 
-let host, root, event
+vi.mock('../src/renderer/src/work/Dialogs', async importOriginal => ({
+  ...await importOriginal(),
+  TaskDialog: ({ task }) => <div role="dialog" data-task={task?.code} />,
+}))
+
+let host, root, event, showPopover, hidePopover
+const openNodes = vi.fn()
 const render = (settings = {}, rows = tasks, computers = crews) => act(async () =>
-  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onEdit={() => {}} />))
+  root.render(<ProjectBoard project={{ ...project, ...settings }} tasks={rows} crews={computers} agents={[]} work={[]} onOpenNodes={openNodes} onEdit={() => {}} />))
 const col = status => host.querySelector(`[data-status="${status}"]`)
 const line = status => col(status).querySelector('.column-progress')
 const review = () => line('Review')
@@ -25,6 +31,13 @@ const advance = ms => act(async () => vi.advanceTimersByTime(ms))
 const moves = status => line(status).querySelector('.column-progress-moves').textContent
 
 beforeEach(() => {
+  showPopover = vi.fn(function () { this.style.display = 'block' })
+  hidePopover = vi.fn(function () { this.style.removeProperty('display') })
+  Object.defineProperties(HTMLElement.prototype, {
+    showPopover: { configurable: true, value: showPopover },
+    hidePopover: { configurable: true, value: hidePopover },
+  })
+  openNodes.mockClear()
   vi.useFakeTimers()
   vi.setSystemTime(now)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -37,6 +50,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
+  delete HTMLElement.prototype.showPopover
+  delete HTMLElement.prototype.hidePopover
   localStorage.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -49,7 +64,10 @@ it('renders only the current work and Review lines in both views and uses the mo
     for (const status of ['In progress', 'Review']) {
       expect(col(status).querySelectorAll('.column-progress')).toHaveLength(1)
       expect(col(status).querySelector('header').nextElementSibling).toBe(line(status))
-      expect(line(status).getAttribute('role')).toBe('img')
+      expect(line(status).tagName).toBe('BUTTON')
+      expect(line(status).tabIndex).toBe(0)
+      expect(line(status).querySelector('button, a, [tabindex]')).toBeNull()
+      expect(col(status).querySelector('.column-progress-details button')).toBeNull()
       expect(line(status).hasAttribute('tabindex')).toBe(false)
       expect(line(status).hasAttribute('aria-live')).toBe(false)
     }
@@ -187,4 +205,79 @@ it('collapses room, narrows the cells, and counts the overflow in a narrow Revie
   const visible = review().querySelectorAll('.column-progress-cell').length
   expect(review().querySelector('.column-progress-more').textContent).toBe(`+${80 - visible}`)
   expect(caption()).toBe('REVIEW 5/50')
+})
+
+const click = element => act(async () => element.click())
+const button = (panel, label) => [...panel.querySelectorAll('button')].find(item => item.textContent === label)
+const panelFor = trigger => document.getElementById(trigger.getAttribute('aria-controls'))
+const press = (element, key) => act(async () => {
+  const unhandled = element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+  // jsdom does not perform the native button activation for Enter.
+  if (key === 'Enter' && unhandled && element.tagName === 'BUTTON') element.click()
+})
+
+it('opens by keyboard, handles Escape and restores focus with or without the popover API', async () => {
+  await render()
+  const trigger = line('In progress')
+  const panel = panelFor(trigger)
+  trigger.focus()
+  await press(trigger, 'Enter')
+  expect(trigger.getAttribute('aria-expanded')).toBe('true')
+  expect(showPopover.mock.contexts).toContain(panel)
+  expect(panel.hidden).toBe(false)
+  expect(document.activeElement.getAttribute('aria-label')).toBe('Close details')
+  await press(document.activeElement, 'Escape')
+  expect(hidePopover.mock.contexts).toContain(panel)
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(trigger)
+  delete HTMLElement.prototype.showPopover
+  delete HTMLElement.prototype.hidePopover
+  await click(trigger)
+  expect(panel.dataset.fallback).toBe('true')
+  await click(document.activeElement)
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(trigger)
+})
+
+it('handles a native popover dismissal', async () => {
+  await render()
+  const trigger = review()
+  await click(trigger)
+  const panel = panelFor(trigger)
+  const toggle = new Event('toggle')
+  Object.defineProperty(toggle, 'newState', { value: 'closed' })
+  await act(async () => panel.dispatchEvent(toggle))
+  expect(panel.hidden).toBe(true)
+  expect(document.activeElement).toBe(trigger)
+})
+
+it('opens Nodes, the oldest card and the Review limit from the details', async () => {
+  await render(detailsProject, detailsTasks, detailsCrews)
+  expect(col('In progress').querySelector('.board-queue')).toBeNull()
+  const trigger = line('In progress')
+  await click(trigger)
+  const work = panelFor(trigger)
+  expect(work.textContent).toContain('Also running here')
+  expect(work.textContent).toContain('TASK-73')
+  await click(button(work, 'Open Nodes'))
+  expect(openNodes).toHaveBeenCalledOnce()
+  await click(review())
+  const panel = panelFor(review())
+  await click(button(panel, 'Change the limit'))
+  expect(panel.hidden).toBe(true)
+  expect(showPopover.mock.contexts).toContain(host.querySelector('[aria-label="Project settings"].project-settings'))
+  expect(document.activeElement).toBe(host.querySelector('[data-review-limit]'))
+  await click(review())
+  await click(button(panel, 'Open the oldest'))
+  expect(host.querySelector('[role="dialog"][data-task]').dataset.task).toBe('TASK-73')
+})
+
+it('dates a hold only after the window sees it start', async () => {
+  await render({ reviewLimit: 5 })
+  await click(review())
+  const summary = () => panelFor(review()).querySelector('p').textContent
+  expect(summary()).toContain('5 of 5 places taken: new tasks wait.')
+  await render({ reviewLimit: 10 })
+  await render({ reviewLimit: 5 })
+  expect(summary()).toMatch(/new tasks wait, since \d{2}:\d{2}/)
 })

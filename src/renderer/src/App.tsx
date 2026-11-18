@@ -918,6 +918,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             localId={localId}
             linkedNodes={nodes}
             work={work.filter(run => run.projectId === project.id)}
+            onOpenNodes={() => setView('nodes')}
             liveWork
             onEdit={() => setProjectDialog({ project })}
             maximized={boardMaximized}
