@@ -30,7 +30,8 @@ import { createInterface, emitKeypressEvents } from 'node:readline'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { format } from 'node:util'
-import { startCore } from '../main/core/app'
+import { noteStopping, startCore } from '../main/core/app'
+import { journalProcessErrors } from '../main/core/process-errors'
 import { accountName } from '../main/core/account-name'
 import { fileBox } from '../main/core/file-box'
 import { closedNotice } from '../main/core/nodes'
@@ -55,6 +56,8 @@ const { ctx, remote } = await startCore({
   ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }),
   remote: { webRoot, port, forceOn: true },
 })
+// Written before the process exits on an error nobody caught, so the journal says why it ended.
+journalProcessErrors(process, () => ctx.get('log'))
 await remote.start()
 
 /**
@@ -167,6 +170,7 @@ const stop = async (): Promise<void> => {
   restore()
   if (keys) console.log('Stopping PerkOS Runtime...')
   // A sign-in that waits is given up first, and given a moment to end at the service what it held.
+  noteStopping(ctx, 'quit')
   await endSignIn(ctx.account)
   await remote.dispose()
   await ctx.fiber.dispose()

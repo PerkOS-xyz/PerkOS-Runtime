@@ -1,3 +1,4 @@
+import { type JournalEvent } from '../shared/journal-events'
 /**
  * Crashes are kept on this computer: Electron's crash reporter writes its dumps
  * under the data folder and never uploads them, and every window or helper
@@ -25,7 +26,7 @@ export const RELOADED_HASH = 'reloaded'
 export const CRASHED_HASH = 'crashed'
 
 export interface CrashJournal {
-  write(level: LogLevel, event: string, fields?: LogFields): void
+  write(level: LogLevel, event: JournalEvent, fields?: LogFields): void
   flush(): void
 }
 
@@ -38,7 +39,7 @@ export interface CrashBuild { version: string; commit: string }
  */
 export class CrashKeeper {
   private journal: CrashJournal | undefined
-  private readonly waiting: Array<[LogLevel, string, LogFields]> = []
+  private readonly waiting: Array<[LogLevel, JournalEvent, LogFields]> = []
 
   constructor(private readonly build: CrashBuild) {}
 
@@ -52,7 +53,7 @@ export class CrashKeeper {
    * One journal line, flushed at once: the process may not live to the next flush.
    * @param event - `crash.*` for a crash the Health view lists, anything else for the journal only.
    */
-  record(level: LogLevel, event: string, msg: string, data: Record<string, unknown>): void {
+  record(level: LogLevel, event: JournalEvent, msg: string, data: Record<string, unknown>): void {
     const fields: LogFields = { msg, data: { ...data, version: this.build.version, commit: this.build.commit } }
     if (this.journal === undefined) {
       if (this.waiting.length < 50) this.waiting.push([level, event, fields])
@@ -63,6 +64,11 @@ export class CrashKeeper {
       this.journal.flush()
     } catch { /* Keeping a crash must never cause another. */ }
   }
+}
+
+/** Journal why the app could not start, flushed at once because the exit that follows skips the core's dispose. */
+export function recordStartFailure(keeper: CrashKeeper | undefined, error: unknown): void {
+  try { keeper?.record('error', 'app.stopping', 'The app could not start', { reason: 'start-failed', message: String(error) }) } catch { /* The exit goes on. */ }
 }
 
 /** Report each unread recovery to the journal and to this computer's projects. */

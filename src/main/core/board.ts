@@ -1,3 +1,4 @@
+import { readTaskAttempt } from './attempt-journal'
 import { validProofImage } from '../../shared/proof'
 import { readRuntimeIdentity } from '../../shared/model'
 /**
@@ -89,6 +90,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
+  const attempt = readTaskAttempt(id, fields.attempt)
+  if (attempt !== undefined) optional.attempt = attempt
+  const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
+  if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
+    optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }
+  }
   const pin = fields['pin']
   if (typeof pin === 'object' && pin !== null && 'nodeId' in pin && typeof pin.nodeId === 'string' && pin.nodeId !== '') {
     optional.pin = { nodeId: pin.nodeId, ...('agentId' in pin && typeof pin.agentId === 'string' && pin.agentId !== '' ? { agentId: pin.agentId } : {}) }
@@ -106,6 +113,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note.author === 'string' && typeof note.at === 'number' &&
       ['queued', 'delivered'].includes(note.state))
   }
+  if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   const identity = readRuntimeIdentity(fields['observedRuntime'])
@@ -116,14 +124,30 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
-  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'firstStartedAt'] as const) {
+  const checksWithout = fields['checksWithout'] as Record<string, unknown> | null | undefined
+  if (checksWithout && typeof checksWithout.key === 'string' && typeof checksWithout.base === 'string'
+    && typeof checksWithout.firstError === 'string' && typeof checksWithout.at === 'number'
+    && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
+    optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
+  }
+  for (const key of ['reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
   const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
   if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
+  const size = fields['changeSize'] as Record<string, unknown> | undefined
+  if (size && typeof size.chars === 'number' && typeof size.lines === 'number' && typeof size.files === 'number') {
+    optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
+  }
+  const sizeRepair = fields['sizeRepair']
+  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
-  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
+  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') {
+    const original = splitFrom as Record<string, unknown>
+    optional.splitFrom = { name: original['name'] as string, prompt: original['prompt'] as string,
+      ...(typeof original['acceptance'] === 'string' ? { acceptance: original['acceptance'] } : {}) }
+  }
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
   return {
     id,
@@ -194,6 +218,7 @@ function isRepair(value: unknown): value is TaskRepair {
   return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
     && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
     && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['secretFiles'] === undefined || (Array.isArray(each['secretFiles']) && each['secretFiles'].every(item => typeof item === 'string')))
     && (each['prefer'] === undefined || typeof each['prefer'] === 'string')
     && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

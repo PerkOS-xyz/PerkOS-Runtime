@@ -10,7 +10,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { reviewAgainAt, taskSummary } from '../../../shared/review'
+import { editedSinceReview, reviewAgainAt, taskSummary } from '../../../shared/review'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -463,6 +463,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <SquareTerminal aria-hidden="true" />Terminal
                 </button>
               )}
+              {task !== undefined && editedSinceReview(task) && <span title="Edited after the review">Edited</span>}
               {task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
@@ -648,7 +649,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
                 </p>}
                 {sparkyPicks
-                  ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
+                  ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
               </div>
 

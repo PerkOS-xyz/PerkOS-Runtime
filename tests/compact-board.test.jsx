@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
-import { workStore } from '../src/renderer/src/work/work-store'
+import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 import { REVIEW_AGAIN } from '../src/shared/review-exits'
 
@@ -26,6 +26,17 @@ vi.mock('../src/renderer/src/work/Dialogs', () => ({
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
+
+it('updates the local activity snapshot when a task enters or leaves checks', () => {
+  const store = new WorkStore()
+  const run = { taskId: 't', projectId: 'p', agentId: 'a', state: 'working', text: '', taskLabel: 'TASK-42' }
+  expect(store.replace([run])).toBe(true)
+  expect(store.replace([{ ...run, phase: 'checks' }])).toBe(true)
+  expect(store.assignments[0]).toMatchObject({ taskLabel: 'TASK-42', phase: 'checks' })
+  expect(store.replace([{ ...run, phase: 'checks', activity: 'Running tests' }])).toBe(false)
+  expect(store.replace([run])).toBe(true)
+  expect(store.assignments[0]).not.toHaveProperty('phase')
+})
 
 it('uses short labels for waiting, working, queued, reviewing, merging, attention and merged work', () => {
   const state = (patch, run, blockers, asked) => compactTaskState(project, { ...task, ...patch }, crews, run, blockers, asked)

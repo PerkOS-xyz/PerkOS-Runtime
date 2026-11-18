@@ -152,6 +152,28 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
           )}
         </section>
       )}
+
+      {report.errors !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-errors">
+          <div className="conn-section-head">
+            <h3 id="health-errors">Errors on this computer</h3>
+            <p>Errors the app survived in the last 24 hours, one row for each kind and place. Repeats are counted.</p>
+          </div>
+          {report.errors.length === 0
+            ? <p className="usage-empty">No errors in the last 24 hours.</p>
+            : (
+              <ul className="health-crashes">
+                {report.errors.map(row => (
+                  <li key={`${row.code}\0${row.where}`}>
+                    <b>{row.code} · {row.where}</b>
+                    <small>{row.count} {row.count === 1 ? 'time' : 'times'}{row.tasks.length > 0 ? ` · ${row.tasks.join(', ')}` : ''} · first {when(row.firstAt)} · last {when(row.lastAt)}</small>
+                    {row.message !== '' && <small>{row.message}</small>}
+                  </li>
+                ))}
+              </ul>
+            )}
+        </section>
+      )}
     </>
   )
 }

@@ -80,24 +80,29 @@ export class Bots extends Service {
     super(ctx, 'bots')
     this.file = join(config.dataDir, 'bots.json')
     const stored = readJson(this.file, null)
-    this.items = Array.isArray(stored) ? stored.map(readBot).filter((bot): bot is Bot => bot !== undefined) : []
+    const saved: unknown[] = Array.isArray(stored) ? stored : []
+    this.items = saved.map(readBot).filter((bot): bot is Bot => bot !== undefined)
     if (stored === null) {
       this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now() }]
-      writeJson(this.file, this.items)
-    } else if (Array.isArray(stored) && stored.some(bot => {
+      this.persist()
+      return
+    }
+
+    // A stored null marks an intentionally unscoped agent. Older agents that
+    // predate businesses had no orgId field and still join the first business.
+    const unscoped = new Set(saved.flatMap(value => {
+      const fields = value as Record<string, unknown> | null
+      return fields?.['orgId'] === null ? [fields['id']] : []
+    }))
+    const legacy = this.items.filter(bot => bot.orgId === undefined && !worksEverywhere(bot) && !unscoped.has(bot.id))
+    if (legacy.length > 0) {
+      const orgId = ctx.orgs.defaultOrg().id
+      for (const bot of legacy) bot.orgId = orgId
+    }
+    if (legacy.length > 0 || saved.some(bot => {
       const fields = bot as Record<string, unknown> | null
       return !isAgentAvatar(fields?.['avatar']) || EARLIER_SPARKY_INSTRUCTIONS.has(String(fields?.['instructions']))
-    })) {
-      // Agents saved before avatars existed keep the look they get now, even if their role changes later,
-      // and Sparky's unedited instructions from earlier versions are stored in their current form.
-      writeJson(this.file, this.items)
-    }
-    // Agents saved before businesses existed join the first business.
-    if (this.items.some(bot => bot.orgId === undefined && !worksEverywhere(bot))) {
-      const orgId = ctx.orgs.defaultOrg().id
-      this.items = this.items.map(bot => (bot.orgId === undefined && !worksEverywhere(bot) ? { ...bot, orgId } : bot))
-      writeJson(this.file, this.items)
-    }
+    })) this.persist()
   }
 
   /** @returns every bot, oldest first. */
@@ -115,11 +120,12 @@ export class Bots extends Service {
 
   /**
    * @param draft - the new bot's fields.
+   * @param options - omit the active business for an intentionally unscoped agent.
    * @returns the stored bot.
    */
-  create(draft: BotDraft): Bot {
-    const orgId = draft.orgId ?? this.ctx.orgs.active()
-    if (!this.ctx.orgs.has(orgId)) throw new Error('That business no longer exists.')
+  create(draft: BotDraft, options?: { unscoped: boolean }): Bot {
+    const orgId = draft.orgId ?? (options?.unscoped ? undefined : this.ctx.orgs.active())
+    if (orgId !== undefined && !this.ctx.orgs.has(orgId)) throw new Error('That business no longer exists.')
     const bot: Bot = { ...clean({ ...draft, orgId }), id: randomUUID(), createdAt: Date.now() }
     this.items.push(bot)
     this.save()
@@ -155,8 +161,12 @@ export class Bots extends Service {
     this.save()
   }
 
+  private persist(): void {
+    writeJson(this.file, this.items.map(bot => bot.orgId === undefined && !worksEverywhere(bot) ? { ...bot, orgId: null } : bot))
+  }
+
   private save(): void {
-    writeJson(this.file, this.items)
+    this.persist()
     this.ctx.emit('bots/changed', this.list())
   }
 }

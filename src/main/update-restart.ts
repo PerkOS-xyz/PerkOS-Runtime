@@ -9,6 +9,7 @@ export async function restartAfterUpdate(
   dataDir: string,
   stopServer: () => Promise<void>,
   env: NodeJS.ProcessEnv = process.env,
+  /** Writes `app.stopping` and flushes the journal: `app.exit` skips the core's own dispose, so nothing else would. */
   stopping?: () => void,
 ): Promise<void> {
   if (env.ELECTRON_RENDERER_URL !== undefined) {
@@ -31,7 +32,7 @@ export async function restartAfterUpdate(
   } else {
     app.relaunch()
   }
-  stopping?.()
+  try { stopping?.() } catch { /* The restart goes on without its journal line. */ }
   try {
     await stopServer()
   } finally {

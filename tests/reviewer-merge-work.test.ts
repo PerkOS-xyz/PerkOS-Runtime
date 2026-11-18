@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -8,11 +8,16 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, reviewSource } from '../src/main/core/work'
 import { checkLine } from '../src/main/core/check-line'
+import { Coordinator } from '../src/main/core/coordinator'
+import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import { Log } from '../src/main/core/log'
+import { CATCH_UP_NOTICE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
+import { resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
 
@@ -23,8 +28,8 @@ afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAl
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
-const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit']
-it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit', 'diff limit']
+it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
@@ -61,7 +66,8 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
   ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
-  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree, reviewAttempt: 'review' })
+  const attempt = { attemptId: `${task.id}:2`, runId: 'approved-run', runNumber: 2, agentId: author.id }
+  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree, reviewAttempt: 'review', attempt })
   const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
   ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   let release!: () => void
@@ -72,9 +78,15 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
     await ctx.work.reviewTasks()
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe('Waiting for checks on OTHER')
     mutate = () => {
-      if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
+      if (change === 'update') {
+        ctx!.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+        ctx!.work.drainForUpdate()
+        expect(ctx!.work.computerBusy()).toBe(true)
+      }
+      else if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
       else if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
       else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
+      else if (change === 'diff limit') ctx!.projects.setMergePolicy(project.id, project.mergeSensitivePaths!, project.mergeMaxLines!, 80_000)
       else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
       else if (change === 'send back') {
         // Exercise the send-back writes without starting a builder in this merge fixture.
@@ -90,10 +102,10 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')
       mutate()
     }
-    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(change === 'stop' ? 'Merge stopped by the person.' : change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(change === 'stop' ? 'Merge stopped by the person.' : (change === 'none' || change === 'update') ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
-    expect(merged).toBe(change === 'none')
+    expect(merged).toBe(change === 'none' || change === 'update')
     if (change === 'stop') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))
       expect(journal).not.toHaveBeenCalledWith('info', 'merge.retried', expect.anything())
@@ -101,6 +113,252 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Merge stopped by the person.')
       expect(merged).toBe(false)
     }
-    if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    if (change === 'none') {
+      expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+      const identity = { taskId: task.id, attemptId: attempt.attemptId, runId: attempt.runId, agentId: author.id, reviewId: record.id, pr: pr.url }
+      expect(journal).toHaveBeenCalledWith('info', 'merge.attempt_finished', expect.objectContaining({
+        ...identity, data: expect.objectContaining({ attempt: 1, outcome: 'merged', durationMs: expect.any(Number) }),
+      }))
+      expect(journal).toHaveBeenCalledWith('info', 'merge.merged', expect.objectContaining({
+        ...identity, data: { via: 'reviewer', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) },
+      }))
+    }
   } finally { release(); await busy; checkLine.setting = 'auto' }
 }, 90_000)
+
+const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
+
+/**
+ * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
+ * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
+ */
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean } = {}) {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
+  vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
+  const identify = (folder: string) => { git(folder, 'config', 'user.name', 'Test'); git(folder, 'config', 'user.email', 'test@example.com') }
+  identify(repo)
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [`node -e "require('node:fs').appendFileSync('${ran}', 'x')"`] }))
+  writeFileSync(join(repo, 'shared.txt'), 'one\ntwo\nthree\n')
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
+  const earlier = git(repo, 'rev-parse', 'HEAD')
+  git(repo, 'switch', '-qc', 'task')
+  if (options.conflict) writeFileSync(join(repo, 'shared.txt'), 'one\ntask\nthree\n'); else writeFileSync(join(repo, 'feature.txt'), 'Feature\n')
+  git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Feature'); git(repo, 'push', '-qu', 'origin', 'task')
+  const head = git(repo, 'rev-parse', 'HEAD'), tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+  // Main moves on after the approval.
+  git(dir, 'clone', '-q', origin, other); identify(other)
+  if (options.conflict) writeFileSync(join(other, 'shared.txt'), 'one\nmain\nthree\n'); else writeFileSync(join(other, 'other.txt'), 'Other\n')
+  git(other, 'add', '.'); git(other, 'commit', '-qm', 'Main moved'); git(other, 'push', '-q', 'origin', 'main')
+  scratchPush(dir, origin)
+  const transport = join(dir, 'transport/git')
+  writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
+  const puts: string[][] = []
+  const mainIn = () => { try { git(origin, 'merge-base', '--is-ancestor', 'main', 'task'); return true } catch { return false } }
+  ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  const journal = vi.spyOn(ctx.log, 'write')
+  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
+  const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: head }
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+    pullRequests: { find: async () => pr, view: async () => pr, open: async () => pr },
+    github: async args => {
+      if (args.includes('PUT')) { puts.push(args); return JSON.stringify({ merged: true }) }
+      if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
+      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: mainIn(), head: { sha: git(origin, 'rev-parse', 'task'), ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+      if (args[1] === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
+      throw new Error(`Unexpected GitHub call ${args}`)
+    },
+  })
+  const author = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Catch up' })
+  ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
+  const finishedAt = Date.now()
+  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree,
+    ...(options.viaReview ? { reviewAttempt: 'review' } : { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', approvedHead: options.approvedHead === 'earlier' ? earlier : head, reviewedBy: 'Reviewer', reviewedAt: finishedAt, reviewNotice: options.notice ?? CATCH_UP_NOTICE }) })
+  const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+  ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt })
+  const now = () => ctx!.projects.task(task.id)!
+  return { ctx, project, task, repo, origin, head, tree, earlier, journal, puts, now, runs: () => existsSync(ran) ? readFileSync(ran, 'utf8').length : 0, mainSha: () => git(origin, 'rev-parse', 'main') }
+}
+
+const caught = (journal: { mock: { calls: unknown[][] } }, event: string) => journal.mock.calls.filter(call => call[1] === event)
+const noRepairTry = (task: Task) => { expect(task.repair?.count ?? 0).toBe(0); expect(task.repair?.times ?? []).toEqual([]) }
+
+it('catches up a conflicting reviewer-approved pull request by itself and merges it with no new review', async () => {
+  const fixture = await approved({ viaReview: true })
+  const { ctx: work, head, origin, now, journal, puts, task, project } = fixture
+  await work.work.reviewTasks()
+  await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  const pushed = git(origin, 'rev-parse', 'task')
+  expect(pushed).not.toBe(head)
+  expect(git(origin, 'rev-parse', 'task^1')).toBe(head)
+  expect(git(origin, 'rev-parse', 'task^2')).toBe(fixture.mainSha())
+  expect(puts).toHaveLength(1)
+  expect(puts[0]).toContain(`sha=${pushed}`)
+  expect(caught(journal, 'merge.caught_up')).toHaveLength(1)
+  expect(caught(journal, 'merge.caught_up')[0]![2]).toMatchObject({ taskId: task.id, data: { from: head, to: pushed, main: fixture.mainSha() } })
+  expect(caught(journal, 'merge.attempt_finished').map(call => call[2])).toEqual([
+    expect.objectContaining({ data: expect.objectContaining({ attempt: 1, head, outcome: 'blocked', permanent: false }) }),
+    expect.objectContaining({ data: expect.objectContaining({ attempt: 2, head: pushed, outcome: 'merged' }) }),
+  ])
+  expect(caught(journal, 'merge.merged')[0]?.[2]).toMatchObject({ data: { via: 'reviewer', attempts: 2 } })
+  // The merge checks ran once, on the new tree, and no second review was asked for.
+  expect(fixture.runs()).toBe(1)
+  expect(work.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id)).toHaveLength(1)
+  expect(now().approvedHead).toBe(pushed)
+  expect(now().reviewedBy).toBe('Reviewer')
+  expect(now().reviewNotice ?? '').not.toMatch(/manual/i)
+  noRepairTry(now())
+}, 60_000)
+
+it('does not carry the approval to a head that is not git\'s own merge of the approved head and main', async () => {
+  const fixture = await approved({ approvedHead: 'earlier' })
+  const { ctx: work, now, journal, puts, task } = fixture
+  await work.work.catchUp(task.id)
+  // Main is in the pull request now, but the approval named another head: it is reviewed in full.
+  expect(git(fixture.origin, 'rev-parse', 'task^2')).toBe(fixture.mainSha())
+  expect(caught(journal, 'merge.caught_up')).toHaveLength(0)
+  expect(puts).toHaveLength(0)
+  expect(now().reviewedBy).toBeUndefined()
+  expect(now().dispatchState ?? null).toBeNull()
+  expect(now().approvedHead).toBe(fixture.earlier)
+  // Reviewing it again is not a repair try and does not touch the daily budget.
+  noRepairTry(now())
+}, 60_000)
+
+it('sends a real conflict to its builder, leaves the merge open, counts it and spends no repair try', async () => {
+  const fixture = await approved({ conflict: true })
+  const { ctx: work, now, journal, task, repo } = fixture
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  await work.work.catchUp(task.id)
+  expect(start).toHaveBeenCalledWith(task.id, expect.anything())
+  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt']))
+  expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).not.toThrow()
+  expect(now().catchUps).toBe(1)
+  expect(caught(journal, 'merge.conflicts_to_builder')[0]![2]).toMatchObject({ data: { files: ['shared.txt'], round: 1 } })
+  expect(now().feedback).not.toContain('Merge the latest main')
+  noRepairTry(now())
+}, 60_000)
+
+it('gives the person the fourth conflict instead of sending it back', async () => {
+  const fixture = await approved({ conflict: true })
+  const { ctx: work, now, task, repo } = fixture
+  work.projects.record(task.id, { catchUps: 3 })
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  await work.work.catchUp(task.id)
+  expect(now().reviewNotice).toBe('Main conflicted with it again after 3 resolutions. The person needs to look.')
+  expect(reviewExit(now().reviewNotice)).toMatchObject({ kind: 'person', reason: 'main conflicted with it again after 3 resolutions' })
+  expect(start).not.toHaveBeenCalled()
+  expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).toThrow()
+  noRepairTry(now())
+}, 60_000)
+
+it('gives the person the fourth conflict found before a review, without sending it back', async () => {
+  const fixture = await approved({ conflict: true, viaReview: true })
+  const { ctx: work, now, task, repo } = fixture
+  work.projects.record(task.id, { catchUps: 3 })
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  await work.work.reviewTasks()
+  expect(now().reviewNotice).toBe('Main conflicted with it again after 3 resolutions. The person needs to look.')
+  expect(reviewExit(now().reviewNotice)).toMatchObject({ kind: 'person' })
+  expect(start).not.toHaveBeenCalled()
+  expect(now().feedback).toBeUndefined()
+  expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).toThrow()
+  noRepairTry(now())
+}, 60_000)
+
+it('keeps the approval and pushes nothing when the first fetch fails and the pushed branch already holds main', async () => {
+  const fixture = await approved({ notice: CATCH_UP_NOTICE })
+  const { ctx: work, now, task, repo, origin, head } = fixture
+  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main'); git(repo, 'push', '-q', 'origin', 'task')
+  const pushed = git(origin, 'rev-parse', 'task')
+  const original = work.work.bringUpToDate.bind(work.work)
+  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
+  await work.work.catchUp(task.id)
+  expect(update).toHaveBeenCalledTimes(2)
+  expect(git(origin, 'rev-parse', 'task')).toBe(pushed)
+  expect(caught(fixture.journal, 'merge.caught_up')).toHaveLength(0)
+  expect(now().approvedHead).toBe(head)
+  expect(now().reviewedBy).toBe('Reviewer')
+  noRepairTry(now())
+}, 60_000)
+
+it('undoes the merge while an update waits, tries again later, and never sends the old main note', async () => {
+  const fixture = await approved({ conflict: true })
+  const { ctx: work, now, task, repo, head } = fixture
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  work.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+  await work.work.catchUp(task.id)
+  expect(start).not.toHaveBeenCalled()
+  expect(now().feedback).toBeUndefined()
+  expect(now().catchUps).toBeUndefined()
+  expect(now().reviewNotice).toBe(CATCH_UP_NOTICE)
+  expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).toThrow()
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(head)
+  expect(git(repo, 'status', '--porcelain')).toBe('')
+  // The next look, with the update gone, sends it to its builder.
+  work.nodes.updater = undefined
+  await work.work.catchUp(task.id)
+  expect(start).toHaveBeenCalledTimes(1)
+  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt']))
+  expect(now().catchUps).toBe(1)
+}, 60_000)
+
+it('picks up a task that shows the old manual-merge conflict line at the merge look', async () => {
+  const fixture = await approved({ notice: OLD_CONFLICT })
+  const { ctx: work, now, journal, puts, task } = fixture
+  await work.work.checkMerges()
+  await expect.poll(() => now().reviewNotice, { timeout: 30_000 }).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(caught(journal, 'merge.caught_up')).toHaveLength(1)
+  expect(puts).toHaveLength(1)
+  expect(now().mergeRequest).toBeUndefined()
+  noRepairTry(now())
+}, 60_000)
+
+it('tries the update once more after a failed fetch, and pushes what the folder holds', async () => {
+  const fixture = await approved({ notice: CATCH_UP_NOTICE })
+  const { ctx: work, now, task, repo, origin } = fixture
+  // Main is already in the local branch but was never pushed: the first try fails, the second finds it current.
+  git(repo, 'fetch', '-q', 'origin'); git(repo, 'merge', '-q', '--no-edit', 'origin/main')
+  const original = work.work.bringUpToDate.bind(work.work)
+  const update = vi.spyOn(work.work, 'bringUpToDate').mockRejectedValueOnce(new Error('Could not resolve host')).mockImplementation(original)
+  await work.work.catchUp(task.id)
+  expect(update).toHaveBeenCalledTimes(2)
+  expect(git(origin, 'rev-parse', 'task')).toBe(git(repo, 'rev-parse', 'HEAD'))
+  // The head is git's own merge of main into the approved head, so the approval is carried to it.
+  expect(now().approvedHead).toBe(git(repo, 'rev-parse', 'HEAD'))
+}, 60_000)
+it('records each task and keeps one project question for a shared base failure', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-merge-question-'))
+  ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(Work, { dataDir: dir })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  const tasks = ['First', 'Second'].map(name => ctx!.projects.createTask({ projectId: project.id, name }))
+  const work = ctx.work as unknown as { mergeOptions(task: Task, controller: AbortController): MergeOptions }
+  const failure = { checks: ['Typecheck'], firstError: 'error TS2688: Cannot find types', base: 'base', key: 'abcdef0123456789' }
+  for (const task of tasks) {
+    const options = work.mergeOptions(task, new AbortController())
+    options.failedWithout!(failure)
+    options.failedWithout!(failure)
+    expect(ctx.projects.task(task.id)?.checksWithout).toMatchObject({ ...failure, at: expect.any(Number) })
+  }
+  const questions = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.ok !== true)
+  expect(questions).toEqual([expect.objectContaining({
+    key: failure.key,
+    text: expect.stringContaining(`Approved tasks wait for it: ${tasks.map(task => task.code).join(', ')}.`),
+  })])
+  const journal = await ctx.log.query({ eventPrefix: 'merge.checks_without' })
+  expect(journal.entries).toHaveLength(2)
+  expect(journal.entries.map(entry => entry.taskId).sort()).toEqual(tasks.map(task => task.id).sort())
+  for (const entry of journal.entries) expect(entry.data).toEqual({ key: failure.key, base: failure.base, checks: failure.checks })
+})

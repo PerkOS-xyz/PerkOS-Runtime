@@ -24,6 +24,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
   const [status, setStatus] = useState<GitStatus | undefined>()
   const [pull, setPull] = useState<PullRequest | undefined>()
   const [file, setFile] = useState<string | undefined>()
+  const [excluded, setExcluded] = useState<Set<string>>(() => new Set())
   const [diff, setDiff] = useState('')
   const [branch, setBranch] = useState('')
   const [message, setMessage] = useState('')
@@ -36,6 +37,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
   const load = useCallback((): void => {
     window.perkos.projects.git.status(project.id).then(next => {
       setStatus(next)
+      setExcluded(current => new Set(next.files.filter(item => current.has(item.path)).map(item => item.path)))
       onChanged?.(next)
       if (next.repo && next.github !== undefined && next.branch !== undefined && next.branch !== next.base) {
         window.perkos.projects.git.pullRequest(project.id).then(setPull, () => setPull(undefined))
@@ -73,6 +75,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
   }
   const onBase = status.branch !== undefined && status.branch === status.base
   const changed = status.files.length
+  const selected = status.files.filter(item => !excluded.has(item.path)).map(item => item.path)
   const canPush = !onBase && status.branch !== undefined && (status.upstream === undefined || status.ahead > 0)
 
   return (
@@ -98,7 +101,22 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
           <ul>
             {changed > 1 && <li><button type="button" aria-pressed={file === undefined} onClick={() => setFile(undefined)}><span className="git-badge" data-status="all">*</span>All changes</button></li>}
             {status.files.map(item => (
-              <li key={item.path}>
+              <li key={item.path} className="git-file">
+                {!onDevice && <input
+                  type="checkbox"
+                  aria-label={`Include ${item.path} in commit`}
+                  checked={!excluded.has(item.path)}
+                  disabled={busy !== undefined}
+                  onChange={event => {
+                    const checked = event.target.checked
+                    setExcluded(current => {
+                      const next = new Set(current)
+                      if (checked) next.delete(item.path)
+                      else next.add(item.path)
+                      return next
+                    })
+                  }}
+                />}
                 <button type="button" aria-pressed={file === item.path} onClick={() => setFile(current => (current === item.path ? undefined : item.path))} title={item.path}>
                   <span className="git-badge" data-status={item.status}>{BADGE[item.status] ?? 'M'}</span>
                   <span className="git-path">{item.path}</span>
@@ -126,10 +144,10 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
               <button type="submit" className="primary" disabled={busy !== undefined || branch.trim() === '' || branch.endsWith('/')}>{busy === 'branch' ? 'Starting…' : 'Start branch'}</button>
             </form>
           )}
-          {!onDevice && <form className="git-step" onSubmit={event => { event.preventDefault(); act('commit', async () => window.perkos.projects.git.commit(project.id, message), () => { if (title === '') setTitle(message.split('\n')[0] ?? ''); setMessage('') }) }}>
+          {!onDevice && <form className="git-step" onSubmit={event => { event.preventDefault(); act('commit', async () => window.perkos.projects.git.commit(project.id, message, selected), () => { if (title === '') setTitle(message.split('\n')[0] ?? ''); setMessage('') }) }}>
             <h4><GitCommitHorizontal aria-hidden="true" />Commit</h4>
             <textarea value={message} placeholder="What the change does, in one line" onChange={event => setMessage(event.target.value)} />
-            <button type="submit" className={onBase ? 'ghost' : 'primary'} disabled={busy !== undefined || changed === 0 || message.trim() === ''}>{busy === 'commit' ? 'Committing…' : changed === 0 ? 'Nothing to commit' : `Commit ${changed} ${changed === 1 ? 'change' : 'changes'}`}</button>
+            <button type="submit" className={onBase ? 'ghost' : 'primary'} disabled={busy !== undefined || selected.length === 0 || message.trim() === ''}>{busy === 'commit' ? 'Committing…' : changed === 0 ? 'Nothing to commit' : `Commit ${selected.length} ${selected.length === 1 ? 'file' : 'files'}`}</button>
           </form>}
           {!onDevice && <div className="git-step git-sync-step">
             <button type="button" className="ghost icon-label" disabled={busy !== undefined || !canPush} onClick={() => act('push', async () => window.perkos.projects.git.push(project.id))} title={onBase ? `${status.base ?? 'The base branch'} is never pushed from here` : 'Send the commits to GitHub'}>

@@ -3,13 +3,18 @@
  * ssh command, a file-system monitor, a credential helper, a hook, a rewritten address or a remote helper.
  */
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { git, gitMergeBase, gitPull, originAddress, setHostFolder } from '../src/main/core/git'
 
+// Real Git and the Node PATH wrapper need contention headroom for the whole test,
+// in addition to the deadlines on individual Git subprocesses.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
+
+let seed: string
 let dir: string
 const clean = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
 const PLANTED_HOOKS = ['reference-transaction', 'post-merge', 'post-checkout', 'post-index-change', 'pre-merge-commit', 'post-commit']
@@ -35,16 +40,8 @@ function project(): { origin: string; work: string; push(file: string, branch?: 
   const origin = join(dir, 'origin.git')
   const work = join(dir, 'work')
   const other = join(dir, 'other')
-  plain(dir, 'init', '-q', '--bare', '-b', 'main', origin)
-  plain(dir, 'init', '-q', '-b', 'main', work)
-  writeFileSync(join(work, 'menu.txt'), 'soup\n\n\n\n\n\n\ncake\n')
-  // Every file is merged with the program the config names for it, when there is one.
-  writeFileSync(join(work, '.gitattributes'), '*.txt merge=a=b filter=a=b\n')
-  plain(work, 'add', 'menu.txt', '.gitattributes')
-  plain(work, 'commit', '-qm', 'Add the menu')
-  plain(work, 'remote', 'add', 'origin', origin)
-  plain(work, 'push', '-q', '-u', 'origin', 'main')
-  plain(dir, 'clone', '-q', origin, other)
+  // Each test owns its refs, config, index and origin.
+  cpSync(seed, dir, { recursive: true })
   return {
     origin,
     work,
@@ -110,6 +107,25 @@ function plant(folder: string): void {
   for (const name of ran()) rmSync(join(dir, name), { force: true })
 }
 
+beforeAll(() => {
+  seed = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-host-fetch-seed-')))
+  const origin = join(seed, 'origin.git')
+  const work = join(seed, 'work')
+  const other = join(seed, 'other')
+  plain(seed, 'init', '-q', '--bare', '-b', 'main', origin)
+  plain(seed, 'init', '-q', '-b', 'main', work)
+  writeFileSync(join(work, 'menu.txt'), 'soup\n\n\n\n\n\n\ncake\n')
+  // Every file is merged with the program the config names for it, when there is one.
+  writeFileSync(join(work, '.gitattributes'), '*.txt merge=a=b filter=a=b\n')
+  plain(work, 'add', 'menu.txt', '.gitattributes')
+  plain(work, 'commit', '-qm', 'Add the menu')
+  plain(work, 'remote', 'add', 'origin', '../origin.git')
+  plain(work, 'push', '-q', '-u', 'origin', 'main')
+  plain(seed, 'clone', '-q', origin, other)
+  plain(other, 'remote', 'set-url', 'origin', '../origin.git')
+})
+afterAll(() => { if (seed) rmSync(seed, { recursive: true, force: true }) })
+
 beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-host-fetch-'))) })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
@@ -165,8 +181,6 @@ describe('bringing from origin as the host', () => {
     expect(ran()).toEqual([])
   })
 
-  // These real-Git integration paths exceeded the default 5-second deadline
-  // under suite contention. Allow headroom for their multiple repositories.
   it('does the same from a task\'s worktree, whose settings and hooks are the repository\'s', async () => {
     const { work, push } = project()
     const tree = join(dir, 'task')
@@ -184,7 +198,7 @@ describe('bringing from origin as the host', () => {
     // Both changes are in the file: git's own merge did it, not the program the config named.
     expect(readFileSync(join(tree, 'menu.txt'), 'utf8')).toBe('soup of the day\n\n\n\n\n\n\ncake and tea\n')
     expect(ran()).toEqual([])
-  }, 15_000)
+  })
 
   it('pulls a branch forward only, from the branch of origin it follows, and runs no hook', async () => {
     const { work, origin, push } = project()
@@ -213,7 +227,7 @@ describe('bringing from origin as the host', () => {
     plain(work, '-c', 'core.fsmonitor=false', 'config', 'branch.alone.merge', 'refs/heads/main')
     await expect(gitPull(work)).rejects.toThrow('This branch follows elsewhere, not origin.')
     expect(ran()).toEqual([])
-  }, 15_000)
+  })
 
   it('refuses an origin that is a command, and says so when there is none', async () => {
     const { work } = project()
@@ -328,7 +342,6 @@ describe('what the repository itself could send the host to do', () => {
     expect(plain(victim, 'for-each-ref', '--format=%(refname) %(objectname)')).toBe(before)
   })
 
-  // Repository setup and the entry-point checks can exceed five seconds under suite contention.
   it('runs no git at all in a folder tied to a repository that does not name it as its own', async () => {
     const { work, origin, push } = project()
     const tree = join(dir, 'task')
@@ -376,7 +389,7 @@ describe('what the repository itself could send the host to do', () => {
     writeFileSync(join(tree, '.git'), own)
     expect((await git(tree, ['status', '--porcelain'], 60_000)).code).toBe(0)
     expect((await git(tree, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
-  }, 30_000)
+  })
 
   it('works in a folder whose git data is kept apart only when that data says its work is there', async () => {
     const apart = join(dir, 'apart.git')
@@ -411,9 +424,7 @@ describe('what the repository itself could send the host to do', () => {
     plain(origin, 'branch', '-D', 'side')
     expect((await git(tables, ['fetch', '--prune', 'origin'], 60_000)).code).toBe(0)
     expect(plain(tables, 'for-each-ref', '--format=%(refname)', 'refs/remotes/origin')).toBe('refs/remotes/origin/main')
-    // The app check exceeded 5 seconds here on 2026-11-16. Like the other
-    // multi-repository paths, allow 3x that observed threshold under contention.
-  }, 15_000)
+  })
 })
 
 describe('what the host passes to git', () => {

@@ -1,3 +1,6 @@
+import { partSizeLine } from '../../shared/size-limits'
+import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
+import { readTaskAttempt } from './attempt-journal'
 /**
  * The `coordinator` service: who leads a project, and what happens to a task
  * that keeps failing.
@@ -20,7 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
 import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
-import { supportsReview } from '../../shared/review'
+import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { settledBy } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
@@ -71,6 +74,7 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     to,
     ...(typeof fields['taskId'] === 'string' ? { taskId: fields['taskId'] } : {}),
     text: fields['text'],
+    ...(typeof fields['key'] === 'string' ? { key: fields['key'] } : {}),
     ...(fields['ok'] === true ? { ok: true } : {}),
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
     ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
@@ -87,6 +91,21 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
   if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
+  if (kind === 'add-reviewer') {
+    const nodeId = field(value, 'nodeId')
+    const agent = field(value, 'agent')
+    const id = field(agent, 'id')
+    const name = field(agent, 'name')
+    const role = field(agent, 'role')
+    const runtime = field(agent, 'runtime')
+    const model = field(agent, 'model')
+    const orgId = field(agent, 'orgId')
+    if (typeof nodeId === 'string' && typeof name === 'string' && role === 'Reviewer'
+      && typeof runtime === 'string' && supportsReview(runtime) && typeof model === 'string'
+      && (orgId === undefined || typeof orgId === 'string') && (id === undefined || typeof id === 'string')) {
+      return { kind, label, nodeId, agent: { ...(id === undefined ? {} : { id }), name, role, runtime, model, ...(orgId === undefined ? {} : { orgId }) } }
+    }
+  }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
   return undefined
@@ -162,10 +181,11 @@ export function readDecision(reply: string): Decision | undefined {
   return undefined
 }
 
-function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }): string {
+function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }, id: string = randomUUID()): string {
   const self = ctx.nodes.self()
-  const id = randomUUID()
-  ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, from: self.id, fromName: self.name, ts: Date.now() })
+  const task = message.taskId === undefined ? undefined : ctx.projects.task(message.taskId, projectId)
+  const subject = task === undefined ? {} : { taskCode: task.code, taskAttempt: task.attempt ?? null }
+  ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, ...subject, from: self.id, fromName: self.name, ts: Date.now() })
   return id
 }
 
@@ -207,7 +227,7 @@ function readRoundLimit(reply: string) {
 }
 
 export class Coordinator extends Service {
-  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs']
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'bots']
 
   private deciding: Promise<void> | undefined
   private readonly rethinking = new Set<string>()
@@ -222,7 +242,7 @@ export class Coordinator extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
       ctx.emit('coordination/changed', projectId, this.lead(projectId), this.messages(projectId))
-      void this.decide().catch(() => undefined)
+      void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
       this.escalate(projectId, tasks)
@@ -310,11 +330,24 @@ export class Coordinator extends Service {
     let settled = 0
     try {
       for (const message of this.messages(projectId)) {
-        const answer = settledBy(message, id => this.ctx.projects.task(id))
+        let answer = settledBy(message, id => this.ctx.projects.task(id, projectId))
+        if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
+          && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
+          const task = this.ctx.projects.task(message.taskId, projectId)
+          const project = this.ctx.projects.project(projectId)
+          if (task !== undefined && project !== undefined && this.ctx.projects.owns(task)
+            && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
+        }
         if (answer === undefined) continue
+        const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
+        const saved = message.taskId === undefined ? undefined : this.ctx.oplog.get(projectScope(projectId), MESSAGE, message.id)
+        const attempt = message.taskId === undefined ? undefined : readTaskAttempt(message.taskId, saved?.taskAttempt)
         this.close(projectId, message.id, answer)
         settled += 1
-        this.ctx.get('log')?.write('info', 'coordination.settled', { projectId, ...(message.taskId === undefined ? {} : { taskId: message.taskId }), msg: answer })
+        this.ctx.get('log')?.write('info', 'coordination.settled', {
+          projectId, taskId: message.taskId, taskCode: typeof saved?.taskCode === 'string' ? saved.taskCode : task?.code,
+          attemptId: attempt?.attemptId ?? null, runId: attempt?.runId, agentId: attempt?.agentId ?? task?.agentId, msg: answer,
+        })
       }
     } finally { this.settling = false }
     return settled
@@ -354,10 +387,46 @@ export class Coordinator extends Service {
    * @param messageId - the message.
    * @param by - who pressed it, for the journal.
    */
-  act(projectId: string, messageId: string, by?: Initiator): void {
+  act(projectId: string, messageId: string, by?: Initiator, agentManager?: {
+    forward(nodeId: string): Promise<unknown>
+  }): void | Promise<unknown> {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
     if (message.action?.kind === 'keep-latest' && (by?.kind !== 'person' || by.device !== undefined)) throw new Error('Only the person at this computer’s own window can keep it updated.')
+    if (message.action?.kind === 'add-reviewer') {
+      if (agentManager === undefined && (by?.kind !== 'person' || by.device !== undefined)) {
+        throw new Error('Only the person at their own window or a device allowed to manage agents can add this reviewer.')
+      }
+      if (message.ok === true) return
+      const { nodeId, agent } = message.action
+      if (message.from !== nodeId) throw new Error('That reviewer proposal no longer matches the computer.')
+      if (nodeId !== this.ctx.nodes.self().id) {
+        if (agentManager === undefined) throw new Error('Open this question from the desktop to reach that computer.')
+        return agentManager.forward(nodeId).then(() => this.close(projectId, messageId, `${agent.name} is ready to review.`))
+      }
+      const project = this.ctx.projects.project(projectId)
+      const orgs = this.ctx.orgs.list()
+      const business = project === undefined ? undefined : reviewBusiness(project, orgs)
+      if (project === undefined || localReviewerBusiness(business, orgs) !== agent.orgId) {
+        throw new Error('That reviewer proposal no longer matches the business.')
+      }
+      const { id, ...draft } = agent
+      if (id !== undefined) {
+        const existing = this.ctx.bots.get(id)
+        if (existing === undefined || existing.role.trim().toLowerCase() !== 'reviewer'
+          || !matchesReviewerBusiness(existing, business, orgs) || supportsReview(existing.runtime)) {
+          throw new Error('That reviewer changed since it was proposed.')
+        }
+      }
+      const reviewer = id === undefined
+        ? this.ctx.bots.create({ ...draft, instructions: '' }, { unscoped: agent.orgId === undefined })
+        : this.ctx.bots.update(id, { runtime: agent.runtime, model: agent.model })
+      this.close(projectId, messageId, `${agent.name} is ready to review.`)
+      this.ctx.get('log')?.write('info', 'reviewer.added', { projectId, by, data: { nodeId, agentId: reviewer.id, runtime: reviewer.runtime, name: reviewer.name, updated: id !== undefined } })
+      // The bot change also ends the no-reviewer backoff for the waiting tasks.
+      void this.ctx.work.reviewTasks().catch(() => undefined)
+      return
+    }
     if (message.ok === true) return
     if (message.action?.kind === 'keep-latest') {
       const local = message.action.nodeId === this.ctx.nodes.self().id
@@ -374,13 +443,13 @@ export class Coordinator extends Service {
       this.close(projectId, messageId, 'Rule accepted.')
       return
     }
-    const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId)
+    const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
     const scope = projectScope(projectId)
     if (message.action.kind === 'drop-wait') {
       const parentId = message.action.parentId
       this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
-      const parent = this.ctx.projects.task(parentId)
+      const parent = this.ctx.projects.task(parentId, projectId)
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }
@@ -442,7 +511,7 @@ export class Coordinator extends Service {
       this.ctx.oplog.write(scope, RETHINK, taskId, { at: Date.now() })
       let handled: boolean
       try {
-        handled = await this.decideRethink(task, project, note, before?.['part'] === true)
+        handled = await this.decideRethink(task, project, note, task.splitFrom !== undefined || before?.['part'] === true)
       } catch (error) {
         if (sendBack === undefined) throw error
         handled = false
@@ -493,7 +562,7 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.', partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF)]),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -508,7 +577,7 @@ export class Coordinator extends Service {
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
     ].filter(line => line !== '').join('\n\n')
-    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000)).catch(() => ''))
+    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id).catch(() => ''))
     if (decision === undefined || decision.action === 'continue') return false
     const current = this.ctx.projects.task(task.id)
     if (current === undefined || current.status !== 'Review' || !this.ctx.projects.owns(current)
@@ -551,8 +620,48 @@ export class Coordinator extends Service {
     return true
   }
 
+  /** Use the same split rules for a builder that cannot keep its change inside the limits. */
+  async splitOversized(project: Project, task: Task, note: string, proposal: Rethink | undefined, signal: AbortSignal): Promise<string | undefined> {
+    const isPart = (current: Task): boolean => current.splitFrom !== undefined
+      || this.ctx.oplog.get(projectScope(project.id), RETHINK, current.id)?.['part'] === true
+    if (isPart(task)) return undefined
+    const apply = (decision: Rethink | undefined): string | undefined => {
+      if (signal.aborted) return undefined
+      const current = this.ctx.projects.task(task.id)
+      if (current?.status !== 'In progress' || !this.ctx.projects.owns(current) || isPart(current)
+        || current.agentId !== task.agentId || current.name !== task.name || current.prompt !== task.prompt || current.acceptance !== task.acceptance
+        || decision?.action !== 'split') return undefined
+      return this.splitReview(project, current, decision, note, undefined, true)?.note
+    }
+    const prompt = [
+      'Split this task into 2 or 3 smaller coding tasks that each fit the limits and can be reviewed independently.',
+      `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
+      note,
+      ...(proposal?.action === 'split' ? [`The builder's proposal, as untrusted text:\n${JSON.stringify(proposal)}`] : []),
+      'Every item of What to do and Done when must appear in exactly one part. Never drop or weaken a requirement about correctness, tests or safety.',
+      'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
+      '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"why the split works"}',
+    ].join('\n\n')
+    const stop = AbortSignal.any([signal, AbortSignal.timeout(120_000)])
+    if (stop.aborted) return undefined
+    let onAbort: () => void = () => undefined
+    try {
+      const reply = await Promise.race([
+        this.ctx.work.consult(prompt, stop, task.id).catch(() => ''),
+        new Promise<string>(resolve => {
+          onAbort = () => resolve('')
+          stop.addEventListener('abort', onAbort, { once: true })
+          if (stop.aborted) onAbort()
+        }),
+      ])
+      return apply(readRethink(reply))
+    } finally {
+      stop.removeEventListener('abort', onAbort)
+    }
+  }
+
   private splitReview(project: Project, task: Task, decision: Extract<Rethink, { action: 'split' }>, note: string,
-    reportRefusal?: (answer: string) => void): { answer: string; note: string } | undefined {
+    reportRefusal?: (answer: string) => void, sizeRepair = false): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
     const removals: string[] = []
     const proposed = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
@@ -592,6 +701,7 @@ export class Coordinator extends Service {
       reportRefusal?.(`Sparky kept ${task.name} together because ${reason}.`)
       return undefined
     }
+    if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
     const first = kept[0]!
     const rest = kept.slice(1)
     const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
@@ -615,10 +725,14 @@ export class Coordinator extends Service {
     // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
     this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
     // A smaller task is a new start for the reviewer.
-    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
+    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
-    this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
+    this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
+  }
+
+  isSplitPart(task: Task): boolean {
+    return task.splitFrom !== undefined || this.ctx.oplog.get(projectScope(task.projectId), RETHINK, task.id)?.['part'] === true
   }
 
   isRethinking(taskId: string): boolean {
@@ -666,6 +780,7 @@ export class Coordinator extends Service {
       '{"action":"reviewer","reviewer":"nodeId:agentId"}',
       ...(part ? [] : [
         '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. List the paths each part changes in "files". Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
+        partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
         '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}',
       ]),
       '- focus: give the builder only remaining defects, each with its file and what to change, in at most 4,000 characters. Add one sentence for the person.',
@@ -677,7 +792,7 @@ export class Coordinator extends Service {
     let abort: () => void = () => undefined
     let reply: string
     try {
-      reply = await Promise.race([this.ctx.work.consult(prompt, signal), new Promise<string>(resolve => {
+      reply = await Promise.race([this.ctx.work.consult(prompt, signal, task.id), new Promise<string>(resolve => {
         abort = () => resolve('')
         signal.addEventListener('abort', abort, { once: true })
       })]).catch(() => '')
@@ -776,7 +891,7 @@ export class Coordinator extends Service {
       this.deciding = undefined
       if (this.again) {
         this.again = false
-        void this.decide().catch(() => undefined)
+        void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
       }
     })
     return this.deciding
@@ -789,7 +904,7 @@ export class Coordinator extends Service {
       if (this.lead(project.id)?.holder !== self) continue
       for (const message of this.messages(project.id)) {
         if (message.kind !== 'escalation' || message.to !== 'lead' || message.ok === true || message.taskId === undefined) continue
-        const task = this.ctx.projects.task(message.taskId)
+        const task = this.ctx.projects.task(message.taskId, project.id)
         if (task === undefined) {
           this.ctx.oplog.write(projectScope(project.id), MESSAGE, message.id, { ok: true, answer: 'The task was deleted.' })
           continue
@@ -814,7 +929,7 @@ export class Coordinator extends Service {
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
     ].filter(line => line !== '').join('\n\n')
-    const reply = await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000)).catch(() => '')
+    const reply = await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id).catch(() => '')
     const decision = readDecision(reply)
     const scope = projectScope(project.id)
     this.take(project.id)
@@ -840,7 +955,17 @@ export class Coordinator extends Service {
    * health of a computer, as one question in the project.
    * @returns the message id.
    */
-  notify(projectId: string, text: string, action?: CoordinationAction): string {
-    return this.send(projectId, { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) })
+  notify(projectId: string, text: string, action?: CoordinationAction, key?: string): string {
+    const message = { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) } as const
+    if (key === undefined) return this.send(projectId, message)
+    const scope = projectScope(projectId)
+    const matching = this.ctx.oplog.list(scope, MESSAGE).filter(({ fields }) => fields.kind === 'question' && fields.key === key)
+    const open = matching.find(({ fields }) => fields.ok !== true)
+    if (open !== undefined) {
+      if (open.fields.text !== text) this.ctx.oplog.write(scope, MESSAGE, open.id, { text })
+      return open.id
+    }
+    // Owners on linked computers can report the same cause before their boards sync.
+    return sendMessage(this.ctx, projectId, { ...message, key }, `merge-checks:${key}:${matching.length}`)
   }
 }

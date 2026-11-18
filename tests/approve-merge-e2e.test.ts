@@ -30,9 +30,11 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure'])('Approve through the window respects merge gates: %s', async scenario => {
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const baseFailure = scenario === 'automatic base failure'
+  const error = 'error TS2688: Cannot find type definition file'
   const failedChecks = scenario.endsWith('failed checks')
   const isolatedRetry = scenario === 'automatic isolated retry'
   const tail = 'x'.repeat(4_100) + ' final assertion'
@@ -52,6 +54,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
+    : baseFailure ? { label: 'Typecheck', command: `node -e "console.error('${error}'); process.exitCode = 1"` }
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
   if (failedChecks) writeFileSync(join(repo, untouchedFile), '')
@@ -126,7 +129,8 @@ console.log(JSON.stringify(value));
   ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: merger.id, name: merger.name })
   ctx.projects.setMergeAfterApproval(project.id, automatic)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature', agentId: merger.id })
-  ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b' })
+  const attempt = { attemptId: `${task.id}:1`, runId: 'builder-run', runNumber: 1, agentId: merger.id }
+  ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b', attempt })
   const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
   await window['tasks.approve']!(task.id)
   const approvedHead = git(worktree, 'rev-parse', 'HEAD')
@@ -147,6 +151,13 @@ console.log(JSON.stringify(value));
   if (scenario === 'automatic disabled during merge') {
     Object.assign(ctx.work, { github: async (args: string[]) => {
       if (ctx!.projects.task(task.id)?.mergeRequest?.state === 'merging') ctx!.projects.setMergeAfterApproval(project.id, false)
+      return hostGithub(args)
+    } })
+  }
+  if (scenario === 'automatic retries twice') {
+    let checks = 0
+    Object.assign(ctx.work, { github: async (args: string[]) => {
+      if (args[1] === 'repos/a/b/git/ref/heads/main' && checks++ < 2) return JSON.stringify({ object: { sha: 'moved' } })
       return hostGithub(args)
     } })
   }
@@ -188,6 +199,12 @@ console.log(JSON.stringify(value));
       ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
     })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
+  } else if (baseFailure) {
+    expect(card).toMatchObject({ state: 'blocked', head: approvedHead, reason: `Checks fail without this change: Typecheck: ${error}` })
+    const before = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    await ctx.work.checkMerges()
+    expect(ctx.projects.task(task.id)?.mergeRequest).toEqual(card)
+    expect((await ctx.log.query({ eventPrefix: 'merge.checks_failed' })).entries).toEqual(before.entries)
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
@@ -222,12 +239,32 @@ console.log(JSON.stringify(value));
     }
   } else {
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
+    ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
     expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
     expect(existsSync(worktree)).toBe(false)
   }
+  if (ctx.projects.task(task.id)?.status === 'Done') {
+    const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
+    const via = mergedElsewhere ? 'github' : automatic ? 'automatic' : 'manual'
+    const tries = scenario === 'automatic retries twice' ? 3 : isolatedRetry ? 2 : mergedElsewhere ? 0 : 1
+    const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
+    expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
+      expect.objectContaining({ ...identity, data: { via, attempts: tries, sinceApprovedMs: expect.any(Number), durationMs: mergedElsewhere ? null : expect.any(Number) } }),
+    ])
+    expect(entries.filter(line => line.event === 'merge.attempt_finished').reverse()).toEqual(
+      Array.from({ length: tries }, (_, index) => {
+        const blocked = index + 1 < tries
+        return expect.objectContaining({ ...identity, data: {
+          attempt: index + 1, head: approvedHead, durationMs: expect.any(Number), outcome: blocked ? 'blocked' : 'merged',
+          reason: blocked ? expect.any(String) : null, permanent: false, retryAt: blocked ? expect.any(Number) : null,
+        } })
+      }),
+    )
+    expect((await ctx.log.query({ eventPrefix: 'task.pr_merged', taskId: task.id })).entries).toEqual([expect.objectContaining(identity)])
+  }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
-  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
 }, 60_000)
