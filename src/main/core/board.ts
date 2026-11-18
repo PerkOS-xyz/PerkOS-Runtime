@@ -122,6 +122,9 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['uncountedReviews'])) optional.uncountedReviews = fields['uncountedReviews'].filter((id): id is string => typeof id === 'string').slice(-20)
   const retry = fields['reviewRetry']
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
+  const catchUp = fields['catchUp'] as Record<string, unknown> | null | undefined
+  if (catchUp !== null && typeof catchUp === 'object' && ['from', 'tree', 'main', 'reviewer'].every(key => typeof catchUp[key] === 'string') && typeof catchUp.reviewedAt === 'number'
+    && Array.isArray(catchUp.files) && catchUp.files.every(file => typeof file === 'string')) optional.catchUp = catchUp as unknown as Task['catchUp']
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']

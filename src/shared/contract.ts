@@ -170,6 +170,8 @@ export interface ReviewRecord {
   changedLines?: number
   /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
+  /** A review of only the files the builder resolved after main conflicted with the approved change `from`. */
+  resolves?: { from: string; files: string[] }
   /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
   covers?: { chars: number; sha: string } | null
   /** Reviewer’s digest of the diff supplied to its model. */
@@ -333,6 +335,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** After main conflicted with the approved change: what the approval covered, until the resolution is reviewed. */
+  catchUp?: { from: string; tree: string; main: string; files: string[]; reviewer: string; reviewedAt: number; diffLimit?: number }
   /** Builder run and time captured when this head was approved. */
   mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
