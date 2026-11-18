@@ -40,11 +40,14 @@ async function readFolder(folder: string, value: unknown, where: Where = 'task')
   // A task's folder says what its work changed; a project's folder is read as it is, git or not.
   const changes = where === 'task' ? await gitTaskDiff(folder, undefined, true) : { files: [] }
   const entries: TaskFolderEntry[] = []
+  /** Each entry by its own name inside the folder, as git names it: a link is not followed, a `\` is part of a name. */
+  const own: string[] = []
   /** Where each entry really is inside the folder, when it may be read. */
   const real: Array<string | undefined> = []
   const names = (await readdir(location.target)).sort((a, b) => a.localeCompare(b))
   for (const name of where === 'project' ? names.slice(0, PROJECT_FOLDER_LIMIT) : names) {
     const path = location.path ? location.path + '/' + name : name
+    own.push(location.rel ? location.rel + '/' + name : name)
     const info = await lstat(resolve(location.target, name))
     let reason: string | undefined
     let rel: string | undefined
@@ -63,10 +66,11 @@ async function readFolder(folder: string, value: unknown, where: Where = 'task')
       state: changes.files.find(file => file.path === path)?.state, ...(reason ? { reason } : {}) })
   }
   if (where === 'project') {
-    const listed = await gitListed(folder, [...new Set(real.filter((rel): rel is string => rel !== undefined))])
+    const listed = await gitListed(folder, [...new Set([...own, ...real.filter((rel): rel is string => rel !== undefined)])])
     entries.forEach((entry, index) => {
       const rel = real[index]
-      if (rel !== undefined && !listed.has(rel)) entry.reason = 'Protected'
+      // An entry git does not list is protected by its own name, whatever it leads to: a file, a link, or nowhere.
+      if (!listed.has(own[index]!) || (rel !== undefined && !listed.has(rel))) entry.reason = 'Protected'
     })
   }
   return entries.sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name))

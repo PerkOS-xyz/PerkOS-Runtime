@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -209,6 +209,142 @@ it("reads a submodule's files by the submodule's own rules", async () => {
   expect(await projectFile(folder, 'sub/a.txt')).toEqual({ path: 'sub/a.txt', text: 'shared' })
   expect(await projectFile(folder, 'sub/private.txt')).toEqual({ path: 'sub/private.txt', reason: 'protected' })
 })
+
+it("never reads out a file git ignores through settings the app's environment names", async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('README.md', '# Shop\n')
+  /** An ignore list naming one file, and a config file that names that list. */
+  const ignoring = (name: string): { list: string; config: string } => {
+    const list = join(dir, `${name}.ignore`)
+    const config = join(dir, `${name}.config`)
+    writeFileSync(list, `${name}\n`)
+    writeFileSync(config, `[core]\n\texcludesFile = ${list}\n`)
+    return { list, config }
+  }
+  const cases: Array<{ file: string; env: Record<string, string> }> = [
+    { file: 'gcg-excluded.txt', env: { GIT_CONFIG_GLOBAL: ignoring('gcg-excluded.txt').config } },
+    { file: 'sys-excluded.txt', env: { GIT_CONFIG_SYSTEM: ignoring('sys-excluded.txt').config } },
+    { file: 'count-excluded.txt', env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.excludesFile', GIT_CONFIG_VALUE_0: ignoring('count-excluded.txt').list } },
+  ]
+  for (const { file, env } of cases) {
+    write(file, 'SECRET')
+    const before = Object.fromEntries(Object.keys(env).map(name => [name, process.env[name]]))
+    Object.assign(process.env, env)
+    try {
+      expect(await projectFile(folder, file)).toEqual({ path: file, reason: 'protected' })
+      const listing = await projectFolder(folder, '')
+      expect(listing.find(entry => entry.name === file)?.reason, file).toBe('Protected')
+      expect(listing.find(entry => entry.name === 'README.md')?.reason).toBeUndefined()
+      expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
+    } finally {
+      for (const [name, value] of Object.entries(before)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  }
+})
+
+it('marks an ignored file protected by its own name when a backslash makes it read like a tracked one', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', '*\n!.gitignore\n')
+  mkdirSync(join(folder, 'x'))
+  write('x/y', 'tracked')
+  execFileSync('git', ['-C', folder, 'add', '-f', 'x/y'], { stdio: 'pipe' })
+  const ignored = ['x\\y', '\\*', '\\"quoted\\".txt']
+  for (const name of ignored) write(name, 'secret')
+
+  const listing = await projectFolder(folder, '')
+  for (const name of ignored) expect(listing.find(entry => entry.name === name)?.reason, name).toBe('Protected')
+  expect(listing.find(entry => entry.name === 'x')?.reason).toBeUndefined()
+  expect(await projectFile(folder, 'x/y')).toEqual({ path: 'x/y', text: 'tracked' })
+})
+
+it('marks an ignored link protected by its own name, whatever it leads to', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', 'alias.txt\nsrc-alias\ndangling\nout\n')
+  write('README.md', '# Shop\n')
+  mkdirSync(join(folder, 'src'))
+  write('src/app.ts', 'export {}\n')
+  writeFileSync(join(dir, 'outside.txt'), 'not the project')
+  symlinkSync('README.md', join(folder, 'alias.txt'))
+  symlinkSync('src', join(folder, 'src-alias'))
+  symlinkSync('missing', join(folder, 'dangling'))
+  symlinkSync(join(dir, 'outside.txt'), join(folder, 'out'))
+  symlinkSync('README.md', join(folder, 'link.txt'))
+
+  const listing = await projectFolder(folder, '')
+  for (const name of ['alias.txt', 'src-alias', 'dangling', 'out']) expect(listing.find(entry => entry.name === name)?.reason, name).toBe('Protected')
+  expect(listing.find(entry => entry.name === 'link.txt')?.reason).toBe('Symbolic link')
+  for (const name of ['README.md', 'src']) expect(listing.find(entry => entry.name === name)?.reason, name).toBeUndefined()
+})
+
+/** Whether the temporary folder's disk takes two names that differ only in case for one, as a Mac's does by default. */
+const caseInsensitive = ((): boolean => {
+  const probe = mkdtempSync(join(tmpdir(), 'perkos-project-files-case-'))
+  try {
+    writeFileSync(join(probe, 'a'), '')
+    return existsSync(join(probe, 'A'))
+  } finally { rmSync(probe, { recursive: true, force: true }) }
+})()
+
+it.skipIf(!caseInsensitive)('reads a tracked file and folder whose case changed on disk in a rename git did not see', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  mkdirSync(join(folder, 'components'))
+  write('readme.md', '# Shop\n')
+  write('components/button.tsx', 'export {}\n')
+  execFileSync('git', ['-C', folder, 'add', 'readme.md', 'components/button.tsx'], { stdio: 'pipe' })
+  for (const [from, to] of [['readme.md', 'README.md'], ['components', 'Components']] as const) {
+    renameSync(join(folder, from), join(folder, 'renaming'))
+    renameSync(join(folder, 'renaming'), join(folder, to))
+  }
+
+  const listing = await projectFolder(folder, '')
+  for (const name of ['README.md', 'Components']) expect(listing.find(entry => entry.name === name)?.reason, name).toBeUndefined()
+  expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
+  const inside = await projectFolder(folder, 'Components')
+  expect(inside.map(entry => [entry.name, entry.reason])).toEqual([['button.tsx', undefined]])
+  expect(await projectFile(folder, 'Components/button.tsx')).toEqual({ path: 'Components/button.tsx', text: 'export {}\n' })
+})
+
+it('opens an empty folder, and one that holds only empty folders, as an empty one', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', 'private/\n')
+  mkdirSync(join(folder, 'empty'))
+  mkdirSync(join(folder, 'nested', 'deeper', 'deepest'), { recursive: true })
+  mkdirSync(join(folder, 'private', 'empty'), { recursive: true })
+  mkdirSync(join(folder, 'src', 'empty'), { recursive: true })
+  write('src/app.ts', 'export {}\n')
+  execFileSync('git', ['-C', folder, 'add', 'src/app.ts'], { stdio: 'pipe' })
+  const shown = async (path: string): Promise<Array<[string, string | undefined]>> =>
+    (await projectFolder(folder, path)).map(entry => [entry.name, entry.reason])
+
+  const listing = await shown('')
+  for (const name of ['empty', 'nested', 'src']) expect(listing).toContainEqual([name, undefined])
+  expect(listing).toContainEqual(['private', 'Protected'])
+  expect(await shown('empty')).toEqual([])
+  expect(await shown('nested')).toEqual([['deeper', undefined]])
+  expect(await shown('nested/deeper')).toEqual([['deepest', undefined]])
+  expect(await shown('nested/deeper/deepest')).toEqual([])
+  expect(await shown('src')).toEqual([['empty', undefined], ['app.ts', undefined]])
+  for (const path of ['private', 'private/empty']) await expect(projectFolder(folder, path)).rejects.toThrow('This folder is protected.')
+})
+
+it('reads a repository holding a folder of more files than one listing of them would hold', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('README.md', '# Shop\n')
+  // Long names, so that a listing of every file is more than 8 MB without writing tens of thousands of files.
+  const deep = join('deps', 'a'.repeat(200), 'b'.repeat(200), 'c'.repeat(200))
+  mkdirSync(join(folder, deep), { recursive: true })
+  for (let index = 0; index < 12_000; index++) writeFileSync(join(folder, deep, `${index}-${'f'.repeat(180)}`), '')
+  write(join(deep, 'notes.txt'), 'shared')
+
+  const listing = await projectFolder(folder, '')
+  for (const name of ['deps', 'README.md']) expect(listing.find(entry => entry.name === name)?.reason, name).toBeUndefined()
+  expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
+  const path = join(deep, 'notes.txt').split('\\').join('/')
+  expect(await projectFile(folder, path)).toEqual({ path, text: 'shared' })
+}, 30_000)
 
 it('lists at most a bounded number of entries in one folder', async () => {
   for (let index = 0; index < PROJECT_FOLDER_LIMIT + 5; index++) write(`file-${String(index).padStart(4, '0')}.txt`, '')
