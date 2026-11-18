@@ -51,7 +51,7 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
         if (signal.aborted) break
         const own = new Map(rows.map(row => [row.id, row.seq]))
         await pullOps(scope, call, () => ctx.oplog.vector(scope), ops => ctx.oplog.recover(scope, ops, own), signal)
-          .catch(() => undefined)
+          .catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts pullOps', error, { expected: true }) })
       }
     }))
   }

@@ -76,6 +76,7 @@ export class Roster extends Service {
     })
     publish(bots.map(bot => agent(bot, cached.get(bot.id))))
     const agents = await Promise.all(bots.map(async bot => {
+      // Silent: a reviewer whose model cannot be read is listed without its context window; picking it for work says the error.
       const picked = bot.role.trim().toLowerCase() === 'reviewer' ? await this.ctx.chats.pick(bot).catch(() => undefined) : undefined
       const contextWindow = picked && !('error' in picked) ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model).catch(() => undefined))?.contextWindow : undefined
       return agent(bot, contextWindow)
