@@ -120,8 +120,8 @@ it('applies a completed local review during the background reconciliation cooldo
   const { task: t } = task(ctx)
   const local = reviewer(ctx)
   await ctx.work.reviewTasks()
-  const now = Date.now.bind(Date)
-  const clock = vi.spyOn(Date, 'now')
+  const now = performance.now.bind(performance)
+  const clock = vi.spyOn(performance, 'now')
   const summaries = ctx.projects.reviewSummaries.bind(ctx.projects)
   vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(projectId => {
     clock.mockImplementation(() => now() + 4_000)
@@ -2541,7 +2541,7 @@ it.each([
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(notice)
   await ctx.work.reviewTasks()
   await ctx.work.reviewTasks()
-  expect(write.mock.calls.filter(([, event, fields]) => event === 'review.failed' && fields?.msg === notice)).toHaveLength(1)
+  expect(write.mock.calls.filter(([, event, fields]) => event === 'review.not_started' && fields?.msg === notice)).toHaveLength(1)
   expect(ctx.projects.reviews(project.id)).toHaveLength(0)
 })
 

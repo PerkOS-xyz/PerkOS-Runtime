@@ -223,10 +223,9 @@ it('keeps who set each step of a merge and of a review going', async () => {
   const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
   ctx.projects.createReview(record)
   ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
-  // The person stops the review from a paired device. What the app then records on its own names nobody.
+  // The paired device requests the stop, and the reviewer records the cancellation.
   await call(tablet, 'tasks.stop', task.id)
-  expect((await lines('review.')).slice(0, 3)).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet'])
-  expect((await lines('review.')).slice(3).every(line => line.endsWith(' null'))).toBe(true)
+  expect(await lines('review.')).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet', 'review.cancelled reviewer'])
 })
 
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
