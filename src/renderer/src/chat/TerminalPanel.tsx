@@ -33,23 +33,24 @@ function terminalTheme(element: HTMLElement) {
   }
 }
 
-/** Whose folder a terminal opens in: an agent's chat, or a project. */
-export type TerminalTarget = { botId: string } | { projectId: string }
+/** Whose folder a terminal opens in: an agent's chat, a project, or a task. */
+export type TerminalTarget = { botId: string } | { projectId: string } | { taskId: string }
 
 /** @returns the call that opens the target's terminal on the computer. */
 function opener(target: TerminalTarget): (cols: number, rows: number) => Promise<string> {
+  if ('taskId' in target) return (cols, rows) => window.perkos.terminal.openTask(target.taskId, cols, rows)
   return 'projectId' in target
     ? (cols, rows) => window.perkos.terminal.openProject(target.projectId, cols, rows)
     : (cols, rows) => window.perkos.terminal.open(target.botId, cols, rows)
 }
 
 /**
- * A real terminal on this computer, in the agent's or project's folder (or
- * the home folder), for what the person does themselves: a sign-in, a build,
- * a look at what agents changed. The shell ends when the panel closes.
+ * A real terminal on this computer in the target's folder, for what the
+ * person does themselves, such as running a build or inspecting changes.
+ * The shell ends when the panel closes.
  */
-export function TerminalPanel({ target, place, onClose }: { target: TerminalTarget; place: string; onClose: () => void }) {
-  const targetKey = 'projectId' in target ? `project:${target.projectId}` : `agent:${target.botId}`
+export function TerminalPanel({ target, place, note, onClose }: { target: TerminalTarget; place: string; note?: string; onClose: () => void }) {
+  const targetKey = 'taskId' in target ? `task:${target.taskId}` : 'projectId' in target ? `project:${target.projectId}` : `agent:${target.botId}`
   const host = useRef<HTMLDivElement>(null)
   const [ended, setEnded] = useState(false)
 
@@ -93,7 +94,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
       id = opened
       for (const data of waiting.splice(0)) void window.perkos.terminal.write(opened, data)
     }, (failure: unknown) => {
-      // No shell came: a paired phone or browser has none. Say so in the panel itself.
+      if (closed) return
       term.write(`\x1b[2m${failure instanceof Error ? failure.message : String(failure)}\x1b[0m\r\n`)
       setEnded(true)
     })
@@ -111,7 +112,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
       if (id !== undefined) void window.perkos.terminal.close(id)
       term.dispose()
     }
-    // The target is read once per key; a new object for the same agent or project keeps the shell.
+    // The target is read once per key; a new object for the same target keeps the shell.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetKey])
 
@@ -125,6 +126,7 @@ export function TerminalPanel({ target, place, onClose }: { target: TerminalTarg
           <X size={13} aria-hidden="true" />
         </button>
       </header>
+      {note !== undefined && <p className="terminal-note" role="status">{note}</p>}
       <div className="terminal-host" ref={host} />
     </section>
   )

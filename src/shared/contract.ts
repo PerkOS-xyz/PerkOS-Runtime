@@ -935,6 +935,19 @@ export interface QueuedMessage {
   asking?: Asking
 }
 
+/** "Checks at once on this computer": Auto, or a fixed number of slots. */
+export type CheckSlotSetting = 'auto' | 1 | 2 | 3 | 4
+
+/** The setting and what it means on this computer now. */
+export interface CheckSlots {
+  setting: CheckSlotSetting
+  /** The slots now; Auto follows the cores and the load. */
+  slots: number
+  cores: number
+  /** The test workers each check is given. */
+  workers: number
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   largeReviewDiffs?: boolean
@@ -1326,6 +1339,10 @@ export interface PerkosApi {
   /** The checks the app runs as it starts. */
   checks: {
     list(): Promise<StartupCheck[]>
+    /** How many tasks' checks this computer runs at once. */
+    slots(): Promise<CheckSlots>
+    /** Change it, at the computer itself. */
+    setSlots(setting: CheckSlotSetting): Promise<CheckSlots>
   }
   profile: {
     get(): Promise<Profile>
@@ -1444,11 +1461,13 @@ export interface PerkosApi {
   folders: {
     info(): Promise<FolderInfo>
   }
-  /** A real terminal on this computer, for the person, in the agent's or project's folder (or the home folder). */
+  /** A real terminal on this computer for the person. */
   terminal: {
     open(botId: string, cols: number, rows: number): Promise<string>
     /** In the project's folder, or the home folder while it has none. */
     openProject(projectId: string, cols: number, rows: number): Promise<string>
+    /** In an existing task worktree on the computer that owns it. */
+    openTask(taskId: string, cols: number, rows: number): Promise<string>
     write(terminalId: string, data: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): Promise<void>
     close(terminalId: string): Promise<void>

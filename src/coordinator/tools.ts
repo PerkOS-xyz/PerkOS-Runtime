@@ -4,7 +4,7 @@ import { Coordinator } from './client'
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
 const agentFields = { name: string, role: string, runtime: string, model: string, daily_limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, instructions: string }
-const taskFields ={ name: string, prompt: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
+const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
 function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
@@ -77,9 +77,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (!task) throw new Error(`Task ${id} was not found. Read the board and use its ID or code.`)
     return task
   }
-  const compact = (t: Task) => ({ id: t.id, code: t.code, name: t.name, status: t.status, agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode, waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [], notice: t.reviewNotice ?? t.error })
+  const compact = (t: Task & { warning?: string }) => ({ id: t.id, code: t.code, name: t.name, status: t.status, agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode, waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [], notice: t.reviewNotice ?? t.error, ...(t.warning === undefined ? {} : { warning: t.warning }) })
   if (name === 'board') return tasks.map(compact)
-  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: (input.waits as string[] | undefined)?.map(id => find(id).id) }).filter(([, v]) => v !== undefined))
+  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, priority: input.priority, parents: (input.waits as string[] | undefined)?.map(id => find(id).id) }).filter(([, v]) => v !== undefined))
   if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
   const task = find(s('task'))
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [task.id, patch]))

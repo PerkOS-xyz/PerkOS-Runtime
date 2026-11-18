@@ -2,7 +2,7 @@ import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { Activity, ChartColumn, Cpu, Mic, Settings, Smartphone, UserRound } from 'lucide-react'
-import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -148,6 +148,38 @@ function ComputerNameForm() {
   )
 }
 
+const CHECK_SLOT_CHOICES: CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
+
+/** How many tasks' checks this computer runs at once. Changed at the computer; a paired phone only reads it. */
+function CheckSlotsSetting() {
+  const onDevice = useOnDevice()
+  const [slots, setSlots] = useState<CheckSlots>()
+  const [error, setError] = useState<string | undefined>()
+  // A window from before this setting, or a test without it, shows nothing.
+  useEffect(() => { void window.perkos.checks?.slots?.()?.then(setSlots, () => {}) }, [])
+  if (slots === undefined) return null
+  const choose = (value: string): void => {
+    setError(undefined)
+    const setting: CheckSlotSetting = value === 'auto' ? 'auto' : Number(value) as CheckSlotSetting
+    window.perkos.checks.setSlots(setting).then(setSlots, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+  return (
+    <div className="profile-form">
+      <div className="field">
+        <label htmlFor="check-slots">Checks at once on this computer</label>
+        <select id="check-slots" value={String(slots.setting)} disabled={onDevice} onChange={event => choose(event.target.value)}>
+          {CHECK_SLOT_CHOICES.map(choice => <option key={choice} value={String(choice)}>{choice === 'auto' ? 'Auto' : choice}</option>)}
+        </select>
+        <span className="field-hint">
+          {slots.setting === 'auto' ? `Auto runs ${slots.slots} now on ${slots.cores} cores, one less while the computer is busy. ` : ''}
+          Merge checks of approved work go first. Each check&apos;s tests use up to {slots.workers} {slots.workers === 1 ? 'worker' : 'workers'}.
+        </span>
+      </div>
+      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    </div>
+  )
+}
+
 function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onProfile: (profile: Profile) => void; onRunSetup: () => void }) {
   const [name, setName] = useState(profile.name)
   const [error, setError] = useState<string | undefined>()
@@ -181,6 +213,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
         </div>
       </form>
       <ComputerNameForm />
+      <CheckSlotsSetting />
       <AccountSection />
       <div className="conn-section-head profile-setup">
         <h3>Setup</h3>
