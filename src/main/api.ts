@@ -855,6 +855,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
+    'nodes.updateEvenWhenBusy': enabled => {
+      if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
+      return ctx.nodes.updateEvenWhenBusy(enabled)
+    },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)

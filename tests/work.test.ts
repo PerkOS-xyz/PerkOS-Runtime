@@ -1207,3 +1207,34 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     vi.restoreAllMocks()
   }
 })
+
+it('pauses a builder for an update and recovers its saved turn after restart', async () => {
+  let ctx = await core()
+  let started = false
+  reply = async function* (request) {
+    started = true
+    await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    throw new Error('Aborted')
+  }
+  try {
+    const fixture = setup(ctx)
+    const item = fixture.task('Interrupted builder')
+    const queued = fixture.task('Queued builder')
+    ctx.work.start(item.id)
+    await until(() => started)
+    ctx.work.start(queued.id)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(ctx.work.drainForUpdate()).toEqual([])
+    expect(ctx.projects.task(queued.id)?.dispatchState).toBe('after_update')
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    expect(ctx.work.drainForUpdate(true)).toEqual([item.code ?? item.id])
+    await until(() => !ctx.work.computerBusy())
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', error: 'Paused for an app update' })
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
+    await ctx.fiber.dispose()
+    reply = async function* () { yield 'Resumed from the existing folder.' }
+    ctx = await core()
+    ctx.work.recover()
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.projects.task(queued.id)?.status === 'Review')
+  } finally { await ctx.fiber.dispose() }
+})

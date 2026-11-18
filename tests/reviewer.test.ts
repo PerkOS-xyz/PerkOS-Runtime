@@ -125,6 +125,8 @@ it('counts newly dispatched reviews while queued and running', async () => {
     releaseStart(false)
     await expect.poll(() => asked.length).toBe(1)
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
     releaseAnswer('Checked.\nVERDICT: approve')
     await expect.poll(() => ctx.work.states().length).toBe(0)
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
@@ -553,7 +555,7 @@ it('reviewers from another business are excluded', async () => {
 })
 it('prefers a free reviewer over one on a computer whose update waits', async () => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx)
-  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234', updateDraining: true }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
   // On every other rule the waiting computer's reviewer would win: it runs on another runtime than the author.
   vi.spyOn(ctx.roster, 'list').mockReturnValue([
     { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] },
@@ -562,12 +564,13 @@ it('prefers a free reviewer over one on a computer whose update waits', async ()
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
   expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'free', agentId: 'f' })
-  // A review no other reviewer can take still goes to the computer whose update waits.
-  list.mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }] as ReturnType<typeof ctx.nodes.list>)
+  // A draining computer cannot take a new review, even as the only candidate.
+  list.mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234', updateDraining: true }] as ReturnType<typeof ctx.nodes.list>)
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }])
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', prompt: 'Do the second change', agentId: author.id })
   ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(2)
-  expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toMatchObject({ nodeId: 'waiting', agentId: 'w' })
+  await expect.poll(() => ctx.projects.task(second.id)?.reviewNotice).toContain('No reachable reviewer')
+  expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toBeUndefined()
 })
 it('falls back to a free reviewer before one whose update waits when the diff is cut', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx)

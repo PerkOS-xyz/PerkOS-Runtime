@@ -39,12 +39,17 @@ export class AutoUpdate {
   private running = false
   private installing = false
 
+  get draining(): boolean { return this.forcedAt !== undefined }
   get applying(): boolean { return this.installing }
   constructor(private readonly options: {
     settleMs?: number
     maxDelayMs?: number
     drainMs?: number
     retryMs?: number
+    updateEvenWhenBusy?: boolean
+    lastTurnAt?: number
+    turnTaken?: (at: number) => void
+    drainForUpdate?: (pause: boolean) => string[]
     port: number
     recoveryLog: string
     root: string
@@ -58,7 +63,8 @@ export class AutoUpdate {
     log?: (event: string, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
-    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled }
+    this.lastTurnAt = options.lastTurnAt ?? -Infinity
+    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
   }
   /**
    * True while an update waits for the computer to be free or is being put in
@@ -69,6 +75,10 @@ export class AutoUpdate {
     return this.installing || (this.status.keepLatest === true && this.drainingAt !== undefined)
   }
   private target = ''
+  private pendingSince = 0
+  private forcedAt?: number
+  private paused = false
+  private lastTurnAt: number
   private firstSeen = 0
   private lastSeen = 0
   private drainingAt?: number
@@ -81,6 +91,9 @@ export class AutoUpdate {
     this.status.keepLatest = enabled
     if (!enabled && !this.applying) {
       this.target = ''
+      this.forcedAt = undefined
+      delete this.status.updateDraining
+      this.paused = false
       this.drainingAt = undefined
       this.retryAt = 0
       this.manual = false
@@ -137,7 +150,21 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean): Promise<void> {
     if (this.running || !this.status.keepLatest || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
+    if (this.target && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && this.options.busy()) {
+      this.status.updateDraining = true
+      this.forcedAt = this.lastTurnAt = now
+      this.options.turnTaken?.(now)
+      this.drainingAt = now
+      delete this.status.updatePending
+      this.options.drainForUpdate?.(false)
+      this.options.changed()
+    }
+    if (this.forcedAt !== undefined && !this.paused && now - this.forcedAt >= 10 * 60_000) {
+      this.paused = true
+      const codes = this.options.drainForUpdate?.(true) ?? []
+      this.options.log?.('update.turn', { target: this.target, pendingMs: now - this.pendingSince, pausedCodes: codes })
+    }
+    if (this.drainingAt !== undefined && this.forcedAt === undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
       this.deferUpdate()
       return
     }
@@ -190,6 +217,7 @@ export class AutoUpdate {
       if (!this.status.keepLatest) return
       if (this.target !== target) {
         if (!this.target) {
+          this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
           if (!this.status.keepLatest) return
           const oldest = Number(commits.split('\n')[0]) * 1000
@@ -218,6 +246,10 @@ export class AutoUpdate {
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
       if (this.drainingAt === undefined || this.options.busy()) return
+      if (this.forcedAt !== undefined && !this.paused) {
+        this.paused = true
+        this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [] })
+      }
       waiting = false
       this.installing = true
       this.options.changed()
@@ -290,6 +322,9 @@ export class AutoUpdate {
         delete this.status.updatingTo
         delete this.status.updatePending
         this.drainingAt = undefined
+        this.forcedAt = undefined
+        delete this.status.updateDraining
+        this.paused = false
       }
       this.installing = this.running = ready
       this.options.changed()
@@ -308,6 +343,9 @@ export class AutoUpdate {
         delete this.status.updatingTo
         delete this.status.updatePending
         this.drainingAt = undefined
+        this.forcedAt = undefined
+        delete this.status.updateDraining
+        this.paused = false
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.options.changed()
       }

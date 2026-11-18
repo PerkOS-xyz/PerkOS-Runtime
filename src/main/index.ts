@@ -159,7 +159,7 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean }
+        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
@@ -168,6 +168,10 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
           enabled: saved.enabled === true,
+          updateEvenWhenBusy: saved.updateEvenWhenBusy,
+          lastTurnAt: saved.lastTurnAt,
+          turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
+          drainForUpdate: pause => ctx.work.drainForUpdate(pause),
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),

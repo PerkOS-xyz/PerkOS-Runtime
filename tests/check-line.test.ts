@@ -272,3 +272,23 @@ it('keeps the setting on this computer, Auto when missing or unreadable', () => 
     }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+it('finishes active checks while holding new builder checks for an update', async () => {
+  const line = lineOf(1)
+  const active = latch()
+  const first = line.run({ code: 'ACTIVE' }, () => active.promise)
+  await Promise.resolve()
+  line.holdForUpdate(true)
+  const controller = new AbortController()
+  const started = vi.fn()
+  const queued = line.run({ code: 'WAIT', kind: 'build', signal: controller.signal }, async () => { started() })
+  const stopped = expect(queued).rejects.toThrow('Paused for an app update')
+  active.release()
+  await first
+  expect(started).not.toHaveBeenCalled()
+  controller.abort(new Error('Paused for an app update'))
+  await stopped
+  line.holdForUpdate(false)
+  await line.run({ code: 'AFTER' }, async () => { started() })
+  expect(started).toHaveBeenCalledOnce()
+})
