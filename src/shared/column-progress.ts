@@ -257,6 +257,10 @@ export class MoveLog {
     return at !== undefined && now - at >= wait
   }
 
+  minutesStill(column: Column, now: number): number {
+    return Math.max(0, Math.floor((now - (this.latest[column] ?? now)) / MINUTE))
+  }
+
   private touch(column: Column, at: number | undefined) {
     if (at !== undefined) this.latest[column] = Math.max(this.latest[column] ?? -Infinity, at)
   }

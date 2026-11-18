@@ -86,6 +86,18 @@ it('keeps a Review card waiting when its parent is unfinished', async () => {
   expect(column.querySelector('.board-compact-task').dataset.needsYou).toBe('false')
 })
 
+it('counts Review cards without a reviewer as waiting and queued reviews as reviewing', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const waiting = { ...task, status: 'Review', reviewNotice: 'No reachable reviewer other than the author.' }
+  const queued = { ...task, id: 'queued', status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'queued' }] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting, queued]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('[data-status="Review"] .compact-breakdown').textContent).toBe('· 1 waiting · 1 reviewing')
+  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'waits for a reviewer' })
+})
+
 it('switches and remembers each project, counts queues, opens tasks and moves focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
