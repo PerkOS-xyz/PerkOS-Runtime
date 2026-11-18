@@ -4,6 +4,7 @@ import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
+import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../shared/routing'
 
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
@@ -33,10 +34,32 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
   return { series, latest: series.at(-1)! }
 }
 
+function routerOverview(): RouterOverview {
+  const computer = { id: 'here', name: 'MacBook Pro' }
+  const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
+    nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
+    takes: true, limit: 3, working: held ? 2 : 0, queued: 0,
+    builders: [{ id: agent.id, name: agent.name, runtime: agent.runtime, free: true }],
+    projects: { runtime: { held, folder: true, builders: [agent.id] } },
+  })
+  return {
+    computer,
+    statuses: { here: status('here', computer.name, true), studio: status('studio', 'Mac Studio', false) },
+    projects: [{
+      id: 'runtime', name: 'Runtime changes', moves: true,
+      whyNot: { here: 'held there', studio: null, mini: 'not answering' },
+      reviewHold: { held: ['here'], open: ['studio'] },
+    }],
+    lastLook: { at: now - 12_000, durationMs: 40, ready: 6, unanswered: [] },
+    decisionsLastHour: 8,
+  }
+}
+
 if (new URLSearchParams(location.search).get('shot') === 'nodes') {
   // This fixture proves the list and its load panels.
   try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
   window.perkos = {
+    router: { overview: async () => routerOverview() },
     stats: { get: async () => shotActivity(10) },
     nodes: {
       self: async () => ({ name: 'MacBook Pro', version: '21843bd', updatingTo: 'abcdef0' }),

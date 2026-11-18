@@ -298,7 +298,7 @@ it('looks only on the named routing computer for automatic projects', async () =
   await advance(300)
   expect(local).toHaveBeenCalledTimes(1)
   expect(call).toHaveBeenCalledExactlyOnceWith(remote, 'router.status', [], BY_ITSELF)
-  expect(ctx.router.overview().projects).toEqual([projectId])
+  expect(ctx.router.overview().projects).toMatchObject([{ id: projectId, name: 'Shadow', moves: false }])
 })
 
 it('journals a move once and leaves the board and shared log unchanged over ten looks', async () => {
@@ -337,7 +337,8 @@ it('drops four-second answers, reports the second miss once, and resets on recov
   const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(late)
   await advance(3_300)
   expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 3_000, unanswered: [remote] })
-  expect(ctx.router.overview().lastLook?.statuses[remote]).toBeUndefined()
+  expect(ctx.router.overview().statuses[remote]).toBeUndefined()
+  expect(ctx.router.overview().projects[0]?.whyNot[remote]).toBe('not answering')
   expect(lines('router.unreachable')).toHaveLength(0)
   await advance(14_710)
   expect(lines('router.unreachable')).toMatchObject([{ data: { nodeId: remote } }])
@@ -373,7 +374,27 @@ it('journals a review hold with counts once', async () => {
   const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
   await advance(30_000)
   expect(entries).toMatchObject([{ event: 'router.held', projectId, data: { held: true, inReview: 1, limit: 1 } }])
-  expect(call).not.toHaveBeenCalled()
+  expect(call).toHaveBeenCalledWith(remote, 'router.status', [], BY_ITSELF)
+  expect(ctx.router.overview().lastLook?.ready).toBe(1)
+  expect(ctx.router.overview().projects[0]?.reviewHold).toEqual({ held: [ctx.nodes.self().id], open: [remote] })
+  expect(ctx.router.overview().projects[0]?.whyNot[remote]).toBeNull()
+})
+
+it('lets a view-only device read the overview and drops linked statuses when it stops routing', async () => {
+  chooseRouter(true)
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  const api = createApi(ctx, { local: false, scope: 'view', pickFolder: async () => undefined, openExternal: async () => {} })
+  await advance(300)
+  expect(api.handlers['router.overview']!()).toMatchObject({
+    computer: { id: ctx.nodes.self().id, name: ctx.nodes.self().name },
+    projects: [{ id: projectId, moves: true }],
+    statuses: { [remote]: status() },
+  })
+  ctx.projects.setRouter(projectId, { nodeId: remote, name: 'Linked' })
+  const overview = ctx.router.overview()
+  expect(Object.keys(overview.statuses)).toEqual([ctx.nodes.self().id])
+  expect(overview.projects).toEqual([])
+  expect(overview.lastLook).toBeUndefined()
 })
 
 it('coalesces ten board changes in one second', async () => {

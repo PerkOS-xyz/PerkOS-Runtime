@@ -250,6 +250,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       cancel: (nodeId, messageId) => call('nodes.cancel', nodeId, messageId),
     },
     router: {
+      overview: () => call('router.overview'),
       takes: () => call('router.takes'),
       setTakes: takes => call('router.setTakes', takes),
     },
