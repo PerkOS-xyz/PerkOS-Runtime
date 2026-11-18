@@ -97,7 +97,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -163,7 +163,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour',
-  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
@@ -345,10 +345,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const coordinatorAgentFields = async (value: unknown, current?: Bot): Promise<Partial<BotDraft>> => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('An agent needs its fields.')
     const fields = value as Record<string, unknown>
-    const allowed: readonly string[] = COORDINATOR_AGENT_FIELDS
+    const allowed: readonly string[] = current === undefined ? [...COORDINATOR_AGENT_FIELDS, 'avatar', 'effort'] : COORDINATOR_AGENT_FIELDS
     const other = Object.keys(fields).filter(key => !allowed.includes(key))
     if (other.length > 0) {
-      throw new Error(`A coordinator cannot set ${other.join(', ')}. It sets only an agent's name, role, runtime, model, daily limit and instructions; the rest is set in PerkOS Runtime on the computer.`)
+      throw new Error(`A coordinator cannot set ${other.join(', ')}. Configure these fields in PerkOS Runtime on the computer.`)
     }
     const patch: Partial<BotDraft> = {}
     for (const key of ['name', 'role', 'runtime', 'model', 'instructions'] as const) {
@@ -361,6 +361,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       patch.dailyTokens = daily
     }
     if (current === undefined && (patch.name === undefined || patch.runtime === undefined)) throw new Error('A new agent needs a name and a runtime.')
+    if (fields.avatar !== undefined) {
+      if (typeof fields.avatar !== 'number' || !isAgentAvatar(fields.avatar)) throw new Error('Choose an avatar from the PerkOS catalog.')
+      patch.avatar = fields.avatar
+    }
     if (patch.runtime === undefined && patch.model === undefined) return patch
     const statuses = await ctx.runtimes.statuses()
     const runtimeId = patch.runtime ?? current?.runtime ?? ''
@@ -372,6 +376,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     const models = [...new Set([...runtime.models, ...(runtime.modelCatalog ?? []).map(each => each.slug), ...(runtime.defaultModel === '' ? [] : [runtime.defaultModel])])]
     if (model !== '' && !models.includes(model)) {
       throw new Error(`${runtime.label} on this computer has no model ${model}. Choose one of: ${models.join(', ') || 'none listed'}; or leave the model out for its default.`)
+    }
+    if (fields.effort !== undefined) {
+      const effort = text(fields.effort, 'effort')
+      const levels = runtime.modelCatalog?.find(entry => entry.slug === (model || runtime.defaultModel))?.effortLevels ?? runtime.effortLevels
+      if (!levels?.includes(effort)) throw new Error('Choose a reasoning effort supported by this model.')
+      patch.effort = effort
     }
     return patch
   }
@@ -390,7 +400,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   /** Create an agent here for a coordinator the person let manage agents. */
   const coordinatorCreate = async (value: unknown): Promise<Bot> => {
     const patch = await coordinatorAgentFields(value)
-    const bot = ctx.bots.create({ name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '', ...(patch.dailyTokens === undefined ? {} : { dailyTokens: patch.dailyTokens }) })
+    const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
     journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
     return bot
   }
@@ -429,6 +439,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.creationOptions': () => ({ avatar: true, effort: true }),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
     'bots.remove': id => ctx.bots.remove(text(id, 'id')),
     'runtimes.list': () => ctx.runtimes.statuses(),
@@ -532,13 +543,23 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const projectId = text(id, 'project')
       const current = ctx.projects.router(projectId)
       const moves = field(value, 'moves')
-      if (typeof moves === 'boolean') {
+      const settings = field(value, 'settings')
+      if (moves !== undefined || settings !== undefined) {
         if (current === undefined) throw new Error('Choose a routing computer first.')
-        return ctx.projects.setRouter(projectId, { ...current, moves })
+        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
+        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
+          throw new Error('Choose valid routing settings.')
+        }
+        return ctx.projects.setRouter(projectId, {
+          ...current,
+          ...(typeof moves === 'boolean' ? { moves } : {}),
+          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
+        })
       }
       const self = ctx.nodes.self()
       return ctx.projects.setRouter(projectId, value == null ? null : {
         nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+        ...(current?.settings === undefined ? {} : { settings: current.settings }),
       })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
@@ -984,6 +1005,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.takes': () => {
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.takes
+    },
+    'router.setTakes': takes => {
+      if (typeof takes !== 'boolean') throw new Error('Choose whether to take tasks from other computers.')
+      const router = ctx.get('router')
+      if (router === undefined) throw new Error('The router is off on this computer.')
+      return router.setTakes(takes)
+    },
     'router.status': () => {
       const status = ctx.get('router')?.status()
       if (status === undefined) throw new Error('The router is off on this computer.')
@@ -1017,6 +1049,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }, {
         rule: explanation.rule, text: explanation.text,
         ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
+        ...(typeof explanation.expectedPlacementAt === 'number' ? { expectedPlacementAt: explanation.expectedPlacementAt } : {}),
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       })

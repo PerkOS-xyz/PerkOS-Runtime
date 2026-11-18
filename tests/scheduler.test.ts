@@ -358,7 +358,7 @@ describe('a board that runs on its own', () => {
     try {
       await ctx.plugin(Brakes)
       await ctx.plugin(Log, { dataDir })
-      await ctx.plugin(router)
+      await ctx.plugin(router, { dataDir })
       const journal = vi.spyOn(ctx.log, 'write')
       const recent = ctx.bots.create({ ...agent, name: 'Recent' })
       const idle = ctx.bots.create({ ...agent, name: 'Idle' })
@@ -392,7 +392,7 @@ describe('a board that runs on its own', () => {
     const ctx = await core()
     try {
       await ctx.plugin(Brakes)
-      await ctx.plugin(router)
+      await ctx.plugin(router, { dataDir })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Router' })
       const run = (name: string) => {
         const bot = ctx.bots.create({ ...agent, name })

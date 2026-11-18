@@ -104,6 +104,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const placement = fields['placement'] as Task['placement'] | null
+  if (placement && Number.isFinite(placement.at)) optional.placement = { at: placement.at }
   const route = fields['route'] as Task['route'] | null
   if (route && Number.isInteger(route.moves) && route.moves >= 0 && Number.isFinite(route.at) && Array.isArray(route.last)) {
     optional.route = {

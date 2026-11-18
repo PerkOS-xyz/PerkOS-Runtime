@@ -249,6 +249,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       send: (nodeId, botId, text) => call('nodes.send', nodeId, botId, text),
       cancel: (nodeId, messageId) => call('nodes.cancel', nodeId, messageId),
     },
+    router: {
+      takes: () => call('router.takes'),
+      setTakes: takes => call('router.setTakes', takes),
+    },
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),

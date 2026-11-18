@@ -3,7 +3,8 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF } from '../../../shared/review'
 import { X } from 'lucide-react'
-import type { Project, Task } from '../../../shared/contract'
+import type { Project, RouterSettings, Task } from '../../../shared/contract'
+import { buildersFor } from '../../../shared/setup'
 import type { Crew } from './crews'
 import { chooseFolder, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
@@ -66,6 +67,12 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       }
     }
   }
+  const routing = project.router?.settings
+  const builders = project.router === undefined ? [] : crews.map(crew => ({
+    crew,
+    choices: buildersFor(crew.agents, crew.orgId ?? project.orgId).candidates,
+  }))
+  const saveRouting = (save: Save, settings: RouterSettings) => save(() => window.perkos.projects.setRouter(project.id, { settings }))
   const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
   const maxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
@@ -111,6 +118,45 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           save(() => window.perkos.projects.setRouter(project.id, { moves }))
         }} />
       }</Setting>}
+      {project.router && <>
+        <Setting label="Computers that take moved tasks" hint="Each computer can also turn off incoming tasks in its own Settings.">{(save, id) =>
+          <div id={id} className="routing-choices" role="group" aria-label="Computers that take moved tasks" aria-describedby={id + '-hint'}>
+            {crews.map(crew => <label key={crew.nodeId}>
+              <input type="checkbox" checked={!routing?.excluded?.includes(crew.nodeId)} disabled={onDevice || readOnly} onChange={event => {
+                const excluded = routing?.excluded ?? []
+                const next = event.target.checked ? excluded.filter(node => node !== crew.nodeId) : [...excluded, crew.nodeId]
+                void saveRouting(save, { excluded: next })
+              }} /> {crew.short}
+            </label>)}
+          </div>
+        }</Setting>
+        <Setting label="Builders the router may use" hint="Choose which builders can receive work from the router.">{(save, id) =>
+          <div id={id} className="routing-choices" role="group" aria-label="Builders the router may use" aria-describedby={id + '-hint'}>
+            {builders.filter(({ choices }) => choices.length > 0).map(({ crew, choices }) => <div className="routing-choices" role="group" aria-label={crew.short} key={crew.nodeId}>
+              <strong>{crew.short}</strong>
+              {choices.map(builder => {
+                const key = crew.nodeId + ':' + builder.id
+                return <label key={key}>
+                  <input type="checkbox" checked={routing?.builders?.includes(key) ?? true} disabled={onDevice || readOnly} onChange={event => {
+                    const allowed = routing?.builders ?? builders.flatMap(({ crew, choices }) => choices.map(agent => crew.nodeId + ':' + agent.id))
+                    const next = event.target.checked ? [...allowed, key] : allowed.filter(each => each !== key)
+                    void saveRouting(save, { builders: next })
+                  }} /> {builder.name}
+                </label>
+              })}
+            </div>)}
+          </div>
+        }</Setting>
+        <Setting label="The merging computer builds" hint="Choose when the router sends tasks to the merging computer.">{(save, id) =>
+          <select id={id} aria-describedby={id + '-hint'} value={routing?.mergerBuilds ?? 'last'} disabled={onDevice || readOnly} onChange={event => {
+            void saveRouting(save, { mergerBuilds: event.target.value as NonNullable<RouterSettings['mergerBuilds']> })
+          }}>
+            <option value="last">Only when no other computer can</option>
+            <option value="never">Never</option>
+            <option value="any">Like any other</option>
+          </select>
+        }</Setting>
+      </>}
       <Setting label="After you approve" hint="Automatic merging still follows your merge limits.">{(save, id) => <select id={id} value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => { const automatic = event.target.value === 'auto'; save(() => window.perkos.projects.setMergeAfterApproval(project.id, automatic)) }}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
       <p className="project-merge-summary">{reviewMergeSummary(project.review, project.mergeAfterApproval === true, mergerName)}</p>
       <Setting label="Stuck work" hint="Choose whether Sparky moves stuck work or asks you first.">{(save, id) => <select id={id} value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => { const enabled = event.target.value === 'sparky'; save(() => window.perkos.projects.setSelfRepair(project.id, enabled)) }}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>

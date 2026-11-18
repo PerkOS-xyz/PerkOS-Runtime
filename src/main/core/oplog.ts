@@ -49,7 +49,7 @@ export interface Op {
   at: string
 }
 
-type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field'>
+type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
 interface ChangedTimes {
   entity: string
   field?: string
@@ -405,7 +405,7 @@ export class OpLog {
           this.record(op, json)
           report.applied += 1
           if (op.entity === ROLLBACK_GAP) return
-          touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
+          touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node })
           const now = this.current(scope, op.entity, op.entityId, op.field)
           if (now === undefined || op.base === now.op) {
             this.show(op, json)
@@ -550,7 +550,7 @@ export class Oplog extends Service {
     const ops = projectId && boardEntity
       ? timed(entity === 'task' ? 'task.write' : 'board.write', write, { projectId, taskCode, thresholdMs: 100 })
       : write()
-    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field }) => ({ entity, entityId, field })))
+    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
     return ops
   }
 
@@ -635,7 +635,7 @@ export class Oplog extends Service {
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
     const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field }) => ({ entity, entityId, field })))
+    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
     return ops
   }
 }
