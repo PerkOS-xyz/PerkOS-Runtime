@@ -466,15 +466,17 @@ it('third reviewer round stays for the person', async () => {
   let calls = 0
   answer = async () => { if (++calls > 4) throw new Error('Author run cap'); return 'Still missing.\nVERDICT: send back' }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewRounds).toBe(3)
-  await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.status).toBe('Review')
-  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
+  // Three reviews and two builder reruns can span several reconciliation cooldowns.
+  await expect.poll(() => ctx.projects.task(t.id), { timeout: 20_000 }).toMatchObject({
+    status: 'Review',
+    reviewRounds: 3,
+    reviewNotice: expect.stringContaining('3 reviewer rounds'),
+  })
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
   expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
     expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
   ])
-})
+}, 30_000)
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const before = Date.now()
