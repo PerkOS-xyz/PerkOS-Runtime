@@ -81,6 +81,10 @@ it('uses a relayed version only after receiving it during this run and while its
   expect(owner.roster.reviewReachable().has(peerId)).toBe(true)
   await expect(owner.nodes.supportsLargeReviewDiffs(peerId)).resolves.toBe(false)
 
+  // Touching the same field on behalf of another computer cannot revive its announcement from disk.
+  owner.oplog.write('global', 'node', peerId, { computer: { session: 'foreign', largeReviewDiffs: true } })
+  expect(owner.roster.supportsLargeReviewDiffs(peerId)).toBe(false)
+
   // The restarting owner announces itself. The peer responds even though its version stayed the same.
   peer.oplog.apply('global', owner.oplog.since('global', peer.oplog.vector('global')))
   sync()
