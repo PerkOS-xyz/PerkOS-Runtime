@@ -1,5 +1,43 @@
+import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { watch, type WatchdogEvent } from '../src/main/watchdog'
+import { startWatchdog, watch, type WatchdogEvent } from '../src/main/watchdog'
+
+vi.mock('node:child_process', () => ({ spawn: vi.fn(() => ({ once: vi.fn(), unref: vi.fn() })) }))
+
+it.each(['SIGINT', 'SIGTERM'] as const)('writes a stopping heartbeat before quitting on %s', signal => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-watchdog-'))
+  const signals = ['SIGINT', 'SIGTERM'] as const
+  const existing = new Map(signals.map(name => [name, process.rawListeners(name)]))
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
+  const heartbeatPath = join(dataDir, 'watchdog', 'heartbeat.json')
+  const readHeartbeat = () => JSON.parse(readFileSync(heartbeatPath, 'utf8'))
+  const failed = vi.fn()
+  const quit = vi.fn(() => expect(readHeartbeat()).toMatchObject({ pid: process.pid, stopping: true }))
+  vi.mocked(spawn).mockClear()
+  const watchdog = startWatchdog({ dataDir, root: dataDir, port: 3170, hidden: () => false, quit, failed })
+  try {
+    expect(failed).not.toHaveBeenCalled()
+    expect(spawn).toHaveBeenCalledOnce()
+    expect(readHeartbeat().stopping).toBeUndefined()
+    const listener = process.rawListeners(signal).find(candidate => !existing.get(signal)?.includes(candidate))
+    expect(listener).toBeDefined()
+    listener?.call(process, signal)
+    expect(quit).toHaveBeenCalledOnce()
+    expect(kill).not.toHaveBeenCalled()
+  } finally {
+    watchdog.stop()
+    for (const name of signals) {
+      for (const listener of process.rawListeners(name)) {
+        if (!existing.get(name)?.includes(listener)) process.removeListener(name, listener as () => void)
+      }
+    }
+    kill.mockRestore()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
 
 function fixture() {
   const parent = 123

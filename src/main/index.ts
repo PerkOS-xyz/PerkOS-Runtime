@@ -90,6 +90,7 @@ async function main(): Promise<void> {
   const watchdog = startWatchdog({
     dataDir, root: app.isPackaged ? dataDir : root, port: remote.port,
     hidden: () => primaryWindow && !primaryWindow.isDestroyed() && windowPainted ? !primaryWindow.isVisible() : startHidden,
+    quit: () => app.quit(),
     failed: error => crashes.record('warn', 'watchdog.failed', 'The app watchdog failed', { message: String(error) }),
     ...(app.isPackaged ? { executable: process.execPath } : {}),
   })

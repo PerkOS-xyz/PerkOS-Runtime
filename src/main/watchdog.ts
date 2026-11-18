@@ -127,10 +127,11 @@ export function startWatchdog(options: {
   root: string
   port: number
   hidden: () => boolean
+  quit: () => void
   failed: (error: unknown) => void
   executable?: string
 }): { stop(): void; refresh(): void } {
-  const { dataDir, root, port, hidden, failed, executable } = options
+  const { dataDir, root, port, hidden, quit, failed, executable } = options
   const dir = join(dataDir, 'watchdog')
   const path = join(dir, 'heartbeat.json')
   const parent = process.pid
@@ -150,7 +151,7 @@ export function startWatchdog(options: {
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {
       stop()
-      process.kill(parent, signal)
+      quit()
     })
   }
   try {
