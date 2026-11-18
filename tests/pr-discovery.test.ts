@@ -14,7 +14,7 @@ beforeEach(() => {
 const args = process.argv.slice(2)
 const expected = args[0] === 'repo'
   ? ['repo','view','owner/repo','--json','defaultBranchRef']
-  : ['pr','list','--repo','owner/repo','--head','task/menu','--base','trunk','--state','open','--json','number,url,state,title,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository']
+  : ['pr','list','--repo','owner/repo','--head','task/menu','--base','trunk','--state','open','--json','number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository']
 if (JSON.stringify(args) !== JSON.stringify(expected)) process.exit(9)
 console.log(args[0] === 'repo' ? JSON.stringify({defaultBranchRef:{name:'trunk'}}) : process.env.TEST_PRS)
 `)
@@ -23,7 +23,7 @@ console.log(args[0] === 'repo' ? JSON.stringify({defaultBranchRef:{name:'trunk'}
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 
-const pr = { number: 42, url: 'https://github.com/owner/repo/pull/42', title: 'Menu', state: 'OPEN', headRefName: 'task/menu', baseRefName: 'trunk', isCrossRepository: false, headRepository: { name: 'repo' }, headRepositoryOwner: { login: 'owner' } }
+const pr = { number: 42, url: 'https://github.com/owner/repo/pull/42', title: 'Menu', state: 'OPEN', headRefOid: 'a'.repeat(40), headRefName: 'task/menu', baseRefName: 'trunk', isCrossRepository: false, headRepository: { name: 'repo' }, headRepositoryOwner: { login: 'owner' } }
 it.each([
   ['open task PR', {}, true],
   ['different head', { headRefName: 'other' }, false],
@@ -36,7 +36,8 @@ it.each([
 ] as const)('discovers %s using host gh', async (_label, change, accepted) => {
   vi.stubEnv('TEST_PRS', JSON.stringify([{ ...pr, ...change }]))
   const found = await gitFindPullRequest(dir, { github: 'owner/repo', branch: 'task/menu' })
-  expect(found?.number).toBe(accepted ? 42 : undefined)
+  if (accepted) expect(found).toMatchObject({ number: 42, headRefOid: pr.headRefOid })
+  else expect(found).toBeUndefined()
 })
 
 it.each([true, false])('Approve discovers an existing PR: %s', async exists => {
