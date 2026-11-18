@@ -1728,17 +1728,23 @@ export class Work extends Service {
         selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
       }
       const evidence = { ...task, rules: this.ctx.get('knowledge')?.rules(project.id) }
-      const multipart = selected === undefined ? options
-        .sort((a, b) => (b.window ?? 60_000) - (a.window ?? 60_000))
-        .map(option => {
-          const alternate = options.find(other => other !== option)
-          const retrySizing = alternate && { window: alternate.window, runtime: alternate.candidate.agent.runtime }
-          const parts = (retrySizing && splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime, retrySizing))
-            ?? splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime)
-          return { option, parts }
-        })
-        .find(plan => plan.parts !== undefined) : undefined
-      if (multipart) selected = multipart.option
+      let multipart: { parts: NonNullable<ReturnType<typeof splitReviewDiff>> } | undefined
+      if (selected === undefined) {
+        options.sort((a, b) => (b.window ?? 60_000) - (a.window ?? 60_000))
+        for (const option of options) {
+          let parts
+          for (const alternate of options) {
+            if (alternate === option) continue
+            parts = splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime, { window: alternate.window, runtime: alternate.candidate.agent.runtime })
+            if (parts !== undefined) break
+          }
+          parts ??= splitReviewDiff(evidence, diff, option.window, option.candidate.agent.runtime)
+          if (parts === undefined) continue
+          selected = option
+          multipart = { parts }
+          break
+        }
+      }
       if (this.disposed) return
       const fresh = this.ctx.projects.task(task.id)
       if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
@@ -2831,7 +2837,9 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       }
     }
   }
-  for (const key of (contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result', 'acceptance'] as const)) {
+  const optionalText = part !== undefined ? ['result'] as const
+    : contextWindow === undefined ? ['result', 'prompt', 'acceptance'] as const : ['result', 'acceptance'] as const
+  for (const key of optionalText) {
     while (render().length > limit && evidence[key]) {
       evidence[key] = evidence[key]!.slice(0, Math.floor(evidence[key]!.length * 0.8))
     }

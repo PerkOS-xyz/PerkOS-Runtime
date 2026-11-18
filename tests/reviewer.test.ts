@@ -2263,6 +2263,14 @@ it('splits one file by hunks and preserves every hunk', () => {
   expect(splitReviewDiff(task, header + '@@ -1 +1 @@\n+' + 'x'.repeat(80000), 60000)).toBeUndefined()
 })
 
+it('reserves room for the full acceptance criteria before packing parts', () => {
+  const task = { name: 'Tokens', prompt: 'Replace colors', acceptance: 'x'.repeat(8000) } as import('../src/shared/contract').Task
+  const diff = ['one.css', 'two.css'].map(file =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+${'x'.repeat(27000)}\n`,
+  ).join('')
+  expect(splitReviewDiff(task, diff, 60000)?.map(part => part.files)).toEqual([['one.css'], ['two.css']])
+})
+
 it('combines every objection with its files and sends the whole review back', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(id => { ctx.projects.record(id, { status: 'In progress' }) })
