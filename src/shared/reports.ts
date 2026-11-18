@@ -1,7 +1,7 @@
 import type { Task } from './contract'
 
 /** The public result of a task, from its title and pull request metadata. */
-export function taskReport(task: Task & { statusAt?: number }) {
+export function taskReport(task: Task) {
   const merge = task.mergeRequest
   const proof = task.proof?.findLast(item => item.label === 'Merged' && item.status === 'passed')
   const summary = task.changeSummary?.trim() || merge?.summary.trim() || task.name
