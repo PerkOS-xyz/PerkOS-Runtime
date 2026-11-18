@@ -118,6 +118,9 @@ export class AutoUpdate {
     if (this.drainingAt === undefined || this.installing || this.manual) return
     this.options.log?.('update.deferred', { target: this.target, drainedMs: Date.now() - this.drainingAt })
     this.drainingAt = undefined
+    this.forcedAt = undefined
+    delete this.status.updateDraining
+    this.paused = false
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
     this.status.updatePending = true
     this.options.changed()
@@ -164,12 +167,12 @@ export class AutoUpdate {
       this.options.drainForUpdate?.(false)
       this.options.changed()
     }
-    if (this.forcedAt !== undefined && !this.paused && now - this.forcedAt >= 10 * 60_000) {
-      this.paused = true
+    if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
-      this.options.log?.('update.turn', { target: this.target, pendingMs: now - this.pendingSince, pausedCodes: codes })
+      if (!this.paused || codes.length) this.options.log?.('update.turn', { target: this.target, pendingMs: now - this.pendingSince, pausedCodes: codes })
+      this.paused = true
     }
-    if (this.drainingAt !== undefined && this.forcedAt === undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
+    if (this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - (this.forcedAt ?? this.drainingAt) >= (this.options.drainMs ?? drainMs)) {
       this.deferUpdate()
       return
     }

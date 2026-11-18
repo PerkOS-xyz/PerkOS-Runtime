@@ -143,6 +143,29 @@ it('no reviewer waits without choosing the author', async () => {
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
   expect(asked).toHaveLength(0)
 })
+it('reassigns a queued review when its computer drains without spending an attempt', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  let release!: (blocked: boolean) => void
+  const start = new Promise<boolean>(resolve => { release = resolve })
+  ctx.nodes.updater = { applying: false, beforeWork: () => start } as never
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await expect.poll(() => ctx.work.states().length).toBe(1)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    ctx.work.drainForUpdate()
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'other', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+    vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'other', name: 'Other', busy: 0, agents: [{ id: 'r', name: 'R', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }])
+    await ctx.work.reviewTasks()
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+    await ctx.work.reviewTasks()
+    expect(ctx.projects.reviews(project.id).find(record => record.nodeId === 'other')).toMatchObject({ nodeId: 'other', state: 'queued' })
+    expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+    expect(asked).toHaveLength(0)
+  } finally { release(true) }
+})
 it.each([
   'No reachable reviewer other than the author. The person needs to review this task.',
   'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.',

@@ -1407,7 +1407,7 @@ export class Work extends Service {
           const notice = timedOut && timeoutReviewers.length >= 2
             ? `${new Set(timeoutReviewers).size >= 2 ? 'Both reviewers ran out of time' : 'The reviewer ran out of time twice'} (${record.changedLines ?? 0} changed lines). The person needs to review this task.`
             : record.note
-          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, attempts: Math.max(0, task.reviewRetry.attempts - (reviewUnavailable(record.note) ? 1 : 0)), failed: !reviewUnavailable(record.note) && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
       if (project.review !== 'reviewer') continue
@@ -1464,7 +1464,7 @@ export class Work extends Service {
     }
     if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (/stopped|cancelled|Person decided/i.test(task.reviewNotice ?? '')) return false
-    if (reviewSignedOut(task.reviewNotice ?? '')) {
+    if (reviewUnavailable(task.reviewNotice ?? '')) {
       const last = this.ctx.projects.reviewSummaries(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
       return last?.finishedAt !== undefined && Date.now() - last.finishedAt >= 5_000
     }
@@ -2633,7 +2633,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   return fitted[1]!
 }
 
-/** Authentication availability is not a review verdict or a spent attempt. */
-function reviewSignedOut(note: string): boolean {
-  return /sign in to |is signed out|not authenticated|not signed in/i.test(note)
+/** Reviewer availability does not spend an attempt. */
+function reviewUnavailable(note: string): boolean {
+  return note === 'Computer is draining for an app update.' || /sign in to |is signed out|not authenticated|not signed in/i.test(note)
 }

@@ -1227,7 +1227,14 @@ it('pauses a builder for an update and recovers its saved turn after restart', a
     expect(ctx.work.drainForUpdate()).toEqual([])
     expect(ctx.projects.task(queued.id)?.dispatchState).toBe('after_update')
     expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    // Model a check already running at the grace deadline, then returning to the builder.
+    const checks = (ctx.work as unknown as { checkingForUpdate: Set<string> }).checkingForUpdate
+    checks.add(item.id)
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    checks.delete(item.id)
     expect(ctx.work.drainForUpdate(true)).toEqual([item.code ?? item.id])
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
     await until(() => !ctx.work.computerBusy())
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', error: 'Paused for an app update' })
     expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)

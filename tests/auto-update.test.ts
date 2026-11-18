@@ -630,6 +630,31 @@ it('retries draining on schedule when a newer tip is still settling', async () =
 })
 
 describe('busy update turns', () => {
+  it('retries builder pauses after checks finish and releases a turn after fifteen minutes', async () => {
+    const drain = vi.fn((): string[] => [])
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain })
+    const now = Date.now()
+    await f.updater.check(true)
+    for (const minutes of [40, 50]) {
+      vi.mocked(Date.now).mockReturnValue(now + minutes * 60_000)
+      await f.updater.check(true)
+    }
+    expect(drain).toHaveBeenLastCalledWith(true)
+    drain.mockReturnValueOnce(['TASK-8'])
+    vi.mocked(Date.now).mockReturnValue(now + 51 * 60_000)
+    await f.updater.check(true)
+    expect(f.log).toHaveBeenCalledWith('update.turn', expect.objectContaining({ pausedCodes: ['TASK-8'] }))
+    vi.mocked(Date.now).mockReturnValue(now + 55 * 60_000)
+    await f.updater.check(true)
+    expect(f.updater.draining).toBe(false)
+    expect(f.updater.updating).toBe(false)
+    const calls = drain.mock.calls.length
+    vi.mocked(Date.now).mockReturnValue(now + 56 * 60_000)
+    await f.updater.check(true)
+    expect(drain).toHaveBeenCalledTimes(calls)
+    expect(f.updater.updating).toBe(false)
+  })
+
   it.each([true, false])('takes a turn at forty minutes only when enabled (%s)', async enabled => {
     const drain = vi.fn(() => ['TASK-7'])
     const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain })
