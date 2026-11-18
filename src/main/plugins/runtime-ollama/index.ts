@@ -7,6 +7,7 @@
  * Ollama is not installed it says so and links to the official installer.
  */
 import { spawn } from 'node:child_process'
+import { launchCli } from '../../core/perf'
 import { existsSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -151,7 +152,7 @@ class OllamaRuntime implements BotRuntime {
     if (binary === undefined) throw new Error('Ollama is not installed.')
     this.starting = true
     this.onChange()
-    spawn(binary, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    launchCli(this.id, 'serve', () => spawn(binary, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true })).unref()
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline && (await this.models()) === undefined) await new Promise(resolve => setTimeout(resolve, 500))
     this.starting = false

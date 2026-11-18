@@ -180,7 +180,9 @@ it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])
   const publishVersion = vi.fn()
   ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
   ctx.provide('health', { tellOnce, over })
-  ctx.provide('log', { write: (_level: string, event: string) => { entries.push(event) } })
+  ctx.provide('log', { write: (_level: string, event: string) => {
+    if (event !== 'node.load') entries.push(event)
+  } })
   const sweep = vi.fn((done: (n: number) => void) => {
     expect(ctx.nodeLoad.pressure).toBe(false)
     done(4)
