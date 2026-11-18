@@ -30,6 +30,16 @@ afterEach(() => {
 const task = (fields: Partial<Task>): Task => ({ id: 't1', projectId: 'p', name: 'Price the menu', prompt: '', status: 'Review', priority: 'Medium', result: 'Prices.', agentName: 'Chef', createdAt: 1, updatedAt: 1, ...fields })
 
 describe('what the person is told', () => {
+  it('shows the latest primary reason on a send-back notice when it is recorded', () => {
+    const stopped = task({ reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+    const review = { id: 'r', projectId: 'p', taskId: 't1', round: 3, agentId: 'r', agentName: 'Reviewer',
+      nodeId: 'laptop', nodeName: 'Laptop', state: 'sent back' as const, note: 'Add evidence.', createdAt: 1, source: 'source' }
+    const look = (t: Task) => waitingNotice({ projectId: 'p', projectName: 'Launch day', tasks: [t], self: 'laptop', hub: true, messages: [], review: 'reviewer' }).notice
+    expect(look({ ...stopped, reviews: [review] })).toBeDefined()
+    expect(look({ ...stopped, reviews: [review] })).not.toHaveProperty('reason')
+    expect(look({ ...stopped, reviews: [{ ...review, reasons: ['evidence', 'defect'] }] })).toMatchObject({ reason: 'evidence' })
+  })
+
   it('tells once about work ready for review, nothing that waited at start, and again after it comes back', () => {
     const told = new Told()
     const look = (tasks: Task[], seeding = false, hub = true) => reviewNotices({ projectId: 'p', projectName: 'Launch day', tasks, self: 'laptop', hub, told, seeding })

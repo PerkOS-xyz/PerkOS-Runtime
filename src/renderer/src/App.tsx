@@ -1,6 +1,7 @@
 import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
+import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
@@ -64,7 +65,7 @@ export function App() {
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
-  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; version: number }>>({})
+  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   /** A clicked system notice: the project and tasks it is about. */
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
@@ -204,10 +205,10 @@ export function App() {
           break
         case 'work/notice':
           setWorkNotices(previous => {
-            if (previous[event.projectId]?.text === event.text && !event.announce) return previous
+            if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
             const next = { ...previous }
             if (event.text === undefined) delete next[event.projectId]
-            else next[event.projectId] = { text: event.text, version: (previous[event.projectId]?.version ?? 0) + 1 }
+            else next[event.projectId] = { text: event.text, reason: event.reason, version: (previous[event.projectId]?.version ?? 0) + 1 }
             return next
           })
           break
@@ -753,7 +754,7 @@ export function App() {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <div key={`${id}:${notice.version}`} className="notice" role="status">{notice.text}</div>)}
+        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
@@ -903,7 +904,10 @@ export function App() {
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+          computer: computer.name ?? "this computer",
+          peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
+        }} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>

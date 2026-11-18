@@ -15,7 +15,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
-import { type ApplyReport, cleanVector, MAX_BATCH } from './oplog'
+import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -54,6 +54,27 @@ export function isSharedScope(scope: string, projects: { project(id: string): Pr
   return scope.startsWith('project:') && projects.project(scope.slice('project:'.length)) !== undefined
 }
 
+/** Pull from the receiver's actual vector, including its own missing records during recovery. */
+export async function pullOps(
+  scope: string,
+  call: (method: string, args: unknown[]) => Promise<unknown>,
+  vector: () => Vector,
+  apply: (ops: readonly unknown[]) => ApplyReport,
+  signal?: AbortSignal,
+): Promise<ApplyReport> {
+  const total = none()
+  for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
+    const ops = await call('oplog.since', [scope, vector(), MAX_BATCH])
+    // Finish an in-flight read even after the deadline. Recovery must apply
+    // its result before reserving sequence numbers for missing changes.
+    if (!Array.isArray(ops)) break
+    const taken = apply(ops)
+    add(total, taken)
+    if (ops.length < MAX_BATCH || taken.applied === 0) break
+  }
+  return total
+}
+
 export class OplogSync extends Service {
   static readonly inject = ['oplog', 'nodes', 'projects']
 
@@ -88,6 +109,7 @@ export class OplogSync extends Service {
         this.timers.clear()
       }
     })
+    this.watch(ctx.nodes.list())
   }
 
   /** A link that just opened syncs at once. */
@@ -144,15 +166,9 @@ export class OplogSync extends Service {
 
   private async syncScope(nodeId: string, scope: string): Promise<OplogSyncReport> {
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
-    const report: OplogSyncReport = { scope, pulled: none(), pushed: none() }
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    for (let round = 0; round < MAX_ROUNDS; round++) {
-      const ops = await call('oplog.since', [scope, this.ctx.oplog.vector(scope), MAX_BATCH])
-      const list = Array.isArray(ops) ? ops : []
-      const taken = this.ctx.oplog.apply(scope, list)
-      add(report.pulled, taken)
-      if (list.length < MAX_BATCH || taken.applied === 0) break
-    }
+    const pulled = await pullOps(scope, call, () => this.ctx.oplog.vector(scope), ops => this.ctx.oplog.apply(scope, ops))
+    const report: OplogSyncReport = { scope, pulled, pushed: none() }
     let vector = cleanVector(await call('oplog.vector', [scope]))
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)

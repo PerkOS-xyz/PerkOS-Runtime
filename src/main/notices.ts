@@ -9,12 +9,19 @@ import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
+import { latestSendBackReason } from '../shared/review-reasons'
 
 export interface Notice {
   key: string
   title: string
   body: string
   projectId: string
+  reason?: string
+}
+
+function sendBackReason(task: Task): string | undefined {
+  if (!task.reviewNotice?.startsWith('Stopped after 3 reviewer rounds')) return undefined
+  return latestSendBackReason(task)
 }
 
 /** Why a task waits for the person. */
@@ -56,9 +63,10 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   // One task waits: its code and the reason, and nothing else.
   const only = count === 1 && ids.size === 1 ? input.tasks.find(task => task.id === taskIds[0]) : undefined
   if (only !== undefined) {
-    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' ') } }
+    const reason = found.get(only.id)?.kind === 'review' ? sendBackReason(only) : undefined
+    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
   }
-  const summary =[ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
+  const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
   return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: holdLine ?? 'Open the project to review the waiting work.' } }
 }
 
@@ -109,7 +117,8 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
       const exit = reviewExit(notice)
       const automaticKey = `merge:${task.id}:${notice}`
       if ((exit.kind === 'person' || (exit.kind !== 'none' && !sparky)) && (hub || task.ownerNode === self) && told.first(automaticKey, seeding)) {
-        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240) })
+        const reason = sendBackReason(task)
+        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240), ...(reason === undefined ? {} : { reason }) })
       }
       continue
     }

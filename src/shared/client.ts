@@ -125,6 +125,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     checks: {
       list: () => call('checks.list'),
+      slots: () => call('checks.slots'),
+      setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
       summary: () => call('home.summary'),
@@ -162,6 +164,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    stats: {
+      get: range => call('stats.get', range),
+    },
     health: {
       report: () => call('health.report'),
     },
@@ -173,6 +178,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
+      setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
       me: () => call('remote.me'),
     },
     knowledge: {
@@ -193,6 +199,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderLimit: () => call('nodes.builderLimit'),
+      setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
       link: (address, code) => call('nodes.link', address, code),
       unlink: nodeId => call('nodes.unlink', nodeId),
@@ -203,6 +211,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),
+      openTask: (taskId, cols, rows) => call('terminal.openTask', taskId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),
       resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
       close: terminalId => call('terminal.close', terminalId),

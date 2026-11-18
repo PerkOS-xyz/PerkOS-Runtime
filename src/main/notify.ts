@@ -78,31 +78,31 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const holds = new Set<string>()
   const known = new Set<string>()
   const waiting = new Map<string, ReturnType<typeof waitingNotice>>()
+  // The tasks that waited at the last look, by project: a task is told at once only when it was not waiting for any reason before.
   const seen = new Map<string, Set<string>>()
   let lastBadge = -1
-  const sent = new Map<string, { text: string | undefined; announce: boolean }>()
-  const send = (id: string, text: string | undefined, announce: boolean): void => {
+  const sent = new Map<string, { text: string | undefined; reason: string | undefined; announce: boolean }>()
+  const send = (id: string, text: string | undefined, announce: boolean, reason: string | undefined): void => {
     const previous = sent.get(id)
-    if (previous !== undefined && previous.text === text && previous.announce === announce) return
-    sent.set(id, { text, announce })
-    window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, text, announce })
+    if (previous !== undefined && previous.text === text && previous.reason === reason && previous.announce === announce) return
+    sent.set(id, { text, reason, announce })
+    window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, text, reason, announce })
   }
   const remind = (id: string, value: ReturnType<typeof waitingNotice>, startup = false): void => {
     const { notice, count, held } = value
     // A task that just stopped or conflicted is told at once, not at the next turn of the clock.
-    const keys = new Set(value.items.filter(item => item.kind === 'stopped' || item.kind === 'conflicts').map(item => `${item.id}:${item.kind}`))
     const before = seen.get(id)
-    const fresh = !startup && before !== undefined && [...keys].some(key => !before.has(key))
-    seen.set(id, keys)
+    const fresh = !startup && before !== undefined && value.items.some(item => (item.kind === 'stopped' || item.kind === 'conflicts') && !before.has(item.id))
+    seen.set(id, new Set(value.taskIds))
     const reminder = workReminder(Date.now(), count, clocks.get(id))
     const newHold = (held && !holds.has(id)) || fresh
     if (held) holds.add(id)
     else holds.delete(id)
     if (reminder.state === undefined) clocks.delete(id)
     else clocks.set(id, reminder.state)
-    send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold)
+    send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold, notice?.reason)
     if (notice === undefined || (!reminder.due && !newHold)) return
-    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.body, { projectId: id, taskIds: value.taskIds })
+    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.reason === undefined ? notice.body : `[${notice.reason}] ${notice.body}`, { projectId: id, taskIds: value.taskIds })
   }
   /** The total waiting on the app's icon. */
   const badge = (): void => {
