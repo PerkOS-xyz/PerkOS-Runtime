@@ -292,6 +292,8 @@ export class Work extends Service {
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
+      clearTimeout(this.copyCheck)
+      this.copyCheck = undefined
     })
     // Merges still waiting for (or running) checks stop with this service, so none starts after it is gone.
     ctx.effect(() => () => {
@@ -1268,7 +1270,7 @@ export class Work extends Service {
     const [oldWork, oldText] = record.source.split(':')
     const half = work !== oldWork ? 'work' : text !== oldText ? 'text' : undefined
     // Same source but the task is settling after an edit: nothing differs to wait for, so the review is cancelled as before.
-    if (half === undefined) return { reason: settling ? 'source mismatch' : 'attempt mismatch', wait: false }
+    if (half === undefined) return { reason: settling ? 'task edited, settling' : 'attempt mismatch', wait: false }
     return { reason: 'source mismatch', wait: true, half }
   }
 
@@ -1294,7 +1296,7 @@ export class Work extends Service {
             why.reason = 'waited 60 seconds'
           }
           this.reviewWaits.delete(record.id)
-          if (why !== undefined && task !== undefined && !this.ctx.projects.owns(task)) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskCode: task?.code, node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
+          if (why !== undefined && (task === undefined || !this.ctx.projects.owns(task))) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown', node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
           const run = this.runs.get(record.id)
           run?.controller.abort()
           if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }

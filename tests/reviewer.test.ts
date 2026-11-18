@@ -3,7 +3,6 @@ import type { Coordinator as CoordinatorClient } from '../src/coordinator/client
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2281,7 +2280,7 @@ it('a non-owner whose copy names another attempt cancels at once and journals it
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({ taskCode: t.code, reason: 'attempt mismatch', node: record.nodeName })])
 })
 it.each(['work', 'text'] as const)('a non-owner whose copy differs in the %s for 60 seconds cancels and journals the half', async half => {
-  const { ctx, record } = await otherComputersTask(() => ({ reviewAttempt: 'pending', ...(half === 'work' ? { result: 'Other result' } : { prompt: 'Other text' }) }))
+  const { ctx, record } = await otherComputersTask(() => ({ reviewAttempt: record.id, ...(half === 'work' ? { result: 'Other result' } : { prompt: 'Other text' }) }))
   vi.useFakeTimers({ toFake: ['Date'] })
   try {
     await ctx.work.reviewTasks()
@@ -2295,17 +2294,13 @@ it.each(['work', 'text'] as const)('a non-owner whose copy differs in the %s for
 
 // The owner holds a task whose last review was cancelled by a computer that was behind.
 const CANCELLED = 'Review cancelled because the task or project changed.'
-async function cancelledTask(sourceChanged = false, attempts = 0) {
+async function cancelledTask(sourceChanged = false) {
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   remoteOnline(ctx, 'remote1', 'remote2')
   vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote1', 'r1', 'Reviewer1'), remoteRosterNode('remote2', 'r2', 'Reviewer2')])
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: `${CANCELLED} The person needs to review.` })
   const now = ctx.projects.task(t.id)!
   ctx.projects.createReview({ id: 'cancelled', projectId: project.id, taskId: t.id, round: 1, agentId: 'r1', agentName: 'Reviewer1', nodeId: 'remote1', nodeName: 'Remote1', source: sourceChanged ? 'old:old' : reviewSource(now), prompt: 'Review', createdAt: Date.now() - 5_000, state: 'failed', note: CANCELLED, finishedAt: Date.now() - 4_000 })
-  if (attempts > 0) {
-    const retrySource = createHash('sha256').update(JSON.stringify([now.name, now.prompt, now.acceptance, now.result, now.proof, now.worktree, now.reviewTree])).digest('hex')
-    ctx.projects.record(t.id, { reviewRetry: { source: retrySource, attempts, version: ctx.nodes.self().version ?? 'unknown', failed: true } })
-  }
   return { ctx, t, project }
 }
 it('retries a review cancelled by a computer that was behind, on another computer\'s reviewer, and counts it', async () => {
@@ -2323,7 +2318,17 @@ it('does not retry from the old record once the work or text changed', async () 
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('Review cancelled because the task or project changed')
 })
 it('stops retrying a cancelled review at the usual limit', async () => {
-  const { ctx, t, project } = await cancelledTask(false, 3)
+  // Go through the real retry path: each pass starts a review, which a computer that is behind then cancels again.
+  const { ctx, t, project } = await cancelledTask()
+  const mine = () => ctx.projects.reviews(project.id).filter(review => review.taskId === t.id && review.id !== 'cancelled')
+  for (let round = 1; round <= 3; round++) {
+    await ctx.work.reviewTasks()
+    expect(mine()).toHaveLength(round)
+    expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(round)
+    const started = mine().at(-1)!
+    ctx.projects.recordReview(started, { state: 'failed', note: CANCELLED, finishedAt: Date.now() })
+    ctx.projects.record(t.id, { reviewAttempt: null, reviewNotice: `${CANCELLED} The person needs to review.` })
+  }
   await ctx.work.reviewTasks()
-  expect(ctx.projects.reviews(project.id).filter(review => review.taskId === t.id)).toHaveLength(1)
+  expect(mine()).toHaveLength(3)
 })
