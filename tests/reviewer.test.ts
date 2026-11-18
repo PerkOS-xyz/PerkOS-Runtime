@@ -551,6 +551,31 @@ it('reviewers from another business are excluded', async () => {
   expect(ctx.projects.task(t.id)?.reviews).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
 })
+it('uses the shared business for an old default-business adoption and excludes other businesses', async () => {
+  const ctx = await machine()
+  const project = ctx.projects.adopt({ id: 'legacy-shared', name: 'Runtime' })
+  ctx.projects.setReview(project.id, 'reviewer')
+  expect(project.orgId).toBe(ctx.orgs.defaultOrg().id)
+  const author = ctx.bots.create({ name: 'Author', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+  const t = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: author.id })
+  const localWrong = reviewer(ctx, 'Default business reviewer')
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'remote', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'remote', name: 'Remote', busy: 0, agents: [
+    { id: 'wrong', name: 'Wrong', role: 'reviewer', runtime: 'builtin', business: 'Other business' },
+    { id: 'default', name: 'Default', role: 'reviewer', runtime: 'builtin', business: 'My business' },
+    { id: 'right', name: 'Right', role: 'reviewer', runtime: 'builtin', business: 'PerkOS', contextWindow: 60000 },
+  ] }])
+  // The original computer publishes its business after updating, and ordinary project sync delivers it.
+  const origin = await machine()
+  origin.oplog.write(`project:${project.id}`, 'project', project.id, { business: 'PerkOS' })
+  ctx.oplog.apply(`project:${project.id}`, origin.oplog.since(`project:${project.id}`, {}))
+  expect(ctx.projects.project(project.id)).toMatchObject({ orgId: project.orgId, sharedBusiness: 'PerkOS' })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
+  expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'remote', agentId: 'right' })
+  expect(ctx.projects.reviews(project.id).some(review => review.agentId === localWrong.id)).toBe(false)
+})
 it('prefers a free reviewer over one on a computer whose update waits', async () => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx)
   const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', updatingTo: 'abc1234' }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)

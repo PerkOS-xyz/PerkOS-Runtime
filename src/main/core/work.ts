@@ -1414,9 +1414,9 @@ export class Work extends Service {
     try {
       if ((task.reviewRounds ?? 0) >= 3) throw new Error('Stopped after 3 reviewer rounds. The person needs to review this task.')
       const self = this.ctx.nodes.self()
-      const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
+      const business = (project.sharedBusiness ?? this.ctx.orgs.list().find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-      const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
+      const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || this.ctx.orgs.list().find(org => org.id === bot.orgId)?.name.trim().toLowerCase() === business) }
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
       const activeReviews = this.ctx.projects.reviewSummaries(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
@@ -1424,7 +1424,7 @@ export class Work extends Service {
       for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
       const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
       const localReviewNotice = task.repair?.localReviewNotice
-      const candidates = (localReviewNotice !== undefined ? [local] : nodes).flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
+      const candidates = (localReviewNotice !== undefined ? [local] : nodes).flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
         .sort((a, b) => {
           const ownA = a.node.nodeId === self.id ? 1 : 0
           const ownB = b.node.nodeId === self.id ? 1 : 0

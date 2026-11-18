@@ -70,6 +70,32 @@ it('clears only waiting reviewer notices in Review when the person takes over', 
 })
 
 describe('businesses, projects and boards', () => {
+  it('creates a missing shared business and retains it across restart', async () => {
+    const ctx = await core()
+    const project = ctx.projects.adopt({ id: 'shared-runtime', name: 'Runtime', business: 'PerkOS' })
+    expect(ctx.orgs.list().find(org => org.id === project.orgId)?.name).toBe('PerkOS')
+    expect(project.sharedBusiness).toBe('PerkOS')
+    ctx.projects.adopt({ id: 'shared-second', name: 'Second', business: 'PerkOS' })
+    expect(ctx.orgs.list().filter(org => org.name === 'PerkOS')).toHaveLength(1)
+    await ctx.fiber.dispose()
+    const again = await core()
+    try {
+      expect(again.projects.project(project.id)).toMatchObject({ orgId: project.orgId, sharedBusiness: 'PerkOS' })
+    } finally { await again.fiber.dispose() }
+  })
+
+  it('publishes the business of a project saved before shared business names', async () => {
+    const ctx = await core()
+    const org = ctx.orgs.create('PerkOS')
+    await ctx.fiber.dispose()
+    writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([{ id: 'legacy-business', orgId: org.id, name: 'Runtime', goal: '', createdAt: 1, updatedAt: 1 }]))
+    const again = await core()
+    try {
+      expect(again.projects.project('legacy-business')?.sharedBusiness).toBe('PerkOS')
+      expect(again.oplog.get('project:legacy-business', 'project', 'legacy-business')?.['business']).toBe('PerkOS')
+    } finally { await again.fiber.dispose() }
+  })
+
   it('starts with one business, keeps agents in the business that is open, and Sparky in all of them', async () => {
     const ctx = await core()
     const [first] = ctx.orgs.list()
