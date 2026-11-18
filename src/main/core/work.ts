@@ -22,14 +22,15 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, FeedbackBy, PlannedTask, Project, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
 import { gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
-import { mergeMainNote, resolveConflictsNote, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
+import { mergeMainNote, resolveConflictsNote, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT } from '../../shared/review-exits'
 import { DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -75,6 +76,8 @@ interface Run {
   by?: Initiator
 }
 
+type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
+
 const sparkyOf = (bots: readonly Bot[]): Bot | undefined => bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 
 /**
@@ -89,7 +92,7 @@ export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
   sparky: 'Sparky, who coordinates the project,',
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
   const { project, business, task } = input
   const notes = (task.notes ?? []).filter(note => note.state === 'queued').map(note => ({
     name: 'Notes from the person while you worked',
@@ -106,15 +109,16 @@ export function workContext(input: { project: Project; business: string; task: T
     task.acceptance === undefined || task.acceptance.trim() === '' ? '' : `Done when: ${task.acceptance}`,
     task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
+    input.rules ?? '',
     input.knowledge ?? '',
     input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
       : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].map((text, i) => ({
-    name: i === 7 ? 'Knowledge' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
-    priority: i === 7 ? 4 : i === 6 ? 2 : i < 2 ? 3 : 1,
-    required: i >= 2 && i !== 6 && i !== 7,
+    name: i === 8 ? 'Knowledge' : i === 7 ? 'Project rules' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
+    priority: i === 8 ? 4 : i === 7 ? 2 : i === 6 ? 2 : i < 2 ? 3 : 1,
+    required: i >= 2 && i !== 6 && i !== 7 && i !== 8,
     text,
   })).filter(part => part.text !== ''))
 }
@@ -225,6 +229,7 @@ export class Work extends Service {
   private mergeLine: Promise<unknown> = Promise.resolve()
   readonly github: typeof hostGithub
   private readonly reviewing = new Set<string>()
+  private readonly reviewEdits = new Map<string, { source: string; until: number; timer: NodeJS.Timeout }>()
   /** Tasks that found no reviewer, and when each looks again: every board change must not be another try. */
   private readonly reviewerWait = new Map<string, { until: number; pauseMs: number }>()
   private readonly reviewerTimers = new Set<NodeJS.Timeout>()
@@ -239,6 +244,8 @@ export class Work extends Service {
     ctx.effect(() => () => {
       this.disposed = true
       this.activity.dispose()
+      for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
+      this.reviewEdits.clear()
     })
     ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
@@ -600,6 +607,7 @@ export class Work extends Service {
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
+      this.ctx.get('coordinator')?.proposeRule(task)
       this.ctx.projects.recordApproval(task, by)
       return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
     }
@@ -614,6 +622,7 @@ export class Work extends Service {
     const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window))
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
+      this.ctx.get('coordinator')?.proposeRule(task)
       return this.ctx.projects.record(taskId, {
         ...await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree),
         ...(shipped.summary !== undefined || shipped.pr.url !== task.pr ? { changeSummary: shipped.summary ?? null } : {}),
@@ -622,6 +631,7 @@ export class Work extends Service {
       }, by)
     }
     if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
+    this.ctx.get('coordinator')?.proposeRule(task)
     this.ctx.projects.recordApproval(task, by)
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
@@ -919,7 +929,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -937,30 +947,41 @@ export class Work extends Service {
         picked = await this.ctx.chats.pick(agent)
       }
       if ('error' in picked) throw new Error(picked.error)
+      const selection = { model: picked.model, status: picked.status }
+      let identity = resolveRuntimeIdentity(selection)
+      const observe = (update?: RuntimeIdentity): void => {
+        identity = resolveRuntimeIdentity(selection, identity, update)
+        this.ctx.bots.observe(agent.id, identity)
+        onIdentity?.(identity)
+      }
+      if (signal.aborted) throw new Error('Review stopped.')
+      observe()
       const limit = this.ctx.get('usage')?.check(agent)
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
       const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
+      let sentRules = ''
       if (!summaryOnly) {
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
         if (data !== undefined) {
-          const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string }
+          const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
+          sentRules = evidence.rules ?? ''
           // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
           // already-trimmed diff from the prompt (local reviewers with known windows).
           prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
         }
         // The exact model is only known once the runtime reports it, so the notice does not guess one.
-        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for default model')
+        if (window === undefined && reviewDiffWasCut(prompt)) throw new Error('Waiting for you: diff too large for the runtime’s default model')
       }
-      this.ctx.bots.observe(agent.id, { model: 'default model' })
       const reviewParts = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: REVIEW_INSTRUCTIONS },
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
       ], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
       prompt = reviewParts[1]!
-      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
+      if (!summaryOnly) this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
+      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (signal.aborted) throw new Error('Review stopped or timed out.')
-        if (chunk.type === 'identity') { this.ctx.bots.observe(agent.id, chunk.identity); onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? chunk.identity) }
+        if (chunk.type === 'identity') observe(chunk.identity)
         if (chunk.type === 'tool' || chunk.type === 'approval') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (chunk.type === 'usage') this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: chunk.route ?? picked.runtime.id, model: picked.model, prompt: chunk.prompt, output: chunk.output })
@@ -1004,20 +1025,30 @@ export class Work extends Service {
   }
 
   private async reviewPass(): Promise<void> {
-    if (this.braked() || this.ctx.nodes.updater?.applying) return
+    if (this.disposed || this.braked() || this.ctx.nodes.updater?.applying) return
     for (const project of this.ctx.projects.list()) {
       for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         const task = this.ctx.projects.task(record.taskId)
-        const valid = task !== undefined && project.review === 'reviewer' && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewAttempt === record.id && reviewSource(task) === record.source
+        const pending = task !== undefined && project.review === 'reviewer' && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewAttempt === record.id
+        const source = pending ? reviewSource(task) : ''
+        const settling = task?.reviewNotice === REVIEW_AGAIN
+        const valid = pending && !settling && source === record.source
+        const textEdited = pending && !valid && record.source.includes(':') && source.split(':')[0] === record.source.split(':')[0]
         if (record.nodeId === this.ctx.nodes.self().id && !valid) {
           const run = this.runs.get(record.id)
           run?.controller.abort()
           if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }
-          if (record.state === 'queued' || record.state === 'reviewing') this.ctx.projects.recordReview(record, { state: 'failed', note: 'Review cancelled because the task or project changed.', finishedAt: Date.now() })
+          if (record.state === 'queued' || record.state === 'reviewing') this.ctx.projects.recordReview(record, { state: 'failed', note: textEdited ? REVIEW_AGAIN : 'Review cancelled because the task or project changed.', finishedAt: Date.now() })
         }
         if (task === undefined || !this.ctx.projects.owns(task) || task.reviewAttempt !== record.id) continue
         if (!valid) {
-          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: task.status === 'Review' ? 'Review cancelled because the task or project changed. The person needs to review.' : null })
+          if (textEdited) {
+            if (!settling) this.ctx.projects.record(task.id, { reviewNotice: REVIEW_AGAIN })
+            // Keep the cancelled attempt as the work baseline during the quiet period.
+            this.scheduleEditedReview(task.id, source)
+          } else {
+            this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: task.status === 'Review' ? 'Review cancelled because the task or project changed. The person needs to review.' : null })
+          }
         } else if (record.finishedAt === undefined && (Date.now() - (record.startedAt !== undefined && record.startedAt <= Date.now() ? record.startedAt : record.createdAt) > 16 * 60_000 || Date.now() - record.createdAt > 30 * 60_000)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Reviewer did not finish before the deadline. The person needs to review this task.' })
         } else if (record.state === 'approved' && record.finishedAt !== undefined) {
@@ -1027,14 +1058,20 @@ export class Work extends Service {
           this.merging.add(task.id)
           void (async () => { try {
             const shipped = await this.approve(task.id, true)
-            if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge') {
+            if (!this.disposed && shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge') {
               const source = reviewSource(shipped)
               const folder = shipped.worktree
               const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
+                if (this.disposed) return false
                 const current = this.ctx.projects.task(task.id)
                 const settings = this.ctx.projects.project(project.id)
-                return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current) && reviewSource(current) === source && current.reviewedAt === record.finishedAt && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
+                return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current)
+                  && reviewSource(current) === source && current.reviewedAt === record.finishedAt
+                  && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
+                  && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
+                  && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
               }, undefined, options))
+              if (this.disposed) return
               this.ctx.get('log')?.write((/^(Merged|Already merged)/.test(notice)) ? 'info' : 'warn', (/^(Merged|Already merged)/.test(notice)) ? 'merge.merged' : 'merge.blocked', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: record.id, pr: shipped.pr, msg: notice })
               this.ctx.projects.record(task.id, { reviewNotice: notice, ...(/^(Merged|Already merged)/.test(notice) ? { mergeCheckOutput: null } : {}) })
               this.ctx.get('projectChat')?.manualMerge(shipped, notice)
@@ -1076,21 +1113,42 @@ export class Work extends Service {
       if (project.review !== 'reviewer') continue
       for (const snapshot of this.ctx.projects.board(project.id)) {
         const task = this.ctx.projects.task(snapshot.id)
-        if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || (task.reviewNotice !== undefined && !waitingForReviewer(task.reviewNotice) && !this.retryableReview(task)) || task.reviewAttempt !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
+        if (task === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewedBy !== undefined || this.runs.has(task.id) || this.reviewing.has(task.id)) continue
+        if (task.reviewNotice === REVIEW_AGAIN) {
+          const edit = this.reviewEdits.get(task.id)
+          if (edit === undefined || edit.until > Date.now() || edit.source !== reviewSource(task)) continue
+        } else if (task.reviewAttempt !== undefined || (task.reviewNotice !== undefined && !waitingForReviewer(task.reviewNotice) && !this.retryableReview(task))) continue
         // Still inside its pause since it last found no reviewer.
         if (waitingForReviewer(task.reviewNotice) && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
         this.reviewing.add(task.id)
         try { await this.reviewTask(task, project) } finally { this.reviewing.delete(task.id) }
+        if (this.disposed) return
       }
       for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'queued' || this.runs.has(record.id)) continue
         const task = this.ctx.projects.task(record.taskId)
-        if (task?.reviewAttempt !== record.id || reviewSource(task) !== record.source) continue
+        if (task?.reviewAttempt !== record.id || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
         this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController() })
         this.push(true)
         this.next(record.agentId)
       }
     }
+    for (const [taskId, edit] of this.reviewEdits) {
+      const task = this.ctx.projects.task(taskId)
+      if (task?.reviewNotice === REVIEW_AGAIN && task.reviewAttempt !== undefined && this.ctx.projects.owns(task)) continue
+      clearTimeout(edit.timer)
+      this.reviewEdits.delete(taskId)
+    }
+  }
+
+  private scheduleEditedReview(taskId: string, source: string): void {
+    const edit = this.reviewEdits.get(taskId)
+    if (edit?.source === source) return
+    if (edit !== undefined) clearTimeout(edit.timer)
+    const delay = 30_000
+    const timer = setTimeout(() => void this.reviewTasks().catch(() => undefined), delay)
+    timer.unref()
+    this.reviewEdits.set(taskId, { source, until: Date.now() + delay, timer })
   }
 
   private retryableReview(task: Task): boolean {
@@ -1132,7 +1190,7 @@ export class Work extends Service {
           if (load !== 0) return load
           return Number(b.agent.runtime !== author?.runtime) - Number(a.agent.runtime !== author?.runtime)
         })
-      const previous = task.reviewRetry
+      const previous = task.reviewNotice === REVIEW_AGAIN ? undefined : task.reviewRetry
       // Sparky asked for another reviewer: the one that could not judge it goes last.
       const avoid = task.repair?.avoid
       if (avoid !== undefined) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === avoid) - Number(`${b.node.nodeId}:${b.agent.id}` === avoid))
@@ -1159,8 +1217,8 @@ export class Work extends Service {
         }
       }
       if (task.worktree) this.ctx.projects.record(task.id, await gitTaskComparisonPoints({ ...task, diffBase: undefined }, task.worktree))
-      source = reviewSource(this.ctx.projects.task(task.id)!)
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
+      if (task.reviewNotice === REVIEW_AGAIN && tree !== task.reviewTree) throw new Error('Content changed while preparing review. The person needs to review.')
       const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       const diffLength = JSON.stringify(diff).length
@@ -1178,7 +1236,7 @@ export class Work extends Service {
         const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
           : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
         if (!picked && window === undefined) return undefined
-        return { candidate, picked, window, prompt: reviewPrompt(task, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
+        return { candidate, picked, window, prompt: reviewPrompt({ ...task, rules: this.ctx.get('knowledge')?.rules(project.id) }, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
       }
       let selected = await resolve(chosen)
       let largest = selected?.window ?? 0
@@ -1194,10 +1252,12 @@ export class Work extends Service {
         largest = Math.max(largest, ...alternatives.map(option => option.window ?? 0))
         selected = alternatives.find(option => !reviewDiffWasCut(option.prompt))
       }
+      if (this.disposed) return
+      const fresh = this.ctx.projects.task(task.id)
+      if (fresh?.status !== 'Review' || !this.ctx.projects.owns(fresh) || fresh.reviewAttempt !== task.reviewAttempt || reviewSource(fresh) !== source || this.ctx.projects.project(project.id)?.review !== 'reviewer') return
       if (selected === undefined) {
         if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
         if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
-        source = reviewSource(this.ctx.projects.task(task.id)!)
         throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; largest window ${largest} tokens). Split the task or review it yourself.`)
       }
       const queue = ({ candidate, picked, window, prompt }: NonNullable<Awaited<ReturnType<typeof resolve>>>): void => {
@@ -1237,6 +1297,7 @@ export class Work extends Service {
         throw error
       }
     } catch (error) {
+      if (this.disposed) return
       const fresh = this.ctx.projects.task(task.id)
       const notice = error instanceof Error ? error.message : String(error)
       this.ctx.get('log')?.write('warn', 'review.failed', { taskId: task.id, taskCode: task.code, projectId: project.id, reviewId: attempt, msg: notice })
@@ -1246,9 +1307,9 @@ export class Work extends Service {
   }
 
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
-    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } }, REVIEWER)
+    this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: '' } }, REVIEWER)
     try {
-      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs)
+      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, { taskId: record.taskId, projectId: record.projectId })
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -1262,6 +1323,7 @@ export class Work extends Service {
       if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
       this.ctx.projects.recordReview(record, { state: verdict.kind === 'approve' ? 'approved' : verdict.kind === 'ask the person' ? 'asked the person' : 'sent back', note: verdict.note, finishedAt: Date.now() }, REVIEWER)
     } catch (error) {
+      if (this.disposed || (run.controller.signal.aborted && this.ctx.projects.reviewRecord(record.projectId, record.id)?.state === 'failed')) return
       const note = error instanceof Error ? error.message : String(error)
       const changedLines = record.changedLines ?? changedLineCount(record.diff ?? '')
       const runtime = this.ctx.bots.get(record.agentId)?.runtime ?? ''
@@ -1422,7 +1484,7 @@ export class Work extends Service {
       throw error
     }
     // The person's own send back is a new start: the reviewer gets its three rounds again.
-    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 200) } })
     this.start(taskId, from)
@@ -1488,7 +1550,7 @@ export class Work extends Service {
   }
 
   private async startNext(agentId: string): Promise<void> {
-    if (this.braked() || await this.ctx.nodes.updater?.beforeWork(true) || this.braked()) return
+    if (this.disposed || this.braked() || await this.ctx.nodes.updater?.beforeWork(true) || this.disposed || this.braked()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')
@@ -1503,24 +1565,44 @@ export class Work extends Service {
     const review = this.ctx.projects.reviewRecord(run.state.projectId, run.state.taskId)
     const logFields = { runId, taskId: task?.id, taskCode: task?.code, projectId: run.state.projectId, agentId, reviewId: review?.id, by: run.by }
     const runStarted = performance.now()
-    if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
-    void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
-      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
-      this.activity.forget(run.state.taskId)
-      this.runs.delete(run.state.taskId)
-      this.note()
-      this.push(true)
-      this.next(agentId)
-      void this.reviewTasks().catch(() => undefined)
-    })
+    let runtime: string | undefined
+    let identity: RuntimeIdentity = { model: '' }
+    try {
+      if (review !== undefined) {
+        await this.runReview(run, review)
+      } else {
+        const bot = this.ctx.bots.get(agentId)
+        const agent = bot === undefined ? undefined : { ...bot }
+        const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+        const ready = picked !== undefined && !('error' in picked) ? picked : undefined
+        runtime = ready?.runtime.id ?? agent?.runtime
+        if (runtime !== undefined) {
+          const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
+          identity = resolveRuntimeIdentity({ model, status: picked?.status })
+        }
+        this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
+        if (agent !== undefined && picked !== undefined) {
+          await this.work(run, agent, picked, update => { identity = update })
+        }
+      }
+    } finally {
+      if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
+      if (!this.disposed) {
+        this.activity.forget(run.state.taskId)
+        this.runs.delete(run.state.taskId)
+        this.note()
+        this.push(true)
+        this.next(agentId)
+        void this.reviewTasks().catch(() => undefined)
+      }
+    }
   }
 
-  private async work(run: Run): Promise<void> {
+  private async work(run: Run, agent: Bot, picked: PickedRuntime, onIdentity: (identity: RuntimeIdentity) => void): Promise<void> {
     const { taskId } = run.state
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
-    const agent = task?.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-    if (task === undefined || project === undefined || agent === undefined) return
+    if (task === undefined || project === undefined) return
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
       const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id) ?? ''
@@ -1574,7 +1656,7 @@ export class Work extends Service {
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
       const shots = folder !== undefined && await hasShotScript(folder)
       const promptTask = this.ctx.projects.task(taskId) ?? task
-      const context = workContext({ project, business, task: promptTask, agent, knowledge, shots, ...(folder === undefined ? {} : { folder }) })
+      const context = workContext({ project, business, task: promptTask, agent, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
@@ -1584,7 +1666,10 @@ export class Work extends Service {
         // A tool starting or ending is news, not streamed text: the board hears it at once.
         this.movement(run, activity)
         this.push(true)
-      }, identity => this.ctx.projects.record(taskId, { observedRuntime: identity }), context, taskId)
+      }, identity => {
+        onIdentity(identity)
+        this.ctx.projects.record(taskId, { observedRuntime: identity })
+      }, context, taskId, picked)
       const noted = this.ctx.projects.task(taskId)
       if (noted?.notes !== undefined) {
         this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
@@ -1663,8 +1748,8 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, context?: ContextPart[], taskId?: string): Promise<string> {
-    const picked = await this.ctx.chats.pick(agent)
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime): Promise<string> {
+    const picked = pickedRuntime ?? await this.ctx.chats.pick(agent)
     if ('error' in picked) throw new Error(picked.error)
     const limit = this.ctx.get('usage')?.check(agent)
     if (limit?.stop !== undefined) throw new Error(limit.stop)
@@ -1685,17 +1770,20 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const observe = (identity: import('../../shared/contract').RuntimeIdentity): void => {
+    const selection = { model: picked.model, status: picked.status }
+    let identity = resolveRuntimeIdentity(selection)
+    const observe = (update?: RuntimeIdentity): void => {
+      identity = resolveRuntimeIdentity(selection, identity, update)
       this.ctx.bots.observe(agent.id, identity)
-      onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? identity)
+      onIdentity?.(identity)
     }
-    observe({ model: 'default model' })
+    observe()
     const persona = workspace !== undefined && this.ctx.get('engine')?.serves(picked.runtime)
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
     const separator = context === undefined ? '' : '\n\n'
     const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? promptContext(prompt))], await modelWindow(picked.runtime, picked.model), texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), journalTrim(this.ctx.get('log'), { agentId: agent.id, taskId: workspace?.taskId }))
-    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && context?.[i - 1]?.name === 'Knowledge').join(separator), { agentId: agent.id, taskId: taskId ?? workspace?.taskId })
+    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && ['Knowledge', 'Project rules'].includes(context?.[i - 1]?.name ?? '')).join(separator), { agentId: agent.id, taskId: taskId ?? workspace?.taskId })
     prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
@@ -1709,7 +1797,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
-        onIdentity: model => observe({ model }),
+        onIdentity: model => observe({ model, modelSource: 'flag' }),
         onStatus: () => onActivity?.(THINKING),
         onText: add,
         onTool: showTool,
@@ -1721,7 +1809,7 @@ export class Work extends Service {
       return answer
     }
     const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
-    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
+    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'tool') {
@@ -1795,15 +1883,11 @@ export function reviewDiffWasCut(prompt: string): boolean {
   return prompt.split('\n\n').includes(DIFF_CUT_NOTICE)
 }
 
-/**
- * Task fields alone, excluding review history, the owner's pending pointer, progress notices, the merge request
- * and what a failed merge check printed. Those are written while a review or a merge is under way: counted as the
- * work, they cancelled it.
- */
+/** Hash submitted work separately from the task text supplied to the reviewer. */
 export function reviewSource(task: Task): string {
-  // `updatedAt` moves with every write, even one that changes nothing a reviewer looked at.
-  const { reviews: _history, reviewAttempt: _pending, reviewNotice: _notice, mergeRequest: _merge, mergeCheckOutput: _output, updatedAt: _touched, ...source } = task
-  return createHash('sha256').update(JSON.stringify(source)).digest('hex')
+  const work = createHash('sha256').update(JSON.stringify([task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
+  const text = createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.splitFrom])).digest('hex')
+  return `${work}:${text}`
 }
 
 /** Reserve the diff and proof identities before trimming optional evidence. */
@@ -1814,10 +1898,10 @@ export const ASKS_THE_PERSON = 'The reviewer asks you to look:'
 export const A_LOOK_IS_THE_PERSONS = 'The builder cannot open the app or take screenshots. If the change is right and only a look at the running app is missing, do not send back: say what to look at and end with VERDICT: ask the person.'
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
-export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
+export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
   const budget = diffBudget(contextWindow)
   const evidence = {
-    name: task.name, prompt: task.prompt, acceptance: task.acceptance,
+    name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     result: task.result?.slice(0, 12_000),
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image }) => ({ status, label, command, note, at, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),

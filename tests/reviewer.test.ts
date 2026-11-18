@@ -11,7 +11,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
-import { noticeLine, reviewExit } from '../src/shared/review-exits'
+import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -831,6 +831,10 @@ it('waits for a reviewer runtime that is still starting, and gives up on it once
   setTimeout(() => { ready = true }, 60)
   expect(await ctx.work.reviewAnswer(r.id, 'Review this.')).toContain('VERDICT: approve')
 })
+it('does not parse JSON-like summary paragraphs as review evidence', async () => {
+  const ctx = await machine(); const r = reviewer(ctx)
+  await expect(ctx.work.reviewAnswer(r.id, 'Summarize this.\n\n{incomplete', undefined, undefined, true)).resolves.toContain('VERDICT: approve')
+})
 it('resumes a review that a restart cut, once, and fails it the second time', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
@@ -1495,17 +1499,29 @@ it('saves the reported review identity independently of later agent changes', as
   const { task: t } = task(ctx)
   const reader = reviewer(ctx)
   vi.spyOn(ctx.runtimes.get('builtin')!, 'chat').mockImplementation(async function* () {
-    yield { type: 'identity', identity: { model: 'default model', cliVersion: 'Claude Code 2.1.126' } }
+    yield { type: 'identity', identity: { model: '', cliVersion: 'Claude Code 2.1.126' } }
     yield { type: 'identity', identity: { model: 'claude-sonnet-4-5' } }
     yield { type: 'text', delta: 'Checked the diff.\nVERDICT: approve' }
   })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const saved = ctx.projects.task(t.id)!
-  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', cliVersion: 'Claude Code 2.1.126' })
+  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', modelSource: 'reported', cliVersion: 'Claude Code 2.1.126' })
   ctx.bots.update(reader.id, { model: 'opus' })
   expect(reviewCardLine('reviewer', saved)).toContain('claude-sonnet-4-5 · Claude Code 2.1.126')
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
+})
+
+it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const runtime = ctx.runtimes.get('builtin')!
+  const status = await runtime.status()
+  vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
@@ -1689,6 +1705,52 @@ it('gives a new version of the work two fresh timeout attempts', async () => {
   expect(asked).toHaveLength(4)
 })
 
+it('keeps a running review on priority edits and replaces it once after text edits settle', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  answer = request => asked.length === 1
+    ? new Promise((_resolve, reject) => request.signal?.addEventListener('abort', () => reject(new Error('Review stopped.')), { once: true }))
+    : Promise.resolve('Checked the revised text.\nVERDICT: approve')
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => asked.length).toBe(1)
+  const initial = ctx.projects.task(t.id)!
+  const notices: string[] = []
+  ctx.on('tasks/changed', () => {
+    const notice = ctx.projects.task(t.id)?.reviewNotice
+    if (notice !== undefined) notices.push(notice)
+  })
+  ctx.projects.updateTask(t.id, { priority: initial.priority === 'High' ? 'Low' : 'High' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBe(initial.reviewAttempt)
+  expect(asked[0]?.signal?.aborted).toBe(false)
+
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    ctx.projects.updateTask(t.id, { prompt: 'First edit' })
+    await ctx.work.reviewTasks()
+    expect(asked[0]?.signal?.aborted).toBe(true)
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe(REVIEW_AGAIN)
+    expect(reviewCardLine('reviewer', ctx.projects.task(t.id)!)).toBe('Edited · a new review follows')
+    await vi.advanceTimersByTimeAsync(20_000)
+    ctx.projects.updateTask(t.id, { prompt: 'Final edited prompt' })
+    await ctx.work.reviewTasks()
+    await vi.advanceTimersByTimeAsync(29_999)
+    expect(ctx.projects.reviews(project.id)).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await ctx.work.reviewTasks()
+  } finally {
+    vi.useRealTimers()
+  }
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(2)
+  expect(asked[1]?.messages[0]?.content).toContain('Final edited prompt')
+  expect(ctx.projects.reviews(project.id).map(record => [record.state, record.round])).toEqual([['failed', 1], ['approved', 1]])
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
+  expect(notices.join('\n')).not.toContain('The person needs to review')
+})
+
 it('names a lone reviewer accurately and stops after its second timeout', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); const only = reviewer(ctx)
   answer = async () => { throw new Error('Reviewer timed out.') }
@@ -1701,7 +1763,7 @@ it('names a lone reviewer accurately and stops after its second timeout', async 
   expect(records).toHaveLength(2)
   expect(records[0]?.tree).toBe('review-tree')
   expect(records[1]?.tree).toBe(records[0]?.tree)
-  expect(records[1]?.source).not.toBe(records[0]?.source)
+  expect(records[1]?.source).toBe(records[0]?.source)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(reviewExit(ctx.projects.task(t.id)?.reviewNotice).kind).toBe('person')
 })
