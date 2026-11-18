@@ -1,4 +1,5 @@
 import { validProofImage } from '../../shared/proof'
+import { readRuntimeIdentity } from '../../shared/model'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -95,8 +96,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       ['queued', 'delivered'].includes(note.state))
   }
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
-  const identity = fields['observedRuntime']
-  if (identity && typeof identity === 'object' && typeof (identity as Record<string, unknown>).model === 'string') optional.observedRuntime = identity as Task['observedRuntime']
+  const identity = readRuntimeIdentity(fields['observedRuntime'])
+  if (identity !== undefined) optional.observedRuntime = identity
   const retry = fields['reviewRetry']
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
   const repair = fields['repair']

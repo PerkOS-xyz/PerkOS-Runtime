@@ -6,8 +6,8 @@ import type { Asking } from './initiator'
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
-/** Identity reported by the runtime, never inferred from a configured alias. */
-export interface RuntimeIdentity { model: string; cliVersion?: string }
+/** The model used or expected for a turn, with the evidence for that name. */
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -763,6 +763,8 @@ export interface RuntimeStatus {
   /** One sentence a person can act on. */
   detail: string
   models: string[]
+  cliVersion?: string
+  aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
   defaultModel: string

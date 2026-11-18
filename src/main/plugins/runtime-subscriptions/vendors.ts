@@ -775,7 +775,7 @@ function withIdentity(read: Vendor['read']): Vendor['read'] {
   return (line, state) => {
     const model = reportedModel(line)
     const identity: RuntimeChunk[] = model !== undefined && model !== state.model
-      ? [{ type: 'identity', identity: { model } }] : []
+      ? [{ type: 'identity', identity: { model, modelSource: 'reported' } }] : []
     if (model !== undefined) state.model = model
     return [...identity, ...read(line, state)]
   }

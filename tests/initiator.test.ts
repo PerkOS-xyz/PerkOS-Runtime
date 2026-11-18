@@ -17,6 +17,7 @@ import { RemoteAccess } from '../src/main/remote'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
 import type { Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
@@ -85,6 +86,50 @@ it('names each kind of initiator in one word', () => {
   expect(initiatorText({ kind: 'agent', agentId: 'cook' })).toBe('agent:cook')
   expect(initiatorText({ kind: 'reviewer' })).toBe('reviewer')
   expect(initiatorText({ kind: 'sparky' })).toBe('sparky')
+})
+
+it.each([
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default' },
+  { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-y', source: 'flag' },
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-z', source: 'reported', reported: true },
+  { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-z', source: 'reported', reported: true },
+  { catalog: '', configured: '', expected: '' },
+  { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-y', source: 'flag', fail: true },
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', fail: true },
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', unavailable: true },
+])('journals the Codex run identity ($source, failure $fail, unavailable $unavailable)', async ({ catalog, configured, expected, source, reported, fail, unavailable }) => {
+  const cliVersion = 'codex-cli 1.2.3'
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: configured, instructions: '' })
+  const codex: BotRuntime = {
+    ...fake,
+    id: 'codex',
+    status: async () => ({
+      ...await fake.status(), id: 'codex', subscription: true, defaultModel: catalog, models: catalog ? [catalog] : [], cliVersion,
+      ...(unavailable ? { state: 'unavailable', detail: 'Codex is unavailable.', local: false } : {}),
+    }),
+    async *chat(request) {
+      expect(request.model).toBe(configured)
+      expect(request.cliVersion).toBe(cliVersion)
+      ctx.bots.update(cook.id, { model: 'changed-mid-run' })
+      if (fail) throw new Error('Codex exited before output.')
+      if (reported) yield* CODEX.read({ type: 'session_config', model: 'gpt-z' }, { streamed: false })
+      yield { type: 'text', delta: 'The menu is written.' }
+    },
+  }
+  ctx.effect(() => ctx.runtimes.add(codex))
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
+  await call(windowHost, 'tasks.start', task.id)
+  const data = (event: string) => ctx.log.query({ taskCode: task.code, eventPrefix: event })[0]?.data
+  const reason = unavailable ? 'Codex is unavailable.' : fail ? 'Codex exited before output.' : null
+  await expect.poll(() => data('task.run_finished')).toEqual({
+    runtime: 'codex', model: expected, ...(source ? { modelSource: source } : {}), cliVersion,
+    durationMs: expect.any(Number), reason,
+  })
+  expect(data('task.started')).toEqual({
+    runtime: 'codex', model: configured || catalog, cliVersion,
+    ...(configured ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
+  })
 })
 
 it('keeps who set each step of a task going: the window, a paired device, a linked computer, the agent', async () => {

@@ -1495,17 +1495,29 @@ it('saves the reported review identity independently of later agent changes', as
   const { task: t } = task(ctx)
   const reader = reviewer(ctx)
   vi.spyOn(ctx.runtimes.get('builtin')!, 'chat').mockImplementation(async function* () {
-    yield { type: 'identity', identity: { model: 'default model', cliVersion: 'Claude Code 2.1.126' } }
+    yield { type: 'identity', identity: { model: '', cliVersion: 'Claude Code 2.1.126' } }
     yield { type: 'identity', identity: { model: 'claude-sonnet-4-5' } }
     yield { type: 'text', delta: 'Checked the diff.\nVERDICT: approve' }
   })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const saved = ctx.projects.task(t.id)!
-  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', cliVersion: 'Claude Code 2.1.126' })
+  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', modelSource: 'reported', cliVersion: 'Claude Code 2.1.126' })
   ctx.bots.update(reader.id, { model: 'opus' })
   expect(reviewCardLine('reviewer', saved)).toContain('claude-sonnet-4-5 · Claude Code 2.1.126')
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
+})
+
+it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const runtime = ctx.runtimes.get('builtin')!
+  const status = await runtime.status()
+  vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
