@@ -18,10 +18,13 @@ function computerLine(computer: HealthComputer): string {
 /** The last day of this computer in sentences: what got done, and what stopped and why. */
 export function dayLines(day: HealthDay): string[] {
   const times = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
-  if (day.finished + day.approved + day.sentBack + day.reviewsFailed + day.mergesStopped + day.moved + day.asked === 0) return ['Nothing ran on this computer in the last day.']
+  const notStarted = day.reviewsNotStarted ?? 0
+  const cancelled = day.reviewsCancelled ?? 0
+  if (notStarted + cancelled + day.finished + day.approved + day.sentBack + day.reviewsFailed + day.mergesStopped + day.moved + day.asked === 0) return ['Nothing ran on this computer in the last day.']
   return [
     `Its agents finished ${times(day.finished, 'task', 'tasks')}; ${times(day.approved, 'was', 'were')} approved and ${times(day.sentBack, 'was', 'were')} sent back.`,
     `${times(day.reviewsFailed, 'review', 'reviews')} could not finish and ${times(day.mergesStopped, 'merge', 'merges')} stopped.`,
+    ...(notStarted + cancelled > 0 ? [`${times(notStarted, 'review', 'reviews')} did not start and ${times(cancelled, 'was', 'were')} cancelled.`] : []),
     `Sparky moved stuck work ${times(day.moved, 'time', 'times')} by itself and asked you ${times(day.asked, 'time', 'times')}.`,
   ]
 }

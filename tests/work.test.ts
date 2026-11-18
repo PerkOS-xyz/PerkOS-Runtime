@@ -970,7 +970,7 @@ describe('agents working their tasks', () => {
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
     const command = 'node -e "process.exit(0)"'
-    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ setup: command, checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -1064,7 +1064,12 @@ describe('agents working their tasks', () => {
               ...(reviewEvent ? { reviewId: `review-${attempt.runNumber}` } : {}),
             })
           }
-          expect(entries.find(line => line.event === 'review.verdict')?.data).toMatchObject({ verdict: attempt.runNumber === 1 ? 'sent back' : 'approved' })
+          expect(entries.find(line => line.event === 'review.verdict')?.data).toMatchObject({ verdict: attempt.runNumber === 1 ? 'sent back' : 'approved', durationMs: expect.any(Number) })
+          const checks = entries.filter(line => line.event === 'check.finished')
+          expect(checks.map(line => line.data)).toEqual(expect.arrayContaining([
+            expect.objectContaining({ phase: 'work', kind: 'build', startLoad: expect.any(Array) }),
+            ...(attempt.runNumber === 1 ? [expect.objectContaining({ phase: 'setup', kind: 'build', startLoad: expect.any(Array) })] : []),
+          ]))
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
             expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'merged', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
@@ -1095,6 +1100,7 @@ describe('agents working their tasks', () => {
     git(repo, 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
     const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
     try {
       const { task } = setup(ctx)
       const first = task('First')
@@ -1127,7 +1133,13 @@ describe('agents working their tasks', () => {
       reply = write('task change\nmain change\n')
       ctx.work.sendBack(first.id, 'Resolve the conflict in shared.txt.')
       await inReview()
-      expect(ctx.projects.task(first.id)?.proof?.[0]).toMatchObject({ status: 'passed', label: 'Latest main' })
+      const resolved = ctx.projects.task(first.id)!
+      expect(resolved.proof?.[0]).toMatchObject({ status: 'passed', label: 'Latest main' })
+      const { entries } = await ctx.log.query({ eventPrefix: 'check.finished', attemptId: resolved.attempt!.attemptId })
+      expect(entries).toContainEqual(expect.objectContaining({
+        taskId: resolved.id, projectId: resolved.projectId, runId: resolved.attempt!.runId,
+        data: expect.objectContaining({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed' }),
+      }))
       expect(git(tree, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ')).toHaveLength(3)
       expect(git(tree, 'show', 'HEAD:shared.txt')).toBe('task change\nmain change')
       expect(git(tree, 'status', '--porcelain')).toBe('')

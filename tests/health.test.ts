@@ -561,7 +561,7 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('info', 'merge.again', { projectId: made.id, taskId: tasks[1]!.id, data: { reason: 'the work changed during the review', attempt: 1, stuckMs: 120_000 } })
   ctx.log.write('info', 'merge.checks_back', { projectId: made.id, taskId: tasks[0]!.id, data: { key: 'types', waitedMs: 600_000, tasks: [tasks[0]!.id] } })
   expect((await ctx.health.report()).day).toEqual({
-    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 3, asked: 1,
+    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, reviewsNotStarted: 0, reviewsCancelled: 0, mergesStopped: 1, moved: 3, asked: 1,
     causes: [{ text: 'the diff was too large for the reviewer', count: 2, tasks: 2 }, { text: 'the work changed during the review', count: 1, tasks: 1 }],
   })
 })
