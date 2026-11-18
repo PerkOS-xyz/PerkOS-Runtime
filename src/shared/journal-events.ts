@@ -91,6 +91,7 @@ export const journalEvents = {
   'review.merge_conflicts': ['files'],
   'review.person_decided_cleared': [],
   'review.queued': ['reviewerNode', 'tree'],
+  'review.resolution_full': ['outside'],
   'review.resumed': reviewFields,
   'review.round_not_counted': ['reviewId', 'reasons', 'untouchedFiles'],
   'review.started': reviewFields,
