@@ -3,7 +3,7 @@ import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { TaskFiles } from './TaskFiles'
 import { type ReactNode, useEffect, useState } from 'react'
-import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
+import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
@@ -12,6 +12,8 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
+import { TerminalPanel } from '../chat/TerminalPanel'
+import { useOnDevice } from '../remote/device'
 
 function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string }) {
   const [open, setOpen] = useState(false)
@@ -291,6 +293,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   run?: WorkState
   onClose: () => void
 }) {
+  const onDevice = useOnDevice()
+  const [terminal, setTerminal] = useState(false)
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [agentNote, setAgentNote] = useState('')
@@ -318,6 +322,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
+  const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
   const commitParents = (): string[] | undefined => {
     try {
@@ -386,6 +391,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             {summary !== undefined && <p className="task-summary-line" role="status">{summary.line}</p>}
           </div>
           <div className="task-dialog-header-actions">
+            {!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined && (
+              <button type="button" className="ghost icon-label" aria-expanded={terminal} onClick={() => setTerminal(!terminal)}>
+                <SquareTerminal aria-hidden="true" />Terminal
+              </button>
+            )}
             {summary?.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
             {task !== undefined && canReviewAgain(task) && (
               <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
@@ -420,6 +430,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
           <div className="task-dialog-body">
             <div className="task-dialog-main">
+              {!onDevice && task !== undefined && (
+                terminalAway
+                  ? <p className="task-summary-line">Open this task’s terminal on {awayOn ?? 'its owning computer'}.</p>
+                  : task.worktree === undefined
+                    ? <p className="task-summary-line">{task.branch === undefined ? 'This task has no working folder yet.' : 'This task no longer has a working folder.'}</p>
+                    : terminal && <TerminalPanel key={task.worktree} target={{ taskId: task.id }} place={task.worktree}
+                      note={run?.state === 'working' ? 'The agent is working in this folder too.' : undefined}
+                      onClose={() => setTerminal(false)} />
+              )}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>

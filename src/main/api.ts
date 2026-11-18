@@ -12,10 +12,12 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { Bot, BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
@@ -78,7 +80,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -139,7 +141,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
@@ -233,6 +235,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const taskWithWarning = (task: Task): Task & { warning?: string } => {
+    if (!coordinate) return task
+    const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
+    return warning === undefined ? task : { ...task, warning: warning.instead }
+  }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
   // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
   const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
@@ -492,14 +499,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
-    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by),
+    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
       if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return ctx.projects.updateTask(taskId, update, by)
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
@@ -623,6 +630,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
+    'checks.slots': () => checkLine.status(),
+    'checks.setSlots': setting => {
+      if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
+      return saveCheckSlots(ctx.db.dataDir, setting)
+    },
     'home.summary': () => ctx.home.summary(),
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
@@ -687,6 +699,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const project = ctx.projects.project(text(id, 'project'))
       if (project === undefined) throw new Error('That project no longer exists.')
       return openTerminal(project.folder, cols, rows)
+    },
+    'terminal.openTask': (id, cols, rows) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      if (task === undefined) throw new Error('That task no longer exists.')
+      if (!ctx.projects.owns(task)) {
+        const name = ctx.nodes.list().find(node => node.id === task.ownerNode)?.name ?? task.ownerName ?? 'Another computer'
+        throw new Error(`Open this task’s terminal on ${name}.`)
+      }
+      if (!task.worktree) throw new Error('This task has no working folder yet.')
+      if (statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        throw new Error('This task no longer has a working folder on this computer.')
+      }
+      return openTerminal(task.worktree, cols, rows)
     },
     'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
     'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),

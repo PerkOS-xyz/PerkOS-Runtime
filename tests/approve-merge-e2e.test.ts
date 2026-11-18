@@ -135,11 +135,13 @@ console.log(JSON.stringify(value));
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
     const record = vi.spyOn(ctx.projects, 'record')
     let release!: () => void
+    // One slot, held by another task, so the merge has to wait for it.
+    checkLine.setting = 1
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
       await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
-    } finally { release(); await busy }
+    } finally { release(); await busy; checkLine.setting = 'auto' }
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
