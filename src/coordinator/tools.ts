@@ -1,6 +1,7 @@
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
+import type { LogPage, LogQuery } from '../shared/logs'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -10,6 +11,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
 export const tools = [
+  tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
@@ -41,6 +43,18 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'logs_query') {
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const nodes = input.computer === 'all' ? [self, ...await client.call<Array<{ id: string; name: string }>>('nodes.list')] : [{ id: input.computer as string ?? self.id, name: input.computer as string ?? self.name }]
+    const filter = Object.fromEntries(Object.entries({ from: input.from, to: input.to, level: input.level, eventPrefix: input.event, task: input.task, projectId: input.project, limit: input.limit }).filter(([, value]) => value !== undefined)) as LogQuery
+    const results = await Promise.all(nodes.map(async node => {
+      try {
+        const page = await client.call<LogPage>(node.id === self.id ? 'logs.query' : 'nodes.call', node.id === self.id ? [filter] : [node.id, 'logs.query', [filter]])
+        return { computer: node.id, answered: true, truncated: page.truncated, entries: page.entries.map(({ ts, level, event, taskCode, msg, data }) => ({ ts, computer: node.id, level, event, taskCode, msg, data })) }
+      } catch (error) { return { computer: node.id, answered: false, error: error instanceof Error ? error.message : String(error), entries: [] } }
+    }))
+    return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
+  }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
   if (name === 'digest') {
     const range = Math.min(DIGEST_MAX_RANGE_MS, ((input.hours as number | undefined) ?? 24) * 3_600_000)

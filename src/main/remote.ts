@@ -24,7 +24,7 @@ import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
-import { nodeLoadEvents } from './node-load-events'
+import type {} from './plugins/node-load'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -837,7 +837,7 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    const load = peer === undefined ? nodeLoadEvents(this.ctx, api.handlers['nodes.call']!, event => send({ event })) : undefined
+    const load = peer === undefined ? this.ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, event => send({ event })) : undefined
     // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
     // or when its cursor cannot be replayed.
     this.reserveSequence()
@@ -904,7 +904,9 @@ export class RemoteAccess {
         }
         handlers = session.said(asking)
       }
-      const handler = method === 'nodes.watchLoad' ? load?.watch : Object.hasOwn(handlers, method) ? handlers[method] : undefined
+      const handler = method === 'nodes.watchLoad' && peer === undefined
+        ? load?.watch ?? (() => false)
+        : Object.hasOwn(handlers, method) ? handlers[method] : undefined
       if (handler === undefined) {
         send({ id, error: `Unknown call ${method}.` })
         return

@@ -94,6 +94,19 @@ it('subscribes only while Nodes is open and keeps the last offline sample on ret
   expect(panel.querySelector('time').dateTime).toBe(new Date(at).toISOString())
 })
 
+it('renders Nodes without a load panel or error when the load monitor is unavailable', async () => {
+  window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(false)
+  function Page() {
+    const loads = useNodeLoad(true)
+    return <NodesView nodes={nodes} teams={teams} loads={loads} onChat={() => {}} />
+  }
+  await act(async () => root.render(<Page />))
+  expect(window.perkos.nodes.watchLoad).toHaveBeenCalledWith(true)
+  expect(container.querySelector('h1').textContent).toBe('Nodes')
+  expect(container.textContent).toContain('Builder')
+  expect(container.querySelector('.node-load, [role="alert"]')).toBeNull()
+})
+
 const renderAgents = (computers = nodes, current = teams, onDevice = false) => act(async () => root.render(
   <OnDevice.Provider value={onDevice}><NodesView nodes={computers} teams={current} onChat={() => {}} /></OnDevice.Provider>,
 ))

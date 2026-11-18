@@ -8,7 +8,6 @@ import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi } from './api'
 import { forwardEvents } from './events'
-import { nodeLoadEvents } from './node-load-events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 
@@ -57,17 +56,19 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const send = (event: CoreEvent): void => {
     if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
   }
-  const load = nodeLoadEvents(ctx, api.handlers['nodes.call']!, send)
-  const handlers = { ...api.handlers, 'nodes.watchLoad': load.watch }
+  const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
+  const handlers = { ...api.handlers, 'nodes.watchLoad': load?.watch ?? (() => false) }
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (_event, ...args: unknown[]) => handler(...args))
   }
   const stop = forwardEvents(ctx, send)
-  window.webContents.on('did-start-loading', load.dispose)
-  window.webContents.on('render-process-gone', load.dispose)
-  window.once('closed', load.dispose)
+  if (load !== undefined) {
+    window.webContents.on('did-start-loading', load.dispose)
+    window.webContents.on('render-process-gone', load.dispose)
+    window.once('closed', load.dispose)
+  }
   return () => {
-    load.dispose()
+    load?.dispose()
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.
     api.dispose()
