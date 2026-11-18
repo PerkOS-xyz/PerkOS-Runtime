@@ -66,6 +66,8 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
   const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
   ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   let release!: () => void
+  // One slot, so the merge waits behind the other task's checks.
+  checkLine.setting = 1
   const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
   try {
     await ctx.work.reviewTasks()
@@ -91,7 +93,7 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
     }
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe(change === 'stop' ? 'Merge stopped by the person.' : change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
-    await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, AbortController> }).mergeCheckStops.size, { timeout: 15_000 }).toBe(0)
+    await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, { timeout: 15_000 }).toBe(0)
     expect(merged).toBe(change === 'none')
     if (change === 'stop') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))
@@ -101,5 +103,5 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
       expect(merged).toBe(false)
     }
     if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
-  } finally { release(); await busy }
+  } finally { release(); await busy; checkLine.setting = 'auto' }
 }, 30_000)

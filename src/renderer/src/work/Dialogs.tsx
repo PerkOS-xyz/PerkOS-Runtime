@@ -3,7 +3,7 @@ import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { TaskFiles } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
-import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
+import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
@@ -12,6 +12,8 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
+import { TerminalPanel } from '../chat/TerminalPanel'
+import { useOnDevice } from '../remote/device'
 
 function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string }) {
   const [open, setOpen] = useState(false)
@@ -291,6 +293,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   onClose: () => void
 }) {
   const top = useTopBarBottom()
+  const onDevice = useOnDevice()
+  const [terminal, setTerminal] = useState(false)
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [agentNote, setAgentNote] = useState('')
@@ -318,6 +322,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
+  const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
   const commitParents = (): string[] | undefined => {
     try {
@@ -375,7 +380,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
   const startLabel = waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
   const hasButton = (inReview || merging !== undefined) && note === undefined
-    || canStart || (task !== undefined && canReviewAgain(task)) || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
+    || canStart || (!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined) || (task !== undefined && canReviewAgain(task)) || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   return (
     <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
       onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
@@ -408,6 +413,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
+              {!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined && (
+                <button type="button" className="ghost icon-label" aria-expanded={terminal} onClick={() => setTerminal(!terminal)}>
+                  <SquareTerminal aria-hidden="true" />Terminal
+                </button>
+              )}
               {task !== undefined && canReviewAgain(task) && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
@@ -425,6 +435,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
             </section>
             <div className="task-dialog-main">
+              {!onDevice && task !== undefined && (
+                terminalAway
+                  ? <p className="task-summary-line">Open this task’s terminal on {awayOn ?? 'its owning computer'}.</p>
+                  : task.worktree === undefined
+                    ? <p className="task-summary-line">{task.branch === undefined ? 'This task has no working folder yet.' : 'This task no longer has a working folder.'}</p>
+                    : terminal && <TerminalPanel key={task.worktree} target={{ taskId: task.id }} place={task.worktree}
+                      note={run?.state === 'working' ? 'The agent is working in this folder too.' : undefined}
+                      onClose={() => setTerminal(false)} />
+              )}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>

@@ -72,7 +72,20 @@ it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull reque
   expect(ctx.projects.board(project.id)).toHaveLength(1)
   expect(ctx.projects.task(task.id)).toMatchObject({ name: task.name, prompt: task.prompt })
   expect(back.mock.calls[0]![1]).toContain('Fix the test.')
-  expect(consult.mock.calls[0]![0]).toContain('A failing test caused by the change itself, missing proof, or a request to open a pull request is never a reason to split; choose "continue".')
+  expect(consult.mock.calls[0]![0]).toContain('If the task requires any of those Git steps, choose "rewrite" and remove that requirement.')
+})
+
+it('lets rethink rewrite away an app-managed Git requirement while keeping checks', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
+    action: 'rewrite', prompt: 'Do the change', acceptance: 'Tests pass', note: 'The app opens the pull request.',
+  }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.updateTask(task.id, { acceptance: 'Tests pass and the change is in a pull request' })
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Add the missing test.')).toBe(true)
+  expect(consult.mock.calls[0]![0]).toContain('choose "rewrite" and remove that requirement')
+  expect(ctx.projects.task(task.id)?.acceptance).toBe('Tests pass')
 })
 
 it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 'Explain git diff'])('preserves the whole task and keeps valid second part %s with waiter dependencies', async secondName => {
