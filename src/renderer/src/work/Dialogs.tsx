@@ -214,7 +214,7 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
   return <section className="task-changes" aria-label="Task changes">
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
-    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked ?? (working ? 'Work is in progress.' : undefined)} /> : <>
+    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} /> : <>
     <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
     {working && <span className="field-hint">Work in progress</span>}
     {failed && <p role="alert" className="error-line">{failed}</p>}
@@ -519,7 +519,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
-                    : task.reviewAttempt ? 'This task is being reviewed.' : undefined} />}
+                    : task.reviewAttempt ? 'This task is being reviewed.'
+                      : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
               {task && <ManualMerge task={task} sparky={sparky} />}
             </div>

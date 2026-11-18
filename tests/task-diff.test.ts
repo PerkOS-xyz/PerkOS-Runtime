@@ -198,6 +198,27 @@ describe('saving a task file', () => {
     expect(contents()).toBe('changed\n')
   })
 
+  it('refuses saves until the owner finishes checking pull requests', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    let finish!: (count: number) => void
+    const pending = new Promise<number>(resolve => { finish = resolve })
+    vi.spyOn(ctx.work as unknown as { lookAtMerges(): Promise<number> }, 'lookAtMerges').mockReturnValueOnce(pending)
+    const checking = ctx.work.checkMerges()
+    const before = statSync(join(repo, 'changed'))
+    const entries = readdirSync(repo)
+    try {
+      await expect(save(value.id, 'changed', hash)).rejects.toThrow('checking pull requests')
+      expect(contents()).toBe('changed\n')
+      expect(statSync(join(repo, 'changed')).ino).toBe(before.ino)
+      expect(readdirSync(repo)).toEqual(entries)
+    } finally {
+      finish(0)
+      await checking
+    }
+    await expect(save(value.id, 'changed', hash)).resolves.toMatchObject({ text: 'edited\n' })
+  })
+
   it('forwards the window’s save to the owner and refuses paired devices and agents', async () => {
     const value = task()
     const { hash } = await readFile(value.id)

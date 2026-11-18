@@ -379,6 +379,7 @@ export class Work extends Service {
   taskFileSaveRefusal(task: Task): string | undefined {
     if (task.status === 'Done') return 'This task is Done.'
     if (this.shipping.has(task.id)) return 'This task is being approved.'
+    if (this.checking !== undefined) return 'This computer is checking pull requests. Wait for its checks to finish before saving.'
     if (task.dispatchState === 'awaiting_merge' && task.pr !== undefined) return 'This task’s pull request is waiting to merge.'
     if (this.runs.has(task.id) || this.deferred.has(task.id) || this.reviewing.has(task.id)
       || this.merging.has(task.id) || this.mergeBusy.has(task.id) || task.reviewAttempt !== undefined

@@ -15,6 +15,16 @@ afterEach(() => { act(() => root?.unmount()); node.remove(); vi.unstubAllGlobals
 
 const crews = [{ nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false, agents: [{ id: 'ag1', name: 'Claude', role: 'coder' }] }]
 
+it.each([['failed', false], ['queued', true], ['working', true]])('allows file editing according to dispatch state %s while In progress', async (dispatchState, blocked) => {
+  await mount({ id: 't1', name: 'Fix login', status: 'In progress', dispatchState, projectId: 'p1' })
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([{ name: 'one.txt', path: 'one.txt', kind: 'file' }])
+  window.perkos.tasks.file = vi.fn().mockResolvedValue({ path: 'one.txt', text: 'hello', hash: 'current' })
+  const click = text => act(async () => [...node.querySelectorAll('button')].find(button => button.textContent.includes(text)).click())
+  await click('All files')
+  await click('one.txt')
+  expect([...node.querySelectorAll('button')].find(button => button.textContent === 'Edit').disabled).toBe(blocked)
+})
+
 async function mount(task, extra = {}) {
   window.perkos = {
     tasks: {
