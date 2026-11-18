@@ -1,4 +1,4 @@
-import { boardPace, queueSummary, slowCardLine } from '../../../shared/board-pace'
+import { boardPace, slowCardLine } from '../../../shared/board-pace'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
@@ -9,6 +9,7 @@ import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
+import { BoardQueue } from './BoardQueue'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
 import { CloseCycleConfirm } from './CloseCycleConfirm'
 import { AutoRunCheck } from './AutoRunCheck'
@@ -349,7 +350,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const shown = selected ?? current
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
-  const queue = readOnly ? undefined : queueSummary(tasks.filter(task => task.projectId === project.id), crews, work)
+  const projectTasks = tasks.filter(task => task.projectId === project.id)
+  const hasQueue = !readOnly && projectTasks.some(task => task.status === 'In progress' && task.dispatchState === 'queued')
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
   const done = visible.filter(task => task.status === 'Done').length
@@ -519,8 +521,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                     {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
-                  {status === 'In progress' && queue !== undefined && (
-                    <button type="button" className="board-queue" onClick={() => setDialog({ task: queue.first })}>{queue.line}</button>
+                  {status === 'In progress' && hasQueue && (
+                    <BoardQueue tasks={projectTasks} crews={crews} work={work} onOpen={task => setDialog({ task })} />
                   )}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}

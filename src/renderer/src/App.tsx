@@ -138,7 +138,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   useEffect(() => { if (screen === 'app') { setFirstRun(false); setNamesStart('you') } }, [screen])
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
-  const { nodes, teams, busyAgents, updateBot } = useNodes()
+  const { nodes, teams, updateBot } = useNodes()
   const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && (view === 'agents' || view === 'nodes'))
   const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
@@ -418,7 +418,6 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       offline: chip.offline,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       runtimes: teams[chip.nodeId]?.runtimes,
-      busyAgents: busyAgents?.[chip.nodeId],
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
     }])),
   ]

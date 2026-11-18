@@ -500,3 +500,36 @@ it('shows and clears the pin beside the agent in full and compact cards', async 
   await act(async () => render({ ...assigned, pin: undefined }))
   expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
 })
+
+it('updates only the queue line when a linked agent starts or finishes work', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const listeners = new Set()
+  const run = { agentId: 'peer-agent' }
+  const call = vi.fn(async () => [run])
+  window.perkos = {
+    nodes: { call },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const linkedCrews = [...crews, {
+    nodeId: 'peer', short: 'Mac mini', local: false, offline: false,
+    agents: [{ id: run.agentId, runtime: 'codex' }], runtimes: [{ id: 'codex', state: 'ready' }],
+  }]
+  const queued = { ...task, status: 'In progress', dispatchState: 'queued' }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[queued]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = () => host.querySelector('.board-queue').textContent
+  expect(call).toHaveBeenCalledWith('peer', 'tasks.work')
+  expect(line()).toBe('1 queued: Mac Studio 1')
+  const update = async work => act(async () => {
+    for (const listener of listeners) listener({ type: 'node/event', nodeId: 'peer', event: { type: 'work', work } })
+  })
+  await update([])
+  expect(line()).toBe('1 queued: Mac Studio 1 · Mac mini has 1 free agent')
+  await update([run])
+  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(call).toHaveBeenCalledTimes(1)
+})
