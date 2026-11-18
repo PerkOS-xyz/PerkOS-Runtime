@@ -136,7 +136,7 @@ it('bounds PR excerpts using the reading model budget', async () => {
   git('add', '-A'); git('commit', '-qm', 'Fixture')
   const small = await gitWorkDiffContext(repo, () => false, diffBudget(2048))
   const large = await gitWorkDiffContext(repo, () => false, diffBudget(131072))
-  expect(small.length).toBeLessThanOrEqual(1024)
+  expect(small.length).toBeLessThanOrEqual(diffBudget(2048))
   expect(large.length).toBeLessThanOrEqual(3000)
 })
 

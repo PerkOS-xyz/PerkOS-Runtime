@@ -1,15 +1,22 @@
-import { agentModel } from '../../../shared/model'
 import { computerLabel, useComputer } from './useComputer'
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, NodeView } from '../../../shared/contract'
+import type { Bot, CheckSlots, NodeView, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
-import { ago, type NodeTeam } from './useNodes'
+import type { NodeTeam } from './useNodes'
 import { NodeLoadPanel } from './NodeLoadPanel'
 import type { NodeLoads } from './useNodeLoad'
-import { agentActivity, type AgentActivity } from '../agents/agentActivity'
+import { type AgentActivity } from '../agents/agentActivity'
+import { AgentTaskCounts, AgentWeekLine } from '../agents/AgentTaskCounts'
+import { useActivityStats } from '../agents/useActivityStats'
+import type { ActivityStats } from '../../../shared/activity-stats'
+import type { FailureFix } from '../agents/activityFormat'
+import { NodeToday } from './NodeToday'
+import { nodeLine } from './nodeLine'
+import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
+import { NetworkMap, NetworkPanel } from './NetworkMap'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -18,35 +25,138 @@ interface SavedAgent {
   previous: Bot | undefined
 }
 
-/** What a linked computer is doing, in one line. */
-export function nodeLine(node: NodeView): string {
-  const waiting = node.queued.filter(item => item.state === 'waiting').length
-  const queue = waiting === 0 ? '' : ` · ${waiting} ${waiting === 1 ? 'message waits' : 'messages wait'} to go`
-  if (node.updatingTo) return `Updating to ${node.updatingTo}`
-  if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
-  if (node.problem !== undefined) return node.problem
-  return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
+export { nodeLine }
+
+type NodesMode = 'list' | 'map'
+/** Where the List or Map choice is kept. */
+export const MODE_KEY = 'perkos.nodes.mode'
+/** This computer's key until its id is known. */
+const HERE = 'here'
+
+function readMode(): NodesMode | undefined {
+  try {
+    const value = window.localStorage.getItem(MODE_KEY)
+    return value === 'list' || value === 'map' ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** A computer's agents with the ones saved from here that its event stream has not caught up with. */
+function withSaved(bots: Bot[], saved: SavedAgent[] | undefined): Bot[] {
+  const byId = new Map(bots.map(bot => [bot.id, bot]))
+  for (const { bot, previous } of saved ?? []) {
+    if (byId.get(bot.id) === previous) byId.set(bot.id, bot)
+  }
+  return [...byId.values()]
 }
 
 /**
- * Nodes: the person's other computers with PerkOS Runtime, linked from this one. Each runs its
+ * Each computer's check slots and cores, read when the map opens and again when a linked computer comes back
+ * online. A read that fails leaves them out.
+ */
+function useCheckSlots(open: boolean, nodes: NodeView[]): { here?: CheckSlots; linked: Record<string, CheckSlots> } {
+  const [here, setHere] = useState<CheckSlots>()
+  const [linked, setLinked] = useState<Record<string, CheckSlots>>({})
+  const asked = useRef(new Set<string>())
+  useEffect(() => {
+    if (!open) {
+      asked.current.clear()
+      return
+    }
+    const read = (key: string, get: () => Promise<CheckSlots>, take: (value: CheckSlots | undefined) => void): void => {
+      if (asked.current.has(key)) return
+      asked.current.add(key)
+      let reading: Promise<CheckSlots>
+      try { reading = get() } catch (failure) { reading = Promise.reject(failure) }
+      reading.then(take, () => take(undefined))
+    }
+    read(HERE, () => window.perkos.checks.slots(), setHere)
+    for (const node of nodes) {
+      if (node.state !== 'online') {
+        asked.current.delete(node.id)
+        continue
+      }
+      read(node.id, () => window.perkos.nodes.call<CheckSlots>(node.id, 'checks.slots'), value => setLinked(current => {
+        if (value !== undefined) return { ...current, [node.id]: value }
+        if (current[node.id] === undefined) return current
+        const rest = { ...current }
+        delete rest[node.id]
+        return rest
+      }))
+    }
+  }, [open, nodes])
+  return { ...(here === undefined ? {} : { here }), linked }
+}
+
+/** When the activity shown last changed. */
+function useUpdatedAt(local: AgentActivity | undefined, linked: Record<string, AgentActivity> | undefined): number | undefined {
+  const parts = [local?.loads, local?.work, ...Object.values(linked ?? {})]
+  const seen = useRef<unknown[]>([])
+  const [at, setAt] = useState<number>()
+  useEffect(() => {
+    const changed = parts.length !== seen.current.length || parts.some((part, index) => part !== seen.current[index])
+    seen.current = parts
+    if (changed && parts.some(part => part !== undefined)) setAt(Date.now())
+  })
+  return at
+}
+
+/**
+ * Nodes: this computer and the other computers linked from it. Each runs its
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, loads, activity, onChat, focus }: {
+export function NodesView({ nodes, teams, loads, activity, local, projects, onChat, onEditLocal, onSignIn, onTask, focus }: {
   /** A computer to scroll to and focus, from the Home recap. */
   focus?: { nodeId: string; version: number }
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
-  loads?: NodeLoads
-  onChat: (nodeId: string, botId: string) => void
+  loads?: NodeLoads | undefined
+  /** This computer: its id and name, every business's agents, its runtimes and what they do now. */
+  local?: Omit<NetworkLocal, 'version' | 'versionCommit'>
+  /** This computer's projects, which name the computer that merges. */
+  projects?: Project[]
+  /** Open an agent's chat: on a linked computer, or here when `nodeId` is undefined. */
+  onChat: (nodeId: string | undefined, botId: string) => void
+  onEditLocal?: (bot: Bot) => void
+  onSignIn?: () => void
+  onTask?: (projectId: string, taskId: string) => void
 }) {
   const computer = useComputer()
+  const statsFor = useActivityStats(nodes)
+  const [updateError, setUpdateError] = useState('')
   const [adding, setAdding] = useState(false)
+  const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
+  const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
+  const mode: NodesMode = chosen ?? (nodes.length > 0 ? 'map' : 'list')
+  const choose = (next: NodesMode): void => {
+    setChosen(next)
+    try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
+  }
+  const slots = useCheckSlots(mode === 'map', nodes)
+  const here: NetworkLocal = {
+    id: local?.id || HERE,
+    name: local?.name || computer.name || 'This computer',
+    bots: local?.bots ?? [],
+    runtimes: local?.runtimes ?? [],
+    activity: local?.activity,
+    version: computer.version,
+    versionCommit: computer.versionCommit,
+  }
+  const shownTeams = Object.fromEntries(Object.entries(teams).map(([id, team]) => [id, { ...team, bots: withSaved(team.bots, saved[id]) }]))
+  for (const [id, entries] of Object.entries(saved)) {
+    if (shownTeams[id] === undefined) shownTeams[id] = { bots: withSaved([], entries), runtimes: [] }
+  }
+  const model = networkModel({ local: here, nodes, teams: shownTeams, activity, projects: projects ?? [], slots: { ...slots.linked, ...(slots.here === undefined ? {} : { [here.id]: slots.here }) } })
+  const [localComputer, ...linkedComputers] = model.computers
+  const [selected, setSelected] = useState<{ id: string; botId?: string }>()
+  const selectedComputer = model.computers.find(item => item.id === selected?.id) ?? model.computers[0]!
+  const updatedAt = useUpdatedAt(local?.activity, activity)
   // Keep the returned agent visible until its computer's event stream catches up.
   useEffect(() => {
     setSaved(current => {
@@ -59,9 +169,22 @@ export function NodesView({ nodes, teams, loads, activity, onChat, focus }: {
       return changed ? next : current
     })
   }, [teams, saved])
+  const editAgent = (node: NodeView | undefined): ((bot: Bot) => void) | undefined => {
+    if (onDevice) return undefined
+    return node === undefined ? onEditLocal : bot => setDialog({ node, bot })
+  }
+  const fixFor = (node: NodeView | undefined, fix: FailureFix): (() => void) | undefined => {
+    if (fix.kind === 'settings') return onSignIn
+    if (fix.kind === 'task') return onTask === undefined ? undefined : () => onTask(fix.projectId, fix.taskId)
+    if (node !== undefined && node.state !== 'online') return undefined
+    const edit = editAgent(node)
+    const bot = (node === undefined ? here.bots : shownTeams[node.id]?.bots)?.find(agent => agent.id === fix.agentId)
+    return bot === undefined || edit === undefined ? undefined : () => edit(bot)
+  }
   const online = nodes.filter(node => node.state === 'online').length
   useEffect(() => {
     if (focus === undefined) return
+    setSelected({ id: focus.nodeId })
     const section = document.getElementById(`node-${focus.nodeId}`)
     section?.scrollIntoView?.({ block: 'start' })
     section?.focus?.({ preventScroll: true })
@@ -74,24 +197,74 @@ export function NodesView({ nodes, teams, loads, activity, onChat, focus }: {
           <h1>Nodes</h1>
           <div className="source">{nodes.length === 0 ? 'Only this computer so far' : `${nodes.length} linked · ${online} online now`} · each node answers with its own subscriptions</div>
         </div>
-        {nodes.length > 0 && (
-          <div className="head-actions">
+        <div className="head-actions">
+          <div className="segmented nodes-mode" role="radiogroup" aria-label="Show the nodes as">
+            {(['list', 'map'] as const).map(item => (
+              <button key={item} type="button" role="radio" aria-checked={mode === item} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
+                onKeyDown={event => {
+                  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+                  event.preventDefault()
+                  const next = mode === 'list' ? 'map' : 'list'
+                  choose(next)
+                  const group = event.currentTarget.parentElement
+                  queueMicrotask(() => group?.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus())
+                }}>{item === 'list' ? 'List' : 'Map'}</button>
+            ))}
+          </div>
+          {nodes.length > 0 && (
             <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding}>
               <Link2 size={14} aria-hidden="true" /> {adding ? 'Close' : 'Link a node'}
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
+      {mode === 'map' ? (
+        <div className="overview-scroll">
+          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
+          <div className="netmap-wrap">
+            <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
+              onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
+              renderPanel={numbers => <NetworkPanel
+                key={selectedComputer.id}
+                computer={selectedComputer}
+                merger={model.mergerNamed && model.mergerId === selectedComputer.id}
+                picked={selected?.id === selectedComputer.id ? selected.botId : undefined}
+                canEdit={!onDevice && (selectedComputer.here ? onEditLocal !== undefined : selectedComputer.online)}
+                onAdd={selectedComputer.here ? () => setAddingLocalAgent(true) : undefined}
+                stats={statsFor(selectedComputer.node)}
+                numbers={numbers}
+                today={<NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />}
+                onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
+                onEdit={bot => {
+                  if (selectedComputer.here) onEditLocal?.(bot)
+                  else if (selectedComputer.node !== undefined) setDialog({ node: selectedComputer.node, bot })
+                }}
+              />}
+            />
+          </div>
+        </div>
+      ) : (
       <div className="overview-scroll">
-        <section className="computer">
+        <section className="computer" aria-label="This computer">
           <header className="computer-head">
             <div>
               <h2>{computerLabel(computer.name ?? 'This computer', computer)}</h2>
               <span>This computer</span>
+              <span>{countsText(stateCounts(localComputer!.agents))}</span>
+              {onDevice && computer.keepLatest && computer.updatingTo && <button type="button" className="ghost" onClick={() => {
+                setUpdateError('')
+                void window.perkos.nodes.updateNow().catch(failure => setUpdateError(String(failure)))
+              }}>Update now</button>}
               {computer.updateError && <pre role="alert">{computer.updateError}</pre>}
+              {updateError && <p role="alert">{updateError}</p>}
             </div>
-            <NodeLoadPanel load={loads?.local} />
+            {loads !== undefined && <NodeLoadPanel load={loads.local} />}
           </header>
+          <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
+          <div className="computer-empty">
+            <button type="button" className="ghost" onClick={() => setAddingLocalAgent(true)}>Add an agent</button>
+          </div>
+          {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
@@ -101,20 +274,24 @@ export function NodesView({ nodes, teams, loads, activity, onChat, focus }: {
               <div>
                 <h2>{computerLabel(node.name, node)}</h2>
                 <span>{nodeLine(node)}</span>
+                {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
-              <NodeLoadPanel load={loads?.linked[node.id]} offline={node.state !== 'online'} />
+              {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
             </header>
+            <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
               {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
-            <AgentList node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
+            <AgentList stats={statsFor(node)} node={node} team={shownTeams[node.id]} agents={linkedComputers[index]!.agents} showTaskCounts={activity?.[node.id] !== undefined} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>
         ))}
       </div>
+      )}
+      {addingLocalAgent && <BotDialog runtimes={here.runtimes} onClose={() => setAddingLocalAgent(false)} onSaved={() => setAddingLocalAgent(false)} />}
       {dialog !== undefined && <BotDialog key={dialog.node.id} computer={dialog.node} {...(dialog.bot === undefined ? {} : { bot: dialog.bot })} runtimes={[]} onClose={() => setDialog(undefined)} onSaved={bot => {
         const nodeId = dialog.node.id
         const previous = teams[nodeId]?.bots.find(item => item.id === bot.id)
@@ -125,50 +302,48 @@ export function NodesView({ nodes, teams, loads, activity, onChat, focus }: {
   )
 }
 
-function AgentList({ node, team, activity, saved, onChat, onEdit }: {
-  node: NodeView
+function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }: {
+  stats: ActivityStats | undefined
+  node?: NodeView
   team: NodeTeam | undefined
-  activity: AgentActivity | undefined
-  saved: SavedAgent[] | undefined
-  onChat: (nodeId: string, botId: string) => void
+  agents: NetworkAgent[]
+  showTaskCounts: boolean
+  onChat: (nodeId: string | undefined, botId: string) => void
   onEdit: ((bot: Bot) => void) | undefined
 }) {
   const editHint = useId()
-  const online = node.state === 'online'
-  const bots = new Map(team?.bots.map(bot => [bot.id, bot]))
-  for (const { bot, previous } of saved ?? []) {
-    if (bots.get(bot.id) === previous) bots.set(bot.id, bot)
-  }
-  if (bots.size === 0 && team === undefined) return <p className="computer-empty">Loading its agents…</p>
-  if (bots.size === 0) {
-    return <p className="computer-empty">{node.state === 'online' ? `No agents on ${node.name} yet. Add an agent here.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
+  const online = node === undefined || node.state === 'online'
+  if (agents.length === 0 && team === undefined) return <p className="computer-empty">Loading its agents…</p>
+  if (agents.length === 0) {
+    return <p className="computer-empty">{node === undefined ? 'No agents on this computer yet.' : online ? `No agents on ${node.name} yet. Add an agent here.` : `Nothing saved from ${node.name} yet. Its agents show once it is online.`}</p>
   }
   return (
     <ul className="overview-grid computer-agents">
-      {[...bots.values()].map(bot => {
+      {agents.map(({ bot, busy, doing, load, model }) => {
         const runtime = team?.runtimes.find(item => item.id === bot.runtime)
-        const { busy, doing } = agentActivity(bot.id, activity, runtime, node)
-        const model = agentModel(bot)
-        const waiting = node.queued.filter(item => item.botId === bot.id).length
+        const week = stats?.week[bot.id]
+        const waiting = node?.queued.filter(item => item.botId === bot.id).length ?? 0
         return (
           <li key={bot.id}>
             <article className="agent-card computer-agent">
-              <button type="button" className="agent-card-main" onClick={() => onChat(node.id, bot.id)} aria-label={`Chat with ${bot.name} on ${node.name}`}>
-                <AgentOrb name={bot.name} role={bot.role} {...(bot.avatar === undefined ? {} : { avatar: bot.avatar })} size={52} status={node.state === 'online' && runtime?.state === 'ready' ? 'available' : null} />
+              <button type="button" className="agent-card-main" onClick={() => onChat(node?.id, bot.id)} aria-label={`Chat with ${bot.name}${node === undefined ? '' : ` on ${node.name}`}`}>
+                <AgentOrb name={bot.name} role={bot.role} {...(bot.avatar === undefined ? {} : { avatar: bot.avatar })} size={52} status={online && runtime?.state === 'ready' ? 'available' : null} thinking={busy} />
                 <span className="agent-card-text">
                   <span className="agent-card-name">{bot.name}</span>
                   <span className="agent-card-role">{bot.role === '' ? 'Generalist' : bot.role}</span>
                   <span className="agent-card-model" title={`${runtime?.label ?? bot.runtime}${model === '' ? '' : ` · ${model}`}`}>
-                    <i className="dot" data-state={node.state === 'online' ? runtime?.state ?? 'unavailable' : 'unavailable'} />
+                    <i className="dot" data-state={online ? runtime?.state ?? 'unavailable' : 'unavailable'} />
                     <span>{runtime?.label ?? bot.runtime}{model === '' ? '' : ` · ${model}`}</span>
                   </span>
                 </span>
               </button>
-              {(activity !== undefined || !online) && <p className="agent-card-doing" data-busy={busy}>{doing}</p>}
-              {onEdit !== undefined && !online && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
+              <p className="agent-card-doing" data-busy={busy}>{doing}</p>
+              {online && showTaskCounts && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
+              <AgentWeekLine week={week} role={bot.role} />
+              {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">
                 {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}
-                <button type="button" className="ghost icon-label" onClick={() => onChat(node.id, bot.id)}><MessageSquare aria-hidden="true" />Chat</button>
+                <button type="button" className="ghost icon-label" onClick={() => onChat(node?.id, bot.id)}><MessageSquare aria-hidden="true" />Chat</button>
                 {onEdit !== undefined && <button type="button" className="ghost" disabled={!online} aria-describedby={!online ? `${editHint}-${bot.id}` : undefined} onClick={() => onEdit(bot)}>Edit</button>}
               </footer>
             </article>

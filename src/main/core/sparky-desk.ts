@@ -1,0 +1,411 @@
+/**
+ * The `sparkyDesk` service: the person's own chat with Sparky about one project, apart from the team's project chat.
+ *
+ * When the person asks, the app works out where the project stands (what merged, what runs, what waits on them) and
+ * shows it as cards; Sparky's answer reads the same snapshot and says, in the person's words, what matters most.
+ * The buttons on the cards are the window's own calls: Sparky's model never approves, merges or presses anything.
+ * When a task of the project merges, is approved, needs the person or has its review cancelled, and when Sparky
+ * moves stuck work on its own, the chat gets one short message, at most one a minute.
+ *
+ * The chat is kept with the others, under `sparkyChatId`, on this computer.
+ */
+import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import { projectChatId, sparkyChatId } from '../../shared/chats'
+import type { ChatMessage, CoordinationMessage, CoreEvent, Project, Task } from '../../shared/contract'
+import { deskSparky } from '../../shared/desks'
+import { noticeLine } from '../../shared/review-exits'
+import { sparkyOf } from '../../shared/setup'
+import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
+import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { pullLabel, taskLabel } from '../../shared/tasks'
+import { withoutUnseen } from '../../shared/unseen'
+import { computerName } from './computer'
+import { isReportNote, manualMergeNoteId } from './project-chat'
+import { readJson, writeJson } from './store'
+import type {} from './bots'
+import type {} from './chats'
+import type {} from './coordinator'
+import type {} from './knowledge'
+import type {} from './nodes'
+import type {} from './orgs'
+import type {} from './projects'
+import type {} from './work'
+import type {} from '../milestones'
+import type {} from '../plugins/desks'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    sparkyDesk: SparkyDesk
+  }
+}
+
+export interface SparkyDeskConfig {
+  dataDir: string
+  /** How long a proactive message waits for more news to come with it. For tests. */
+  batchMs?: number
+  /** The least time between two proactive messages in one project's chat. For tests. */
+  gapMs?: number
+}
+
+const BATCH_MS = 5_000
+const GAP_MS = 60_000
+/** The most tasks one button press may name. */
+const MOST_TASKS = 100
+const MOST_NOTE = 1_000
+const MOST_REASON = 300
+/** How much of a note sent back a task keeps. */
+const MOST_FEEDBACK = 4_000
+/** How many news keys are remembered, so the same news is said once. */
+const MOST_SEEN = 5_000
+
+const ACTIONS: readonly DeskAction[] = ['approve', 'review-again', 'drop-wait', 'start', 'send-back']
+
+/** Why the chat does not say a button was pressed for a task: the task does not show it. */
+const UNSHOWN: Readonly<Record<DeskAction, string>> = {
+  approve: 'It does not show as approved yet.',
+  'review-again': 'It does not show that another review was asked for yet.',
+  'drop-wait': 'It still waits for a task that is stuck in Review.',
+  start: 'It does not show as started yet.',
+  'send-back': 'It does not show as sent back with that note yet.',
+}
+
+/**
+ * What Sparky knows when it answers in the person's own chat about a project.
+ * @param input.status - the snapshot the chat just showed as cards.
+ * @param input.knowledge - the project's knowledge notes that fit the question, if any.
+ * @returns instructions added to Sparky's own.
+ */
+export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string }): string {
+  const { project, business, status } = input
+  return [
+    `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
+    project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
+    'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
+    'The app already showed the person where the project stands, below, as cards with buttons: Approve, Review again, Drop the wait, Start and Send back. Answer what they asked, point to the one or two decisions that matter most and to the button that does it. You cannot press buttons, approve or merge: the person does.',
+    `Where the project stands now:\n${statusText(status)}`,
+    input.knowledge ?? '',
+  ].filter(part => part !== '').join('\n\n')
+}
+
+/**
+ * Whether Sparky settled this message on its own. A rethink, a split or another agent is written already settled,
+ * its text the same as its answer; the lead's answer to a failing task says who it gave the task to. A message
+ * settled by a press of its button (another review, a dropped wait) is not: the person's own buttons are not news.
+ */
+export function decidedBySparky(message: CoordinationMessage): boolean {
+  if (message.ok !== true || message.action !== undefined || message.answer?.startsWith('Sparky ') !== true) return false
+  return message.text === message.answer || (message.kind === 'escalation' && message.answer.startsWith('Sparky gave '))
+}
+
+/** Whether a task shows as approved: its work went to a pull request, waits for its merge, or is done. */
+function approved(task: Task | undefined): boolean {
+  return task !== undefined && (task.status === 'Done' || task.approvedHead !== undefined || task.dispatchState === 'awaiting_merge')
+}
+
+/** The news of a task's milestone, before its line is written; a question names its coordination message. */
+type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
+
+export class SparkyDesk extends Service {
+  static readonly inject = ['chats', 'projects', 'bots', 'orgs']
+
+  private readonly readFile: string
+  private readonly batchMs: number
+  private readonly gapMs: number
+  private readonly pending = new Map<string, Pending[]>()
+  private readonly last = new Map<string, number>()
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly seen = new Set<string>()
+  private readonly startedAt = Date.now()
+
+  constructor(ctx: Context, config: SparkyDeskConfig) {
+    super(ctx, 'sparkyDesk')
+    this.readFile = join(config.dataDir, 'sparky-read.json')
+    this.batchMs = config.batchMs ?? BATCH_MS
+    this.gapMs = config.gapMs ?? GAP_MS
+    ctx.effect(() => () => {
+      for (const timer of this.timers.values()) clearTimeout(timer)
+      this.timers.clear()
+    })
+    // This computer's tasks, and those of a linked computer while it is linked.
+    ctx.on('task/milestone', event => this.milestone(event))
+    ctx.on('nodes/event', (_nodeId, event) => {
+      if (event.type === 'task/milestone') this.milestone(event)
+    })
+    // What Sparky says about the work in the team's chat (a repair, a merge to do by hand) is said here too. Its
+    // report of a finished task is not: that it merged or was approved is already said here, by the task's own
+    // milestone or by the person's button.
+    ctx.on('turn/event', event => {
+      if (event.type !== 'turn/done' || event.message.source !== 'Sparky' || !event.chatId.startsWith('project-') || isReportNote(event.turnId)) return
+      const project = this.ctx.projects.list().find(each => projectChatId(each.id) === event.chatId)
+      if (project !== undefined) this.queue(project.id, { what: 'sparky', name: 'Sparky', line: event.message.content.slice(0, 600), key: `note:${event.turnId}` })
+    })
+    // And what the lead's Sparky decided on its own: a rethink, a split, another agent.
+    ctx.on('coordination/changed', (projectId, _lead, messages) => {
+      for (const message of messages) {
+        if (!decidedBySparky(message) || message.ts < this.startedAt) continue
+        const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId)
+        this.queue(projectId, { what: 'sparky', ...(task === undefined ? { name: 'Sparky' } : { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name }), line: `${task === undefined ? '' : `${taskLabel(task)}: `}${message.answer}`.slice(0, 600), key: `decided:${message.id}` })
+      }
+    })
+  }
+
+  /**
+   * @param projectId - the project.
+   * @returns the conversation, oldest first.
+   */
+  history(projectId: string): ChatMessage[] {
+    this.projectOf(projectId)
+    return this.ctx.chats.history(sparkyChatId(projectId))
+  }
+
+  /**
+   * Ask Sparky. Where the project stands shows first as cards, when it changed since the last ones, and Sparky's
+   * answer reads it.
+   * @returns the answer's turn id.
+   */
+  send(projectId: string, text: string): { turnId: string } {
+    const project = this.projectOf(projectId)
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky answers here. Add an agent named Sparky.')
+    const status = this.snapshot(project)
+    const { turnId } = this.ctx.chats.converse({
+      id: sparkyChatId(projectId),
+      botId: sparky.id,
+      brief: () => deskBrief({
+        project,
+        business: this.business(project),
+        status,
+        knowledge: this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? '',
+      }),
+    }, text)
+    // Written before the answer, which waits for its runtime first: the model never reads the card itself.
+    const previous = this.ctx.chats.history(sparkyChatId(projectId)).findLast(message => message.card?.kind === 'status')
+    const same = previous?.card?.kind === 'status' && JSON.stringify({ ...previous.card.status, at: 0 }) === JSON.stringify({ ...status, at: 0 })
+    if (!same) this.post(projectId, status, `status-${turnId}`)
+    return { turnId }
+  }
+
+  /** Show where the project stands now. No model answers, so it is instant and works while Sparky's model is away. */
+  status(projectId: string): void {
+    const project = this.projectOf(projectId)
+    this.post(projectId, this.snapshot(project), `status-${randomUUID()}`)
+  }
+
+  /**
+   * Say in the chat what the person's button did. The button made its own calls first; this only writes the line.
+   * @param taskIds - the tasks it was done for.
+   * @param failed - the tasks it could not be done for, with why.
+   * @param note - the note sent back with the work.
+   */
+  did(projectId: string, action: DeskAction, taskIds: readonly string[], failed: ReadonlyArray<{ taskId: string; reason: string }> = [], note?: string): void {
+    this.projectOf(projectId)
+    if (!ACTIONS.includes(action)) throw new Error('That is not a button of this chat.')
+    if (taskIds.length + failed.length === 0 || taskIds.length + failed.length > MOST_TASKS) throw new Error(`Name 1 to ${MOST_TASKS} tasks.`)
+    const named = (taskId: string): string => {
+      const task = this.ctx.projects.task(taskId)
+      if (task === undefined || task.projectId !== projectId) throw new Error('That task is not in this project.')
+      return taskLabel(task)
+    }
+    // The chat is the person's record: a task is said only when it shows here what the button did.
+    const shown = taskIds.filter(taskId => this.shows(action, this.ctx.projects.task(taskId), note))
+    const unshown = taskIds.filter(taskId => !shown.includes(taskId)).map(taskId => ({ taskId, reason: UNSHOWN[action] }))
+    const done = shown.map(taskId => ({ label: named(taskId) }))
+    const missed = [...failed, ...unshown].map(each => ({ label: named(each.taskId), reason: withoutUnseen(each.reason).slice(0, MOST_REASON) }))
+    const said = note === undefined ? undefined : withoutUnseen(note).slice(0, MOST_NOTE)
+    const sparky = sparkyOf(this.ctx.bots.list())
+    this.ctx.chats.postOnce(sparkyChatId(projectId), {
+      id: `done-${randomUUID()}`,
+      role: 'assistant',
+      source: 'PerkOS Runtime',
+      ...(sparky === undefined ? {} : { botId: sparky.id }),
+      content: actionLine(action, done, missed, said),
+      at: Date.now(),
+      card: { kind: 'done', action, taskIds: [...shown] },
+    })
+  }
+
+  /**
+   * Whether a task shows what a button says it did: its approval, the note it went back with, its run, the review
+   * asked for again, the wait that is gone.
+   * @param note - the note sent back with the work.
+   */
+  private shows(action: DeskAction, task: Task | undefined, note?: string): boolean {
+    if (task === undefined) return false
+    if (action === 'approve') return approved(task)
+    if (action === 'send-back') return note !== undefined && task.feedbackBy === 'person' && task.feedback === note.trim().slice(0, MOST_FEEDBACK)
+    if (action === 'start') return task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working'
+    // A button on one of Sparky's questions settles the question; pressed without one, the task itself keeps it.
+    if (this.messages(task.projectId).some(message => message.taskId === task.id && message.ok === true && message.action?.kind === action)) return true
+    if (action === 'review-again') return task.repair?.note === ASKED_AGAIN
+    return stuckParent(task, this.ctx.projects.board(task.projectId)) === undefined
+  }
+
+  /** The person read the project's Sparky chat. */
+  read(projectId: string): void {
+    this.projectOf(projectId)
+    writeJson(this.readFile, { ...this.reads(), [projectId]: Date.now() })
+  }
+
+  /** @returns how many of Sparky's messages each project's chat has that the person did not read; projects with none are left out. */
+  unread(): Record<string, number> {
+    const reads = this.reads()
+    const counts: Record<string, number> = {}
+    for (const project of this.ctx.projects.list()) {
+      const since = reads[project.id] ?? 0
+      // What the person's own buttons did is not news to them.
+      const count = this.ctx.chats.history(sparkyChatId(project.id)).filter(message => message.role === 'assistant' && message.at > since && message.card?.kind !== 'done').length
+      if (count > 0) counts[project.id] = count
+    }
+    return counts
+  }
+
+  stop(projectId: string): void {
+    this.ctx.chats.stop(sparkyChatId(projectId))
+  }
+
+  clear(projectId: string): void {
+    this.ctx.chats.clear(sparkyChatId(projectId))
+  }
+
+  private reads(): Record<string, number> {
+    const value = readJson(this.readFile, {})
+    if (typeof value !== 'object' || value === null) return {}
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
+  }
+
+  /** Where the project stands now, with the groups its desk shows. */
+  snapshot(project: Project): SparkyStatus {
+    let groups: ReturnType<typeof deskSparky>['groups'] | undefined
+    try {
+      groups = project.desk === undefined ? undefined : deskSparky(this.ctx.get('desks')?.get(project.desk.id)).groups
+    } catch {
+      // A desk this computer does not have: every group, as for a project made by hand.
+    }
+    return sparkyStatus({
+      project,
+      tasks: this.ctx.projects.board(project.id),
+      messages: this.messages(project.id),
+      work: this.ctx.get('work')?.states().filter(run => run.projectId === project.id) ?? [],
+      agentName: id => this.ctx.bots.get(id)?.name,
+      here: this.ctx.get('nodes')?.self().name ?? computerName(),
+      now: Date.now(),
+      ...(groups === undefined ? {} : { groups }),
+    })
+  }
+
+  private messages(projectId: string): CoordinationMessage[] {
+    try {
+      return this.ctx.get('coordinator')?.messages(projectId) ?? []
+    } catch {
+      return []
+    }
+  }
+
+  private post(projectId: string, status: SparkyStatus, id: string): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    this.ctx.chats.postOnce(sparkyChatId(projectId), {
+      id,
+      role: 'assistant',
+      source: 'PerkOS Runtime',
+      ...(sparky === undefined ? {} : { botId: sparky.id }),
+      content: statusText(status),
+      at: Date.now(),
+      card: { kind: 'status', status },
+    })
+  }
+
+  private milestone(event: Extract<CoreEvent, { type: 'task/milestone' }>): void {
+    const what = event.milestone === 'question' ? 'needs-you' : event.milestone
+    if (what !== 'merged' && what !== 'approved' && what !== 'needs-you' && what !== 'review-cancelled') return
+    // The person's own approval already has its line, from the button or the board they pressed it on.
+    if (what === 'approved' && /(^|\/)person\b/.test(event.by ?? '')) return
+    if (this.ctx.projects.project(event.projectId) === undefined) return
+    this.queue(event.projectId, {
+      what,
+      ...(event.taskId === undefined ? {} : { taskId: event.taskId }),
+      ...(event.code === undefined ? {} : { code: event.code }),
+      // A question that is not a task's is about a computer, as the status card names it.
+      name: event.taskId === undefined ? 'Computer health' : event.name ?? 'A task',
+      ...(event.messageId === undefined ? {} : { messageId: event.messageId }),
+      ...(what === 'approved' && event.by === 'reviewer' ? { line: 'Approved by its reviewer.' } : {}),
+      key: `${event.taskId ?? event.messageId ?? ''}:${what}:${event.at}`,
+    })
+  }
+
+  private queue(projectId: string, item: Pending): void {
+    if (this.seen.has(item.key)) return
+    this.seen.add(item.key)
+    if (this.seen.size > MOST_SEEN) this.seen.delete(this.seen.values().next().value as string)
+    this.pending.set(projectId, [...(this.pending.get(projectId) ?? []), item])
+    if (this.timers.has(projectId)) return
+    const delay = Math.max(this.batchMs, (this.last.get(projectId) ?? -Infinity) + this.gapMs - Date.now())
+    const timer = setTimeout(() => {
+      this.timers.delete(projectId)
+      this.flush(projectId)
+    }, delay)
+    timer.unref?.()
+    this.timers.set(projectId, timer)
+  }
+
+  /** Post what happened since the last message, one line per task and kind, from each task as it is now. */
+  private flush(projectId: string): void {
+    const queued = this.pending.get(projectId) ?? []
+    this.pending.delete(projectId)
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined || queued.length === 0) return
+    // A cancelled review, or a merge Sparky said in the team's chat to do by hand, is why its task needs the person,
+    // and both lines would read its notice: it is said once.
+    const cancelled = new Set(queued.filter(item => item.what === 'review-cancelled').map(item => item.taskId))
+    const notes = new Set(queued.filter(item => item.what === 'sparky').map(item => item.key))
+    const saidElse = (taskId: string): boolean => {
+      const pr = this.ctx.projects.task(taskId)?.pr
+      return cancelled.has(taskId) || (pr !== undefined && pr !== '' && notes.has(`note:${manualMergeNoteId(taskId, pr)}`))
+    }
+    const kept = queued.filter((item, index) => item.taskId === undefined || item.what === 'sparky'
+      || (queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index && !(item.what === 'needs-you' && saidElse(item.taskId))))
+    const items: NewsItem[] = kept.map(pending => {
+      const { key: _key, messageId: _messageId, ...item } = pending
+      return { ...item, line: item.line ?? this.lineOf(project, pending) }
+    })
+    const sparky = sparkyOf(this.ctx.bots.list())
+    this.ctx.chats.postOnce(sparkyChatId(projectId), {
+      id: `news-${randomUUID()}`,
+      role: 'assistant',
+      source: 'Sparky',
+      ...(sparky === undefined ? {} : { botId: sparky.id }),
+      content: newsText(items),
+      at: Date.now(),
+      card: { kind: 'news', items },
+    })
+    this.last.set(projectId, Date.now())
+  }
+
+  private lineOf(project: Project, item: Omit<Pending, 'key'>): string {
+    const task = item.taskId === undefined ? undefined : this.ctx.projects.task(item.taskId)
+    if (item.what === 'merged') {
+      const pull = pullLabel(task?.pr ?? task?.mergeRequest?.pr)
+      return `Merged${pull === '' ? '' : ` (${pull})`}.`
+    }
+    if (item.what === 'approved') return 'Approved.'
+    if (task?.reviewNotice !== undefined && task.reviewNotice !== '') return noticeLine(task.reviewNotice, project.selfRepair !== false, task.repair).slice(0, MOST_REASON)
+    // The question that was asked, so two that are not a task's each keep their own line.
+    const messages = this.messages(project.id)
+    const asked = item.messageId === undefined
+      ? messages.find(message => message.taskId === item.taskId && message.to === 'person' && message.ok !== true)
+      : messages.find(message => message.id === item.messageId)
+    if (asked !== undefined) return noticeParts(asked, task).headline.slice(0, MOST_REASON)
+    return item.what === 'review-cancelled' ? 'Its review was cancelled.' : 'Needs you.'
+  }
+
+  private business(project: Project): string {
+    return this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
+  }
+
+  private projectOf(projectId: string): Project {
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    return project
+  }
+}

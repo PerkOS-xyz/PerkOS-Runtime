@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { EditorView } from '@codemirror/view'
 import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { TaskChanges } from '../src/renderer/src/work/Dialogs'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -74,6 +76,50 @@ it('loads folders on demand and opens files read only with changed lines marked'
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   expect(css).toMatch(/\.changes-browser nav ul \{ list-style: none; margin: 0; padding-left: 0;/)
   expect(css).toMatch(/\.changes-browser nav ul ul \{ padding-left: 12px;/)
+})
+
+it('keeps the draft after refusal and sends the hash with the edited text', async () => {
+  const file = { path: 'one.txt', text: 'first\r\nsecond\r\n', hash: 'original' }
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([{ name: file.path, path: file.path, kind: 'file', size: 15 }])
+  window.perkos.tasks.file = vi.fn().mockResolvedValue(file)
+  const writeFile = vi.fn().mockRejectedValueOnce(new Error('This file changed on disk. Reopen it before saving.'))
+  window.perkos.tasks.writeFile = writeFile
+  window.perkos.tasks.finishEditing = vi.fn().mockResolvedValue(undefined)
+  await act(async () => root.render(<TaskChanges taskId="task-one" />))
+  await click('All files')
+  await click('one.txt')
+  await click('Edit')
+  await act(async () => { await import('../src/renderer/src/work/CodeEditor') })
+  expect(container.querySelector('.cm-editor')).not.toBeNull()
+  const editor = EditorView.findFromDOM(container.querySelector('.cm-editor'))
+  await act(async () => editor.dispatch({ changes: { from: 0, to: 5, insert: 'updated' } }))
+  await click('Save')
+  expect(writeFile).toHaveBeenCalledWith('task-one', file.path, file.hash, 'updated\r\nsecond\r\n')
+  expect(container.querySelector('[role="alert"]').textContent).toContain('changed on disk')
+  expect(editor.state.sliceDoc()).toBe('updated\r\nsecond\r\n')
+  await click('Cancel')
+  expect(container.querySelector('.cm-content').textContent).toContain('first')
+
+  await click('Edit')
+  const reopened = EditorView.findFromDOM(container.querySelector('.cm-editor'))
+  await act(async () => reopened.dispatch({ changes: { from: 0, to: 5, insert: 'saved' } }))
+  writeFile.mockResolvedValueOnce({ ...file, text: 'saved\r\nsecond\r\n', hash: 'saved' })
+  await click('Save')
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+  expect(container.querySelector('.cm-content').textContent).toContain('saved')
+  expect(container.querySelector('.cm-content').getAttribute('contenteditable')).toBe('false')
+  await click('Finish editing')
+  expect(window.perkos.tasks.finishEditing).toHaveBeenCalledWith('task-one')
+})
+
+it('shows task files without editing controls on a paired device', async () => {
+  window.perkos.tasks.folder = vi.fn().mockResolvedValue([{ name: 'one.txt', path: 'one.txt', kind: 'file', size: 5 }])
+  window.perkos.tasks.file = vi.fn().mockResolvedValue({ path: 'one.txt', text: 'hello', hash: 'original' })
+  await act(async () => root.render(<OnDevice.Provider value={true}><TaskChanges taskId="task-one" /></OnDevice.Provider>))
+  await click('All files')
+  await click('one.txt')
+  expect(container.textContent).toContain('Read only')
+  expect([...container.querySelectorAll('button')].some(button => button.textContent === 'Edit')).toBe(false)
 })
 
 it.each([

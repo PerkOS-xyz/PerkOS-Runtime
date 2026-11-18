@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -59,6 +59,31 @@ afterEach(async () => {
   await ctx.fiber.dispose()
   vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('sets the router only at the computer’s own window and uses its identity', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const claimed = { nodeId: 'another-node', name: 'Another computer' }
+  for (const host of [device, linkedComputer]) {
+    await expect(call(createApi(ctx, host).handlers, 'projects.setRouter', project.id, claimed)).rejects.toThrow('on the computer itself')
+  }
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+
+  const { handlers } = createApi(ctx, windowHost(site))
+  const self = ctx.nodes.self()
+  await expect(call(handlers, 'projects.setRouter', project.id, claimed)).resolves.toMatchObject({ router: { nodeId: self.id, name: self.name } })
+  await call(handlers, 'projects.setRouter', project.id, null)
+  expect(ctx.projects.router(project.id)).toBeUndefined()
+})
+
+it('saves the automatic merge diff limit only from the computer’s own window', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
+  for (const host of [device, linkedComputer]) {
+    await expect(call(createApi(ctx, host).handlers, 'projects.setMergePolicy', ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  expect(ctx.projects.project(project.id)?.mergeMaxDiff).toBe(60_000)
+  await expect(call(createApi(ctx, windowHost(site)).handlers, 'projects.setMergePolicy', ...args)).resolves.toMatchObject({ mergeMaxDiff: 80_000 })
 })
 
 describe('folders by their path', () => {
@@ -216,6 +241,49 @@ describe('what only a computer does', () => {
       await expect(call(handlers, 'terminal.open', bot.id, 80, 24)).rejects.toThrow(refused)
       await expect(call(handlers, 'terminal.write', 'any', 'whoami\r')).rejects.toThrow(refused)
     }
+  })
+
+  it("reads a project's files for the computer's own window, and for nobody else", async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    writeFileSync(join(site, 'README.md'), '# Cafe\n')
+    // Each one that is not the person at this computer, with what it is told: a device that may only look, one
+    // that may approve, a coordinator, a linked computer whoever is behind its call, and an agent's run there.
+    const others: Array<[string, ApiHost, string]> = [
+      ['a device that may only look', { ...device, scope: 'view' }, VIEW_ONLY],
+      ['a device that may approve', { ...device, scope: 'act' }, refused],
+      ['a device paired before there was a choice', device, refused],
+      ['a coordinator', { ...device, scope: 'coordinate' }, refused],
+      ['a coordinator that manages agents', { ...device, scope: 'coordinate', manageAgents: true }, refused],
+      ['a linked computer', linked, refused],
+      ["a linked computer's window", { ...linked, asking: { for: { kind: 'person' } } }, refused],
+      ['a linked computer by itself', { ...linked, asking: { for: { kind: 'sparky' } } }, refused],
+      ['a phone at a linked computer', { ...linked, asking: { for: { kind: 'person', device: 'Phone' }, scope: 'act' } }, refused],
+      ['a looking phone at a linked computer', { ...linked, asking: { for: { kind: 'person', device: 'Tablet' }, scope: 'view' } }, VIEW_ONLY],
+      ['a coordinator at a linked computer', { ...linked, asking: { for: { kind: 'coordinator', name: 'Planner' }, scope: 'coordinate' } }, refused],
+      ["an agent's run", { ...linked, asking: { for: { kind: 'agent', agentId: 'builder-1' } } }, NOT_FOR_AN_AGENT],
+      ["a reviewer's run", { ...linked, asking: { for: { kind: 'reviewer' } } }, NOT_FOR_AN_AGENT],
+    ]
+    for (const [who, host, told] of others) {
+      const { handlers } = createApi(ctx, host)
+      await expect(call(handlers, 'projects.folder', project.id, ''), who).rejects.toThrow(told)
+      await expect(call(handlers, 'projects.file', project.id, 'README.md'), who).rejects.toThrow(told)
+      // Nor by asking another computer for them from here.
+      await expect(call(handlers, 'nodes.call', 'studio', 'projects.folder', [project.id, '']), who).rejects.toThrow()
+      await expect(call(handlers, 'nodes.call', 'studio', 'projects.file', [project.id, 'README.md']), who).rejects.toThrow()
+    }
+    // A paired device is stopped here, before anything is asked of the other computer.
+    for (const host of [device, { ...device, scope: 'coordinate' as const }]) {
+      await expect(call(createApi(ctx, host).handlers, 'nodes.call', 'studio', 'projects.file', [project.id, 'README.md'])).rejects.toThrow(refused)
+    }
+    for (const name of ['projects.folder', 'projects.file']) {
+      expect(WINDOW_ONLY.has(name), name).toBe(true)
+      expect(VIEW_CALLS.has(name), name).toBe(false)
+    }
+    // The person at the computer reads their own folder.
+    const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.folder', project.id, '')).toEqual([expect.objectContaining({ name: 'README.md', path: 'README.md', kind: 'file' })])
+    expect(await call(handlers, 'projects.file', project.id, 'README.md')).toEqual({ path: 'README.md', text: '# Cafe\n' })
   })
 
   it('lets a paired device look and work the board, but not widen access or change the agents', async () => {

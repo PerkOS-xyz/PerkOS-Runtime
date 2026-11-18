@@ -133,3 +133,83 @@ it.each(['99', '60'])('rejects an unknown or other-project number on a new task:
   expect(create).not.toHaveBeenCalled()
   expect(onClose).not.toHaveBeenCalled()
 })
+
+const reviewTask = { ...board[0], status: 'Review', result: 'Work done' }
+const attempt = { id: 'r1', round: 1, agentName: 'Reviewer', nodeName: 'Here', state: 'failed', createdAt: 1, note: 'Review stopped.' }
+const reviewAgainButton = node => [...node.querySelectorAll('button')].find(button => button.textContent === 'Review again')
+
+it('asks for another review when the attached attempt has ended', async () => {
+  const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
+  const reviewAgain = vi.fn(async () => {})
+  window.perkos.tasks.reviewAgain = reviewAgain
+  const button = reviewAgainButton(node)
+  expect(button).toBeDefined()
+  await act(async () => button.click())
+  expect(reviewAgain).toHaveBeenCalledWith(reviewTask.id)
+})
+
+it('shows Edited and offers another review when files changed since the last review', async () => {
+  const now = Date.now()
+  const { node } = await mount({ ...reviewTask, statusAt: now - 100, reviewedAt: now - 50, editedAt: now })
+  expect(node.querySelector('[title="Edited after the review"]')?.textContent).toBe('Edited')
+  expect(reviewAgainButton(node)).toBeDefined()
+})
+
+it('hides Review again while a review is running', async () => {
+  const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [{ ...attempt, state: 'reviewing' }] })
+  expect(reviewAgainButton(node)).toBeUndefined()
+})
+
+it('shows Review again when five minutes pass with no queued review', async () => {
+  vi.useFakeTimers()
+  try {
+    const { node } = await mount({ ...reviewTask, statusAt: Date.now() - 299_999 })
+    expect(reviewAgainButton(node)).toBeUndefined()
+    await act(async () => vi.advanceTimersByTime(1))
+    expect(reviewAgainButton(node)).toBeDefined()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('hides Review again when the task is awaiting its merge', async () => {
+  const { node } = await mount({ ...reviewTask, statusAt: Date.now() - 300_000, dispatchState: 'awaiting_merge', pr: 'https://github.com/acme/demo/pull/1' })
+  expect(reviewAgainButton(node)).toBeUndefined()
+})
+
+it.each([undefined, '', 'Owner assertion'])('shows failed merge output with task output %s', async mergeCheckOutput => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'other-computer', dispatchState: 'awaiting_merge',
+    mergeCheckOutput, mergeRequest: { state: 'blocked', reason: 'checks: Tests', mergeCheckOutput: 'Merger assertion' } }
+  const { node } = await mount(task)
+  const summary = [...node.querySelectorAll('summary')].find(item => item.textContent === 'Failed merge check output')
+  expect(summary).toBeDefined()
+  await act(async () => summary.click())
+  expect(summary.parentElement.open).toBe(true)
+  expect(summary.parentElement.querySelector('pre').textContent).toBe(mergeCheckOutput || 'Merger assertion')
+})
+
+
+it.each([undefined, 'builder'])('shows a pin and lets the person unpin it (%s)', async agentId => {
+  const task = { ...board[0], ownerNode: 'computer', ownerName: 'Studio', agentId, agentName: 'Builder', pin: { nodeId: 'computer', ...(agentId ? { agentId } : {}) } }
+  const { node, update } = await mount(task)
+  expect(node.textContent).toContain(agentId ? 'Pinned: this task stays with Builder on Studio.' : 'Pinned: this task stays on Studio.')
+  await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === 'Unpin').click())
+  expect(update).toHaveBeenCalledWith(task.id, { pin: false })
+})
+
+
+it('lists resolved conflict files first in the task changes', async () => {
+  const task = { ...board[0], status: 'Review', conflictFiles: ['src/resolved.ts'] }
+  const { node } = await mount(task)
+  window.perkos.tasks.diff = vi.fn(async () => ({
+    computer: { name: 'Owner' }, readAt: 0,
+    files: ['src/other.ts', 'src/resolved.ts'].map(path => ({ path, state: 'changed', diff: '' })),
+  }))
+  const changes = node.querySelector('[aria-label="Task changes"]')
+  expect(changes.firstElementChild.getAttribute('aria-label')).toBe('Resolved after a conflict with main')
+  expect(changes.firstElementChild.querySelector('li').textContent).toBe('src/resolved.ts')
+  await act(async () => [...changes.querySelectorAll('button')].find(button => button.textContent === 'Show the changes').click())
+  const files = changes.querySelector('[aria-label="Changed files"]')
+  expect([...files.querySelectorAll('button span')].map(file => file.textContent)).toEqual(['src/resolved.ts', 'src/other.ts'])
+  expect(files.firstElementChild.getAttribute('aria-pressed')).toBe('true')
+})

@@ -1,10 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { NODE_LOAD_INTERVAL_MS, type CoreEvent, type NodeLoad } from '../shared/contract'
-import type { Handler } from './api'
-import type {} from './core/node-load'
+import { NODE_LOAD_INTERVAL_MS, type CoreEvent, type NodeLoad } from '../../../shared/contract'
+import type { Handler } from '../../api'
+import type {} from '../../core/nodes'
+import type { NodeLoadSampler } from './sampler'
 
 /** One window's stream. Remote reads run independently so slow links cannot delay local samples. */
-export function nodeLoadEvents(ctx: Context, call: Handler, send: (event: CoreEvent) => void) {
+export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'read'>, call: Handler, send: (event: CoreEvent) => void) {
   let stop: (() => void) | undefined
   const watch: Handler = open => {
     if (open !== true) {
@@ -32,11 +33,12 @@ export function nodeLoadEvents(ctx: Context, call: Handler, send: (event: CoreEv
             reading.pending = load
             reading.at = load.latest.at
           }
+        // Silent: a computer that does not answer keeps its last load and is asked again on the next tick.
         }).catch(() => undefined).finally(() => { reading.reading = false })
       }
     }
     const timer = setInterval(() => {
-      const local = ctx.get('nodeLoad')?.read(localAt) ?? { latest: null, series: [] }
+      const local = sampler.read(localAt)
       localAt = local.latest?.at
       const connected = new Set(ctx.nodes.onlineIds())
       const linked: Record<string, NodeLoad> = Object.create(null)
@@ -50,7 +52,7 @@ export function nodeLoadEvents(ctx: Context, call: Handler, send: (event: CoreEv
       send({ type: 'nodes/load', local, linked })
       readLinks(connected)
     }, NODE_LOAD_INTERVAL_MS).unref()
-    stop = () => { active = false; clearInterval(timer) }
+    stop = ctx.effect(() => () => { active = false; clearInterval(timer) })
     readLinks(ctx.nodes.onlineIds())
   }
   return { watch, dispose: () => watch(false) }

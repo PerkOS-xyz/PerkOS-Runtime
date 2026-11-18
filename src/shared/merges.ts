@@ -3,17 +3,22 @@ import { manualMergeLine } from './review'
 
 type OwnerMergeTask = Pick<Task, 'dispatchState' | 'approvalBy' | 'ownerNode' | 'ownerName' | 'reviewNotice'>
 
-/** What to show while the selected merger defers to the reviewer-approved task's owner. */
-export function ownerMergeLine(project: Pick<Project, 'merger'>, task: OwnerMergeTask): string | undefined {
+type OwnerMergeProject = Pick<Project, 'merger'> & Partial<Pick<Project, 'review'>>
+
+/**
+ * What to show while the selected merger defers to the reviewer-approved task's owner. A merger that owns the task
+ * itself holds back too, in a project whose review is 'reviewer': the owner may be bringing the latest main into it.
+ */
+export function ownerMergeLine(project: OwnerMergeProject, task: OwnerMergeTask): string | undefined {
   if (!project.merger || task.dispatchState !== 'awaiting_merge' || task.approvalBy !== 'reviewer'
-    || task.ownerNode === undefined || task.ownerNode === project.merger.nodeId
+    || task.ownerNode === undefined || (task.ownerNode === project.merger.nodeId && project.review !== 'reviewer')
     || /^(Waiting for you|Needs a manual merge)/.test(task.reviewNotice ?? '')) return undefined
   if (task.reviewNotice === 'Merge stopped by the person.') return task.reviewNotice
   return `Merging on ${task.ownerName ?? 'the owner’s computer'}`
 }
 
 /** The merge card's state for a task, or undefined when the task has no card. */
-export function mergeCardState(project: Pick<Project, 'merger'>, task: Pick<Task, 'mergeRequest'> & OwnerMergeTask): string | undefined {
+export function mergeCardState(project: OwnerMergeProject, task: Pick<Task, 'mergeRequest'> & OwnerMergeTask): string | undefined {
   const request = task.mergeRequest
   if (!request || (!project.merger && !request.mergedBy) || (task.dispatchState !== 'awaiting_merge' && request.state !== 'merged')) return undefined
   return request.state === 'merged' || ownerMergeLine(project, task) === undefined ? request.state : undefined
@@ -23,9 +28,15 @@ export function mergeCardState(project: Pick<Project, 'merger'>, task: Pick<Task
  * The merges still open in a project, for the chat's tray: merged ones leave
  * it (Sparky says so in the chat), and those waiting for the person come first.
  */
-export function pendingMerges<T extends Pick<Task, 'mergeRequest'> & OwnerMergeTask>(project: Pick<Project, 'merger'>, tasks: readonly T[]): T[] {
+export function pendingMerges<T extends Pick<Task, 'mergeRequest'> & OwnerMergeTask>(project: OwnerMergeProject, tasks: readonly T[]): T[] {
   const rank = (state: string | undefined): number => state === 'ready' ? 0 : state === 'blocked' ? 1 : 2
   // A merge that needs the person on GitHub says so on its card instead.
   return tasks.filter(task => { const state = mergeCardState(project, task); return state !== undefined && state !== 'merged' && manualMergeLine(task) === undefined })
     .sort((a, b) => rank(mergeCardState(project, a)) - rank(mergeCardState(project, b)))
+}
+
+/** The owner may have its own check output. A shared merge can supply it for a task owned elsewhere. */
+export function mergeFailureOutput(task: Pick<Task, 'status' | 'mergeRequest' | 'mergeCheckOutput'>): string | undefined {
+  if (task.status !== 'Review' || task.mergeRequest?.state === 'merged') return undefined
+  return task.mergeCheckOutput || task.mergeRequest?.mergeCheckOutput || undefined
 }

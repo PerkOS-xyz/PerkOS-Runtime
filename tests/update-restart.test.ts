@@ -12,9 +12,11 @@ it('restarts dev detached with the same PATH and log output, without app.relaunc
   const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  const restarting = restartAfterUpdate(app, '/checkout', '/data', {
+  const stopServer = vi.fn(async () => { expect(app.exit).not.toHaveBeenCalled() })
+  const stopping = vi.fn()
+  const restarting = restartAfterUpdate(app, '/checkout', '/data', stopServer, {
     ELECTRON_RENDERER_URL: 'http://localhost:5173', PATH: '/custom/bin', ELECTRON_RUN_AS_NODE: '1',
-  })
+  }, stopping)
   expect(app.exit).not.toHaveBeenCalled()
   child.emit('spawn')
   await restarting
@@ -27,22 +29,32 @@ it('restarts dev detached with the same PATH and log output, without app.relaunc
   expect(child.unref).toHaveBeenCalledOnce()
   expect(app.relaunch).not.toHaveBeenCalled()
   expect(app.exit).toHaveBeenCalledOnce()
+  expect(stopping).toHaveBeenCalledBefore(stopServer)
+  expect(stopServer).toHaveBeenCalledBefore(app.exit)
 })
 
 it('keeps the app running when the dev launcher fails', async () => {
   const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  const restarting = restartAfterUpdate(app, '/checkout', '/data', { ELECTRON_RENDERER_URL: 'http://localhost:5173' })
+  const stopServer = vi.fn(async () => {})
+  const stopping = vi.fn()
+  const restarting = restartAfterUpdate(app, '/checkout', '/data', stopServer, { ELECTRON_RENDERER_URL: 'http://localhost:5173' }, stopping)
   child.emit('error', new Error('npm missing'))
   await expect(restarting).rejects.toThrow('npm missing')
   expect(app.exit).not.toHaveBeenCalled()
+  expect(stopServer).not.toHaveBeenCalled()
+  expect(stopping).not.toHaveBeenCalled()
   expect(closeSync).toHaveBeenCalledWith(42)
 })
 
 it('relaunches built runs once', async () => {
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  await restartAfterUpdate(app, '/checkout', '/data', {})
+  let stopped!: () => void
+  const restart = restartAfterUpdate(app, '/checkout', '/data', () => new Promise<void>(resolve => { stopped = resolve }), {})
+  expect(app.exit).not.toHaveBeenCalled()
+  stopped()
+  await restart
   expect(spawn).not.toHaveBeenCalled()
   expect(app.relaunch).toHaveBeenCalledOnce()
   expect(app.exit).toHaveBeenCalledOnce()

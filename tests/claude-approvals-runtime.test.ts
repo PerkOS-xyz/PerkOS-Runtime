@@ -55,7 +55,7 @@ function fakeClaude(): void {
   const script = join(dir, 'fake-claude.mjs')
   writeFileSync(script, FAKE_CLAUDE_SCRIPT)
   const file = join(bin, 'fake-claude')
-  writeFileSync(file, `#!/bin/sh\nexec node ${script} "$@"\n`)
+  writeFileSync(file, `#!/bin/sh\nexec node '${script.replaceAll("'", "'\\''")}' "$@"\n`)
   chmodSync(file, 0o755)
 }
 

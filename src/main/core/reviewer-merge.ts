@@ -1,6 +1,8 @@
 import { checkLine, type CheckTurn } from './check-line'
-import { REVIEW_DIFF_LIMIT, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { coverage } from '../../shared/review-coverage'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -9,8 +11,10 @@ import { join, matchesGlob } from 'node:path'
 import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { git, hostGithub } from './git'
+import { causeOf } from './health'
+import { redact } from './log'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished } from './proof'
+import { checkJournal, isSafeCheck, readChecks, runChecks, type CheckFinished, type CheckRetried } from './proof'
 import { isSafeSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
@@ -40,8 +44,75 @@ export async function reviewedTree(folder: string): Promise<string> {
   } finally { isolated.dispose(); await rm(temporary, { recursive: true, force: true }) }
 }
 
+/** Git numstat counts additions and deletions, with dashes for binary files. */
+export function countNumstat(stats: string): { lines: number; binary: boolean } {
+  let lines = 0
+  let binary = false
+  for (const line of stats.split('\n').filter(Boolean)) {
+    const [added, removed] = line.split('\t')
+    if (added === '-' || removed === '-') binary = true
+    else lines += Number(added) + Number(removed)
+  }
+  return { lines, binary }
+}
+
+export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
+
+async function defaultBranch(repo: string, github: typeof hostGithub): Promise<string> {
+  return JSON.parse(await github(['api', `repos/${repo}`])).default_branch
+}
+
+const remoteBranch = (name: string): string => `refs/remotes/origin/${name}`
+
+export async function fetchMergeBase(folder: string, repo: string, github: typeof hostGithub, signal: AbortSignal): Promise<string> {
+  const fetch = await git(folder, ['fetch', 'origin'], undefined, signal)
+  if (fetch.code !== 0) throw new Error('Could not fetch origin for the base checks')
+  const name = await defaultBranch(repo, github)
+  const head = await git(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
+  if (head.code !== 0) throw new Error('Could not read the default branch for the base checks')
+  return head.stdout.trim()
+}
+
+export async function recheckMergeBase(folder: string, base: string, labels: string[], turn: CheckTurn, currentProject: () => Project | undefined): Promise<boolean> {
+  const { signal, log, fields } = turn
+  return checkLine.run({ ...turn, kind: 'merge', whenIdle: true }, async ({ workers }) => {
+    const project = currentProject()
+    if (project?.folder !== folder) return false
+    const full = project.access === 'full'
+    const temporary = await mkdtemp(join(tmpdir(), 'perkos-base-recheck-'))
+    try {
+      const added = await git(folder, ['worktree', 'add', '--detach', temporary, base], undefined, signal)
+      if (added.code !== 0) throw new Error('Could not prepare the base check folder')
+      const checks = (await readChecks(temporary)).filter(check => labels.includes(check.label))
+      if (!labels.length || !labels.every(label => checks.some(check => check.label === label))) return false
+      const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
+      const setup = await runWorktreeSetup({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+      if (setup === 'skipped') return false
+      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, workers, signal, onFinished })
+      signal?.throwIfAborted()
+      return results.every(check => check.status === 'passed')
+    } finally {
+      try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
+      finally { await rm(temporary, { recursive: true, force: true }) }
+    }
+  })
+}
+
+export interface MergeAttempt {
+  attempt: number
+  head: string | null
+  durationMs: number
+  outcome: 'merged' | 'blocked' | 'stopped' | 'already_merged'
+  reason: string | null
+  permanent: boolean
+  retryAt: number | null
+}
+
 export interface MergeOptions {
+  attemptFinished?: (result: MergeAttempt) => void
   checkTurn?: CheckTurn
+  /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
+  idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
   runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
   waitingToRetry?: (notice: string) => void
@@ -50,9 +121,20 @@ export interface MergeOptions {
   /** The most tries of one merge, the first included. */
   attempts?: number
   /** The checks that failed on the merged tree, with what they printed. */
-  failed?: (checks: TaskProof[]) => void
+  failed?: (checks: { check: TaskProof; output?: string | undefined; files?: Parameters<CheckFinished>[3] }[]) => void
+  /** The failed checks were reproduced on the base commit. */
+  failedWithout?: (failure: Omit<NonNullable<Task['checksWithout']>, 'at' | 'since'>) => void
+  /** Failed test files ran without the rest of the suite. */
+  filesRetried?: CheckRetried
   /** A try gave way to another: why, and which try it was. */
   retried?: (reason: string, attempt: number) => void
+}
+
+/** What a reviewer-approved task says while its owner brings the latest main into it. */
+export const CATCH_UP_NOTICE = 'Bringing the latest main into it: it conflicts with main.'
+function errorLine(output: string): string | undefined {
+  return output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').map(line => line.trim())
+    .find(line => !line.startsWith('>') && /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line))
 }
 
 class UntouchedMergeFailures extends Error {}
@@ -88,19 +170,44 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   }))
   const limit = options.attempts ?? 3
   let checksTried = false
-  let untouchedRetried = false
+  let untouchedRetried = options.idle === true
+  // A retry of the merged tree can reuse the comparison against the same base and checks.
+  const compared = new Set<string>()
   for (let attempt = 1; ; attempt++) {
+    let startedAt = performance.now()
+    let head = acceptedHead ?? task.approvedHead ?? null
+    const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
+      options.attemptFinished?.({
+        attempt, head, durationMs: Math.round(performance.now() - startedAt), outcome, reason,
+        permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE,
+        retryAt: retryMs === undefined ? null : Date.now() + retryMs,
+      })
+    }
+    let notice: string
     try {
-      const run = () => mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, untouchedRetried)
-      return await (options.runAttempt ? options.runAttempt(run) : run())
+      const run = () => {
+        startedAt = performance.now()
+        return mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, untouchedRetried, compared, observed => { head = observed })
+      }
+      notice = await (options.runAttempt ? options.runAttempt(run) : run())
     } catch (error) {
-      if (signal?.aborted) return 'Merge stopped by the person.'
+      if (signal?.aborted) {
+        finished('stopped', 'Merge stopped by the person.')
+        return 'Merge stopped by the person.'
+      }
       const reason = error instanceof Error ? error.message : String(error)
       if (error instanceof UntouchedMergeFailures) {
-        if (!stillApproved()) return 'Waiting for you: task or project changed during checks'
-        if (untouchedRetried || attempt >= limit) return reason
+        if (!stillApproved()) {
+          finished('blocked', 'task or project changed during checks')
+          return 'Waiting for you: task or project changed during checks'
+        }
+        if (untouchedRetried || attempt >= limit) {
+          finished('blocked', reason)
+          return reason
+        }
         untouchedRetried = true
         checksTried = true
+        finished('blocked', reason, 10 * 60_000)
         options.waitingToRetry?.(`${reason}. Retrying in 10 minutes.`)
         options.retried?.(reason, attempt)
         await pause(10 * 60_000)
@@ -110,19 +217,27 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       }
       const passing = PASSING.find(each => each.match.test(reason))
       if (passing === undefined || attempt >= limit || (passing.once === true && checksTried)) {
-        return reason.startsWith('Needs a manual merge on GitHub:') ? reason : `Waiting for you: ${reason}`
+        finished('blocked', reason)
+        return reason.startsWith('Needs a manual merge on GitHub:') || reason === CATCH_UP_NOTICE ? reason : `Waiting for you: ${reason}`
       }
       if (passing.once === true) checksTried = true
+      finished('blocked', reason, passing.pauseMs)
       options.retried?.(reason, attempt)
       if (passing.pauseMs > 0) await pause(passing.pauseMs)
+      if (signal?.aborted) return 'Merge stopped by the person.'
+      continue
     }
+    finished(notice === 'Already merged' ? 'already_merged' : 'merged', null)
+    return notice
   }
 }
 
-/** One try of the merge: it throws the gate that stopped it. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean): Promise<string> {
+/** One try of the merge, including any comparison against the base. */
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, observedHead: (head: string) => void): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
+  // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
+  const conflict = (reason: string): never => acceptedHead ? manual(reason) : wait(CATCH_UP_NOTICE)
   const signal = options.checkTurn?.signal
   const runGit = async (cwd: string, args: string[]) => {
     signal?.throwIfAborted()
@@ -136,6 +251,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     return result.stdout.trim()
   }
   let temporary: string | undefined
+  let baseWorktree: string | undefined
   try {
     options.checkTurn?.signal?.throwIfAborted()
     if (!acceptedHead && task.ownerNode !== nodeId) wait('only the owner computer may merge')
@@ -147,17 +263,18 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const repo = task.pushRepo!
     const pr = JSON.parse(await github(['api', `repos/${repo}/pulls/${task.pr!.split('/').pop()}`]))
     if (pr.number !== Number(task.pr!.split('/').pop()) || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    observedHead(pr.head.sha)
     if (pr.state === 'closed' && pr.merged === true) return 'Already merged'
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
-    if (pr.mergeable === false) manual('the pull request has conflicts with the default branch')
+    if (pr.mergeable === false) conflict('the pull request has conflicts with the default branch')
     if (acceptedHead && pr.mergeable !== true) wait('GitHub is still checking whether the pull request can merge')
     if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
-    const baseName = JSON.parse(await github(['api', `repos/${repo}`])).default_branch as string
+    const baseName = await defaultBranch(repo, github)
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
-    const base = await command(['rev-parse', `refs/remotes/origin/${baseName}`])
+    const base = await command(['rev-parse', remoteBranch(baseName)])
     const head = await command(['rev-parse', 'HEAD'])
     if (head !== pr.head.sha) wait('pull request head changed')
     const headTree = await command(['rev-parse', head + '^{tree}'])
@@ -165,21 +282,32 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const ancestor = await command(['merge-base', base, head])
     const reviewDiff = await runGit(folder, ['diff', ancestor, head])
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
-    // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
-    const requested = review.diffLimit
-    const diffLimit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= REVIEW_MERGE_DIFF_CAP
-      ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
-    if (!acceptedHead && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
+    const mergeMaxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
+    const diffLength = diffCharacters(reviewDiff.stdout)
+    if (!acceptedHead) {
+      const evidence = coverage(review)
+      if (evidence === 'legacy') {
+        // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
+        const requested = review.diffLimit
+        const reviewerBudget = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= MAX_MERGE_MAX_DIFF
+          ? requested : REVIEW_DIFF_LIMIT
+        if (diffLength > reviewerBudget) wait('diff too large for the reviewer')
+      } else if (evidence === 'unproved') {
+        wait(`the reviewer did not confirm reading the whole diff (${review.read?.chars ?? 0} of ${review.covers?.chars ?? 0} characters)`)
+      } else if (review.covers) {
+        const covered = review.covers.chars
+        if (diffLength > covered + Math.max(2_000, covered * 0.02)) {
+          wait(`the change is larger than what the reviewer read (${diffLength} of ${covered} characters)`)
+        }
+      }
+    }
+    if (!acceptedHead && diffLength > mergeMaxDiff) wait(`the diff has ${diffLength} characters, over the ${mergeMaxDiff}-character limit for automatic merge`)
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
     const stats = await command(['diff', '--numstat', ancestor, head])
-    let lines = 0
-    for (const line of stats.split('\n').filter(Boolean)) {
-      const [added, removed] = line.split('\t')
-      if (added === '-' || removed === '-') manual('the size of a binary change cannot be counted')
-      lines += Number(added) + Number(removed)
-    }
-    if (lines > (project.mergeMaxLines ?? 600)) manual(`${lines} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
+    const { lines, binary } = countNumstat(stats)
+    if (binary) manual('the size of a binary change cannot be counted')
+    if (lines > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES)) manual(`${lines} changed lines, over the ${project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES}-line limit`)
     const diff = await command(['diff', '--unified=0', ancestor, head])
     if (looksSecret(diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1)).join('\n'))) wait('secret scan: added lines contain a possible secret')
     const checksToRun = await readChecks(folder, undefined, async name => {
@@ -209,33 +337,71 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
       await command(['worktree', 'add', '--detach', temporary, base])
       const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
-      if (merged.code !== 0) manual('conflicts with the default branch')
+      if (merged.code !== 0) conflict('conflicts with the default branch')
       const tree = await command(['write-tree'], temporary)
       const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-      const failures = new Map<TaskProof, Parameters<CheckFinished>[3]>()
-      const checks = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge', whenIdle }, async ({ workers }) => {
+      const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3] }>()
+      const blocked = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge', whenIdle }, async ({ workers }) => {
         if (!stillApproved()) wait('task or project changed during checks')
         const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
         if (setup === 'skipped') wait('checks: dependency setup needs permission')
-        return runChecks({
+        const checks = await runChecks({
           folder: temporary!, base, checks: checksToRun, full, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
+          ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
           onFinished: (check, duration, output, files) => {
             onFinished(check, duration, output, files)
-            if (check.status === 'failed') failures.set(check, files)
+            if (check.status === 'failed') failures.set(check, { output, files })
           },
         })
-      })
-      options.checkTurn?.signal?.throwIfAborted()
-      const failed = checks.filter(check => check.status !== 'passed')
-      if (failed.length > 0) {
-        options.failed?.(failed)
-        const details = failed.map(check => failures.get(check))
-        if (details.every(files => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
-          const names = new Set(details.flatMap(files => files?.untouched ?? []))
+        signal?.throwIfAborted()
+        const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
+        if (failed.length === 0) return undefined
+        options.failed?.(failed.map(({ index: _index, ...failure }) => failure))
+        const labels = failed.map(({ check }) => check.label)
+        if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
+          const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))
           throw new UntouchedMergeFailures(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
         }
-        wait(`checks: ${failed.map(check => check.label).join(', ')}`)
-      }
+        const failedCommands = failed.map(({ index }) => checksToRun[index]!)
+        const comparison = JSON.stringify([base, failedCommands])
+        if (!compared.has(comparison) && failed.every(({ check, files }) => check.status === 'failed' && !files?.own.length)) {
+          if (!stillApproved()) wait('task or project changed during checks')
+          baseWorktree = await mkdtemp(join(tmpdir(), 'perkos-merge-base-'))
+          await command(['worktree', 'add', '--detach', baseWorktree, base])
+          const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
+          if (setup !== 'skipped') {
+            let currentError: string | undefined
+            let firstError: string | undefined
+            let firstOutput: string | undefined
+            const baseline = await runChecks({
+              folder: baseWorktree, base, checks: failedCommands, full,
+              retryUntouchedInPlace: false, workers, signal,
+              onLine: line => { currentError ??= errorLine(line) },
+              onFinished: (check, _duration, raw) => {
+                if (check.status === 'failed') {
+                  firstError ??= currentError ?? errorLine(raw ?? '')
+                  firstOutput ??= raw?.split('\n').map(line => line.trim()).find(Boolean)
+                }
+                currentError = undefined
+              },
+            })
+            signal?.throwIfAborted()
+            if (!stillApproved()) wait('task or project changed during checks')
+            compared.add(comparison)
+            if (baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
+              const line = firstError ?? firstOutput ?? 'No check output'
+              const diagnostic = redact(line) === '[redacted]' ? '[redacted]' : line
+              const summary = diagnostic.slice(0, 160)
+              const key = createHash('sha256').update(JSON.stringify([[...labels].sort(), causeOf(diagnostic)])).digest('hex').slice(0, 16)
+              options.failedWithout?.({ checks: labels, firstError: summary, base, key })
+              return `${CHECKS_WITHOUT_CHANGE} ${labels.join(', ')}: ${summary}`
+            }
+          }
+        }
+        return wait(`checks: ${labels.join(', ')}`)
+      })
+      signal?.throwIfAborted()
+      if (blocked !== undefined) return blocked
       if ((await runGit(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
     }
     // Never merge a different head, or knowingly merge against a newer base.
@@ -249,9 +415,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (result.merged !== true) wait('GitHub refused the merge')
     return `Merged by PerkOS Runtime after ${review.agentName}'s review`
   } finally {
-    if (temporary) {
-      await git(folder, ['worktree', 'remove', '--force', temporary])
-      await rm(temporary, { recursive: true, force: true })
-    }
+    await Promise.all([temporary, baseWorktree].map(async path => {
+      if (path === undefined) return
+      try { await git(folder, ['worktree', 'remove', '--force', path]) }
+      finally { await rm(path, { recursive: true, force: true }) }
+    }))
   }
 }

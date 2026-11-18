@@ -15,10 +15,11 @@
  * person decides. A later write that saw the current value settles it.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Transaction } from './db'
+import { dbSubject, type Transaction } from './db'
 import type {} from './nodes'
+import { timed } from './perf'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -154,12 +155,21 @@ export function cleanVector(value: unknown): Vector {
 
 /** The log of one node, over its database. */
 export class OpLog {
+  private readonly recordedAt: boolean
+  private readonly insertOp: StatementSync
   constructor(
     private readonly database: DatabaseSync,
     /** This node's id. */
     readonly node: string,
     private readonly transaction: Transaction,
-  ) {}
+  ) {
+    const { user_version } = database.prepare('PRAGMA user_version').get() as { user_version: number }
+    this.recordedAt = user_version >= 4
+    const extraColumn = this.recordedAt ? ', recorded_at' : ''
+    const extraValue = this.recordedAt ? ', ?' : ''
+    this.insertOp = database.prepare(`INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at${extraColumn})
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${extraValue})`)
+  }
 
   private seen(scope: string, node: string): number {
     const row = this.database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?').get(scope, node) as { seq: number } | undefined
@@ -177,8 +187,8 @@ export class OpLog {
   }
 
   private record(op: Op, value: string): void {
-    this.database.prepare('INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at)
+    const at = this.recordedAt ? [new Date().toISOString()] : []
+    this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
     this.database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
       .run(op.scope, op.node, op.seq)
   }
@@ -222,9 +232,11 @@ export class OpLog {
         seq += 1
         lamport += 1
         const op: Op = { id: randomUUID(), scope, node: this.node, seq, lamport, entity, entityId, field, value: JSON.parse(value) as unknown, base: now?.op ?? null, at: new Date().toISOString() }
-        this.record(op, value)
-        this.show(op, value)
-        this.settle(op)
+        timed(`db.write.${dbSubject(op.entity, op.field)}`, () => {
+          this.record(op, value)
+          this.show(op, value)
+          this.settle(op)
+        }, { thresholdMs: 100 })
         ops.push(op)
       }
       return ops
@@ -258,8 +270,9 @@ export class OpLog {
 
   /** @returns the scope an entity lives in and its fields, or undefined when nothing was ever written. */
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
-    const row = this.database.prepare('SELECT scope FROM state WHERE entity = ? AND entity_id = ? LIMIT 1').get(entity, entityId) as { scope: string } | undefined
-    if (row === undefined) return undefined
+    const rows = this.database.prepare('SELECT DISTINCT scope FROM state WHERE entity = ? AND entity_id = ? LIMIT 2').all(entity, entityId) as Array<{ scope: string }>
+    if (rows.length !== 1) return undefined
+    const row = rows[0]!
     const fields = this.get(row.scope, entity, entityId)
     return fields === undefined ? undefined : { scope: row.scope, fields }
   }
@@ -373,6 +386,7 @@ export class OpLog {
     }
     report.refused += Math.max(0, incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
+    const baseScope = this.database.prepare('SELECT scope FROM ops WHERE id = ?')
     this.transaction(() => {
       for (const { op, json } of parsed) {
         if (this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.id) !== undefined) {
@@ -390,35 +404,42 @@ export class OpLog {
           report.refused += 1
           continue
         }
+        const base = op.base === null ? undefined : baseScope.get(op.base) as { scope: string } | undefined
+        if (base !== undefined && base.scope !== scope) {
+          report.refused += 1
+          continue
+        }
         // An earlier change from the same node, or the change this one replaced, has not arrived yet.
-        if (op.seq > seen + 1 || (op.base !== null && this.database.prepare('SELECT 1 FROM ops WHERE id = ?').get(op.base) === undefined)) {
+        if (op.seq > seen + 1 || (op.base !== null && base === undefined)) {
           report.waiting += 1
           continue
         }
-        this.record(op, json)
-        report.applied += 1
-        if (op.entity === ROLLBACK_GAP) continue
-        touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
-        const now = this.current(scope, op.entity, op.entityId, op.field)
-        if (now === undefined || op.base === now.op) {
-          this.show(op, json)
-          if (now !== undefined) this.settle(op)
-          continue
-        }
-        // Made without seeing the value shown here: keep both, and show the same one every node shows.
-        const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
-        // A matching value or a status timestamp needs no separate conflict decision.
-        if (json === now.value || (op.entity === 'task' && op.field === 'statusAt')) {
+        timed(`db.write.${dbSubject(op.entity, op.field)}`, () => {
+          this.record(op, json)
+          report.applied += 1
+          if (op.entity === ROLLBACK_GAP) return
+          touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
+          const now = this.current(scope, op.entity, op.entityId, op.field)
+          if (now === undefined || op.base === now.op) {
+            this.show(op, json)
+            if (now !== undefined) this.settle(op)
+            return
+          }
+          // Made without seeing the value shown here: keep both, and show the same one every node shows.
+          const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
+          // A matching value or a status timestamp needs no separate conflict decision.
+          if (json === now.value || (op.entity === 'task' && op.field === 'statusAt')) {
+            if (wins) this.show(op, json)
+            return
+          }
+          const kept = wins ? { op: op.id, value: json } : { op: now.op, value: now.value }
+          const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
+          const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)
+          this.database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, scope, op.entity, op.entityId, op.field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
+          report.conflicts += 1
           if (wins) this.show(op, json)
-          continue
-        }
-        const kept = wins ? { op: op.id, value: json } : { op: now.op, value: now.value }
-        const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
-        const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)
-        this.database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, scope, op.entity, op.entityId, op.field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
-        report.conflicts += 1
-        if (wins) this.show(op, json)
+        }, { thresholdMs: 100 })
       }
     })
     return report
@@ -435,10 +456,10 @@ export class OpLog {
         if (stored.get(op.id) !== undefined) continue
         // Peers still need contiguous sequences. The original id also satisfies
         // references from changes that were based on the missing record.
-        this.record({
+        timed(`db.write.${ROLLBACK_GAP}`, () => this.record({
           ...op, node: this.node, entity: ROLLBACK_GAP, entityId: recovery,
           field: 'lost', value: null, base: null,
-        }, 'null')
+        }, 'null'), { thresholdMs: 100 })
         lost += 1
       }
       return lost
@@ -535,7 +556,13 @@ export class Oplog extends Service {
 
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
-    const ops = this.log.write(scope, entity, entityId, fields)
+    const write = () => this.log.write(scope, entity, entityId, fields)
+    const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
+    const boardEntity = entity === 'task' || entity === 'project' || entity === 'cycle' || entity === 'review' || entity === 'merge-request'
+    const taskCode = typeof fields['code'] === 'string' && entity === 'task' ? fields['code'] : undefined
+    const ops = projectId && boardEntity
+      ? timed(entity === 'task' ? 'task.write' : 'board.write', write, { projectId, taskCode, thresholdMs: 100 })
+      : write()
     if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field }) => ({ entity, entityId, field })))
     return ops
   }

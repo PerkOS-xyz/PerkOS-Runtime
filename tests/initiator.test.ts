@@ -5,6 +5,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type ApiHost, createApi, type Handler } from '../src/main/api'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -51,7 +53,7 @@ async function call(host: ApiHost, name: string, ...args: unknown[]): Promise<un
 }
 
 /** The journal's lines for the steps of one task, as `event by`. */
-const steps = (task: Task): string[] => ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' }).map(entry => `${entry.event} ${String(entry.by)}`)
+const steps = async (task: Task): Promise<string[]> => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' })).entries.reverse().map(entry => `${entry.event} ${String(entry.by)}`)
 
 const inReview = async (task: Task): Promise<void> => {
   await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
@@ -125,13 +127,13 @@ it.each([
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
-  const data = (event: string) => ctx.log.query({ taskCode: task.code, eventPrefix: event })[0]?.data
+  const data = async (event: string) => (await ctx.log.query({ taskCode: task.code, eventPrefix: event })).entries.reverse()[0]?.data
   const reason = unavailable ? 'Runtime is unavailable.' : fail ? 'Runtime exited before output.' : null
-  await expect.poll(() => data('task.run_finished')).toEqual({
+  await expect.poll(async () => (await data('task.run_finished'))).toEqual({
     runtime, model: expected, ...(source ? { modelSource: source } : {}), ...(cliVersion ? { cliVersion } : {}),
     durationMs: expect.any(Number), reason,
   })
-  expect(data('task.started')).toEqual({
+  expect((await data('task.started'))).toEqual({
     runtime, model: sent || catalog, ...(cliVersion ? { cliVersion } : {}),
     ...(sent ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
   })
@@ -152,11 +154,11 @@ it('keeps who set each step of a task going: the window, a paired device, a link
   await call(windowHost, 'tasks.approve', task.id)
 
   expect(ctx.projects.task(task.id)?.status).toBe('Done')
-  for (const entry of ctx.log.query({ eventPrefix: 'task.run_finished' })) {
+  for (const entry of (await ctx.log.query({ eventPrefix: 'task.run_finished' })).entries.reverse()) {
     expect(entry.data).toMatchObject({ durationMs: expect.any(Number) })
     expect((entry.data as { durationMs: number }).durationMs).toBeGreaterThanOrEqual(0)
   }
-  expect(steps(task)).toEqual([
+  expect((await steps(task))).toEqual([
     'task.created person:window',
     'task.started person:Kitchen tablet',
     `task.finished agent:${cook.id}`,
@@ -181,7 +183,7 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
   await call(windowHost, 'tasks.stop', task.id)
   await expect.poll(() => ctx.work.states().length).toBe(0)
-  expect(steps(task)).toEqual(['task.created null', 'task.started sparky', 'task.stopped person:window', 'task.run_finished sparky'])
+  expect((await steps(task))).toEqual(['task.created null', 'task.started sparky', 'task.stopped person:window', 'task.run_finished sparky'])
 
   expect(ctx.projects.task(task.id)?.createdBy).toBeUndefined()
   expect(ctx.projects.task(task.id)?.startedBy).toBe('sparky')
@@ -192,7 +194,7 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await inReview(task)
   ctx.work.sendBack(task.id, 'Add the prices.', 'reviewer')
   await inReview(task)
-  expect(steps(task).slice(4)).toEqual([
+  expect((await steps(task)).slice(4)).toEqual([
     'task.started null',
     `task.finished agent:${cook.id}`,
     'task.run_finished null',
@@ -208,14 +210,14 @@ it('keeps who set each step of a merge and of a review going', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
   const self = ctx.nodes.self()
-  const lines = (prefix: string): string[] => ctx.log.query({ taskCode: task.code, eventPrefix: prefix }).map(entry => `${entry.event} ${String(entry.by)}`)
+  const lines = async (prefix: string): Promise<string[]> => (await ctx.log.query({ taskCode: task.code, eventPrefix: prefix })).entries.reverse().map(entry => `${entry.event} ${String(entry.by)}`)
 
   ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: cook.id, name: 'Cook' })
   const card = { id: 'merge-1', head: 'head', pr: 'https://github.com/cafe/site/pull/1', summary: '', reason: '' }
   ctx.projects.recordMerge(task, { ...card, state: 'ready' }, { kind: 'sparky' })
   ctx.projects.recordMerge(task, { ...card, state: 'merging' }, { kind: 'person' })
   ctx.projects.recordMerge(task, { ...card, state: 'merged' }, { kind: 'person' })
-  expect(lines('merge.')).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person:window', 'merge.merged person:window'])
+  expect((await lines('merge.'))).toEqual(['merge.prepared sparky', 'merge.ready sparky', 'merge.merging person:window', 'merge.merged person:window'])
 
   ctx.projects.record(task.id, { status: 'Review', result: 'The menu is written.', reviewAttempt: 'review-1' })
   const record = { id: 'review-1', projectId: project.id, taskId: task.id, round: 1, agentId: cook.id, agentName: 'Cook', nodeId: self.id, nodeName: self.name, source: 'head', prompt: 'Review', createdAt: Date.now(), state: 'queued' as const, note: '' }
@@ -223,8 +225,8 @@ it('keeps who set each step of a merge and of a review going', async () => {
   ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now() }, { kind: 'reviewer' })
   // The person stops the review from a paired device. What the app then records on its own names nobody.
   await call(tablet, 'tasks.stop', task.id)
-  expect(lines('review.').slice(0, 3)).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet'])
-  expect(lines('review.').slice(3).every(line => line.endsWith(' null'))).toBe(true)
+  expect((await lines('review.')).slice(0, 3)).toEqual(['review.queued null', 'review.started reviewer', 'review.stopped person:Kitchen tablet'])
+  expect((await lines('review.')).slice(3).every(line => line.endsWith(' null'))).toBe(true)
 })
 
 it('knows a paired device by the name it was paired with, and a linked computer by its node', async () => {
@@ -251,8 +253,8 @@ it('knows a paired device by the name it was paired with, and a linked computer 
       if (made === undefined) throw new Error('The task was not made.')
       return made
     }
-    expect(steps(await add({ name: 'Kitchen tablet' }, 'Write the menu'))).toEqual(['task.created person:Kitchen tablet'])
-    expect(steps(await add({ name: 'Studio', node: { id: 'node-studio' } }, 'Print the menu'))).toEqual(['task.created computer:node-studio'])
+    expect((await steps(await add({ name: 'Kitchen tablet' }, 'Write the menu')))).toEqual(['task.created person:Kitchen tablet'])
+    expect((await steps(await add({ name: 'Studio', node: { id: 'node-studio' } }, 'Print the menu')))).toEqual(['task.created computer:node-studio'])
   } finally {
     await access.stop()
   }
@@ -266,17 +268,17 @@ it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but n
   ctx.projects.record(approved.id, { status: 'Review' })
   ctx.projects.record(manual.id, { status: 'Review' })
   await call(windowHost, 'tasks.update', manual.id, { status: 'Done' })
-  expect(steps(manual).slice(-1)).toEqual(['task.done person:window'])
-  expect(steps(manual).some(line => line.startsWith('task.approved'))).toBe(false)
-  expect(ctx.health.report().day?.approved).toBe(0)
+  expect((await steps(manual)).slice(-1)).toEqual(['task.done person:window'])
+  expect((await steps(manual)).some(line => line.startsWith('task.approved'))).toBe(false)
+  expect((await ctx.health.report()).day?.approved).toBe(0)
 
   if (kind === 'person') await call(windowHost, 'tasks.approve', approved.id)
   else await ctx.work.approve(approved.id, false, { kind })
   const actor = kind === 'person' ? 'person:window' : kind
   expect(ctx.projects.task(approved.id)?.status).toBe('Done')
-  expect(steps(approved).slice(-2)).toEqual([`task.approved ${actor}`, `task.done ${actor}`])
-  expect(steps(approved).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
-  expect(ctx.health.report().day?.approved).toBe(1)
+  expect((await steps(approved)).slice(-2)).toEqual([`task.approved ${actor}`, `task.done ${actor}`])
+  expect((await steps(approved)).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
+  expect((await ctx.health.report()).day?.approved).toBe(1)
 })
 
 it('leaves a folder-less task open when a reviewer approves it', async () => {
@@ -286,8 +288,50 @@ it('leaves a folder-less task open when a reviewer approves it', async () => {
   ctx.projects.record(task.id, { status: 'Review' })
   await ctx.work.approve(task.id, true)
   expect(ctx.projects.task(task.id)?.status).toBe('Review')
-  expect(steps(task).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
-  expect(ctx.health.report().day?.approved).toBe(0)
+  expect((await steps(task)).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
+  expect((await ctx.health.report()).day?.approved).toBe(0)
+})
+
+it('resolves repeated codes and waits only within the coordinator’s project', async () => {
+  const host: ApiHost = { ...tablet, scope: 'coordinate' }
+  const api = createApi(ctx, host)
+  const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
+  try {
+    const orgId = ctx.orgs.active()
+    const projects = ['Cafe', 'Bakery'].map(name => ctx.projects.create({ orgId, name }))
+    const boards = projects.map(project => Array.from({ length: 5 }, (_, index) => ctx.projects.createTask({
+      projectId: project.id, name: `${project.name} ${index}`, prompt: project.name, acceptance: `Check ${project.name}`,
+    })))
+    const first = boards[0]![4]!
+    const second = boards[1]![4]!
+    const parent = boards[0]![3]!
+    const foreignParent = boards[1]![3]!
+    expect(first.code).toBe('TASK-5')
+    expect(second.code).toBe(first.code)
+
+    const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+    const draft = { project: first.projectId, name: 'Later', prompt: 'Continue', agent: cook.id, computer: ctx.nodes.self().id }
+    const made = await callTool(client, 'task_create', { ...draft, waits: ['TASK-5'] }) as { id: string }
+    expect(ctx.projects.task(made.id)?.parents).toEqual([first.id])
+    await expect(callTool(client, 'task_create', { ...draft, waits: [second.id] })).rejects.toThrow(/not found in this project/)
+
+    await callTool(client, 'task_update', {
+      project: first.projectId, task: 'TASK-5', name: 'Updated cafe', prompt: 'New cafe text', acceptance: 'New cafe check', waits: ['TASK-4'],
+    })
+    expect(ctx.projects.task(first.id)).toMatchObject({ name: 'Updated cafe', prompt: 'New cafe text', acceptance: 'New cafe check', parents: [parent.id] })
+    expect(ctx.projects.task(second.id)).toEqual(second)
+
+    await expect(callTool(client, 'task_update', { project: first.projectId, task: second.id, prompt: 'Foreign edit' })).rejects.toThrow(/not found in this project/)
+    await expect(callTool(client, 'task_update', { project: first.projectId, task: first.id, waits: [foreignParent.id] })).rejects.toThrow(/not found in this project/)
+    const warnings = (await ctx.log.query({ level: 'warn', eventPrefix: 'task.code_repeated' })).entries
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]?.msg).toContain(first.projectId)
+    expect(warnings[0]?.msg).toContain(second.projectId)
+
+    ctx.projects.removeTask(second.id)
+    await expect(callTool(client, 'task_update', { project: second.projectId, task: 'TASK-5', prompt: 'Deleted edit' })).rejects.toThrow(/not found in this project/)
+    expect(ctx.projects.task(first.id)?.prompt).toBe('New cafe text')
+  } finally { api.dispose() }
 })
 
 it.each([false, true])('lets a coordinator run tasks and keeps its identity (linked: %s)', async linked => {
@@ -323,9 +367,9 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   await call(host, 'tasks.sendBack', task.id, 'Add prices')
   await inReview(task)
   expect(ctx.projects.task(task.id)).toMatchObject({ name: 'New menu', createdBy: actor, startedBy: actor })
-  expect(steps(task)).toContain('task.created ' + actor)
-  expect(steps(task)).toContain('task.stopped ' + actor)
-  expect(steps(task)).toContain('task.sent_back ' + actor)
+  expect((await steps(task))).toContain('task.created ' + actor)
+  expect((await steps(task))).toContain('task.stopped ' + actor)
+  expect((await steps(task))).toContain('task.sent_back ' + actor)
   for (const method of ['tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve']) {
     await expect(call(host, method, task.id, 'request', true)).rejects.toThrow('A coordinator cannot approve: the person approves.')
   }
@@ -336,7 +380,7 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
 const approvalCalls = [
   { method: 'chats.answer', rest: [true], spy: () => vi.spyOn(ctx.chats, 'answer') },
   { method: 'projects.setReview', rest: ['reviewer'], spy: () => vi.spyOn(ctx.projects, 'setReview') },
-  { method: 'projects.setMergePolicy', rest: [[], 10_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
+  { method: 'projects.setMergePolicy', rest: [[], 1_000], spy: () => vi.spyOn(ctx.projects, 'setMergePolicy') },
 ]
 
 it.each(approvalCalls)('refuses a paired coordinator calling $method', async ({ method, rest, spy }) => {
@@ -376,7 +420,16 @@ it.each(approvalCalls)('refuses coordinator nodes.call forwarding for $method', 
   }
 })
 
-it.each(approvalCalls)('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
+it('allows merge policy edits in the window and refuses a paired device sending paths and lines', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge policy', goal: '' })
+  await expect(call(tablet, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).rejects.toThrow('on the computer itself')
+  expect(ctx.projects.project(project.id)?.mergeMaxLines).toBe(600)
+  await expect(call(windowHost, 'projects.setMergePolicy', project.id, ['private/**'], 1500)).resolves.toMatchObject({
+    mergeSensitivePaths: ['private/**'], mergeMaxLines: 1500,
+  })
+})
+
+it.each(approvalCalls.filter(({ method }) => method !== 'projects.setMergePolicy'))('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approvals', goal: '' })
   const target = spy()
   try {
@@ -423,7 +476,7 @@ it.each([false, true])('allows coordination reads, acknowledgments, drop-wait an
   expect(ctx.coordinator.messages(project.id).find(message => message.id === review)).toMatchObject({ ok: true, answer: expect.stringContaining('reviewing') })
   expect(ctx.oplog.get(`project:${project.id}`, 'coordination', review)?.['carry']).toBe(true)
   expect(ctx.projects.task(task.id)?.status).toBe('Review')
-  expect(steps(task).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
+  expect((await steps(task)).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
 })
 
 it('carries a coordinator statement to a linked computer without widening its rights', async () => {
@@ -436,7 +489,7 @@ it('carries a coordinator statement to a linked computer without widening its ri
   try {
     const task = await call(host, 'nodes.call', 'node-studio', 'tasks.create', [{ projectId: project.id, name: 'Menu' }]) as Task
     expect(task.createdBy).toBe('computer:node-studio/coordinator:Helper')
-    expect(steps(task)).toEqual(['task.created computer:node-studio/coordinator:Helper'])
+    expect((await steps(task))).toEqual(['task.created computer:node-studio/coordinator:Helper'])
     ctx.projects.updateTask(task.id, { status: 'Review' })
     await expect(call(host, 'nodes.call', 'node-studio', 'tasks.update', [task.id, { status: 'Done' }])).rejects.toThrow("A coordinator cannot change a task's column: start, stop or send it back instead.")
     expect(ctx.projects.task(task.id)?.status).toBe('Review')
@@ -462,7 +515,7 @@ it('journals the applied high effort beside the runtime-reported model', async (
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
-  await expect.poll(() => ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })[0]?.data)
+  await expect.poll(async () => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })).entries.at(-1)?.data)
     .toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })

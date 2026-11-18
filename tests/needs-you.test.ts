@@ -12,10 +12,25 @@ const question = (id: string, patch: Partial<CoordinationMessage> = {}): Coordin
 const merge = (state: string, reason?: string) => ({ state, reason }) as NonNullable<Task['mergeRequest']>
 const review = (patch: Partial<TaskReview>): TaskReview => ({ id: 'r', round: 1, ...patch }) as TaskReview
 
+it('lists a retryable task once the project spends its daily repairs', () => {
+  const stopped = task('stopped', { reviewNotice: 'Reviewer timed out.' })
+  const now = Date.now()
+  const recent = Array<number>(10).fill(now)
+  const earlier = now - 25 * 60 * 60_000
+  const repaired = (id: string, times: number[]) => task(id, {
+    status: 'Done', repair: { version: 'v', count: 1, done: [], times, note: '' },
+  })
+  const board = [stopped, repaired('first', recent), repaired('second', [earlier, ...recent.slice(1)])]
+  expect(needsYou(project, board)).toEqual([])
+  expect(needsYou(project, [...board, repaired('third', [now])])).toEqual([
+    expect.objectContaining({ taskId: stopped.id, reason: 'Reviewer timed out', action: 'open' }),
+  ])
+})
+
 it('lists person review, failed dispatch, conflicts, and manual merge decisions', () => {
   const board = [
     task('rounds', { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }),
-    task('large', { reviewNotice: 'Waiting for you: diff too large for every reviewer (70000 characters; largest window 4096 tokens). Split the task or review it yourself.' }),
+    task('large', { reviewNotice: 'Waiting for you: diff too large for every reviewer (70000 characters, 0 changed lines; the largest reviewer reads 4096 characters in all). Split the task or review it yourself.' }),
     task('conflict', { status: 'Backlog', conflicts: [{} as NonNullable<Task['conflicts']>[number]] }),
     task('failed', { status: 'Backlog', dispatchState: 'failed', error: 'Agent unavailable' }),
     task('ready', { dispatchState: 'awaiting_merge', mergeRequest: merge('ready') }),

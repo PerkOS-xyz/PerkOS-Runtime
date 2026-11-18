@@ -29,7 +29,7 @@ it('journals each completed check with timing, load and bounded, redacted failur
       { label: 'Tests', command: 'npm test' },
       { label: 'Other', command: 'unsafe' },
     ], onFinished: checkJournal(ctx.log, { taskId: 'task-1', taskCode: 'RT-1' }) })
-    const lines = ctx.log.query({ eventPrefix: 'check.finished' })
+    const lines = (await ctx.log.query({ eventPrefix: 'check.finished' })).entries.reverse()
     expect(lines.map(line => (line.data as any).status)).toEqual(['passed', 'failed', 'skipped'])
     for (const line of lines) {
       expect(line).toMatchObject({ taskId: 'task-1', taskCode: 'RT-1' })

@@ -1,12 +1,18 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { checkLine } from '../src/main/core/check-line'
 import * as setup from '../src/main/core/worktree-setup'
-import { mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-let dir: string, repo: string, origin: string, base: string, head: string
+// Real Git and check subprocesses can take longer when other checks are running.
+vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
+
+let seed: string, seedBase: string, seedHead: string
+let dir: string, repo: string, base: string, head: string
 let merged: boolean
 let response: (route: string, value: any) => any
 let approved: () => boolean
@@ -27,14 +33,25 @@ const github = async (args: string[]) => {
 }
 /** What the merge reported while it ran; pauses between tries are skipped. */
 let pauses: number[], retries: string[], failures: string[][]
-const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ label: string; note?: string }>) => { failures.push(checks.map(check => `${check.label}: ${check.note ?? ''}`)) } }
+const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ check: { label: string; note?: string } }>) => { failures.push(checks.map(({ check }) => `${check.label}: ${check.note ?? ''}`)) } }
 const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
-  sh(dir, 'init', '-q', '--bare', '-b', 'main', origin); sh(dir, 'clone', '-q', origin, repo)
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'review-merge-seed-'))
+  repo = join(seed, 'repo')
+  sh(seed, 'init', '-q', '--bare', '-b', 'main', 'origin'); sh(seed, 'clone', '-q', 'origin', 'repo')
+  // Each copy fetches from and pushes to its own copy of the bare origin.
+  sh(repo, 'remote', 'set-url', 'origin', '../origin')
   sh(repo, 'config', 'user.name', 'Test'); sh(repo, 'config', 'user.email', 'test@example.com')
-  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); base = head
+  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); seedBase = head
   sh(repo, 'push', '-qu', 'origin', 'main'); sh(repo, 'switch', '-qc', 'task'); write('feature', 'new\n'); commit()
+  seedHead = head
+})
+afterAll(() => { if (seed) rmSync(seed, { recursive: true, force: true }) })
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-'))
+  cpSync(seed, dir, { recursive: true })
+  repo = join(dir, 'repo')
+  base = seedBase; head = seedHead
   merged = false; response = (_route, value) => value; approved = () => true
   pauses = []; retries = []; failures = []
   project = { id: 'p', orgId: 'o', name: 'P', goal: '', review: 'reviewer', access: 'full', createdAt: 1, updatedAt: 1 }
@@ -68,12 +85,13 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
 })
 
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
-it('checks fail only after merging the default branch', async () => {
+it('reports when the default branch started failing after the task pulled it', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(require(\'fs\').existsSync(\'break-check\') ? 1 : 0)"'] }))
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
-  advance('break-check', 'yes'); expect(await run()).toContain('Waiting for you: checks:'); expect(merged).toBe(false)
+  advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
-it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Needs a manual merge on GitHub: conflicts'); expect(merged).toBe(false) })
+it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toBe(CATCH_UP_NOTICE); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })
 it('too large', async () => { write('large', 'line\n'.repeat(601)); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: 602 changed lines, over the 600-line limit'); expect(merged).toBe(false) })
 it('secret', async () => { write('credentials', 'api_key = "' + 'sk-' + 'a'.repeat(48) + '"\n'); commit(); expect(await run()).toContain('Waiting for you: secret scan:'); expect(merged).toBe(false) })
@@ -179,8 +197,16 @@ it('runs a check that failed once more, and reports what it printed', async () =
   expect(failures).toHaveLength(1)
   expect(failures[0]![0]).toContain('boom: 1 test failed')
 })
-it('asks the person when a check fails twice in a row', async () => {
-  advance('perkos.json', JSON.stringify({ checks: ['node -e "console.error(\'still broken\'); process.exit(1)"'] }))
+it.each([true, false])('takes its first check turn only when the line is idle if asked to (idle: %s)', async idle => {
+  const turns: Array<boolean | undefined> = []
+  const real = checkLine.run.bind(checkLine)
+  vi.spyOn(checkLine, 'run').mockImplementation(((turn: any, job: any) => { turns.push(turn.whenIdle); return real(turn, job) }) as typeof checkLine.run)
+  task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, ...(idle ? { idle } : {}) })).toContain('Merged by')
+  expect(turns[0]).toBe(idle)
+})
+it('sends a check failure back when it fails twice on the merged tree and passes on the base', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "if (require(\'node:fs\').existsSync(\'feature\')) { console.error(\'still broken\'); process.exit(1) }"'] }))
   expect(await run()).toMatch(/^Waiting for you: checks: /)
   expect(merged).toBe(false)
   expect(retries).toHaveLength(1)
@@ -252,11 +278,98 @@ it('rejects a missing reviewed tree', async () => {
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github)).toContain('changed after review')
   expect(merged).toBe(false)
 })
+it.each([
+  { maxDiff: undefined, budget: 90_000, expected: 'limit', limit: 60_000 },
+  { maxDiff: 80_000, budget: 90_000, expected: 'merge' },
+  { maxDiff: 80_000, budget: 65_000, expected: 'reviewer' },
+  { maxDiff: 50_000, budget: 90_000, expected: 'limit', limit: 50_000 },
+  { maxDiff: 50_000, budget: 65_000, expected: 'reviewer' },
+])('applies project ceiling $maxDiff and reviewer budget $budget', async ({ maxDiff, budget, expected, limit }) => {
+  project.mergeMaxDiff = maxDiff
+  review.diffLimit = budget
+  write('large', 'x'.repeat(70_000) + '\n'); commit()
+  const length = sh(repo, 'diff', base, head).length + 1
+  const notice = await run()
+  if (expected === 'limit') expect(notice).toBe(`Waiting for you: the diff has ${length} characters, over the ${limit}-character limit for automatic merge`)
+  else if (expected === 'reviewer') expect(notice).toBe('Waiting for you: diff too large for the reviewer')
+  else expect(notice).toContain('Merged by')
+  expect(merged).toBe(expected === 'merge')
+})
+
+function proveDiff(chars: number) {
+  write('large', 'x\n')
+  commit()
+  const overhead = sh(repo, 'diff', base, head).length
+  write('large', 'x'.repeat(chars - overhead) + '\n')
+  commit()
+  const diff = sh(repo, 'diff', base, head) + '\n'
+  expect(diff).toHaveLength(chars)
+  review.covers = review.read = { chars, sha: createHash('sha256').update(diff).digest('hex') }
+}
+
+it.each([89_000, 150_000])('allows a proved %i-character diff up to the project ceiling', async chars => {
+  project.mergeMaxDiff = 200_000
+  review.diffLimit = 60_000
+  proveDiff(chars)
+  expect(await run()).toContain('Merged by')
+  expect(merged).toBe(true)
+})
+
+it('keeps the default project limit for a proved diff', async () => {
+  proveDiff(89_000)
+  expect(await run()).toBe('Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge')
+  expect(merged).toBe(false)
+})
+
+it.each([
+  { read: undefined, counts: '0 of 89000' },
+  { read: { chars: 89_000, sha: '0'.repeat(64) }, counts: '89000 of 89000' },
+  { chars: 88_999, counts: '88999 of 89000' },
+  { covers: null, counts: '89000 of 0' },
+  ...[1e9, -1, NaN, '60000', 1.5, Infinity].map(chars => ({ chars, counts: `${chars} of ${chars}`, invalid: true })),
+])('requires proof of the whole diff ($counts)', async ({ counts, ...evidence }) => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
+  if ('read' in evidence) review.read = evidence.read
+  if ('covers' in evidence) review.covers = evidence.covers
+  if ('chars' in evidence) {
+    review.read = { ...review.read!, chars: evidence.chars as number }
+    if ('invalid' in evidence) review.covers = review.read
+  }
+  expect(await run()).toBe(`Waiting for you: the reviewer did not confirm reading the whole diff (${counts} characters)`)
+  expect(merged).toBe(false)
+})
+
+it.each([
+  { chars: 89_000, covered: 87_000, passes: true },
+  { chars: 89_000, covered: 86_999, passes: false },
+  { chars: 153_000, covered: 150_000, passes: true },
+  { chars: 153_001, covered: 150_000, passes: false },
+])('checks the growth allowance for $chars characters with $covered covered', async ({ chars, covered, passes }) => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(chars)
+  review.covers = review.read = { ...review.read!, chars: covered }
+  const result = await run()
+  if (passes) expect(result).toContain('Merged by')
+  else expect(result).toBe(`Waiting for you: the change is larger than what the reviewer read (${chars} of ${covered} characters)`)
+  expect(merged).toBe(passes)
+})
+
+it('rejects a proved record for another tree', async () => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD~1^{tree}')
+  expect(await run()).toBe('Waiting for you: changed after review')
+  expect(merged).toBe(false)
+})
+
 it('rejects one long line the reviewer could not see', async () => {
   write('long', 'x'.repeat(40_000)); commit()
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
 })
-it('rejects owner recorded truncated evidence even with a short diff', async () => {
+it('rejects owner recorded truncated evidence even with a proved record', async () => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
   task.reviewDiffCut = true
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
 })
@@ -273,7 +386,8 @@ it('prunes stale worktree registrations before adding validation worktree', asyn
   expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
 })
 
-it.each([1e9, -1, NaN, '60000', undefined, 1.5, Infinity, 60000])('bounds untrusted review diffLimit %s on the host', async limit => {
+it.each([200_001, 0, -1, NaN, '60000', undefined, 1.5, Infinity, 60_000])('bounds untrusted review diffLimit %s on the host', async limit => {
+  project.mergeMaxDiff = 100_000
   review.diffLimit = limit as number
   write('large', 'x'.repeat(40000) + '\n'); commit()
   const result = await run()
@@ -353,8 +467,25 @@ it('person approval still enforces the changed-line limit', async () => {
   expect(merged).toBe(false)
 })
 
+it.each(['github', 'local'])('the person\'s Merge card keeps the old manual-merge line for a %s conflict', async kind => {
+  if (kind === 'local') { write('readme', 'task\n'); commit(); advance('readme', 'main\n') }
+  const answer = async (args: string[]) => {
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = kind === 'github' ? false : true
+    return JSON.stringify(value)
+  }
+  task.approvedHead = head
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const line = await mergeReviewedTask(repo, project, task, review, 'merger', answer, approved, head, options)
+  expect(line).toContain('Needs a manual merge on GitHub:')
+  expect(line).toContain('conflicts')
+  expect(line).not.toBe(CATCH_UP_NOTICE)
+  expect(merged).toBe(false)
+})
+
 it('GitHub conflicts give the manual merge reason', async () => {
   response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: false } : value
-  expect(await run()).toBe('Needs a manual merge on GitHub: the pull request has conflicts with the default branch')
+  expect(await run()).toBe(CATCH_UP_NOTICE)
   expect(merged).toBe(false)
 })

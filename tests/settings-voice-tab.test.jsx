@@ -17,6 +17,7 @@ const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
 let container
 let root
 const onTab = vi.fn()
+const setDailyHour = vi.fn(async value => value)
 const setBuilderLimit = vi.fn(async value => value)
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
@@ -30,7 +31,12 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   onTab.mockClear()
   setBuilderLimit.mockClear()
-  vi.stubGlobal('perkos', { nodes: { builderLimit: async () => 'auto', setBuilderLimit } })
+  setDailyHour.mockClear()
+  vi.stubGlobal('perkos', {
+    reports: { dailyHour: async () => 18, setDailyHour },
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit },
+    runtimes: { refresh: vi.fn(async () => {}) },
+  })
   window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
@@ -39,10 +45,14 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')
-  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
+  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
+  await settings('voice')
+  await settings('models')
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledTimes(2)
   await settings('voice')
   // The model that hears, a test of the microphone, and the voice that answers.
   expect(headings()).toEqual(['Voice model', 'Test the microphone', 'Hear the voice'])
@@ -52,7 +62,7 @@ it('gives the voice its own tab in Settings, beside Models, and keeps it out of 
 
 it('shows Auto and the eight computer-wide builder limits and saves the selected value', async () => {
   await settings('models')
-  const select = container.querySelector('label select')
+  const select = [...container.querySelectorAll('label select')].find(field => field.labels[0].textContent.includes('Builder runs at once on this computer'))
   expect(select.labels[0].textContent).toContain('Builder runs at once on this computer')
   expect([...select.options].map(option => option.text)).toEqual(['Auto', '1', '2', '3', '4', '5', '6', '7', '8'])
   expect(select.value).toBe('auto')
@@ -64,10 +74,22 @@ it('shows Auto and the eight computer-wide builder limits and saves the selected
   expect(select.value).toBe('3')
 })
 
+it('handles a failed model refresh when Settings opens', async () => {
+  const error = new Error('Runtime unavailable')
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+  window.perkos.runtimes.refresh.mockRejectedValueOnce(error)
+  try {
+    await settings('models')
+    expect(report).toHaveBeenCalledWith(error)
+  } finally {
+    report.mockRestore()
+  }
+})
+
 it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
+  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
   // Were it ever opened on that tab, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')
@@ -88,4 +110,17 @@ it('opens Settings on Voice from the menu under the person\'s name, at the compu
   act(() => root.unmount()); root = createRoot(container)
   delete window.runtimeSpeech
   expect((await menu()).map(item => item.textContent)).toEqual(['Models', 'Health', 'Devices', 'Profile', 'Run setup again'])
+})
+
+it('shows the saved daily hour and lets the person turn the summary off', async () => {
+  await settings('models')
+  const select = [...container.querySelectorAll('label select')].find(field => field.labels[0].textContent.includes('Daily summary'))
+  expect([...select.options].map(option => option.text)).toEqual(['Off', ...Array.from({ length: 17 }, (_, index) => `${String(index + 6).padStart(2, '0')}:00`)])
+  expect(select.value).toBe('18')
+  await act(async () => {
+    select.value = 'off'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(setDailyHour).toHaveBeenCalledExactlyOnceWith(null)
+  expect(select.value).toBe('off')
 })

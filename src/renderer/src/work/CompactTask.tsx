@@ -7,7 +7,8 @@ import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
-export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], attention = needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []) }).length > 0): { kind: string; label: string } {
+export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number): { kind: string; label: string } {
+  attention ??= needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []), repairsToday: today }).length > 0
   if (attention) return { kind: 'attention', label: 'needs you' }
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
@@ -22,19 +23,19 @@ export function compactTaskState(project: Project, task: Task, crews: Crew[], ru
   }
   if (blockers.length) return { kind: 'waiting', label: `waiting ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
   if (task.status === 'Review') {
-    if (project.review === 'reviewer' && task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
+    if (task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
     if (pending) return { kind: 'reviewing', label: pending.state === 'queued' ? 'review queued' : 'reviewing' }
     if (merge === 'merging' || merge === 'retry' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }
-    return { kind: 'reviewing', label: 'reviewing' }
+    return { kind: 'waiting', label: 'waits for a reviewer' }
   }
   return { kind: task.status === 'In progress' ? 'queued' : 'ready', label: task.status === 'In progress' ? 'queued' : 'ready' }
 }
 
 /** The full card made shorter: one-line title, the stage bar, one status line and the footer, all built by the board. */
-export function CompactTask({ task, needsYou, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
+export function CompactTask({ task, needsYou, lit, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; lit: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
   const title = task.code ? `${task.code} ${task.name}` : task.name
-  return <div role="button" tabIndex={0} className="board-card board-compact-task" data-needs-you={needsYou} onClick={onOpen} onKeyDown={event => {
+  return <div role="button" tabIndex={0} className="board-card board-compact-task" data-needs-you={needsYou} data-lit={lit || undefined} onClick={onOpen} onKeyDown={event => {
     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onOpen(); return }
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     const rows = Array.from(event.currentTarget.closest('ul')!.querySelectorAll<HTMLElement>('.board-compact-task'))

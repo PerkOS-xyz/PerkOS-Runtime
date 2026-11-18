@@ -1,13 +1,66 @@
 import { expect, it } from 'vitest'
-import { noticeLine, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
+import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
-it('makes only pull request conflicts immediate', () => {
+it('gives the wait before an approved task is merged again by itself', () => {
+  const minute = 60_000
+  for (const notice of ['Waiting for you: default branch changed during checks', 'Waiting for you: task or project changed during checks', 'GitHub is still checking whether the pull request can merge',
+    'Waiting for you: GitHub is still checking whether the pull request can merge', 'Waiting for you: GitHub refused the merge: HTTP 405', 'Waiting for you: fetch: fatal: unable to access', 'Waiting for you: rev-parse: bad', 'Waiting for you: push: rejected']) {
+    expect(mergeAgainAfter(notice, 0), notice).toBe(2 * minute)
+    expect(mergeAgainAfter(notice, 3), notice).toBe(2 * minute)
+    expect(mergeAgainAfter(notice, 4), notice).toBeUndefined()
+  }
+  const untouched = 'Merge checks failed in tests this task did not change: tests/a.test.ts'
+  expect([0, 1, 2, 3, 4].map(tries => mergeAgainAfter(untouched, tries))).toEqual([15 * minute, 30 * minute, 60 * minute, undefined, undefined])
+  expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
+  expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
+  expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()
+  // No notice: approved and never shipped.
+  expect(mergeAgainAfter(undefined, 0)).toBe(2 * minute)
+  for (const notice of ['Waiting for you: sensitive path: package.json', 'Merged by Someone', 'Merge checks keep failing in tests this task did not change: a', 'Merge stopped by the person.']) expect(mergeAgainAfter(notice, 0), notice).toBeUndefined()
+  // The card says so, only for the owner's own merge.
+  expect(noticeLine('Waiting for you: fetch: fatal', true, undefined, 0)).toBe('The merge runs again by itself.')
+  expect(noticeLine('Waiting for you: fetch: fatal', true, undefined, 4)).toBe('GitHub or git failed for a moment. Sparky tries again by itself.')
+  expect(mergeAgainTries({ approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal' })).toBeUndefined()
+  expect(mergeAgainTries({ approvalBy: 'reviewer', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal', mergeAgain: { tries: 2, at: 1 } })).toBe(2)
+})
+
+it('makes pull request conflicts immediate and delays failed checks', () => {
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').waitMs).toBe(0)
   expect(reviewExit('Waiting for you: checks: Tests').waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(15 * 60_000)
   expect(reviewExit('Needs a manual merge on GitHub: changes package.json').kind).toBe('person')
 })
+it.each([
+  ['1315 changed lines, over the 1000-line limit', 'person', 'it is larger than the merge limit', 0],
+  ['diff too large for sonnet', 'another reviewer', 'the diff was too large for the reviewer', 0],
+  ['the reviewer did not confirm reading the whole diff (0 of 89000 characters)', 'another reviewer', 'the reviewer did not confirm it read the whole diff', 0],
+  ['the change is larger than what the reviewer read (89000 of 86999 characters)', 'retry', 'the change grew after the review', 0],
+  ['reviewer approval missing', 'retry', 'the review must run again before merging', REVIEW_EXIT_WAIT_MS],
+  ['diff too large for the reviewer', 'retry', 'the review must run again to record what the reviewer read', 0],
+  ['the diff has 89000 characters, over the 60000-character limit for automatic merge', 'person', 'it is larger than the merge limit', 0],
+])('routes merge notice %s', (notice, kind, reason, waitMs) => {
+  const exit = reviewExit(`Waiting for you: ${notice}`)
+  expect(exit).toMatchObject({ kind, reason })
+  expect(exit.waitMs ?? REVIEW_EXIT_WAIT_MS).toBe(waitMs)
+})
+
+it('routes the line limit before manual merge and drops the unused size rule', () => {
+  expect(reviewExit('Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'))
+    .toMatchObject({ kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 })
+  expect(reviewExit('Waiting for you: size: 900 changed lines exceeds 600').reason).toBe('unknown')
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
+  expect(reviewExit('Waiting for you: sensitive path: package.json')).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
+  const manual = 'Needs a manual merge on GitHub: changes src/a.ts (a sensitive path)'
+  expect(reviewExit(manual)).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
+  expect(noticeLine(manual)).toBe('It changes a sensitive path. Look at that change and merge it yourself.')
+})
+
+it('shows the action for a diff over the automatic merge limit', () => {
+  expect(noticeLine('Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge'))
+    .toBe('It is larger than the merge limit. Raise the limit in Project settings and it merges by itself, or merge it yourself.')
+})
+
 it('shows what happens next before the conflict repair acts', () => {
   const task = { status: 'Review', reviewNotice: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch' } as Task
   const line = 'Its pull request conflicts with main. Sparky brings the latest main next.'
@@ -29,7 +82,49 @@ it.each([[0, true], [1, true], [REPAIR_PER_TASK, true], [0, false], [1, false], 
   expect(manualMergeLine({ ...task, mergeRequest: { state: 'blocked', reason: original } } as Task, sparky)).toBe(manualMergeLine(task, sparky))
 })
 
-it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
+it('treats the catch-up notices as the owner at work or as the person’s to settle', () => {
+  expect(reviewExit('Bringing the latest main into it: it conflicts with main.').kind).toBe('none')
+  const failed = 'Waiting for you: the latest main could not be brought in: Git could not fetch the latest main.'
+  expect(reviewExit(failed).kind).toBe('person')
+  expect(noticeLine(failed)).toBe('The latest main could not be brought in. Bring the latest main into it yourself, or send it back with your note.')
+  const again = 'Main conflicted with it again after 3 resolutions. The person needs to look.'
+  expect(reviewExit(again).kind).toBe('person')
+  expect(noticeLine(again)).toBe('Main conflicted with it again after 3 resolutions. Split the change, or hold other merges in these files until it merges.')
+  // The old line keeps its rule for older tasks.
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
+})
+
+it.each(['diff is larger than 64 KB.', 'diff is larger than 64 KB. Tried 3 reviewers on 2 computers; none can receive it.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
   expect(reviewExit(notice)).toEqual({ kind: 'local reviewer', reason: 'the review was too large to share with another computer' })
   expect(noticeLine(notice)).toBe('The review was too large to share with another computer. Sparky asks a reviewer on this computer.')
+})
+
+
+it('leaves a stopped fourth reviewer round to the person', () => {
+  expect(reviewExit('Stopped after 4 reviewer rounds. The person needs to review this task.').kind).toBe('person')
+})
+
+it('shows the secret refusal locations and the action for the person', () => {
+  const notice = commitSecretNotice(['tests/fixture.test.ts:4', 'tests/fixture.test.ts:8'], false)
+  expect(noticeLine(notice)).toBe('The commit secret check refused changes at tests/fixture.test.ts:4, tests/fixture.test.ts:8. Take the secret out, then start it again.')
+})
+
+it('keeps the full reason when there is no specific action for the person', () => {
+  const notice = commitSecretNotice(['tests/fixture.test.ts:4'], false)
+  const { reason } = reviewExit(notice)
+  const action = Object.getOwnPropertyDescriptor(PERSON_ACTIONS, reason)!
+  Reflect.deleteProperty(PERSON_ACTIONS, reason)
+  try {
+    expect(noticeLine(notice)).toBe(
+      'The commit secret check refused changes at tests/fixture.test.ts:4. Needs you: review it yourself or send it back.',
+    )
+  } finally {
+    Object.defineProperty(PERSON_ACTIONS, reason, action)
+  }
+})
+
+it('leaves checks that fail on the base with the approved task', () => {
+  expect(reviewExit('Checks fail without this change: Typecheck: error during checks')).toEqual({
+    kind: 'none', reason: 'its checks fail without this change',
+  })
 })

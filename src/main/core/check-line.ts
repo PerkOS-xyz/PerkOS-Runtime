@@ -68,9 +68,16 @@ function notice(send: () => void): void {
 export class CheckLine {
   setting: CheckSlotSetting = 'auto'
   private active: CheckTurn[] = []
+  private holdBuilders = false
+
+  holdForUpdate(hold: boolean): void {
+    this.holdBuilders = hold
+    if (!hold) this.pump()
+  }
   private pending: Entry[] = []
 
   get running(): number { return this.active.length }
+  get depth(): number { return this.pending.length }
 
   constructor(private readonly machine: CheckMachine = thisComputer) {}
 
@@ -166,9 +173,9 @@ export class CheckLine {
       const slots = this.slots()
       if (this.active.length >= slots) break
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
-      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle)
+      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
       if (index === -1) {
-        if (this.active.length > 0) break
+        if (this.active.length > 0 || this.holdBuilders) break
         index = 0
       }
       const entry = this.pending.splice(index, 1)[0]!

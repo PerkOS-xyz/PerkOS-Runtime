@@ -13,17 +13,28 @@
  * a time: asking for another stops the one that runs first.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { launchCli } from '../../core/perf'
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { downloadVerified, type DownloadProgress } from '../../core/download'
+import { readJson, writeJson } from '../../core/store'
 import { LOCAL_MODELS, type LocalModel } from './catalog'
+import { serverProcesses, type ServerProcesses } from './server-processes'
 
 const ENGINE_BUILD = 'b11671'
 const ENGINE_RELEASE = `https://github.com/ggml-org/llama.cpp/releases/download/${ENGINE_BUILD}`
+const SERVER_BINARY = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
+const activeEngines = new Set<BuiltinEngine>()
+let shuttingDown = false
+
+export async function shutdownBuiltinEngines(): Promise<void> {
+  shuttingDown = true
+  await Promise.all([...activeEngines].map(engine => engine.close()))
+}
 
 /** CPU or Metal builds per `platform-arch`; GPU-vendor builds are not offered yet. */
 const ENGINE_PINS: Readonly<Record<string, { readonly asset: string; readonly sha256: string }>> = {
@@ -64,14 +75,22 @@ export function unsupportedReason(platform: string = process.platform, arch: str
 
 /** One installation under the app's data folder: the engine, the models and the server. */
 export class BuiltinEngine {
-  private child: ChildProcess | undefined
+  private child: { process: ChildProcess; ended: Promise<void> } | undefined
   private server: LocalServer | undefined
   private starting: { model: LocalModel; done: Promise<LocalServer> } | undefined
+  private closed = false
+  private readonly stopOnExit = (): void => this.stop()
 
-  constructor(private readonly root: string) {}
+  constructor(private readonly root: string, private readonly processes: ServerProcesses = serverProcesses) {
+    this.sweep()
+  }
 
   private get engineDir(): string {
     return join(this.root, 'engine', ENGINE_BUILD)
+  }
+
+  private get serverRecord(): string {
+    return join(this.engineDir, 'server.json')
   }
 
   private modelPath(model: LocalModel): string {
@@ -80,11 +99,33 @@ export class BuiltinEngine {
 
   private binary(): string | undefined {
     if (!existsSync(this.engineDir)) return undefined
-    const name = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
     for (const entry of readdirSync(this.engineDir, { withFileTypes: true, recursive: true })) {
-      if (entry.isFile() && entry.name === name) return join(entry.parentPath, entry.name)
+      if (entry.isFile() && entry.name === SERVER_BINARY) return join(entry.parentPath, entry.name)
     }
     return undefined
+  }
+
+  sweep(): number {
+    const engineRoot = join(this.root, 'engine')
+    if (!existsSync(engineRoot)) return 0
+    const binaries = new Set(readdirSync(engineRoot, { withFileTypes: true, recursive: true })
+      .filter(entry => entry.isFile() && entry.name === SERVER_BINARY)
+      .map(entry => realpathSync(join(entry.parentPath, entry.name))))
+    let recorded: { pid?: number; port?: number } | undefined
+    try { recorded = readJson(this.serverRecord, undefined) as typeof recorded } catch { /* A damaged record can still be recovered by the orphan sweep. */ }
+    const stale = binaries.size === 0 ? [] : this.processes.list()
+      .filter(entry => entry.orphaned && entry.pid > 1 && binaries.has(entry.binary))
+    const previous = stale.find(entry => entry.pid === recorded?.pid)
+    if (previous) this.processes.kill(previous.pid)
+    if (this.child === undefined) rmSync(this.serverRecord, { force: true })
+    for (const entry of stale) {
+      if (entry !== previous) this.processes.kill(entry.pid)
+    }
+    return stale.length
+  }
+
+  private releaseIfIdle(): void {
+    if (this.child === undefined && this.starting === undefined) activeEngines.delete(this)
   }
 
   /** @returns true when the model's verified file is on disk. A download in progress does not count. */
@@ -147,21 +188,27 @@ export class BuiltinEngine {
    * @param model - the model to run.
    */
   async start(model: LocalModel): Promise<LocalServer> {
+    if (this.closed || shuttingDown) throw new Error('The built-in model engine is shutting down.')
     if (this.starting !== undefined) {
       if (this.starting.model.id === model.id) return this.starting.done
     } else if (this.server?.model.id === model.id) {
       return this.server
     }
+    // Silent: the earlier start's caller gets its error; this one only waits for it to end.
     const before = this.starting?.done.catch(() => undefined)
     const done = (async () => {
       await before
+      if (this.closed) throw new Error('The built-in model engine is shutting down.')
       this.stop()
+      await this.child?.ended
       return this.launch(model)
     })()
     const entry = { model, done }
     this.starting = entry
+    activeEngines.add(this)
     const settled = (): void => {
       if (this.starting === entry) this.starting = undefined
+      this.releaseIfIdle()
     }
     done.then(settled, settled)
     return done
@@ -171,51 +218,75 @@ export class BuiltinEngine {
     const binary = this.binary()
     if (binary === undefined || !this.has(model)) throw new Error(`${model.label} is not downloaded yet.`)
     const port = await freePort()
+    if (this.closed) throw new Error('The built-in model engine is shutting down.')
+    this.sweep()
     const apiKey = `local-${randomBytes(24).toString('hex')}`
     const { slots, context } = contextPlan(totalmem())
     const logFile = join(this.root, 'logs', 'llama-server.log')
     mkdirSync(dirname(logFile), { recursive: true })
     const log = openSync(logFile, 'w')
-    const child = spawn(binary, [
-      '-m', this.modelPath(model),
-      '--alias', model.id,
-      '--host', '127.0.0.1',
-      '--port', String(port),
-      '--api-key', apiKey,
-      '-c', String(slots * context),
-      '--parallel', String(slots),
-      '--kv-unified',
-      '--kv-unified-per-slot', String(context),
-      '-ngl', '99',
-      '--jinja',
-      '--no-ui',
-    ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true })
-    closeSync(log)
-    this.child = child
-    child.once('exit', () => {
-      if (this.child === child) {
+    let child: ChildProcess
+    try {
+      child = launchCli('builtin', 'serve', () => spawn(binary, [
+        '-m', this.modelPath(model),
+        '--alias', model.id,
+        '--host', '127.0.0.1',
+        '--port', String(port),
+        '--api-key', apiKey,
+        '-c', String(slots * context),
+        '--parallel', String(slots),
+        '--kv-unified',
+        '--kv-unified-per-slot', String(context),
+        '-ngl', '99',
+        '--jinja',
+        '--no-ui',
+      ], { cwd: dirname(binary), stdio: ['ignore', log, log], windowsHide: true }))
+    } finally {
+      closeSync(log)
+    }
+    let spawnError: Error | undefined
+    const ended = new Promise<void>(resolve => {
+      const clear = (): void => {
+        if (this.child?.process !== child) return
+        process.removeListener('exit', this.stopOnExit)
         this.child = undefined
         this.server = undefined
+        this.releaseIfIdle()
+        resolve()
+        try { rmSync(this.serverRecord, { force: true }) } catch { /* The next start can clear this record. */ }
       }
+      child.once('exit', clear)
+      child.on('error', error => {
+        spawnError = error
+        if (child.pid === undefined) clear()
+      })
     })
+    this.child = { process: child, ended }
+    process.once('exit', this.stopOnExit)
+    if (child.pid !== undefined) {
+      try { writeJson(this.serverRecord, { pid: child.pid, port }) } catch (error) {
+        this.stop()
+        throw error
+      }
+    }
 
     const deadline = Date.now() + 180_000
-    while (Date.now() < deadline) {
-      // Stopped by a signal it has no exit code, so both are looked at: a start that was stopped ends here, not at the deadline.
-      if (child.exitCode !== null || child.signalCode !== null) {
-        const tail = readFileSync(logFile, 'utf8').split('\n').slice(-6).join('\n')
-        const hint = process.platform === 'linux' ? ' On Linux the engine needs libgomp1 (for example: sudo apt install libgomp1).' : ''
-        throw new Error(`${model.label} stopped while starting.${hint}\n${tail}`)
-      }
-      // A refused connection means the server is still loading the model.
+    while (this.child?.process === child && !child.killed && Date.now() < deadline) {
+      // Silent: a refused connection means the server is still loading the model; the deadline below says when it never answers.
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
-      if (health?.ok === true) {
+      if (health?.ok === true && this.child?.process === child && !child.killed) {
         this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, model }
         return this.server
       }
-      await sleep(400)
+      await Promise.race([sleep(400), ended])
     }
-    child.kill()
+    if (spawnError !== undefined) throw spawnError
+    if (this.child?.process !== child || child.killed) {
+      const tail = readFileSync(logFile, 'utf8').split('\n').slice(-6).join('\n')
+      const hint = process.platform === 'linux' ? ' On Linux the engine needs libgomp1 (for example: sudo apt install libgomp1).' : ''
+      throw new Error(`${model.label} stopped while starting.${hint}\n${tail}`)
+    }
+    this.stop()
     throw new Error(`${model.label} did not start within 3 minutes.`)
   }
 
@@ -237,9 +308,16 @@ export class BuiltinEngine {
 
   /** Stop the server if it runs. */
   stop(): void {
-    this.child?.kill()
-    this.child = undefined
     this.server = undefined
+    const child = this.child?.process
+    if (child && !child.killed) child.kill('SIGKILL')
+  }
+
+  /** Prevent a queued start and wait for the current child to exit. */
+  async close(): Promise<void> {
+    this.closed = true
+    this.stop()
+    await this.child?.ended
   }
 }
 

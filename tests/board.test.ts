@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { fit } from '../src/main/core/board'
+import { fit, readTask } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
@@ -17,6 +17,12 @@ import { sharedData } from './shared-data'
 
 let dataDir: string
 
+it('reads proof tree identity and failed file lists together', () => {
+  const proof = { label: 'Tests', status: 'failed', at: 1, tree: 'a'.repeat(40), ownFailedFiles: [], untouchedFailedFiles: ['tests/existing.test.ts'] }
+  expect(readTask('p', 't', { name: 'Task', proof: [proof] })?.proof).toEqual([proof])
+  expect(readTask('p', 't', { name: 'Task', proof: [{ ...proof, tree: 'invalid', ownFailedFiles: [1], untouchedFailedFiles: null }] })?.proof).toEqual([{ label: 'Tests', status: 'failed', at: 1 }])
+})
+
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-board-'))
 })
@@ -25,15 +31,15 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function core(): Promise<Context> {
+async function core(dataDirForComputer = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await ctx.plugin(Chats, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+  await ctx.plugin(Orgs, { dataDir: dataDirForComputer })
+  await ctx.plugin(Bots, { dataDir: dataDirForComputer })
+  await ctx.plugin(Chats, { dataDir: dataDirForComputer })
+  await sharedData(ctx, dataDirForComputer)
+  await ctx.plugin(Projects, { dataDir: dataDirForComputer })
+  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir: dataDirForComputer })
   return ctx
 }
 
@@ -44,6 +50,36 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('the board in the shared change log', () => {
+  it('shares the project router and clearing it with the other computers', async () => {
+    const ctx = await core()
+    const other = await core(mkdtempSync(join(dataDir, 'other-')))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      const scope = `project:${project.id}`
+      other.projects.adopt(project)
+      const { id: nodeId, name } = ctx.nodes.self()
+      const router = { nodeId, name }
+      expect(other.nodes.self().id).not.toBe(nodeId)
+
+      const changes: unknown[] = []
+      ctx.on('projects/changed', projects => { changes.push(projects.find(item => item.id === project.id)?.router) })
+      const sync = () => other.oplog.apply(scope, ctx.oplog.since(scope, other.oplog.vector(scope)))
+
+      expect(ctx.projects.setRouter(project.id, router).router).toEqual(router)
+      sync()
+      expect(other.projects.router(project.id)).toEqual(router)
+      expect(other.projects.list().find(item => item.id === project.id)?.router).toEqual(router)
+
+      expect(ctx.projects.setRouter(project.id, null)).not.toHaveProperty('router')
+      sync()
+      expect(other.projects.project(project.id)).not.toHaveProperty('router')
+      expect(changes).toEqual([router, undefined])
+    } finally {
+      await other.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('moves the boards kept in tasks.json into the log once, and keeps the file as a copy', async () => {
     writeFileSync(join(dataDir, 'bots.json'), JSON.stringify([
       { id: 'a', name: 'Sparky', role: 'assistant', avatar: 'sparky', runtime: 'free', model: '', instructions: '', createdAt: 1 },
@@ -164,4 +200,39 @@ it('converges when two computers close the same cycle offline', async () => {
   expect(ctx.projects.task(done.id)?.cycleId).toBe(first)
   expect(ctx.projects.task(pending.id)?.cycleId).toBe(next)
   await ctx.fiber.dispose()
+})
+
+
+it('pins personal assignments, preserves edits and rebalancing, and honors explicit overrides', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Pins' })
+    const a = ctx.bots.create({ name: 'First', role: 'developer', runtime: 'free', model: '', instructions: '' })
+    const b = ctx.bots.create({ name: 'Second', role: 'developer', runtime: 'free', model: '', instructions: '' })
+    const nodeId = ctx.nodes.self().id
+    const person = { kind: 'person' } as const
+    const coordinator = { kind: 'coordinator', name: 'Planner' } as const
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Pinned', agentId: a.id }, person)
+    expect(task.pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { name: 'Renamed', prompt: 'Text' }).pin).toEqual(task.pin)
+    expect(ctx.projects.reassign(task.id, { ownerNode: nodeId, ownerName: 'Here', agentId: b.id, agentName: b.name }).pin).toEqual(task.pin)
+    expect(ctx.projects.updateTask(task.id, { agentId: a.id }, coordinator).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { pin: true }, coordinator).pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { agentId: b.id, pin: false }, person).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { pin: true }).pin).toEqual({ nodeId, agentId: b.id })
+    expect(ctx.projects.updateTask(task.id, { pin: false }).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { agentId: a.id }, person).pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { agentId: b.id }, { kind: 'sparky' }).pin).toBeUndefined()
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Computer', ownerNode: nodeId }, { kind: 'computer', nodeId: 'remote', for: person }).pin).toEqual({ nodeId })
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Program', agentId: a.id }, coordinator).pin).toBeUndefined()
+    expect(() => ctx.projects.createTask({ projectId: project.id, name: 'Empty', pin: true })).toThrow('Give the task an agent or a computer before pinning it.')
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Explicit', agentId: a.id, pin: true }, coordinator).pin).toEqual({ nodeId, agentId: a.id })
+  } finally { await ctx.fiber.dispose() }
+})
+
+
+it('reads legacy tasks without a pin and validates a shared pin', () => {
+  expect(readTask('p', 'old', { name: 'Old' })?.pin).toBeUndefined()
+  expect(readTask('p', 'bad', { name: 'Bad', pin: { nodeId: 1 } })?.pin).toBeUndefined()
+  expect(readTask('p', 'new', { name: 'New', pin: { nodeId: 'computer', agentId: 'agent' } })?.pin).toEqual({ nodeId: 'computer', agentId: 'agent' })
 })

@@ -30,10 +30,12 @@ export function dayLines(day: HealthDay): string[] {
  * Settings, Health, as it reads: each computer of the person, then what kept failing on them, what still happens
  * first with what to do about it.
  */
-export function HealthView({ report, onSave }: { report: HealthReport; onSave?: () => Promise<boolean> }) {
+export function HealthView({ report, onSave, onWatchdog }: { report: HealthReport; onSave?: () => Promise<boolean>; onWatchdog?: (enabled: boolean) => Promise<void> }) {
   const open = report.problems.filter(problem => !problem.over)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState<string | undefined>()
+  const [changingWatchdog, setChangingWatchdog] = useState(false)
+  const [watchdogError, setWatchdogError] = useState<string>()
   const crashes = report.crashes ?? []
   return (
     <>
@@ -113,6 +115,19 @@ export function HealthView({ report, onSave }: { report: HealthReport; onSave?: 
             <h3 id="health-crashes">Crashes on this computer</h3>
             <p>Kept on this computer only; nothing is sent anywhere. The same crash in a newer version counts as one.</p>
           </div>
+          {onWatchdog !== undefined && report.watchdogEnabled !== undefined && (
+            <label className="health-watchdog">
+              <input type="checkbox" role="switch" checked={report.watchdogEnabled} disabled={changingWatchdog} onChange={async event => {
+                setChangingWatchdog(true)
+                setWatchdogError(undefined)
+                try { await onWatchdog(event.target.checked) } catch (failure) {
+                  setWatchdogError(failure instanceof Error ? failure.message : String(failure))
+                } finally { setChangingWatchdog(false) }
+              }} />
+              <span>Restart the app when it stops answering or ends by itself</span>
+            </label>
+          )}
+          {watchdogError !== undefined && <p role="alert">{watchdogError}</p>}
           {crashes.length === 0
             ? <p className="usage-empty">Nothing crashed in the last 30 days.</p>
             : (
@@ -137,6 +152,28 @@ export function HealthView({ report, onSave }: { report: HealthReport; onSave?: 
           )}
         </section>
       )}
+
+      {report.errors !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-errors">
+          <div className="conn-section-head">
+            <h3 id="health-errors">Errors on this computer</h3>
+            <p>Errors the app survived in the last 24 hours, one row for each kind and place. Repeats are counted.</p>
+          </div>
+          {report.errors.length === 0
+            ? <p className="usage-empty">No errors in the last 24 hours.</p>
+            : (
+              <ul className="health-crashes">
+                {report.errors.map(row => (
+                  <li key={`${row.code}\0${row.where}`}>
+                    <b>{row.code} · {row.where}</b>
+                    <small>{row.count} {row.count === 1 ? 'time' : 'times'}{row.tasks.length > 0 ? ` · ${row.tasks.join(', ')}` : ''} · first {when(row.firstAt)} · last {when(row.lastAt)}</small>
+                    {row.message !== '' && <small>{row.message}</small>}
+                  </li>
+                ))}
+              </ul>
+            )}
+        </section>
+      )}
     </>
   )
 }
@@ -156,5 +193,8 @@ export function HealthSection() {
   if (report === undefined) return <section className="settings-section"><div className="conn-section-head"><h3>Health</h3><p>{error ?? 'Loading…'}</p></div></section>
   // Only this computer's own window saves a report: a phone or browser has no such window.
   const local = 'runtimeLifecycle' in window
-  return local ? <HealthView report={report} onSave={() => window.perkos.health.saveReport()} /> : <HealthView report={report} />
+  return local ? <HealthView report={report} onSave={() => window.perkos.health.saveReport()} onWatchdog={async enabled => {
+    await window.perkos.health.setWatchdog(enabled)
+    setReport(current => current && { ...current, watchdogEnabled: enabled })
+  }} /> : <HealthView report={report} />
 }

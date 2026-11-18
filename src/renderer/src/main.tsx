@@ -7,18 +7,26 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShotBoard } from './ShotBoard'
 import { ShotNodes } from './ShotNodes'
+import { ShotNodesMap } from './ShotNodesMap'
 import { ShotAgents } from './ShotAgents'
+import { ShotLogs } from './ShotLogs'
 import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
+import { listenToWindowErrors, reportWindowError, viewNow } from './ViewBoundary'
 import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
 const root = document.getElementById('root')
 if (root !== null) {
   const shot = new URLSearchParams(location.search).get('shot')
   const start = windowStart()
-  createRoot(root).render(
+  // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
+  listenToWindowErrors()
+  createRoot(root, {
+    onUncaughtError: (error, info) => reportWindowError('window.uncaught', viewNow(), error, info.componentStack),
+    onCaughtError: (error, info) => reportWindowError('window.render', viewNow(), error, info.componentStack),
+  }).render(
     <StrictMode>
       <QuitConfirm />
       {start === 'crashed'
@@ -28,7 +36,7 @@ if (root !== null) {
           <CrashBoundary>
             {start === 'reloaded' && <ReloadedNotice />}
             {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-            {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'agents' ? <ShotAgents /> : shot === 'themes' ? (
+            {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'nodes-map' ? <ShotNodesMap /> : shot === 'agents' ? <ShotAgents /> : shot === 'logs' ? <ShotLogs /> : shot === 'themes' ? (
               <main className="stage settings" data-shot-ready>
                 <header className="stage-head"><h1>Settings</h1></header>
                 <div className="settings-body"><ThemesSection /></div>

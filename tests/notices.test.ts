@@ -8,6 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import * as git from '../src/main/core/git'
 import { Home } from '../src/main/core/home'
 import { LiveTurns } from '../src/main/core/live'
 import { OpLog } from '../src/main/core/oplog'
@@ -70,7 +71,7 @@ describe('what the person is told', () => {
     const stop = task({ code: 'TASK-7', reviewNotice: 'The reviewer asks you to look: check the header at 800 px.' })
     expect(look([stop])).toEqual([{ key: `merge:t1:${stop.reviewNotice}`, projectId: 'p', title: 'TASK-7 Price the menu needs you', body: 'The reviewer asks you to look: check the header at 800 px. Look at it in the running app, then approve it or send it back with your note.' }])
     expect(look([stop])).toEqual([])
-    expect(look([task({ code: 'TASK-7', reviewNotice: 'Needs a manual merge on GitHub: it changes a sensitive path' })])[0]).toMatchObject({ title: 'TASK-7 Price the menu needs you', body: 'It needs a manual merge on GitHub. Open the pull request and merge it yourself.' })
+    expect(look([task({ code: 'TASK-7', reviewNotice: 'Needs a manual merge on GitHub: it changes a sensitive path' })])[0]).toMatchObject({ title: 'TASK-7 Price the menu needs you', body: 'It changes a sensitive path. Look at that change and merge it yourself.' })
     // With Sparky off in the project, every stop is the person's.
     expect(look([task({ id: 't2', code: 'TASK-8', reviewNotice: 'Waiting for you: checks: Tests' })], { sparky: false })[0]).toMatchObject({ title: 'TASK-8 Price the menu needs you', body: 'Checks failed before the merge: Tests. Needs you: review it yourself or send it back.' })
     // News of a merge, and work ready for the person in a project they review, carry the code too.
@@ -136,6 +137,11 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     await ctx.plugin(ProjectChat)
     await ctx.plugin(Home)
     ctx.effect(() => ctx.runtimes.add(fake))
+    // The fixture represents a plain folder even when TMPDIR is inside a Git worktree.
+    const gitStatus = git.gitStatus
+    const folderStatus = vi.spyOn(git, 'gitStatus').mockImplementation(path =>
+      path === folder ? Promise.resolve({ repo: false, ahead: 0, behind: 0, files: [] }) : gitStatus(path),
+    )
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
@@ -162,6 +168,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       expect(ctx.projects.board(project.id).filter(each => each.status === 'Review')).toHaveLength(2)
       expect(ctx.home.projects().find(each => each.projectId === project.id)?.waiting).toBe(1)
     } finally {
+      folderStatus.mockRestore()
       await ctx.fiber.dispose()
     }
   })
@@ -202,6 +209,14 @@ describe('waiting counts by task id', () => {
   const input = { projectId: 'p', projectName: 'Runtime', self: 'laptop', hub: true, messages: [] as CoordinationMessage[] }
   const board = (...tasks: Array<Partial<Task>>): Task[] => tasks.map(fields => task({ status: 'Backlog', result: undefined, ...fields }))
   const escalation = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ...fields } as CoordinationMessage)
+
+  it('explains a hold when the person queue reaches its own cap', () => {
+    const tasks = board(...Array.from({ length: 4 }, (_, index) => ({ id: `person-${index}`, status: 'Review' as const, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })))
+    expect(waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks: tasks.slice(1) }).held).toBe(false)
+    const waiting = waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks })
+    expect(waiting.held).toBe(true)
+    expect(waiting.notice?.body).toContain('4 waiting for person (limit 4)')
+  })
 
   it('counts a task changed on two computers and names its code and reason', () => {
     const tasks = board({ id: 't1', code: 'TASK-4', name: 'Menu', conflicts: [{ id: 'c', field: 'name', kept: 'a', other: 'b' }] })

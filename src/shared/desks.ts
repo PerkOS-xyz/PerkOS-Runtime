@@ -57,6 +57,28 @@ export interface DeskStep {
   questions: DeskQuestion[]
 }
 
+/**
+ * The kinds of decisions a project's Sparky chat groups the waiting work into, in the order it shows them. The app
+ * owns the list and every word about it: a desk only says which of them its kind of work has.
+ */
+export const SPARKY_GROUPS = ['look', 'decide', 'conflicts', 'too-large', 'rounds', 'checks', 'cancelled', 'waiting', 'running'] as const
+export type SparkyGroup = typeof SPARKY_GROUPS[number]
+
+/** What a project's Sparky chat opens with when its desk says nothing. */
+export const SPARKY_GREETING = 'I watch this project for you. Ask me anything, or press Status to see what needs you.'
+
+/**
+ * A desk's say over its projects' Sparky chat: data only. A greeting to show and which groups of decisions its kind
+ * of work has (a research desk has no pull requests, so it never shows conflicts or merges). It never carries
+ * instructions, tools or power: the greeting is shown to the person and never told to a model.
+ */
+export interface DeskSparky {
+  /** One plain line the chat opens with. */
+  greeting?: string
+  /** The groups this desk's work can need; every group when absent. "Decide" always shows what fits nowhere else. */
+  groups?: SparkyGroup[]
+}
+
 export interface Desk {
   id: string
   /** The format of the file: can this app read it. */
@@ -68,6 +90,8 @@ export interface Desk {
   description: string
   seats: DeskSeat[]
   steps: DeskStep[]
+  /** The project's Sparky chat; the default greeting and every group when absent. */
+  sparky?: DeskSparky
 }
 
 /** How a desk shows in a list, before it is opened. */
@@ -81,7 +105,7 @@ export interface DeskOrigin {
 }
 
 const ID = /^[a-z][a-z0-9-]{0,39}$/
-const LIMITS = { name: 60, description: 300, title: 60, label: 160, help: 300, role: 40, instructions: 8000, projectName: 120, projectGoal: 1000 } as const
+const LIMITS = { name: 60, description: 300, title: 60, label: 160, help: 300, role: 40, instructions: 8000, projectName: 120, projectGoal: 1000, greeting: 160 } as const
 const MOST = { seats: 8, steps: 6, questions: 10 } as const
 
 /** Thrown with a sentence the person can read, naming the place in the file. */
@@ -185,6 +209,35 @@ function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[])
 }
 
 /**
+ * A desk's Sparky section: a greeting and group names from the app's own list, and nothing else. Anything more in
+ * it (instructions, tools, a setting) is refused whole, since a desk may come from another person.
+ */
+function readSparky(value: unknown): DeskSparky {
+  const where = 'sparky'
+  if (!isRecord(value)) return fail(where, 'must be an object with a greeting and the groups of decisions.')
+  only(value, ['greeting', 'groups'], where, 'a desk says only how Sparky greets and which decisions its work has. It cannot give Sparky instructions, tools or settings.')
+  const sparky: DeskSparky = {}
+  if (value['greeting'] !== undefined) sparky.greeting = text(value['greeting'], `${where}.greeting`, LIMITS.greeting)
+  if (value['groups'] !== undefined) {
+    const groups: unknown = value['groups']
+    if (!Array.isArray(groups) || groups.length === 0 || groups.length > SPARKY_GROUPS.length) return fail(`${where}.groups`, `lists 1 to ${SPARKY_GROUPS.length} groups of decisions.`)
+    const read = groups.map((group, index) => oneOf(group, SPARKY_GROUPS, `${where}.groups[${index}]`, 'The group'))
+    const twice = read.find((group, index) => read.indexOf(group) !== index)
+    if (twice !== undefined) return fail(`${where}.groups`, `"${twice}" is listed twice.`)
+    sparky.groups = read
+  }
+  return sparky
+}
+
+/**
+ * The greeting and groups a project's Sparky chat uses: its desk's, or the defaults for a desk that says nothing and
+ * for a project made by hand, which is its own custom desk.
+ */
+export function deskSparky(desk: Pick<Desk, 'sparky'> | undefined): { greeting: string; groups: SparkyGroup[] } {
+  return { greeting: desk?.sparky?.greeting ?? SPARKY_GREETING, groups: [...(desk?.sparky?.groups ?? SPARKY_GROUPS)] }
+}
+
+/**
  * Read a desk file. Fields this app does not know are left out, so an older app reads a newer desk of the same
  * format; a kind, a target or a detector it does not know refuses the whole desk, never half of it.
  * @param value - the parsed JSON.
@@ -227,6 +280,7 @@ export function readDesk(value: unknown): Desk {
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
+    ...(value['sparky'] === undefined ? {} : { sparky: readSparky(value['sparky']) }),
   }
 }
 

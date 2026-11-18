@@ -9,7 +9,7 @@ import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
-import { CrashKeeper, guardProcess, guardWindow, startCrashReporter } from './crashes'
+import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -19,8 +19,11 @@ import { keepRunning } from './lifecycle'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
-import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
-import { startCore } from './core/app'
+import { startWatchdog } from './watchdog'
+import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { noteStopping, startCore } from './core/app'
+import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import type { SecretBox } from './core/secrets'
 
@@ -36,6 +39,9 @@ declare const __PERKOS_VERSION__: string
 declare const __PERKOS_COMMIT__: string
 declare const __PERKOS_DATE__: string
 
+/** The crash keeper of `main`, shared so a start that failed can journal why before `app.exit(1)`. */
+let startKeeper: CrashKeeper | undefined
+
 async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
   mkdirSync(join(dataDir, 'electron'), { recursive: true })
@@ -43,6 +49,7 @@ async function main(): Promise<void> {
   // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
   const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
   try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
+  startKeeper = crashes
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const release = acquireInstanceLock(dataDir)
@@ -63,21 +70,62 @@ async function main(): Promise<void> {
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
+  let electronMetrics = {
+    window: { cpuPct: 0, memoryMb: 0 },
+    gpu: { cpuPct: 0, memoryMb: 0 },
+  }
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     appLoad: () => {
       let cpuPercent = 0
       let memoryBytes = 0
+      const window = { cpuPct: 0, memoryMb: 0 }
+      const gpu = { cpuPct: 0, memoryMb: 0 }
       for (const metric of app.getAppMetrics()) {
         cpuPercent += metric.cpu.percentCPUUsage
         memoryBytes += metric.memory.workingSetSize * 1024
+        const target = metric.type === 'Tab' ? window : metric.type === 'GPU' ? gpu : undefined
+        if (target !== undefined) {
+          target.cpuPct += metric.cpu.percentCPUUsage
+          target.memoryMb += metric.memory.workingSetSize / 1024
+        }
       }
+      electronMetrics = { window, gpu }
       return { cpuPercent, memoryBytes }
     },
+    electronMetrics: () => electronMetrics,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
+    build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ },
   })
   crashes.attach(ctx.log)
+  // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
+  journalProcessErrors(process, () => ctx.get('log'))
+  journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
   void remote.start()
+  const root = resolve(import.meta.dirname, '../..')
+  const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
+  const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
+  const restartFile = join(dataDir, 'update-window.json')
+  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
+  const startHidden = restart.hidden ?? recovered.hidden ?? false
+  if (recovered.hidden !== undefined) writeJson(watchdogWindow, {})
+  const watchdog = startWatchdog({
+    dataDir, root: app.isPackaged ? dataDir : root, port: remote.port,
+    hidden: () => primaryWindow && !primaryWindow.isDestroyed() && windowPainted ? !primaryWindow.isVisible() : startHidden,
+    quit: () => app.quit(),
+    failed: error => crashes.record('warn', 'watchdog.failed', 'The app watchdog failed', { message: String(error) }),
+    ...(app.isPackaged ? { executable: process.execPath } : {}),
+  })
+  try {
+    const self = ctx.nodes.self()
+    reportWatchdogEvents(dataDir, crashes, self.name, message => {
+      for (const project of ctx.projects.list()) {
+        if (ctx.health.worksOn(project, self.id)) ctx.coordinator.notify(project.id, message)
+      }
+    })
+  } catch (error) {
+    crashes.record('warn', 'watchdog.failed', 'Could not report watchdog events', { message: String(error) })
+  }
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
 
@@ -100,13 +148,13 @@ async function main(): Promise<void> {
     },
   })
   primaryWindow = window
-  const restartFile = join(dataDir, 'update-window.json')
-  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
+  window.on('show', watchdog.refresh)
+  window.on('hide', watchdog.refresh)
   writeJson(restartFile, {})
   window.once('ready-to-show', () => {
     windowPainted = true
     if (openRequested) showPrimary()
-    else if (!restart.hidden) window.show()
+    else if (!startHidden) window.show()
   })
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
@@ -152,13 +200,12 @@ async function main(): Promise<void> {
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
   if (!app.isPackaged) {
-    const root = resolve(import.meta.dirname, '../..')
     try {
       const top = await runUpdateCommand(root, 'git', ['rev-parse', '--show-toplevel'])
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean }
+        const saved = readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
@@ -167,12 +214,16 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
           enabled: saved.enabled === true,
+          updateEvenWhenBusy: saved.updateEvenWhenBusy,
+          lastTurnAt: saved.lastTurnAt,
+          turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
+          drainForUpdate: pause => ctx.work.drainForUpdate(pause),
           relaunched: restart.hidden !== undefined || restart.relaunched === true,
           busy: () => ctx.work.computerBusy() || ctx.live.list().length > 0,
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir)
+            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, () => { watchdog.stop(); noteStopping(ctx, 'update') })
           },
         })
         ctx.nodes.updater = updater
@@ -183,7 +234,7 @@ async function main(): Promise<void> {
         const timer = setInterval(check, 5 * 60_000)
         const initial = setTimeout(check, 120_000)
         const waiting = setInterval(() => {
-          if (updater.updating && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
+          if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
@@ -205,7 +256,11 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
+    stopping: watchdog.stop,
+    stopServer: shutdownBuiltinEngines,
     dispose: async () => {
+      noteStopping(ctx, 'quit')
       stopNotices()
       stopSpeech()
       disconnect()
@@ -215,7 +270,13 @@ async function main(): Promise<void> {
   })
 }
 
-void main().catch(error => {
+void main().catch(async error => {
   console.error('PerkOS Runtime could not start:', error)
-  app.exit(1)
+  // Journalled and flushed (when the journal is up) before the exit, which skips the core's own dispose.
+  recordStartFailure(startKeeper, error)
+  try {
+    await shutdownBuiltinEngines()
+  } finally {
+    app.exit(1)
+  }
 })

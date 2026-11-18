@@ -16,20 +16,22 @@ function append(previous: NodeLoad | undefined, update: NodeLoad): NodeLoad {
   }
 }
 
-export function useNodeLoad(open: boolean): NodeLoads {
-  const [loads, setLoads] = useState<NodeLoads>({ linked: {} })
+export function useNodeLoad(open: boolean): NodeLoads | undefined {
+  const [loads, setLoads] = useState<NodeLoads>()
   useEffect(() => {
     if (!open) return
+    let active = true
     const stop = window.perkos.onEvent(event => {
       if (event.type === 'nodes/load') {
         setLoads(current => {
-          const linked = Object.assign(Object.create(null) as Record<string, NodeLoad>, current.linked)
+          const linked = Object.assign(Object.create(null) as Record<string, NodeLoad>, current?.linked)
           for (const [id, update] of Object.entries(event.linked)) linked[id] = append(linked[id], update)
-          return { local: append(current.local, event.local), linked }
+          return { local: append(current?.local, event.local), linked }
         })
       } else if (event.type === 'nodes') {
         const ids = new Set(event.nodes.map(node => node.id))
         setLoads(current => {
+          if (current === undefined) return current
           const entries = Object.entries(current.linked)
           return entries.every(([id]) => ids.has(id)) ? current : {
             ...current, linked: Object.fromEntries(entries.filter(([id]) => ids.has(id))),
@@ -37,10 +39,13 @@ export function useNodeLoad(open: boolean): NodeLoads {
         })
       }
     })
-    void window.perkos.nodes.watchLoad(true).catch(() => undefined)
+    void window.perkos.nodes.watchLoad?.(true).then(available => {
+      if (active) setLoads(current => available === false ? undefined : current ?? { linked: {} })
+    }).catch(() => undefined)
     return () => {
+      active = false
       stop()
-      void window.perkos.nodes.watchLoad(false).catch(() => undefined)
+      void window.perkos.nodes.watchLoad?.(false).catch(() => undefined)
     }
   }, [open])
   return loads

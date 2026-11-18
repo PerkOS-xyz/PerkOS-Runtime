@@ -21,9 +21,9 @@ export const githubPullRequests: PullRequests = { open: gitOpenPullRequest, find
 
 /** What approving did with the work. */
 export type Shipped =
-  | { kind: 'pr'; pr: GitPullRequest; head: string }
+  | { kind: 'pr'; pr: GitPullRequest; head: string; summary?: string }
   /** Committed on its branch; the repository has no GitHub origin to open a pull request on. */
-  | { kind: 'branch'; branch: string }
+  | { kind: 'branch'; branch: string; head: string }
   /** The agent changed no file. */
   | { kind: 'nothing' }
 
@@ -81,15 +81,16 @@ export function prBodyPrompt(name: string, prompt: string, diff: string): string
  * @param options.timeoutMs - how long to wait for the model call before falling back (default 30 000).
  * @returns the pull request's title, and a short description: what the work did and how its checks went.
  *   Falls back to the task name when the model call fails, times out, or returns nothing usable.
+ *   The summary is present only when the model supplied usable prose.
  *   Approving never fails because of this step.
  */
 export async function pullRequestText(
   task: Pick<Task, 'name' | 'prompt' | 'proof' | 'pr'>,
   options: { diff?: string | ((expired: () => boolean) => Promise<string>); consult?: (prompt: string) => Promise<string>; timeoutMs?: number } = {}
-): Promise<{ title: string; body: string }> {
+): Promise<{ title: string; body: string; summary?: string }> {
   const checks = checksOf(task.proof)
   const checksLine = checks.length === 0 ? '' : `Checks: ${checks.map(each => `${each.label} ${each.status}`).join(', ')}.`
-  let sentence = ''
+  let summary: string | undefined
   // Skip the model call when there is already a pull request open — a re-approve reuses it.
   if (options.consult !== undefined && task.pr === undefined) {
     const timeoutMs = options.timeoutMs ?? 30_000
@@ -98,21 +99,22 @@ export async function pullRequestText(
     try {
       const reply = await Promise.race([
         (async () => {
+          // Silent: an unreadable diff only leaves it out of the description; the push itself reads it again and says its errors.
           const diff = typeof options.diff === 'function' ? await options.diff(() => expired).catch(() => '') : options.diff ?? ''
           if (expired) throw new Error('PR body timeout')
           return options.consult!(prBodyPrompt(task.name, task.prompt, diff))
         })(),
         new Promise<never>((_, reject) => { timerId = setTimeout(() => { expired = true; reject(new Error('PR body timeout')) }, timeoutMs) }),
       ])
-      sentence = cleanPrSentence(reply, task.name) ?? ''
+      summary = cleanPrSentence(reply, task.name)
     } catch {
-      sentence = ''
+      // Fall back to the task title.
     } finally {
       clearTimeout(timerId)
     }
   }
-  if (sentence === '') sentence = commitMessage(task)
-  return { title: commitMessage(task), body: [sentence, checksLine].filter(part => part !== '').join('\n\n') }
+  const title = commitMessage(task)
+  return { title, body: [summary ?? title, checksLine].filter(part => part !== '').join('\n\n'), ...(summary === undefined ? {} : { summary }) }
 }
 
 /**
@@ -137,12 +139,12 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   const head = headResult.stdout.trim()
   if (await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
-  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '' }
+  if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
   if (!task.branch) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
-  const [{ title, body }] = await Promise.all([
+  const [{ title, body, summary }] = await Promise.all([
     pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired, diffLimit), consult }),
     gitPush(folder, { github: task.pushRepo, branch: task.branch }),
   ])
-  return { kind: 'pr', head, pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }) }
+  return { kind: 'pr', head, pr: existing ?? await pullRequests.open(folder, title, body, { github: task.pushRepo, branch: task.branch }), ...(summary === undefined ? {} : { summary }) }
 }

@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { gitPullRequestAt } from '../src/main/core/git'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
-vi.mock('../src/main/core/cli', () => ({ findCli: () => '/fake/gh' }))
+vi.mock('../src/main/core/cli', () => ({ findCli: (name: string) => `/fake/${name}` }))
 
 it('reads the merge time and GitHub account when viewing a pull request', async () => {
   const mergedAt = '2026-11-16T12:00:00Z'
@@ -14,4 +14,30 @@ it('reads the merge time and GitHub account when viewing a pull request', async 
   }) as typeof execFile)
   expect(await gitPullRequestAt(process.cwd(), url)).toMatchObject({ url, state: 'MERGED', mergedAt, mergedBy: 'octocat', headRefOid })
   expect(execFile).toHaveBeenCalledWith('/fake/gh', ['pr', 'view', url, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], expect.any(Object), expect.any(Function))
+})
+
+it('journals only operation names for Git, including the config subprocess and a timeout', async () => {
+  const { git } = await import('../src/main/core/git')
+  const { journalPerformance, MINUTE_MS } = await import('../src/main/core/perf')
+  vi.useFakeTimers()
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  try {
+    vi.mocked(execFile).mockImplementation(((_binary: unknown, args: string[], _options: unknown, callback: Function) => {
+      if (args.includes('config')) callback({ code: 1 }, '', '')
+      else callback({ code: null, killed: true, signal: 'SIGTERM', message: 'private-folder private-path' }, '', '')
+    }) as typeof execFile)
+    await git('/private-folder', ['status', '--', 'private-path'])
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write.mock.calls).toEqual([
+      ['warn', 'perf.slow', { projectId: undefined, taskCode: undefined, data: { op: 'git.status', durationMs: expect.any(Number), timeout: true } }],
+      ['info', 'perf.counters', { data: {
+        'git.config.lookup': expect.objectContaining({ count: 1, failures: 0 }),
+        'git.status': expect.objectContaining({ count: 1, failures: 1, timeouts: 1 }),
+      } }],
+    ])
+  } finally {
+    stop()
+    vi.useRealTimers()
+  }
 })

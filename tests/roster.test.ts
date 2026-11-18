@@ -15,6 +15,23 @@ import * as builtin from '../src/main/plugins/runtime-builtin'
 import { sharedData } from './shared-data'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('relays draining status through the roster and clears it after an update', async () => {
+  const { ctx: owner } = await machine()
+  const { ctx: peer } = await machine()
+  await owner.plugin(Roster)
+  await peer.plugin(Roster)
+  const sync = () => owner.oplog.apply('global', peer.oplog.since('global', owner.oplog.vector('global')))
+  peer.nodes.version = { updateDraining: true }
+  peer.nodes.publishVersion()
+  await peer.roster.announce()
+  sync()
+  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toHaveProperty('updateDraining', true)
+  peer.nodes.version = {}
+  peer.nodes.publishVersion()
+  await peer.roster.announce()
+  sync()
+  expect(owner.roster.list().find(node => node.nodeId === peer.nodes.self().id)).toHaveProperty('updateDraining', false)
+})
 afterEach(async () => {
   vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) {
@@ -42,13 +59,34 @@ it('writes identical announces once and writes an added or renamed agent once', 
   const write = vi.spyOn(ctx.oplog, 'write')
   await ctx.plugin(Roster)
   await ctx.roster.announce()
-  expect(write).toHaveBeenCalledTimes(1)
+  expect(write).toHaveBeenCalledTimes(2)
   const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'builtin', model: '', instructions: '' })
   await ctx.roster.announce()
-  expect(write).toHaveBeenCalledTimes(2)
+  expect(write).toHaveBeenCalledTimes(3)
   ctx.bots.update(bot.id, { name: 'Renamed' })
   await ctx.roster.announce()
-  expect(write).toHaveBeenCalledTimes(3)
+  expect(write).toHaveBeenCalledTimes(4)
+})
+
+it('uses a relayed version only after receiving it during this run and while its computer is in reach', async () => {
+  const { ctx: owner } = await machine()
+  const { ctx: peer } = await machine()
+  const peerId = peer.nodes.self().id
+  const reachable = vi.spyOn(owner.nodes, 'reachable').mockReturnValue(new Set(['relay']))
+  owner.oplog.write('global', 'node', 'relay', { name: 'Relay', reachable: [peerId] })
+  await peer.plugin(Roster)
+  const sync = () => owner.oplog.apply('global', peer.oplog.since('global', owner.oplog.vector('global')))
+  sync()
+  await owner.plugin(Roster)
+  expect(owner.roster.reviewReachable().has(peerId)).toBe(true)
+  await expect(owner.nodes.supportsLargeReviewDiffs(peerId)).resolves.toBe(false)
+
+  // The restarting owner announces itself. The peer responds even though its version stayed the same.
+  peer.oplog.apply('global', owner.oplog.since('global', peer.oplog.vector('global')))
+  sync()
+  await expect(owner.nodes.supportsLargeReviewDiffs(peerId)).resolves.toBe(true)
+  reachable.mockReturnValue(new Set())
+  await expect(owner.nodes.supportsLargeReviewDiffs(peerId)).resolves.toBe(false)
 })
 
 it('serializes both publishes identically for a reviewer with a business and context window', async () => {

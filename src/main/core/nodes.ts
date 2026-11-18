@@ -166,6 +166,7 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
+    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }
@@ -177,13 +178,28 @@ export class Nodes extends Service {
       if (origin === this.updateOrigin) await this.updater.check(true, true)
     } catch { /* The project may have been removed. */ }
   }
+  async updateNow(): Promise<void> {
+    if (this.ctx.get('brakes')?.stopped === true) return
+    await this.updater?.updateNow()
+  }
   updateOrigin = ''
+
+  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }): void {
+    const file = join(this.config.dataDir, 'auto-update.json')
+    writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
+  }
+
+  updateEvenWhenBusy(enabled: boolean): void {
+    if (!this.updater) throw new Error('Updates require a source checkout.')
+    this.saveUpdateSettings({ updateEvenWhenBusy: enabled })
+    this.updater.status.updateEvenWhenBusy = enabled
+    this.publishVersion()
+  }
 
   keepLatest(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
-    writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
-    this.version.keepLatest = enabled
-    if (!enabled && !this.updater.applying) delete this.version.updatingTo
+    this.saveUpdateSettings({ enabled })
+    this.updater.setEnabled(enabled)
     this.publishVersion()
     if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
@@ -284,6 +300,7 @@ export class Nodes extends Service {
   private introduce(nodeId: string): void {
     const link = this.links.get(nodeId)
     if (link?.open !== true) return
+    // Silent: a computer on an older version does not know the call and keeps the name it had.
     link.call('nodes.named', [this.identity.name], BY_ITSELF).catch(() => undefined)
   }
 
@@ -369,6 +386,7 @@ export class Nodes extends Service {
       return this.adopt(url, admitted, deviceId)
     }
     const response = await this.ask(url, '/pair', { code: code.trim(), name: this.identity.name, node: { id: this.identity.id } })
+    // Silent: a body that is not JSON has no token, which is said to the person just below.
     const body = await response.json().catch(() => ({})) as Admitted
     if (!response.ok || typeof body.token !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'That computer did not accept the code.')
     return this.adopt(url, body)
@@ -399,6 +417,7 @@ export class Nodes extends Service {
     if (own === undefined) throw new Error('This computer could not show its PerkOS account right now. Check the connection, or type the code that computer shows.')
     const nonce = randomBytes(32).toString('base64url')
     const first = await this.ask(url, '/pair/account', { certificate: own.certificate, jwk: own.key.jwk, nonce })
+    // Silent: a body that is not JSON fails the checks below, which say why to the person.
     const shown = await first.json().catch(() => ({})) as { challenge?: unknown; certificate?: unknown; jwk?: unknown; nonce?: unknown; proof?: unknown; error?: unknown }
     if (!first.ok) {
       // A computer that does not know this way of linking answers as for any unknown page.
@@ -417,6 +436,7 @@ export class Nodes extends Service {
       // `proves`: this computer will sign each connection with its key, so the other may keep the key and ask for it.
       proof: own.key.sign('link+jwt', { use: 'perkos-link', nonce: shown.nonce, from: own.deviceId, to: peer.deviceId, iat: Math.floor(Date.now() / 1000), proves: true }),
     })
+    // Silent: a body that is not JSON has no token, which is said to the person just below.
     const admitted = await second.json().catch(() => ({})) as Admitted
     if (!second.ok || typeof admitted.token !== 'string') throw new Error(typeof admitted.error === 'string' ? admitted.error : 'That computer did not finish the link. Try again.')
     return { admitted, deviceId: peer.deviceId }
@@ -476,7 +496,7 @@ export class Nodes extends Service {
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load') {
+    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -693,6 +713,7 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
       reset: () => this.ctx.emit('nodes/reset', nodeId),
       unpaired: () => {
         this.links.delete(nodeId)
@@ -718,10 +739,11 @@ export class Nodes extends Service {
     link.start()
   }
 
-  /** Ask the running peer, since stored version information can survive a restart or downgrade. */
+  /** Ask a direct peer live; relayed reviews use the running roster's announcements. */
   async supportsLargeReviewDiffs(nodeId: string): Promise<boolean> {
     const link = this.links.get(nodeId)
-    if (link?.open !== true) return false
+    if (link?.open !== true) return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
+    // Silent: a computer that cannot say its version is treated as an older one, the safe answer.
     const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
     return computer?.largeReviewDiffs === true
   }

@@ -70,6 +70,32 @@ it('clears only waiting reviewer notices in Review when the person takes over', 
 })
 
 describe('businesses, projects and boards', () => {
+  it('creates a missing shared business and retains it across restart', async () => {
+    const ctx = await core()
+    const project = ctx.projects.adopt({ id: 'shared-runtime', name: 'Runtime', business: 'PerkOS' })
+    expect(ctx.orgs.list().find(org => org.id === project.orgId)?.name).toBe('PerkOS')
+    expect(project.sharedBusiness).toBe('PerkOS')
+    ctx.projects.adopt({ id: 'shared-second', name: 'Second', business: 'PerkOS' })
+    expect(ctx.orgs.list().filter(org => org.name === 'PerkOS')).toHaveLength(1)
+    await ctx.fiber.dispose()
+    const again = await core()
+    try {
+      expect(again.projects.project(project.id)).toMatchObject({ orgId: project.orgId, sharedBusiness: 'PerkOS' })
+    } finally { await again.fiber.dispose() }
+  })
+
+  it('publishes the business of a project saved before shared business names', async () => {
+    const ctx = await core()
+    const org = ctx.orgs.create('PerkOS')
+    await ctx.fiber.dispose()
+    writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([{ id: 'legacy-business', orgId: org.id, name: 'Runtime', goal: '', createdAt: 1, updatedAt: 1 }]))
+    const again = await core()
+    try {
+      expect(again.projects.project('legacy-business')?.sharedBusiness).toBe('PerkOS')
+      expect(again.oplog.get('project:legacy-business', 'project', 'legacy-business')?.['business']).toBe('PerkOS')
+    } finally { await again.fiber.dispose() }
+  })
+
   it('starts with one business, keeps agents in the business that is open, and Sparky in all of them', async () => {
     const ctx = await core()
     const [first] = ctx.orgs.list()
@@ -142,20 +168,39 @@ it('seeds merge limits and keeps edited policy in shared project settings', asyn
   try {
     const plain = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Plain', goal: '' })
     const runtime = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'PerkOS Runtime', goal: '' })
-    expect(plain).toMatchObject({ mergeAfterApproval: false, mergeSensitivePaths: ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'], mergeMaxLines: 600 })
+    expect(plain).toMatchObject({ mergeAfterApproval: false, mergeSensitivePaths: ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'], mergeMaxLines: 600, mergeMaxDiff: 60_000 })
     expect(runtime.mergeSensitivePaths).toEqual(['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum', 'src/main/core/git.ts', 'src/main/core/ship.ts', 'src/main/core/agent-env.ts', 'src/main/core/secrets.ts', 'src/main/plugins/runtime-subscriptions/vendors.ts', 'src/main/plugins/runtime-subscriptions/github.ts'])
     let changed = 0
     ctx.on('projects/changed', () => { changed++ })
+    ctx.projects.setMergePolicy(plain.id, ['private/**'], 120, 90_000)
+    expect(ctx.projects.project(plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
     ctx.projects.setMergePolicy(plain.id, ['private/**'], 120)
-    expect(ctx.projects.project(plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120 })
     ctx.projects.setMergeAfterApproval(plain.id, true)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(true)
     expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)?.mergeAfterApproval).toBe(true)
     ctx.projects.setMergeAfterApproval(plain.id, false)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(false)
-    expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120 })
+    expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
+    for (const invalid of [999, 200_001, 1_000.5]) {
+      expect(() => ctx.projects.setMergePolicy(plain.id, [], 120, invalid)).toThrow('Diff size must be a whole number')
+    }
+    ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: 500_000 })
+    expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(200_000)
+    for (const invalid of [null, '80000', 999, 500_000.5, 1_000.5]) {
+      ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: invalid })
+      expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(60_000)
+    }
     expect(changed).toBeGreaterThan(0)
-    expect(() => ctx.projects.setMergePolicy(plain.id, [], -1)).toThrow('nonnegative integer')
+    for (const invalid of [-1, 1.5, 'x', 1e12]) {
+      ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxLines: invalid })
+      expect(ctx.projects.project(plain.id)?.mergeMaxLines).toBe(600)
+    }
+    for (const invalid of [-1, 5_001]) {
+      expect(() => ctx.projects.setMergePolicy(plain.id, [], invalid)).toThrow('Changed lines must be a whole number from 0 to 5,000.')
+    }
+    for (const valid of [0, 5_000]) {
+      expect(ctx.projects.setMergePolicy(plain.id, [], valid).mergeMaxLines).toBe(valid)
+    }
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -354,4 +399,25 @@ it('records statusAt only when a task enters a different column', async () => {
     now.mockRestore()
     await ctx.fiber.dispose()
   }
+})
+
+it.each([
+  [undefined, undefined, undefined],
+  ['Review', undefined, undefined],
+  [undefined, 'awaiting_merge', 'Person decided.'],
+  ['Backlog', undefined, 'Person decided.'],
+  ['Done', undefined, 'Person decided.'],
+] as const)('decides a Review task with status %s and dispatch %s', async (status, dispatchState, notice) => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Task', status: 'Review' })
+    const reviewRetry = { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' }
+    ctx.projects.record(task.id, { dispatchState, reviewNotice: 'Person decided.', reviewRetry, reviewAttempt: 'old' })
+    const decided = ctx.projects.decide(task.id, { status })
+    expect(decided.reviewNotice).toBe(notice)
+    expect(decided.reviewRetry).toEqual(notice === undefined ? undefined : reviewRetry)
+    expect(decided.reviewAttempt).toBeUndefined()
+    expect(decided.status).toBe(status ?? 'Review')
+  } finally { await ctx.fiber.dispose() }
 })

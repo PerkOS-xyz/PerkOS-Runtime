@@ -1,3 +1,4 @@
+import { type JournalEvent } from '../shared/journal-events'
 /**
  * Crashes are kept on this computer: Electron's crash reporter writes its dumps
  * under the data folder and never uploads them, and every window or helper
@@ -12,6 +13,8 @@
  */
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readJson, writeJson } from './core/store'
+import { watchdogEvents } from './watchdog'
 import type { LogFields, LogLevel } from './core/log'
 
 /** Where the crash reporter keeps its dumps, under the data folder. They can hold memory contents: they stay here. */
@@ -23,7 +26,7 @@ export const RELOADED_HASH = 'reloaded'
 export const CRASHED_HASH = 'crashed'
 
 export interface CrashJournal {
-  write(level: LogLevel, event: string, fields?: LogFields): void
+  write(level: LogLevel, event: JournalEvent, fields?: LogFields): void
   flush(): void
 }
 
@@ -36,7 +39,7 @@ export interface CrashBuild { version: string; commit: string }
  */
 export class CrashKeeper {
   private journal: CrashJournal | undefined
-  private readonly waiting: Array<[LogLevel, string, LogFields]> = []
+  private readonly waiting: Array<[LogLevel, JournalEvent, LogFields]> = []
 
   constructor(private readonly build: CrashBuild) {}
 
@@ -50,7 +53,7 @@ export class CrashKeeper {
    * One journal line, flushed at once: the process may not live to the next flush.
    * @param event - `crash.*` for a crash the Health view lists, anything else for the journal only.
    */
-  record(level: LogLevel, event: string, msg: string, data: Record<string, unknown>): void {
+  record(level: LogLevel, event: JournalEvent, msg: string, data: Record<string, unknown>): void {
     const fields: LogFields = { msg, data: { ...data, version: this.build.version, commit: this.build.commit } }
     if (this.journal === undefined) {
       if (this.waiting.length < 50) this.waiting.push([level, event, fields])
@@ -60,6 +63,30 @@ export class CrashKeeper {
       this.journal.write(level, event, fields)
       this.journal.flush()
     } catch { /* Keeping a crash must never cause another. */ }
+  }
+}
+
+/** Journal why the app could not start, flushed at once because the exit that follows skips the core's dispose. */
+export function recordStartFailure(keeper: CrashKeeper | undefined, error: unknown): void {
+  try { keeper?.record('error', 'app.stopping', 'The app could not start', { reason: 'start-failed', message: String(error) }) } catch { /* The exit goes on. */ }
+}
+
+/** Report each unread recovery to the journal and to this computer's projects. */
+export function reportWatchdogEvents(dataDir: string, keeper: CrashKeeper, computer: string, notify: (text: string) => void): void {
+  const cursor = join(dataDir, 'watchdog', 'reported.json')
+  const reported = readJson(cursor, 0)
+  const events = watchdogEvents(dataDir)
+  let index = typeof reported === 'number' && Number.isInteger(reported) && reported >= 0 && reported <= events.length ? reported : 0
+  for (const event of events.slice(index)) {
+    const minutes = Math.max(1, Math.floor((event.silentMs ?? 0) / 60_000))
+    const message = event.kind === 'hung'
+      ? `The app on ${computer} stopped answering for ${minutes} minutes and was restarted. Tasks that were running start again from their folders.`
+      : event.kind === 'ended'
+        ? `The app on ${computer} ended by itself and was started again.`
+        : `The app on ${computer} stopped trying to restart after two restarts in an hour.`
+    keeper.record('warn', event.kind === 'gave_up' ? 'watchdog.gave_up' : 'watchdog.restarted', message, { ...event, ...(event.kind === 'ended' ? { silentMs: 0 } : {}) })
+    notify(message)
+    writeJson(cursor, ++index)
   }
 }
 
@@ -138,7 +165,7 @@ export function guardWindow(keeper: CrashKeeper, window: WindowLike, appUrl: str
     if (details.reason === 'clean-exit' || window.isDestroyed()) return
     const reload = allow()
     keeper.record('error', 'crash.window_gone', `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
-    void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* A window that cannot load stays as it is. */ })
+    void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* Silent: a window that cannot load stays as it is; the crash is already recorded above. */ })
   })
   window.on('unresponsive', () => keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {}))
   window.on('responsive', () => keeper.record('info', 'window.responsive', 'The window answers again', {}))

@@ -13,6 +13,7 @@ import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
 import type {} from './core/profile'
 import type {} from './core/projects'
+import type {} from './milestones'
 import { waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
@@ -28,6 +29,10 @@ function show(window: BrowserWindow, title: string, approval: ApprovalView): voi
   if (announced.size > 500) announced.delete(announced.values().next().value as string)
   showNotice(window, title, approval.reason === '' ? approval.tool : `${approval.tool}: ${approval.reason}`.slice(0, 240))
 }
+
+let noticeFailed: (error: unknown) => void = () => undefined
+/** Send a notice that the system refused to the journal: the console is lost in the packaged app. */
+export function journalNoticeFailures(failed: (error: unknown) => void): void { noticeFailed = failed }
 
 /** Show and log a notice, including an explicit test while Settings is focused. */
 export function showNotice(window: BrowserWindow, title: string, body: string, open?: { projectId: string; taskIds: string[] }): void {
@@ -46,7 +51,7 @@ export function showNotice(window: BrowserWindow, title: string, body: string, o
     if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
   notice.on('close', release)
-  notice.on('failed', (_event, error) => { release(); console.error('[notice] Failed', { title, error }) })
+  notice.on('failed', (_event, error) => { release(); noticeFailed(typeof error === 'string' ? new Error(error) : error); console.error('[notice] Failed', { title, error }) })
   notice.show()
   console.info('[notice] Shown', { title, body })
 }
@@ -140,6 +145,10 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     if (pending !== undefined) return
     pending = setTimeout(() => { pending = undefined; look() }, 500)
   }
+  const offDigest = ctx.on('task/milestone', event => {
+    if (event.milestone !== 'digest' || event.digest === undefined || window.isDestroyed() || !Notification.isSupported()) return
+    showNotice(window, `Today in ${event.digest.projectName}`, event.digest.text, { projectId: event.projectId, taskIds: [] })
+  })
   const offTasks = ctx.on('tasks/changed', schedule)
   const offQuestions = ctx.on('coordination/changed', schedule)
   const offProjects = ctx.on('projects/changed', schedule)
@@ -155,6 +164,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     clearInterval(timer)
     clearTimeout(pending)
     window.webContents.removeListener('did-finish-load', ready)
+    offDigest()
     offTasks()
     offQuestions()
     offProjects()

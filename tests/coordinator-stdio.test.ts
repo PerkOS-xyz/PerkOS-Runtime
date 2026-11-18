@@ -65,13 +65,13 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
   expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
   expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
 })
-it('sends task_create and task_send_back using the existing calls and resolved waits', async () => {
+it('sends task_create and task_send_back using project-scoped waits', async () => {
   await client.pair('123456')
   await callTool(client, 'task_create', { project: 'project', name: 'Next', prompt: 'Do it', agent: 'agent', computer: 'computer', priority: 'High', waits: ['TASK-1'] })
   await callTool(client, 'task_note', { project: 'project', task: 'TASK-1', note: 'Use blue' })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.note', args: ['task-id', 'Use blue'] }))
   await callTool(client, 'task_send_back', { project: 'project', task: 'TASK-1', note: 'Fix it' })
-  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['task-id'] }] }))
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['TASK-1'] }] }))
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))
 })
 it('waits for a matching milestone, leaves unmatched events queued and times out', async () => {
@@ -146,12 +146,45 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   expect((await response(1)).result.capabilities).toEqual({ tools: {} })
   send(2, 'tools/call', { name: 'pair', arguments: { code: '123456' } })
   expect((await response(2)).result.isError).toBeUndefined()
-  send(3, 'tools/call', { name: 'wait_for', arguments: { timeout_ms: 2000 } })
+  send(3, 'tools/call', { name: 'wait_for', arguments: { milestones: ['merged'], timeout_ms: 2000 } })
   send(4, 'tools/list')
-  expect((await response(4)).result.tools.some((t: { name: string }) => t.name === 'approve')).toBe(false)
+  const listed: Array<{ name: string; description: string }> = (await response(4)).result.tools
+  expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
+  expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
-  peer.send(JSON.stringify({ seq: 2, event: { type: 'task/milestone', code: 'TASK-1', milestone: 'done' } }))
-  expect((await response(3)).result.content[0].text).toContain('TASK-1')
+  const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }
+  peer.send(JSON.stringify({ seq: 2, event }))
+  expect(JSON.parse((await response(3)).result.content[0].text)).toEqual([event])
   expect(printed).not.toContain(secret)
   lines.close()
+})
+
+it('requests a project digest with a default and capped range', async () => {
+  await client.pair('123456')
+  const before = Date.now()
+  await callTool(client, 'digest', {})
+  await callTool(client, 'digest', { project: 'project', hours: 2 })
+  await callTool(client, 'digest', { hours: 200 })
+  const after = Date.now()
+  expect(calls.map(call => [call.method, call.args[0]])).toEqual([
+    ['reports.digest', null], ['reports.digest', 'project'], ['reports.digest', null],
+  ])
+  for (const [index, hours] of [24, 2, 168].entries()) {
+    const since = Number(calls[index]?.args[1])
+    expect(since).toBeGreaterThanOrEqual(before - hours * 3_600_000)
+    expect(since).toBeLessThanOrEqual(after - hours * 3_600_000)
+  }
+})
+
+it('queues only the paired computer’s digest and still queues linked merges', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const local = { type: 'task/milestone', milestone: 'digest', projectId: 'project', at: 2 }
+  const merge = { type: 'task/milestone', milestone: 'merged', code: 'TASK-1', at: 1 }
+  const waiting = client.wait([], ['digest'], 1000)
+  peer.send(JSON.stringify({ seq: 2, event: { type: 'node/event', nodeId: 'linked', event: { ...local, at: 1 } } }))
+  peer.send(JSON.stringify({ seq: 3, event: { type: 'node/event', nodeId: 'linked', event: merge } }))
+  peer.send(JSON.stringify({ seq: 4, event: local }))
+  expect(await waiting).toEqual([local])
+  expect(await client.wait([], ['merged'], 1000)).toEqual([merge])
 })

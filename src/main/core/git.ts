@@ -6,20 +6,24 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
+import { projectEnvironment } from './project-env'
+import { timed } from './perf'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
 const NETWORK_MS = 120_000
 /** The most diff text sent to a window. */
 const MOST_DIFF = 200_000
+const REVIEW_DIFF_UNREADABLE = 'Waiting for you: diff: the change could not be read for review'
 
 interface Run {
   code: number | null
@@ -27,19 +31,57 @@ interface Run {
   stderr: string
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Run> {
-  return new Promise(resolve => {
+type GitFields = { projectId: string; taskCode?: string }
+const gitFields = new AsyncLocalStorage<GitFields>()
+
+export function withGitTiming<T>({ projectId, taskCode }: GitFields, run: () => T): T {
+  return gitFields.run({ projectId, taskCode }, run)
+}
+
+const gitCommands = new Set([
+  'add', 'branch', 'cat-file', 'check-ref-format', 'checkout', 'commit', 'config', 'diff',
+  'fetch', 'init', 'log', 'ls-files', 'ls-remote', 'merge', 'merge-base', 'pull', 'push',
+  'remote', 'reset', 'rev-list', 'rev-parse', 'show', 'status', 'switch', 'symbolic-ref', 'worktree',
+])
+
+function operation(binary: string, args: readonly string[]): string {
+  if (/^gh(?:\.(?:cmd|exe))?$/i.test(basename(binary))) {
+    const [group, command] = args
+    if (group === 'api') return 'gh.api'
+    if (group === 'repo' && command === 'view') return 'gh.repo.view'
+    if (group === 'pr' && ['view', 'list', 'create'].includes(command ?? '')) return `gh.pr.${command}`
+    return 'gh.other'
+  }
+
+  // Skip the fixed Git option forms the host prepends to subprocess commands.
+  let index = 0
+  while (args[index] === '-c' || args[index]?.startsWith('--git-dir=')) index += args[index] === '-c' ? 2 : 1
+  const command = args[index] ?? ''
+  if (command === 'config' && args[index + 1] === '-z' && args[index + 2] === '--get-regexp') return 'git.config.lookup'
+  return gitCommands.has(command) ? `git.${command}` : 'git.other'
+}
+
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+  const op = operation(binary, args)
+  const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
+  let timeout = false
+  return timed(op, () => new Promise<Run>(resolve => {
     execFile(binary, args, {
       cwd,
       signal,
       timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
-      // Never stop to ask for a password in a terminal nobody sees.
-      env: { ...(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
+      maxBuffer,
+      // Never stop to ask for a password in a terminal nobody sees. Nothing git or gh starts sees the app's build mode.
+      env: { ...projectEnvironment(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
-      const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
+      const code = typeof error?.code === 'number' ? error.code : error === null ? 0 : null
+      timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
     })
+  }), {
+    ...gitFields.getStore(), thresholdMs: overNetwork ? 15_000 : 2_000,
+    // A config pattern with no matches exits 1.
+    outcome: result => ({ failed: result.code !== 0 && !(op === 'git.config.lookup' && result.code === 1), timeout }),
   })
 }
 
@@ -47,7 +89,21 @@ function gitBinary(): string {
   return findCli('git') ?? 'git'
 }
 
-export async function git(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+export function git(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+  return gitWith(folder, args, { timeoutMs, signal })
+}
+
+/** How one git run goes, beyond its folder and its arguments. */
+interface GitRun {
+  timeoutMs?: number
+  signal?: AbortSignal
+  /** The person's own git settings from the app's environment, kept for this run: see `ownConfig`. */
+  config?: Record<string, string>
+  /** The most output read, for a run that may print more than a usual one. */
+  maxBuffer?: number
+}
+
+async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
   if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) return fromOrigin(folder, args, timeoutMs)
   // The repository this folder is tied to has to name the folder as its own: see `tieOf`.
@@ -56,6 +112,7 @@ export async function git(folder: string, args: readonly string[], timeoutMs?: n
   if (tie === 'elsewhere') return refused(NOT_ITS_OWN)
   const isolated = agentEnvironment()
   for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
+  Object.assign(isolated.env, own)
   isolated.env.LC_ALL = 'C'
   isolated.env.LANG = 'C'
   try {
@@ -79,8 +136,8 @@ export async function git(folder: string, args: readonly string[], timeoutMs?: n
       if (name.startsWith('hook.')) overrides.set(`${name.replace(/\.(event|command)$/, '')}.enabled`, 'false')
     }
     // Through the environment, not as `-c name=value`: git cuts that at the first equals sign, and a name may
-    // have one in it (`hook.a=b.command`), which would leave that one on.
-    let at = 0
+    // have one in it (`hook.a=b.command`), which would leave that one on. After the person's own, which come first.
+    let at = Number(own.GIT_CONFIG_COUNT ?? 0)
     for (const [name, value] of overrides) {
       isolated.env[`GIT_CONFIG_KEY_${at}`] = name
       isolated.env[`GIT_CONFIG_VALUE_${at}`] = value
@@ -92,7 +149,7 @@ export async function git(folder: string, args: readonly string[], timeoutMs?: n
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
       ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
-    ], folder, timeoutMs, isolated.env, signal)
+    ], folder, timeoutMs, isolated.env, signal, maxBuffer)
   } finally { isolated.dispose() }
 }
 
@@ -338,6 +395,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
       if (found === undefined && name !== 'packed-refs' && name !== 'shallow') continue
       // A folder is linked as a junction on Windows, which needs no special right there.
       await symlink(target, join(clean, name), found?.isDirectory() === true ? 'junction' : 'file').catch(async (error: unknown) => {
+        // Silent: a file the repository does not have yet needs no link; git writes its own.
         if (found === undefined) return
         if (found.isDirectory()) throw error
         await copyFile(target, join(clean, name))
@@ -354,7 +412,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
     const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
       `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
-    ], clean, timeoutMs, env)
+    ], clean, timeoutMs, env, undefined, undefined, !isAbsolute(url) && !url.startsWith('file://'))
     if (!address.github) return await bring(address.url, [])
 
     // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
@@ -411,10 +469,11 @@ export function parseStatus(output: string): { branch?: string; upstream?: strin
     const y = entry[1] ?? ' '
     const path = entry.slice(3)
     // A rename or copy carries the old path in the next entry.
-    if (x === 'R' || x === 'C') index += 1
+    const original = x === 'R' || x === 'C' || y === 'R' || y === 'C' ? entries[++index] : undefined
+    const oldPath = x === 'R' || y === 'R' ? original : undefined
     const conflict = x === 'U' || y === 'U' || (x === 'A' && y === 'A') || (x === 'D' && y === 'D')
     const code = conflict ? 'U' : x === '?' ? '?' : x !== ' ' ? x : y
-    files.push({ path, status: KIND[code] ?? 'modified', staged: x !== ' ' && x !== '?' })
+    files.push({ path, ...(oldPath === undefined ? {} : { oldPath }), status: KIND[code] ?? 'modified', staged: x !== ' ' && x !== '?' })
   }
   return {
     ...(branchMatch?.[1] === undefined || branchMatch[1] === 'HEAD' ? {} : { branch: branchMatch[1] }),
@@ -445,7 +504,7 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
 }
 
 /** The branch work starts from: what origin calls its default, or main, or master. */
-async function baseBranch(folder: string): Promise<string | undefined> {
+export async function baseBranch(folder: string): Promise<string | undefined> {
   const remote = await git(folder, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'])
   if (remote.code === 0 && remote.stdout.trim() !== '') return remote.stdout.trim().replace(/^origin\//, '')
   for (const name of ['main', 'master']) {
@@ -458,21 +517,24 @@ async function baseBranch(folder: string): Promise<string | undefined> {
  * @param folder - a project's folder.
  * @param path - one file, or every change when absent.
  * @param from - the commit to compare with; the last one when absent.
+ * @param limit - the most diff characters to show, or Infinity for a complete read.
  * @returns the diff against that commit, new files included, shortened when it is long.
  */
-export async function gitDiff(folder: string, path?: string, from = 'HEAD'): Promise<string> {
+export async function gitDiff(folder: string, path?: string, from = 'HEAD', limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
   const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
   const tracked = await git(folder, hasHead ? ['diff', from, '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  if (limit === Infinity && tracked.code !== 0) throw new Error(REVIEW_DIFF_UNREADABLE)
   let text = tracked.stdout
   for (const file of untracked) {
     // A new file shows as all added lines.
     const added = await git(folder, ['diff', '--no-index', '--', '/dev/null', file.path])
+    if (limit === Infinity && added.code !== 0 && added.code !== 1) throw new Error(REVIEW_DIFF_UNREADABLE)
     text += added.stdout
   }
-  return text.length > MOST_DIFF ? `${text.slice(0, MOST_DIFF)}\n… (the rest is too long to show here)\n` : text
+  return text.length > limit ? `${text.slice(0, limit)}\n… (the rest is too long to show here)\n` : text
 }
 
 /**
@@ -489,13 +551,21 @@ export async function gitBranch(folder: string, name: string): Promise<GitStatus
   return gitStatus(folder)
 }
 
+/** A refused commit can report locations without retaining the matching text. */
+export class CommitSecretError extends Error {
+  constructor(readonly matches: readonly { path: string; lines: number[] }[], readonly complete: boolean) {
+    super(`These changes in ${matches[0]!.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+  }
+}
+
 /**
- * Commit every change in the folder with the person's message. The author is
- * whoever git is set up for on this computer; nothing is added to the message.
+ * Commit selected changes, or every change by default, with the person's message.
+ * The author comes from Git's configuration on this computer.
  * @param folder - a project's folder.
  * @param message - the commit message.
+ * @param paths - changed paths to commit, when provided.
  */
-export async function gitCommit(folder: string, message: string): Promise<GitStatus> {
+export async function gitCommit(folder: string, message: string, paths?: readonly string[]): Promise<GitStatus> {
   ensureFolder(folder)
   const text = message.trim()
   if (text === '') throw new Error('Write what the change does, as the commit message.')
@@ -503,20 +573,98 @@ export async function gitCommit(folder: string, message: string): Promise<GitSta
   if (!before.repo) throw new Error('This folder is not a git repository.')
   if (before.files.length === 0) throw new Error('There is nothing to commit: no file changed.')
   if (before.files.some(file => file.status === 'conflict')) throw new Error('Some files still have merge conflicts. Resolve them first.')
-  const added = await git(folder, ['add', '-A'])
-  if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
-  for (const file of before.files) {
-    const staged = await git(folder, ['diff', '--cached', '--', `:(literal)${file.path}`])
-    if (staged.code !== 0) throw failure(staged, 'Git could not read the staged changes.')
-    const additions = staged.stdout.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1)).join('\n')
-    if (looksSecret(additions)) {
-      await git(folder, ['reset', '-q'])
-      throw new Error(`These changes in ${file.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
-    }
+  const requested = paths === undefined ? undefined : new Set(paths)
+  const files = before.files.filter(file => requested === undefined || requested.has(file.path))
+  if (files.length === 0) throw new Error('There is nothing to commit: select a changed file.')
+  if (requested !== undefined && files.length !== requested.size) throw new Error('Some selected files have changed status. Refresh and select them again.')
+  const committedPaths = new Set(files.flatMap(file => file.oldPath === undefined ? [file.path] : [file.path, file.oldPath]))
+  if (paths !== undefined && before.files.some(file => [file.path, file.oldPath].some(path =>
+    path !== undefined && !committedPaths.has(path) &&
+    [...committedPaths].some(selected => path.startsWith(`${selected}/`) || selected.startsWith(`${path}/`)),
+  ))) {
+    throw new Error('Select both sides of a file and folder replacement to commit them together.')
   }
-  const result = await git(folder, ['commit', '-q', '-m', text])
+  const literal = (path: string): string => `:(top,literal)${path}`
+  const pathspecs = [...committedPaths].map(literal)
+  const scope = paths === undefined ? [] : ['--', ...pathspecs]
+  let toStage = scope
+  if (paths !== undefined) {
+    // A staged deletion (including the source of a rename) may already be absent from both the index and worktree.
+    const candidates = await git(folder, ['ls-files', '--full-name', '-z', '--cached', '--others', '--exclude-standard', ...scope])
+    if (candidates.code !== 0) throw failure(candidates, 'Git could not read the selected files.')
+    toStage = ['--', ...[...new Set(candidates.stdout.split('\0'))].filter(path => committedPaths.has(path)).map(literal)]
+  }
+  if (paths === undefined || toStage.length > 1) {
+    const added = await git(folder, ['add', '-A', ...toStage])
+    if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
+  }
+  const stagedFiles = await git(folder, ['diff', '--cached', '--name-only', '--no-renames', '-z', ...scope])
+  if (stagedFiles.code !== 0) throw failure(stagedFiles, 'Git could not read the staged changes.')
+  const stagedPaths = stagedFiles.stdout.split('\0').filter(path => path !== '' && (paths === undefined || committedPaths.has(path)))
+  if (stagedPaths.length === 0) throw new Error('There is nothing to commit: no selected file changed.')
+  const stagedSpecs = stagedPaths.map(literal)
+  const matches: Array<{ path: string; lines: number[] }> = []
+  let complete = true
+  for (const path of stagedPaths) {
+    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--cached', '--', literal(path)])
+    if (staged.code !== 0) {
+      if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
+      complete = false
+      break
+    }
+    const diffLines = staged.stdout.split('\n')
+    if (!looksSecret(addedText(staged.stdout))) continue
+
+    let lineNumber = 0
+    const lines: number[] = []
+    for (const line of diffLines) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+      if (hunk !== null) lineNumber = Number(hunk[1])
+      else if (line.startsWith('+') && !line.startsWith('+++')) {
+        if (looksSecret(line.slice(1))) lines.push(lineNumber)
+        if (lineNumber > 0) lineNumber += 1
+      } else if (lineNumber > 0 && (line.startsWith(' ') || line.startsWith('+++'))) lineNumber += 1
+    }
+    matches.push({ path, lines: lines.length > 0 ? lines : [0] })
+  }
+  if (matches.length > 0) {
+    await git(folder, ['reset', '-q', '--', ...stagedSpecs])
+    throw new CommitSecretError(matches, complete)
+  }
+  // A path-limited commit preserves the index entries for other files.
+  const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
   return gitStatus(folder)
+}
+
+/** The added text of a diff, read from its hunks, so an added line that itself starts with ++ still counts. */
+function addedText(diff: string): string {
+  return diff.split(/^diff --git /m).flatMap(file => {
+    const lines = file.split('\n')
+    const hunk = lines.findIndex(line => line.startsWith('@@ '))
+    return hunk < 0 ? [] : lines.slice(hunk).filter(line => line.startsWith('+')).map(line => line.slice(1))
+  }).join('\n')
+}
+
+function checkCommitSecrets(path: string, diff: string): void {
+  if (looksSecret(addedText(diff))) throw new Error(`These changes in ${path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+}
+
+/** Record only the saved files, leaving all other index and worktree changes alone. */
+export async function gitCommitTaskEdit(folder: string, branch: string, files: readonly string[]): Promise<string[]> {
+  await requireTaskBranch(folder, branch)
+  const changed: string[] = []
+  for (const path of files) {
+    const diff = await git(folder, ['diff', '--no-color', '--text', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD', '--', `:(literal)${path}`])
+    if (diff.code !== 0) throw failure(diff, 'Git could not read the edit.')
+    if (!diff.stdout) continue
+    checkCommitSecrets(path, diff.stdout)
+    changed.push(path)
+  }
+  if (changed.length === 0) return []
+  const commit = await git(folder, ['commit', '-q', '--only', '-m', 'Edited by the person', '--', ...changed.map(path => `:(literal)${path}`)])
+  if (commit.code !== 0) throw failure(commit, 'Git could not record the edit.')
+  return changed
 }
 
 /**
@@ -559,17 +707,22 @@ export async function gitPush(folder: string, destination?: { github: string; br
 /** What bringing a task branch up to date with its base did. */
 export type MergeBaseResult = { kind: 'current' | 'merged' } | { kind: 'dirty'; reason?: string } | { kind: 'conflicts'; files: string[]; kept?: true }
 
-/** Record unfinished work locally, restoring the index if recording fails. */
-export async function gitRecordTaskWork(folder: string, branch: string): Promise<void> {
+async function requireTaskBranch(folder: string, branch: string): Promise<GitStatus> {
   const status = await gitStatus(folder)
   if (!status.repo || status.branch !== branch || status.branch === status.base) throw new Error('The folder is not on the task’s own branch')
+  return status
+}
+
+/** Record unfinished work locally, restoring the index if recording fails. */
+export async function gitRecordTaskWork(folder: string, branch: string, message = 'Record unfinished task work before updating main'): Promise<void> {
+  const status = await requireTaskBranch(folder, branch)
   if (status.files.length === 0) return
   const where = await git(folder, ['rev-parse', '--git-path', 'index'])
   if (where.code !== 0) throw failure(where, 'Git could not find the task index.')
   const index = resolve(folder, where.stdout.trim())
   const before = await readFile(index).catch(error => { if (error.code === 'ENOENT') return undefined; throw error })
   try {
-    await gitCommit(folder, 'Record unfinished task work before updating main')
+    await gitCommit(folder, message)
   } catch (error) {
     if (before === undefined) await rm(index, { force: true })
     else await writeFile(index, before)
@@ -627,6 +780,7 @@ export async function gitFinishMerge(folder: string): Promise<MergeFinish> {
   const unmerged = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
   const marked: string[] = []
   for (const file of unmerged) {
+    // Silent: a file deleted on one side has no text and so no markers.
     const text = await readFile(join(folder, file), 'utf8').catch(() => '')
     if (/^(<{7}|>{7})( |$)/m.test(text)) marked.push(file)
   }
@@ -734,13 +888,40 @@ async function workBase(folder: string): Promise<string | undefined> {
   return merge.code === 0 && merge.stdout.trim() !== '' ? merge.stdout.trim() : undefined
 }
 
+/** Match the merge comparison using the latest locally known default branch. */
+export async function gitDefaultComparisonBase(folder: string, signal?: AbortSignal): Promise<string> {
+  const run = (args: string[]) => git(folder, args, undefined, signal)
+  const ancestor = async (ref: string): Promise<string | undefined> => {
+    const base = await run(['merge-base', 'HEAD', ref])
+    return base.code === 0 ? base.stdout.trim() || undefined : undefined
+  }
+  const remote = await ancestor('refs/remotes/origin/HEAD')
+  if (remote !== undefined) return remote
+  const current = (await run(['branch', '--show-current'])).stdout.trim()
+  const stored = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-base`])).stdout.trim()
+  if (stored.startsWith('origin/')) {
+    const base = await ancestor(`refs/remotes/${stored}`)
+    if (base !== undefined) return base
+  }
+  const branch = await baseBranch(folder)
+  if (branch !== undefined) {
+    const base = await ancestor(`refs/remotes/origin/${branch}`) ?? await ancestor(`refs/heads/${branch}`)
+    if (base !== undefined) return base
+  }
+  const start = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-start`])).stdout.trim()
+  return start || 'HEAD'
+}
+
 /**
  * @param folder - a task's worktree.
+ * @param limit - the most diff characters to show, or Infinity to require a complete read from the base.
  * @returns everything its branch changed since it started, committed or not, new files included.
  */
-export async function gitWorkDiff(folder: string): Promise<string> {
+export async function gitWorkDiff(folder: string, limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
-  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+  const base = await workBase(folder)
+  if (limit === Infinity && base === undefined) throw new Error(REVIEW_DIFF_UNREADABLE)
+  return gitDiff(folder, undefined, base ?? 'HEAD', limit)
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.
@@ -886,10 +1067,246 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
   const where = await git(folder, ['rev-parse', '--git-path', 'info/exclude'])
   if (where.code !== 0) throw failure(where, 'Git could not find where this repository keeps its ignores.')
   const file = isAbsolute(where.stdout.trim()) ? where.stdout.trim() : join(folder, where.stdout.trim())
+  // Silent: a repository without an exclude file yet has no patterns; the write below makes it.
   const current = await readFile(file, 'utf8').catch(() => '')
   if (current.split('\n').some(line => line.trim() === pattern)) return
   await mkdir(dirname(file), { recursive: true })
   await appendFile(file, `${current === '' || current.endsWith('\n') ? '' : '\n'}${pattern}\n`)
+}
+
+/**
+ * Which of these paths of a folder git itself lists: a tracked file, a file it does not track and does not ignore,
+ * a folder that holds one of those or holds no file at all, and a repository or submodule inside the folder.
+ * The project file viewer shows only those and labels the rest Protected, such as secrets kept beside the work.
+ * This list is a courtesy to the person looking, not the security boundary: only the computer's own window may
+ * read a project's folder (see `WINDOW_ONLY` in `api.ts`). A name is looked up in what git prints, and handed to
+ * git only as a literal name, so no name can pass for another one. A name the disk spells
+ * another way than git does counts only when both are the very same file on disk. A path is asked of every
+ * repository it is in: the one the folder is in, if any, and each one inside the folder on the way to it, such as
+ * the repositories of a workspace or a submodule. Each repository has to list the next one on the way, and the last
+ * one has to list the path. A path no repository holds is listed. Git reads the settings the app's environment
+ * names, as the person's own git does, so an ignore file named there counts too: see `ownConfig`.
+ * @param folder - the work's folder.
+ * @param paths - paths inside it, relative to it as it really is on disk, with `/` between names.
+ * @returns the listed ones. A path a repository cannot answer for is not, so a failure of git hides it.
+ */
+export async function gitListed(folder: string, paths: readonly string[]): Promise<Set<string>> {
+  const listed = new Set<string>()
+  if (paths.length === 0) return listed
+  let root: string
+  try { root = realpathSync(folder) } catch { return listed }
+  const config = ownConfig()
+  if (config === undefined) return listed
+  const outer = topOf(root) === undefined ? [] : ['']
+  const inside = new Map<string, string[] | undefined>()
+  /** Each repository's listing, asked of git once for all these paths. */
+  const listings = new Map<string, Promise<Listing | undefined>>()
+  /** Per folder git printed whole, the names in it that git is asked about one by one. */
+  const asks = new Map<string, Set<string>>()
+  /** Each path every listing allows so far, with what is still to be asked of git: a folder and a name in it. */
+  const waiting: Array<{ path: string; asked: Array<[string, string]> }> = []
+  for (const path of paths) {
+    if (path === '') continue
+    const parent = posix.dirname(path)
+    if (!inside.has(parent)) inside.set(parent, reposInside(root, parent))
+    const found = inside.get(parent)
+    if (found === undefined) continue
+    // Each repository lists the next one on the way, from the folder that holds it, and the last one the path.
+    const chain = [...outer, ...found]
+    const asked: Array<[string, string]> = []
+    let all = true
+    for (let at = 0; at < chain.length && all; at++) {
+      const repo = chain[at]!
+      const base = join(root, repo)
+      const name = within(repo, chain[at + 1] ?? path)
+      if (!listings.has(repo)) listings.set(repo, listingOf(base, config))
+      const listing = await listings.get(repo)
+      if (listing !== undefined && holds(listing.names, base, name)) continue
+      if (listing === undefined || !inWhole(listing, base, name)) { all = false; continue }
+      const where = join(base, posix.dirname(name))
+      asks.set(where, (asks.get(where) ?? new Set<string>()).add(posix.basename(name)))
+      asked.push([where, posix.basename(name)])
+    }
+    if (all) waiting.push({ path, asked })
+  }
+  const answers = new Map<string, Listing | undefined>()
+  for (const [where, names] of asks) answers.set(where, await askedOf(where, [...names], config))
+  for (const { path, asked } of waiting) {
+    if (asked.every(([where, name]) => {
+      const answer = answers.get(where)
+      return answer !== undefined && holds(answer.names, where, name)
+    })) listed.add(path)
+  }
+  return listed
+}
+
+/** A path inside the project's folder as a repository inside it names it; '' is the repository the folder is in. */
+const within = (repo: string, path: string): string => repo === '' ? path : path.slice(repo.length + 1)
+
+/**
+ * The variables of the app's environment that point git at the person's own settings: another global or system
+ * file (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM), and settings given to every git run (GIT_CONFIG_PARAMETERS, and
+ * GIT_CONFIG_COUNT with its keys and values). An ignore file named there is one the person's own git reads, so a
+ * listing reads it too: `git` leaves every GIT_ variable out otherwise. GIT_CONFIG_NOSYSTEM stays out, so the
+ * system's settings are read all the same, which can only hide more.
+ * @param source - the app's environment.
+ * @returns them, or undefined when the count names a setting that is not there, which git would refuse.
+ */
+function ownConfig(source: NodeJS.ProcessEnv = process.env): Record<string, string> | undefined {
+  const kept: Record<string, string> = {}
+  for (const name of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_PARAMETERS']) {
+    const value = source[name]
+    if (value !== undefined) kept[name] = value
+  }
+  const count = source.GIT_CONFIG_COUNT
+  if (count === undefined || count === '') return kept
+  if (!/^\d+$/.test(count)) return undefined
+  for (let at = 0; at < Number(count); at++) {
+    const key = source[`GIT_CONFIG_KEY_${at}`]
+    const value = source[`GIT_CONFIG_VALUE_${at}`]
+    if (key === undefined || value === undefined) return undefined
+    kept[`GIT_CONFIG_KEY_${at}`] = key
+    kept[`GIT_CONFIG_VALUE_${at}`] = value
+  }
+  kept.GIT_CONFIG_COUNT = String(Number(count))
+  return kept
+}
+
+/** Paths by their folded spelling (see `folded`), each with the spellings git printed. */
+type Spellings = Map<string, string[]>
+
+/** What git printed for a folder, as `gitListed` reads it. */
+interface Listing {
+  /** Every path it printed, and each folder on the way to one. */
+  names: Spellings
+  /** The folders it printed whole: ones it does not track and does not ignore, whose files it did not print one by one. */
+  whole: Spellings
+  /** Whether it printed the folder it ran in whole (`./`). */
+  all: boolean
+}
+
+/** The longest listing read at once: a large repository's files. */
+const MOST_LISTING = 256 * 1024 * 1024
+/** The most text of names asked of git in one run, so that its arguments stay well under the system's limit. */
+const MOST_ASKED = 64 * 1024
+
+/** A spelling to look a name up by: accents composed, letters small. Only a lookup: see `holds`. */
+const folded = (path: string): string => path.normalize('NFC').toLowerCase()
+
+/**
+ * Whether git printed this path: as it is, or spelled another way that is the very same file on disk, such as a
+ * name whose case changed in a rename git did not see, or an accent a Mac app saved decomposed while git prints it
+ * composed. Two files that only look alike stay two names.
+ * @param spellings - what git printed.
+ * @param base - the folder those paths are relative to, as it really is on disk.
+ * @param path - the path, relative to it.
+ */
+function holds(spellings: Spellings, base: string, path: string): boolean {
+  return (spellings.get(folded(path)) ?? []).some(name => name === path || sameFile(join(base, name), join(base, path)))
+}
+
+/** Whether two paths are one file on disk; a path that cannot be looked at is none. */
+function sameFile(one: string, two: string): boolean {
+  try {
+    const a = lstatSync(one, { bigint: true, throwIfNoEntry: false })
+    const b = lstatSync(two, { bigint: true, throwIfNoEntry: false })
+    return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino
+  } catch { return false }
+}
+
+/** Whether a folder git printed whole holds this path, which is then asked of git by its own name. */
+function inWhole(listing: Listing, base: string, path: string): boolean {
+  if (listing.all) return true
+  const names = path.split('/')
+  for (let at = 1; at < names.length; at++) if (holds(listing.whole, base, names.slice(0, at).join('/'))) return true
+  return false
+}
+
+/**
+ * Read what `git ls-files -z` printed.
+ * @param stdout - its output.
+ * @param listing - a listing to add to, for a run in several parts.
+ */
+function readListing(stdout: string, listing: Listing = { names: new Map(), whole: new Map(), all: false }): Listing {
+  const add = (spellings: Spellings, path: string): void => {
+    const key = folded(path)
+    const known = spellings.get(key)
+    if (known === undefined) spellings.set(key, [path])
+    else if (!known.includes(path)) known.push(path)
+  }
+  const seen = new Set<string>()
+  for (const entry of stdout.split('\0')) {
+    if (entry === './') { listing.all = true; continue }
+    // A folder printed whole comes back as `name/`, and so does a repository inside the folder.
+    const path = entry.endsWith('/') ? entry.slice(0, -1) : entry
+    const names = path.split('/')
+    if (names.some(name => name === '' || name === '.' || name === '..')) continue
+    if (path !== entry) add(listing.whole, path)
+    // Each folder on the way, the deepest first: one seen before had those above it added then.
+    for (let at = names.length; at > 0; at--) {
+      const step = names.slice(0, at).join('/')
+      if (seen.has(step)) break
+      seen.add(step)
+      add(listing.names, step)
+    }
+  }
+  return listing
+}
+
+/**
+ * What git lists in a repository's folder and under it: what it tracks, and what it does not track and does not
+ * ignore, with a folder of that kind printed whole (`--directory`), so a folder of many such files is one line and
+ * an empty one is listed too. No pathspec at all, so nothing in a name is read as a pattern or as pathspec magic,
+ * and `-z`, so no name comes back quoted. Git runs in the repository's own folder, or the project's for the
+ * repository that holds it, so it reads every name from the top of what it is asked about.
+ * @param folder - that folder, as it really is on disk.
+ * @param config - the person's own git settings: see `ownConfig`.
+ * @returns paths relative to the folder; undefined when git fails.
+ */
+async function listingOf(folder: string, config: Record<string, string>): Promise<Listing | undefined> {
+  const result = await gitWith(folder, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--directory'], { config, maxBuffer: MOST_LISTING })
+  return result.code === 0 ? readListing(result.stdout) : undefined
+}
+
+/**
+ * What git lists of these names in a folder it printed whole, each asked by its own name as a literal one
+ * (`--literal-pathspecs`), so no name is read as a pattern or as pathspec magic: a name it does not ignore, and a
+ * folder printed whole again. Nothing in a folder git ignores is listed, wherever git runs from.
+ * @param folder - the folder, as it really is on disk.
+ * @param names - names in it.
+ * @param config - the person's own git settings: see `ownConfig`.
+ * @returns names relative to the folder; undefined when git fails.
+ */
+async function askedOf(folder: string, names: readonly string[], config: Record<string, string>): Promise<Listing | undefined> {
+  const listing: Listing = { names: new Map(), whole: new Map(), all: false }
+  for (let at = 0; at < names.length;) {
+    const batch: string[] = []
+    for (let size = 0; at < names.length && (batch.length === 0 || size + names[at]!.length < MOST_ASKED); at++) {
+      size += names[at]!.length + 1
+      batch.push(names[at]!)
+    }
+    const result = await gitWith(folder, ['--literal-pathspecs', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--directory', '--', ...batch], { config, maxBuffer: MOST_LISTING })
+    if (result.code !== 0) return undefined
+    readListing(result.stdout, listing)
+  }
+  return listing
+}
+
+/**
+ * The repositories inside a folder on the way to one of its subfolders, the outermost first: each folder between
+ * the two, the subfolder included, that has a `.git` entry.
+ * @param root - the folder, as it really is on disk.
+ * @param parent - the subfolder, relative to it; '.' for the folder itself.
+ * @returns their folders relative to the folder, or undefined when one could not be looked at.
+ */
+function reposInside(root: string, parent: string): string[] | undefined {
+  const found: string[] = []
+  try {
+    for (let here = parent; here !== '.' && here !== ''; here = posix.dirname(here)) {
+      if (lstatSync(join(root, here, '.git'), { throwIfNoEntry: false }) !== undefined) found.unshift(here)
+    }
+  } catch { return undefined }
+  return found
 }
 
 /**
@@ -923,6 +1340,7 @@ const queues = new Map<string, Promise<unknown>>()
 
 function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
   const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
+  // Silent: only the queue's order is kept here; the caller of `result` gets the error.
   const tail = result.catch(() => undefined)
   queues.set(repoPath, tail)
   void tail.then(() => { if (queues.get(repoPath) === tail) queues.delete(repoPath) })
@@ -968,7 +1386,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
   const task = safeId(options.taskId)
   const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
-  return serialized(repoPath, async () => {
+  return serialized(repoPath, () => withGitTiming(options, async () => {
     const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
@@ -1006,7 +1424,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
     }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
-  })
+  }))
 }
 
 /**

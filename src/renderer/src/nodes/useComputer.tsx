@@ -2,7 +2,12 @@ import { useEffect, useState } from 'react'
 import type { ComputerVersion } from '../../../shared/contract'
 
 export function computerLabel(name: string, computer: ComputerVersion): string {
-  return `${name}${computer.version ? ` · ${computer.version}` : ''}${computer.updatingTo ? ` · Updating to ${computer.updatingTo}` : ''}`
+  const version = computer.version ? ` · ${computer.version}` : ''
+  if (!computer.updatingTo) return `${name}${version}`
+  const update = computer.updatePending
+    ? `Update to ${computer.updatingTo} waits for merges to settle`
+    : `Updating to ${computer.updatingTo} after the current runs`
+  return `${name}${version} · ${update}`
 }
 
 export function useComputer() {
@@ -28,6 +33,11 @@ export function ComputerUpdateSetting() {
         <input type="checkbox" checked={computer.keepLatest === true} onChange={event => {
           void window.perkos.nodes.keepLatest(event.target.checked).catch(failure => setError(String(failure)))
         }} /> Keep this computer on the latest main
+      </label>
+      <label>
+        <input type="checkbox" checked={computer.updateEvenWhenBusy !== false} onChange={event => {
+          void window.perkos.nodes.updateEvenWhenBusy(event.target.checked).catch(failure => setError(String(failure)))
+        }} /> Update even when busy
       </label>
       {error && <p role="alert">{error}</p>}
     </section>

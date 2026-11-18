@@ -1,11 +1,11 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { createApi } from '../src/main/api'
-import { CrashKeeper, guardProcess, guardWindow, reloadLimit, startCrashReporter } from '../src/main/crashes'
+import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -21,6 +21,30 @@ function fakeWindow() {
 }
 
 const build = { version: '0.0.1-abc1234', commit: 'abc1234def' }
+
+it('journals and tells the person about each unread watchdog event once across starts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-watchdog-')); dirs.push(dir)
+  mkdirSync(join(dir, 'watchdog'))
+  writeFileSync(join(dir, 'watchdog', 'events.jsonl'), [
+    { at: 200_000, kind: 'hung', silentMs: 190_000 },
+    { at: 250_000, kind: 'ended' },
+    { at: 300_000, kind: 'gave_up' },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n')
+  const log = journal()
+  const notify = vi.fn()
+  for (let start = 0; start < 2; start++) {
+    const keeper = new CrashKeeper(build)
+    keeper.attach(log)
+    reportWatchdogEvents(dir, keeper, 'Studio', notify)
+  }
+  expect(log.lines.map(line => line.event)).toEqual(['watchdog.restarted', 'watchdog.restarted', 'watchdog.gave_up'])
+  expect(log.lines[0]!.fields.data).toMatchObject({ kind: 'hung', silentMs: 190_000 })
+  expect(notify.mock.calls.flat()).toEqual([
+    'The app on Studio stopped answering for 3 minutes and was restarted. Tasks that were running start again from their folders.',
+    'The app on Studio ended by itself and was started again.',
+    'The app on Studio stopped trying to restart after two restarts in an hour.',
+  ])
+})
 
 it('starts the crash reporter with its dumps in the data folder and uploads off', () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-crashes-')); dirs.push(dir)
@@ -95,4 +119,26 @@ it('saves the report only from this computer\'s own window, through its save dia
 it('allows three reloads a minute', () => {
   const allow = reloadLimit()
   expect([allow(0), allow(1), allow(2), allow(3), allow(59_999), allow(60_000)]).toEqual([true, true, true, false, false, true])
+})
+
+it('journals app.stopping with reason start-failed and flushes it once the journal is attached', () => {
+  const log = journal()
+  const keeper = new CrashKeeper(build)
+  keeper.attach(log)
+  log.flush.mockClear()
+  recordStartFailure(keeper, new Error('port in use'))
+  expect(log.lines).toHaveLength(1)
+  expect(log.lines[0]).toMatchObject({ level: 'error', event: 'app.stopping', fields: { data: { reason: 'start-failed', version: build.version, commit: build.commit } } })
+  expect(String((log.lines[0]!.fields.data as { message: string }).message)).toContain('port in use')
+  expect(log.flush).toHaveBeenCalledTimes(1)
+})
+
+it('keeps the start-failed line of a failure before the journal exists and writes it when attached', () => {
+  const keeper = new CrashKeeper(build)
+  recordStartFailure(keeper, 'early')
+  recordStartFailure(undefined, 'no keeper')
+  const log = journal()
+  keeper.attach(log)
+  expect(log.lines.map(line => line.event)).toEqual(['app.stopping'])
+  expect(log.flush).toHaveBeenCalled()
 })

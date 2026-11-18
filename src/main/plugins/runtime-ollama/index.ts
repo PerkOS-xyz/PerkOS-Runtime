@@ -7,6 +7,7 @@
  * Ollama is not installed it says so and links to the official installer.
  */
 import { spawn } from 'node:child_process'
+import { launchCli } from '../../core/perf'
 import { existsSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -60,7 +61,7 @@ class OllamaRuntime implements BotRuntime {
   }
 
   private async models(): Promise<string[] | undefined> {
-    // A refused connection means the server is not running.
+    // Silent: a refused connection means the server is not running, which the models screen shows.
     const tags = await this.get('/api/tags').catch(() => undefined)
     if (tags === undefined) return undefined
     const list = field(tags, 'models')
@@ -151,7 +152,7 @@ class OllamaRuntime implements BotRuntime {
     if (binary === undefined) throw new Error('Ollama is not installed.')
     this.starting = true
     this.onChange()
-    spawn(binary, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    launchCli(this.id, 'serve', () => spawn(binary, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true })).unref()
     const deadline = Date.now() + 20_000
     while (Date.now() < deadline && (await this.models()) === undefined) await new Promise(resolve => setTimeout(resolve, 500))
     this.starting = false
@@ -215,6 +216,7 @@ class OllamaRuntime implements BotRuntime {
       throw new Error('Ollama is not answering. Start it in Settings, under Models.')
     })
     if (!response.ok || response.body === null) {
+      // Silent: an unreadable body leaves only the status, which the error still says.
       const detail = await response.text().catch(() => '')
       throw new Error(`Ollama could not answer with ${request.model} (HTTP ${response.status}). ${detail}`.trim())
     }
@@ -239,12 +241,12 @@ class OllamaRuntime implements BotRuntime {
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const runtime = new OllamaRuntime((config.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, ''), () => {
-    void ctx.runtimes.refresh()
+    void ctx.runtimes.refresh('ollama')
   }, message => ctx.logger.info(message))
   ctx.effect(() => ctx.runtimes.add(runtime))
   ctx.effect(() => {
     const timer = setInterval(() => {
-      void ctx.runtimes.refresh()
+      void ctx.runtimes.refresh('ollama')
     }, POLL_MS)
     return () => clearInterval(timer)
   })

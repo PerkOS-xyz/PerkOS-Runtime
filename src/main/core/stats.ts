@@ -10,8 +10,11 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { firstDone, heldTime } from '../../shared/recap'
+import { type RepairStep, repairStepOf } from '../../shared/self-repair'
 import type { StatDone, StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
+import { activityStats, type ActivityReview } from '../../shared/activity-stats'
 import { projectScope, TASK } from './board'
+import { causeOf } from './health'
 import type {} from './bots'
 import type {} from './log'
 import type {} from './nodes'
@@ -27,12 +30,23 @@ declare module '@deepseek-ai/cordis' {
 /** The file names the journal writes (see `Log`). */
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
-const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started)|scheduler\.(?:held|released))"/
+const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started)|scheduler\.(?:held|released))"/
+/** The events the self-repair score reads (see `src/shared/self-repair.ts`); tested on the raw line before it is parsed. */
+const REPAIR_EVENT = /"event":"(?:repair\.[a-z_]+|review\.asked_(?:person|again)|health\.[a-z_-]+|coordination\.settled|task\.(?:sent_back|approved|stopped))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
 const TIMED_OUT = /timed out|before the deadline/i
 
 /** What was read of one file, and where the next read starts. */
-interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[] }
+interface Kept { size: number; mtimeMs: number; /** Bytes consumed: the end of the last whole line, so a partial last line is read again. */ offset: number; steps: StatStep[]; repairs: RepairStep[] }
+
+/** @returns the line as the self-repair score reads it, or undefined when it does not. */
+export function repairOf(line: string): RepairStep | undefined {
+  if (!REPAIR_EVENT.test(line)) return undefined
+  try {
+    const entry = JSON.parse(line) as unknown
+    return typeof entry === 'object' && entry !== null ? repairStepOf(entry as Record<string, unknown>) : undefined
+  } catch { return undefined }
+}
 
 /** @returns the step a journal line is, or undefined when it is not one the table counts. */
 export function stepOf(line: string): StatStep | undefined {
@@ -48,12 +62,16 @@ export function stepOf(line: string): StatStep | undefined {
     if (!Number.isFinite(at) || typeof taskId !== 'string' || (taskId === '' && !scheduler)) return undefined
     const data = typeof entry['data'] === 'object' && entry['data'] !== null ? entry['data'] as Record<string, unknown> : {}
     const mergedAt = typeof data['mergedAt'] === 'number' ? data['mergedAt'] : typeof data['mergedAt'] === 'string' ? Date.parse(data['mergedAt']) : NaN
+    if (step === 'merge.merged' && data['via'] === 'local') return undefined
+    const reviewId = entry['reviewId']
+    if (step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
     return {
       at, step, taskId,
       ...(scheduler && typeof data['limit'] === 'number' ? { limit: data['limit'] } : {}),
       // check.* lines carry none; the service fills it from the task.
       projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
       ...(typeof entry['agentId'] === 'string' && entry['agentId'] !== '' ? { agentId: entry['agentId'] } : {}),
+      ...(typeof reviewId === 'string' ? { reviewId } : {}),
       ...(typeof data['durationMs'] === 'number' ? { ms: data['durationMs'] } : {}),
       ...(typeof entry['by'] === 'string' ? { by: entry['by'] } : {}),
       ...(step === 'merge.merged' && typeof entry['msg'] === 'string' && entry['msg'].startsWith('Merged by') ? { app: true } : {}),
@@ -79,16 +97,21 @@ export class Stats extends Service {
    * @param range - the range in milliseconds, and one project when given.
    * @returns this computer's facts for the table.
    */
-  facts(range: { from: number; to: number; projectId?: string }): StatFacts {
-    const { from, to, projectId } = range
+  facts(range: { from: number; to: number; projectId?: string; todayFrom?: number }): StatFacts {
+    const { from, to, projectId, todayFrom } = range
     const began = performance.now()
     this.ctx.get('log')?.flush()
-    const dayMs = this.refresh()
+    const { dayMs, unread } = this.refresh()
     const readMs = performance.now() - began
 
     const steps: StatStep[] = []
     const scheduler: StatStep[] = []
-    for (const kept of this.kept.values()) for (const step of kept.steps) (step.step.startsWith('scheduler.') ? scheduler : steps).push(step)
+    const repairs: RepairStep[] = []
+    for (const kept of this.kept.values()) {
+      for (const step of kept.steps) (step.step.startsWith('scheduler.') ? scheduler : steps).push(step)
+      // A health notice belongs to no project: it comes only with every project.
+      for (const step of kept.repairs) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) repairs.push(step)
+    }
 
     // A check line carries no project: take it from the task's other lines, or from the board.
     const projectOf = new Map<string, string>()
@@ -112,10 +135,20 @@ export class Stats extends Service {
 
     const projects = this.ctx.projects.list()
     const reviews: StatReview[] = []
+    const activityReviews: ActivityReview[] = []
     for (const project of projects) {
       if (projectId !== undefined && project.id !== projectId) continue
       for (const record of this.ctx.projects.reviews(project.id)) {
         const at = record.finishedAt ?? record.createdAt
+        if (todayFrom !== undefined && at <= to) {
+          const { id, agentId, nodeId, taskId, projectId, state, createdAt, startedAt, finishedAt } = record
+          activityReviews.push({
+            id, agentId, nodeId, taskId, projectId, state, createdAt,
+            ...(startedAt === undefined ? {} : { startedAt }),
+            ...(finishedAt === undefined ? {} : { finishedAt }),
+            ...(state === 'failed' && at >= from ? { cause: causeOf(record.note, 'unknown review failure') } : {}),
+          })
+        }
         if (at < from || at > to) continue
         reviews.push({
           id: record.id, projectId: record.projectId, taskId: record.taskId, round: record.round, agentId: record.agentId, nodeId: record.nodeId,
@@ -132,7 +165,7 @@ export class Stats extends Service {
     for (const taskId of new Set(reviews.map(record => record.taskId))) {
       const task = this.ctx.projects.task(taskId)
       if (task === undefined) continue
-      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
+      tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), ...(task.code === undefined || task.code === '' ? {} : { code: task.code }) })
     }
 
     // Tasks that went to Done in the range and are still Done, from the shared status history: it holds what the
@@ -155,10 +188,16 @@ export class Stats extends Service {
     const self = this.ctx.nodes.self()
     return {
       nodeId: self.id, nodeName: self.name, from, to,
-      projects: projects.map(project => ({ id: project.id, name: project.name })),
+      projects: projects.map(project => ({ id: project.id, name: project.name, ...(project.review === undefined ? {} : { review: project.review }) })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
-      steps: own, reviews, tasks, done, held,
+      steps: own, reviews, tasks, repairs, done, held,
       ...(this.journalFrom === undefined ? {} : { journalFrom: this.journalFrom }),
+      ...(todayFrom === undefined ? {} : {
+        activity: activityStats(self.id, { from, to, todayFrom },
+          projects.filter(project => projectId === undefined || project.id === projectId).flatMap(project => this.ctx.projects.board(project.id)),
+          projectId === undefined ? steps : resolved.filter(step => step.projectId === projectId),
+          activityReviews, !unread.some(day => day === '' || (day <= to && day + 86400_000 > todayFrom))),
+      }),
       readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100, coldDayMs: Math.round(this.coldMs * 100) / 100,
     }
   }
@@ -167,9 +206,10 @@ export class Stats extends Service {
    * Reads what was written since the last call.
    * @returns how long the slowest file took to read, in milliseconds.
    */
-  private refresh(): number {
+  private refresh(): { dayMs: number; unread: Array<number | ''> } {
+    const unread: Array<number | ''> = []
     let names: string[] = []
-    try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch { /* No journal yet. */ }
+    try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unread.push('') }
     for (const name of [...this.kept.keys()]) if (!names.includes(name)) this.kept.delete(name)
     const first = [...names].sort()[0]
     const day = first === undefined ? undefined : /^(\d{4})-(\d{2})-(\d{2})/.exec(first)
@@ -178,17 +218,19 @@ export class Stats extends Service {
     for (const name of names) {
       const began = performance.now()
       const fresh = !this.kept.has(name)
-      if (this.read(name)) {
+      const read = this.read(name)
+      if (read === undefined) unread.push(Date.parse(name.slice(0, 10)))
+      if (read) {
         const took = performance.now() - began
         slowest = Math.max(slowest, took)
         if (fresh) this.coldMs = Math.max(this.coldMs, took)
       }
     }
-    return slowest
+    return { dayMs: slowest, unread }
   }
 
   /** @returns whether bytes were read. */
-  private read(name: string): boolean {
+  private read(name: string): boolean | undefined {
     const path = join(this.dir, name)
     try {
       const stat = statSync(path)
@@ -196,18 +238,22 @@ export class Stats extends Service {
       // A file that shrank was replaced: start it again.
       if (kept !== undefined && stat.size < kept.offset) kept = undefined
       if (kept !== undefined && stat.size === kept.size && stat.mtimeMs === kept.mtimeMs) return false
-      const next: Kept = kept ?? { size: 0, mtimeMs: 0, offset: 0, steps: [] }
+      const next: Kept = kept ?? { size: 0, mtimeMs: 0, offset: 0, steps: [], repairs: [] }
       const length = stat.size - next.offset
       if (length > 0) {
         const buffer = Buffer.alloc(length)
         const fd = openSync(path, 'r')
-        try { readSync(fd, buffer, 0, length, next.offset) } finally { closeSync(fd) }
+        let bytes: number
+        try { bytes = readSync(fd, buffer, 0, length, next.offset) } finally { closeSync(fd) }
+        if (bytes !== length) return undefined
         const end = buffer.lastIndexOf(0x0a)
         // Only whole lines count; a partial last line waits for the next read.
         if (end >= 0) {
           for (const line of buffer.subarray(0, end).toString('utf8').split('\n')) {
             const step = stepOf(line)
             if (step !== undefined) next.steps.push(step)
+            const repair = repairOf(line)
+            if (repair !== undefined) next.repairs.push(repair)
           }
           next.offset += end + 1
         }
@@ -216,6 +262,6 @@ export class Stats extends Service {
       next.mtimeMs = stat.mtimeMs
       this.kept.set(name, next)
       return length > 0
-    } catch { return false }
+    } catch { return undefined }
   }
 }

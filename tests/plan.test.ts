@@ -11,7 +11,7 @@ import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
-import { cleanPlanTasks, Plans, readDraft } from '../src/main/core/plan'
+import { cleanPlanTasks, planPrompt, Plans, readDraft } from '../src/main/core/plan'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -289,4 +289,13 @@ describe('a project\'s shared plan', () => {
     await laptop.fiber.dispose()
     await studio.fiber.dispose()
   })
+})
+
+it.each([1000, 600, 0])('includes the project size limits in the plan unless disabled (%s)', mergeMaxLines => {
+  const prompt = planPrompt({
+    project: { id: 'p', orgId: 'o', name: 'Project', goal: '', createdAt: 0, updatedAt: 0, mergeMaxLines, mergeMaxDiff: 200000 },
+    business: 'Business', board: [], computers: [],
+  })
+  if (mergeMaxLines === 0) expect(prompt).not.toContain('Each task must fit in')
+  else expect(prompt).toContain(`Each task must fit in ${mergeMaxLines.toLocaleString('en-US')} changed lines and 200,000 characters of diff, tests included. If a piece of work is larger, make it two or more tasks with an order between them.`)
 })
