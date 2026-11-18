@@ -206,6 +206,38 @@ it('reads the reports of older versions, which did not name their computer by id
   expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
 })
 
+it('lists this computer\'s crashes, the same crash after an update as one cause', async () => {
+  const { ctx, dir } = await machine()
+  expect(ctx.health.report().crashes).toEqual([])
+  ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reloaded', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
+  ctx.log.write('error', 'crash.main_error', { msg: 'The app hit an error it did not expect', data: { kind: 'main_error', message: 'Cannot read properties of undefined (reading \'id\')', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
+  // After an update, the same window crash again, this time once too often.
+  ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reload_page', version: '0.0.1-bbb2222', commit: 'bbb2222' } })
+  // Not a crash: a window that stopped answering for a while.
+  ctx.log.write('warn', 'window.unresponsive', { msg: 'The window stopped answering' })
+  const crashes = ctx.health.report().crashes!
+  expect(crashes).toHaveLength(2)
+  expect(crashes.find(crash => crash.kind === 'window_gone')).toMatchObject({ times: 2, versions: 2, version: '0.0.1-bbb2222', commit: 'bbb2222', text: 'The window stopped (killed) and showed the Reload page.' })
+  expect(crashes.find(crash => crash.kind === 'main_error')).toMatchObject({ times: 1, versions: 1, commit: 'aaa1111', text: 'The app hit an error it did not expect: Cannot read properties of undefined (reading \'id\')' })
+  expect(readFileSync(join(dir, 'health', 'crashes.jsonl'), 'utf8').trim().split('\n')).toHaveLength(3)
+  // A restart reads the journal again, and does not count its crashes twice.
+  await health.dispose()
+  health = await ctx.plugin(Health, { dataDir: dir })
+  expect(ctx.health.report().crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+})
+
+it('saves one report with the redacted journal, the crash list and the versions, and no dumps', async () => {
+  const { ctx } = await machine()
+  ctx.log.write('error', 'crash.child_gone', { msg: 'A helper process (GPU) stopped: crashed', data: { kind: 'child_gone', process: 'GPU', reason: 'crashed', exitCode: 5, version: '0.0.1-ccc3333', commit: 'ccc3333' } })
+  ctx.log.write('info', 'task.started', { data: { note: 'token=abcdef1234567890' } })
+  const file = JSON.parse(ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
+  expect(file.versions).toEqual(expect.objectContaining({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64', app: expect.any(String), commit: expect.any(String) }))
+  expect(file.crashes).toEqual([expect.objectContaining({ kind: 'child_gone', text: 'A helper process (GPU) stopped (crashed).', commit: 'ccc3333' })])
+  expect(file.journal.map(entry => entry.event)).toEqual(expect.arrayContaining(['crash.child_gone', 'task.started']))
+  expect(JSON.stringify(file)).not.toContain('abcdef1234567890')
+  expect(JSON.stringify(file)).not.toMatch(/\.dmp|crashDumps/)
+})
+
 it('counts the last day of this computer from its event log', async () => {
   const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
   const start = Date.now()

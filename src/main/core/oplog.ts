@@ -60,6 +60,8 @@ type AuthoredFields = 'all' | 'summary' | 'evidence'
 /** The last sequence number seen from each node. */
 export type Vector = Record<string, number>
 
+const ROLLBACK_GAP = 'update-rollback-gap'
+
 /** What `apply` did with the changes it got. */
 export interface ApplyReport {
   applied: number
@@ -90,7 +92,8 @@ const MAX_NAME = 200
 /** Largest value of one change, as JSON. */
 export const MAX_VALUE = 64 * 1024
 /** Review evidence can fill a CLI model's reading window; other fields stay small. */
-const valueLimit = (entity: string, field: string): number => entity === 'review' && field === 'prompt' ? 2 * 1024 * 1024 : MAX_VALUE
+export const MAX_REVIEW_VALUE = 2 * 1024 * 1024
+const valueLimit = (entity: string, field: string): number => entity === 'review' && (field === 'prompt' || field === 'diff') ? MAX_REVIEW_VALUE : MAX_VALUE
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
@@ -346,7 +349,7 @@ export class OpLog {
    * @param incoming - changes as another node's `since` returned them.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[]): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const parsed: Array<{ op: Op; json: string }> = []
@@ -363,8 +366,8 @@ export class OpLog {
           report.known += 1
           continue
         }
-        // This node's changes only ever start here.
-        if (op.node === this.node) {
+        // Only startup recovery can take back this node's own changes.
+        if (op.node === this.node && recovering?.get(op.id) !== op.seq) {
           report.refused += 1
           continue
         }
@@ -381,6 +384,7 @@ export class OpLog {
         }
         this.record(op, json)
         report.applied += 1
+        if (op.entity === ROLLBACK_GAP) continue
         touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
         const now = this.current(scope, op.entity, op.entityId, op.field)
         if (now === undefined || op.base === now.op) {
@@ -405,6 +409,27 @@ export class OpLog {
       }
     })
     return report
+  }
+
+  /** Keep sequence continuity for changes no peer returned during rollback recovery. */
+  reserveLost(ops: readonly Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>[], recovery: string): number {
+    return this.transaction(() => {
+      const previous = this.database.prepare('SELECT COUNT(*) AS count FROM ops WHERE node = ? AND entity = ? AND entity_id = ?')
+        .get(this.node, ROLLBACK_GAP, recovery) as { count: number }
+      let lost = previous.count
+      const stored = this.database.prepare('SELECT entity, entity_id FROM ops WHERE id = ?')
+      for (const op of ops) {
+        if (stored.get(op.id) !== undefined) continue
+        // Peers still need contiguous sequences. The original id also satisfies
+        // references from changes that were based on the missing record.
+        this.record({
+          ...op, node: this.node, entity: ROLLBACK_GAP, entityId: recovery,
+          field: 'lost', value: null, base: null,
+        }, 'null')
+        lost += 1
+      }
+      return lost
+    })
   }
 
   /** @returns the open conflicts in a scope, the newest first. */
@@ -536,6 +561,15 @@ export class Oplog extends Service {
     const report = this.log.apply(scope, incoming, touched)
     if (report.applied > 0) this.changed(scope, touched)
     return report
+  }
+
+  /** Called before services that write to the log are started. */
+  recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>): ApplyReport {
+    return this.log.apply(scope, incoming, undefined, own)
+  }
+
+  reserveLost(ops: Parameters<OpLog['reserveLost']>[0], recovery: string): number {
+    return this.log.reserveLost(ops, recovery)
   }
 
   conflicts(scope: string, entity?: string): ConflictView[] {

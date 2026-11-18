@@ -1,5 +1,6 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
 import { canRepairTask, reviewExit } from './review-exits'
+import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { waitingFor } from './tasks'
 
@@ -15,10 +16,12 @@ export interface NeedsYouItem {
   action: 'open' | 'open-pull-request'
 }
 
-function taskReason(project: Pick<Project, 'selfRepair'>, task: Task, waiting: boolean): string | undefined {
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean): string | undefined {
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.dispatchState === 'failed') return task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
   if (task.status === 'Done') return undefined
+  // The owner's computer merges it: a stale merge card there waits for no one.
+  if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest
   if (merge?.state === 'ready') return 'Ready to merge'
   if (merge?.state === 'blocked') return merge.reason || 'Merge blocked'
@@ -38,7 +41,7 @@ function taskReason(project: Pick<Project, 'selfRepair'>, task: Task, waiting: b
 }
 
 /** One item per task or standalone question, oldest first. */
-export function needsYou(project: Pick<Project, 'id' | 'selfRepair'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
+export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
   owner?: string | undefined
   waitingIds?: ReadonlySet<string>
   activeIds?: ReadonlySet<string>

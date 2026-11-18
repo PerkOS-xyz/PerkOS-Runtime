@@ -1,4 +1,25 @@
-import type { TaskRepair } from './contract'
+import type { ReviewDecision, TaskRepair } from './contract'
+
+/** The decisions only a person makes, as a reviewer names them on its DECISION line and as the person reads them. */
+export const REVIEW_DECISIONS: Readonly<Record<ReviewDecision, string>> = {
+  money: 'spending money',
+  security: 'security',
+  direction: 'product direction',
+  data: 'deleting data',
+}
+
+/** @returns whether a value names one of the person's decisions. */
+export function isReviewDecision(value: unknown): value is ReviewDecision {
+  return typeof value === 'string' && Object.hasOwn(REVIEW_DECISIONS, value)
+}
+
+/** How the notice of a task whose reviewer asks the person to decide starts. */
+export const ASKS_TO_DECIDE = 'The reviewer asks you to decide'
+
+/** @returns the notice of a task whose reviewer asks the person to decide. */
+export function decideNotice(decision: ReviewDecision, note: string): string {
+  return `${ASKS_TO_DECIDE} (${REVIEW_DECISIONS[decision]}): ${note}`
+}
 
 /**
  * Every notice a task in Review can show, and its way out. Sparky reads this
@@ -12,6 +33,7 @@ export type ReviewExitKind =
   | 'retry'
   /** The reviewer could not judge it: review again with someone else first. */
   | 'another reviewer'
+  | 'local reviewer'
   /** The builder must change the work: send it back with the reason. */
   | 'send back'
   /** Only the person can decide or act. */
@@ -52,9 +74,14 @@ export function resolveConflictsNote(files: readonly string[]): string {
   return `The app merged the latest main into this folder and stopped at conflicts in ${files.join(', ')}. Open those files and resolve every conflict marker (<<<<<<<, =======, >>>>>>>) so that both changes keep working, then run the tests. Do not run git and do not copy files from main: the app records the merge when you finish.`
 }
 
+export const REVIEW_AGAIN = 'Edited. A new review follows.'
+export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
+
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -74,9 +101,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   { match: /diff too large for every reviewer/i, kind: 'person', reason: 'diff too large for every reviewer' },
+  { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
-  { match: /diff too large for |is larger than \d+\s?KB/i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
+  { match: /diff too large for /i, kind: 'another reviewer', reason: 'the diff was too large for the reviewer' },
   { match: /Stopped after 3 review attempts/, kind: 'another reviewer', reason: 'three review attempts failed' },
   { match: /reviewer is the author/, kind: 'another reviewer', reason: 'the reviewer was the author' },
   // The builder must change the work.
@@ -85,6 +113,8 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: checks: (?!no project checks|dependency setup)/, kind: 'send back', reason: 'checks failed', note: 'These checks failed before the merge. Fix them without changing behavior.' },
   // Only the person.
   { match: /Stopped after 3 reviewer rounds/, kind: 'person', reason: 'the reviewer sent it back three times' },
+  { match: /^The reviewer asks you to decide \((spending money|security|product direction|deleting data)\):/, kind: 'person', reason: 'the reviewer asks you to decide' },
+  // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
@@ -111,6 +141,7 @@ export function reviewExit(notice: string | undefined): ReviewExit {
 const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
   retry: 'Sparky tries again by itself.',
   'another reviewer': 'Sparky asks another reviewer.',
+  'local reviewer': 'Sparky asks a reviewer on this computer.',
   'send back': 'Sparky sends it back to its builder.',
 }
 
@@ -120,6 +151,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'diff too large for every reviewer': 'Split the task or review it yourself.',
+  'the reviewer asks you to decide': "Read the reviewer's question, then approve it or send it back with your note.",
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
   'the person stopped it': 'Review it yourself, or start it again.',
@@ -152,8 +184,12 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   if (exit.kind === 'none') return notice
   if (exit.kind === 'person') {
     // An unknown notice keeps its own words, without the app's "Waiting for you" prefix.
-    // What the reviewer asks the person to look at is the cause: it keeps the reviewer's words.
-    if (exit.reason === 'the reviewer asks you to look' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') return `${sentenceCase(notice)}. ${PERSON_ACTIONS[exit.reason]}`
+    // What the reviewer asks the person to decide, or to look at, is the cause: it keeps the reviewer's words.
+    if (exit.reason === 'the reviewer asks you to decide' || exit.reason === 'the reviewer asks you to look' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') {
+      // A reviewer's question keeps its own question mark.
+      const words = sentenceCase(notice)
+      return `${words}${/[?!…]$/.test(words) ? '' : '.'} ${PERSON_ACTIONS[exit.reason]}`
+    }
     const cause = exit.reason === 'unknown' ? sentenceCase(notice.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '')) : sentenceCase(exit.reason)
     return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
   }

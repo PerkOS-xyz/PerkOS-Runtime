@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react'
 import type { Project, Task, WorkState } from '../../../shared/contract'
 import { needsYou } from '../../../shared/needs-you'
+import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
+import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
@@ -9,6 +11,8 @@ export function compactTaskState(project: Project, task: Task, crews: Crew[], ru
   if (attention) return { kind: 'attention', label: 'needs you' }
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
+  const ownerMerge = ownerMergeLine(project, task)
+  if (ownerMerge !== undefined) return { kind: 'merging', label: ownerMerge }
   const merge = task.mergeRequest?.state
   if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
     const queued = (run?.state ?? task.dispatchState) === 'queued'
@@ -18,6 +22,7 @@ export function compactTaskState(project: Project, task: Task, crews: Crew[], ru
   }
   if (blockers.length) return { kind: 'waiting', label: `waiting ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
   if (task.status === 'Review') {
+    if (project.review === 'reviewer' && task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
     if (pending) return { kind: 'reviewing', label: pending.state === 'queued' ? 'review queued' : 'reviewing' }
     if (merge === 'merging' || merge === 'retry' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }

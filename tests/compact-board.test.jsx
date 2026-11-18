@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
+import { REVIEW_AGAIN } from '../src/shared/review-exits'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: () => <span>Working</span> }))
@@ -34,6 +35,19 @@ afterEach(async () => {
   root = undefined
   localStorage.clear()
   vi.unstubAllGlobals()
+})
+
+it('shows that a fresh review follows an edit even when checks passed and self-repair is off', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const edited = { ...task, status: 'Review', reviewNotice: REVIEW_AGAIN, proof: [{ label: 'Tests', status: 'passed' }] }
+  await act(async () => root.render(<ProjectBoard project={{ ...project, review: 'reviewer', selfRepair: false }} tasks={[edited]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain('Edited · a new review follows')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  const card = host.querySelector('.board-compact-task')
+  expect(card.textContent).toContain('Edited · a new review follows')
+  expect(card.dataset.needsYou).toBe('false')
 })
 
 it('switches and remembers each project, counts queues, limits Done, opens tasks and moves focus', async () => {

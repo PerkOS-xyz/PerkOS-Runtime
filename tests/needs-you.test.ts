@@ -54,6 +54,13 @@ it('leaves out checks, reviewer and agent work, dependencies, automatic merges a
   ])).toEqual([])
 })
 
+it('leaves out a stale merge card while the owner merges, and lists it again on a fallback notice', () => {
+  const merger = { ...project, merger: { nodeId: 'studio', agentId: 'a', name: 'Studio' } }
+  const remote = task('remote', { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', ownerNode: 'laptop', ownerName: 'Laptop', mergeRequest: merge('ready') })
+  expect(needsYou(merger, [remote])).toEqual([])
+  expect(needsYou(merger, [{ ...remote, reviewNotice: 'Waiting for you: GitHub is unavailable' }]).map(item => item.reason)).toEqual(['Ready to merge'])
+})
+
 it('joins questions to their task and attributes each waiting item to one computer', () => {
   const tasks = [task('own', { ownerNode: 'local' }), task('far', { ownerNode: 'studio' }), task('unassigned', { createdOn: 'studio' }), task('asked', { status: 'Backlog' })]
   const messages = [
