@@ -7,13 +7,9 @@ const projects = [{ id: 'p', name: 'Project', review: 'reviewer' }, { id: 'q', n
 const step = (event: string, patch: Partial<RepairStep> = {}): RepairStep => ({ at: day, event, taskId: 't1', projectId: 'p', taskCode: 'TASK-1', ...patch })
 const score = (steps: RepairStep[], within = range) => selfRepairScore(steps, projects, within).find(each => each.projectId === 'p')?.total
 
-it('scores size recovery when a change fits or reaches the person', () => {
-  const reason = 'change size before review'
-  expect(score([
-    step('repair.size_split', { taskId: 't2', reason }),
-    step('repair.size_fitted', { reason }),
-    step('repair.asked', { taskId: 't2', reason }),
-  ])).toMatchObject({ repaired: 1, handed: 1, share: 0.5 })
+it('counts a size split alone as repaired and ignores size_fitted', () => {
+  expect(score([step('repair.size_split')])).toMatchObject({ repaired: 1, handed: 0 })
+  expect(score([step('repair.size_fitted')])).toBeUndefined()
 })
 
 it('counts three questions about one task and reason as one handed', () => {

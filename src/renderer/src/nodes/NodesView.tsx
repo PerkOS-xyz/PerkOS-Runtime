@@ -10,7 +10,11 @@ import type { NodeTeam } from './useNodes'
 import { NodeLoadPanel } from './NodeLoadPanel'
 import type { NodeLoads } from './useNodeLoad'
 import { agentActivity, type AgentActivity } from '../agents/agentActivity'
-import { AgentTaskCounts } from '../agents/AgentTaskCounts'
+import { AgentTaskCounts, AgentWeekLine } from '../agents/AgentTaskCounts'
+import { useActivityStats } from '../agents/useActivityStats'
+import type { ActivityStats } from '../../../shared/activity-stats'
+import type { FailureFix } from '../agents/activityFormat'
+import { NodeToday } from './NodeToday'
 import { nodeLine } from './nodeLine'
 import { networkModel, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
@@ -104,7 +108,7 @@ function useUpdatedAt(local: AgentActivity | undefined, linked: Record<string, A
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, loads, activity, local, projects, onChat, onEditLocal }: {
+export function NodesView({ nodes, teams, loads, activity, local, projects, onChat, onEditLocal, onSignIn, onTask }: {
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
@@ -116,8 +120,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   /** Open an agent's chat: on a linked computer, or here when `nodeId` is undefined. */
   onChat: (nodeId: string | undefined, botId: string) => void
   onEditLocal?: (bot: Bot) => void
+  onSignIn?: () => void
+  onTask?: (projectId: string, taskId: string) => void
 }) {
   const computer = useComputer()
+  const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
   const [adding, setAdding] = useState(false)
   const onDevice = useOnDevice()
@@ -159,6 +166,18 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
       return changed ? next : current
     })
   }, [teams, saved])
+  const editAgent = (node: NodeView | undefined): ((bot: Bot) => void) | undefined => {
+    if (onDevice) return undefined
+    return node === undefined ? onEditLocal : bot => setDialog({ node, bot })
+  }
+  const fixFor = (node: NodeView | undefined, fix: FailureFix): (() => void) | undefined => {
+    if (fix.kind === 'settings') return onSignIn
+    if (fix.kind === 'task') return onTask === undefined ? undefined : () => onTask(fix.projectId, fix.taskId)
+    if (node !== undefined && node.state !== 'online') return undefined
+    const edit = editAgent(node)
+    const bot = (node === undefined ? here.bots : shownTeams[node.id]?.bots)?.find(agent => agent.id === fix.agentId)
+    return bot === undefined || edit === undefined ? undefined : () => edit(bot)
+  }
   const online = nodes.filter(node => node.state === 'online').length
   return (
     <main className="stage overview nodes">
@@ -200,6 +219,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               merger={model.mergerNamed && model.mergerId === selectedComputer.id}
               picked={selected?.id === selectedComputer.id ? selected.botId : undefined}
               canEdit={!onDevice && (selectedComputer.here ? onEditLocal !== undefined : selectedComputer.online)}
+              stats={statsFor(selectedComputer.node)}
+              today={<NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />}
               onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
               onEdit={bot => {
                 if (selectedComputer.here) onEditLocal?.(bot)
@@ -224,7 +245,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
             </div>
             {loads !== undefined && <NodeLoadPanel load={loads.local} />}
           </header>
-          {local !== undefined && <AgentList team={{ bots: local.bots, runtimes: local.runtimes }} activity={local.activity} onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
+          <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
+          {local !== undefined && <AgentList stats={statsFor()} team={{ bots: local.bots, runtimes: local.runtimes }} activity={local.activity} onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
@@ -240,11 +262,12 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               <UnlinkButton node={node} />
               {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
             </header>
+            <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
               <button type="button" className="ghost" disabled={node.state !== 'online'} aria-describedby={node.state !== 'online' ? `add-agent-${node.id}` : undefined} onClick={() => setDialog({ node })}>Add an agent</button>
               {node.state !== 'online' && <p id={`add-agent-${node.id}`}>Connect {node.name} to add an agent.</p>}
             </div>
-            <AgentList node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
+            <AgentList stats={statsFor(node)} node={node} team={teams[node.id]} activity={activity?.[node.id]} saved={saved[node.id]} onChat={onChat} onEdit={onDevice ? undefined : bot => setDialog({ node, bot })} />
           </section>
         ))}
       </div>
@@ -259,7 +282,8 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   )
 }
 
-function AgentList({ node, team, activity, saved, onChat, onEdit }: {
+function AgentList({ stats, node, team, activity, saved, onChat, onEdit }: {
+  stats: ActivityStats | undefined
   node?: NodeView
   team: NodeTeam | undefined
   activity: AgentActivity | undefined
@@ -279,6 +303,7 @@ function AgentList({ node, team, activity, saved, onChat, onEdit }: {
       {bots.map(bot => {
         const runtime = team?.runtimes.find(item => item.id === bot.runtime)
         const { busy, doing, load } = agentActivity(bot.id, activity, runtime, node)
+        const week = stats?.week[bot.id]
         const model = agentModel(bot)
         const waiting = node?.queued.filter(item => item.botId === bot.id).length ?? 0
         return (
@@ -296,7 +321,8 @@ function AgentList({ node, team, activity, saved, onChat, onEdit }: {
                 </span>
               </button>
               <p className="agent-card-doing" data-busy={busy}>{doing}</p>
-              {online && (node === undefined || activity !== undefined) && <AgentTaskCounts load={load} />}
+              {online && (node === undefined || activity !== undefined) && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
+              <AgentWeekLine week={week} role={bot.role} />
               {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">
                 {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}

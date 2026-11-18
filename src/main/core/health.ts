@@ -100,10 +100,10 @@ function reasonOf(entry: LogEntry): string {
 }
 
 /** The same failure with different numbers, ids or names is one cause. */
-export function causeOf(reason: string): string {
+export function causeOf(reason: string, unknownCause?: string): string {
   const exit = reviewExit(reason)
   if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
-  return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
+  return unknownCause ?? reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
 interface Failure {
