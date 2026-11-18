@@ -231,7 +231,10 @@ it('send back reruns the author and counts rounds', async () => {
   expect(reviews[1]).not.toHaveProperty('reasons')
 })
 
-it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.'])('retries a Git-only verdict without a send-back: %s', async note => {
+it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.',
+  'There is no pull request, so the task is not done.', 'There is no commit yet. The task is incomplete.',
+  'I cannot find a push on the remote. I cannot approve this yet.',
+  'The task is not done because the commit has not been pushed.'])('retries a Git-only verdict without a send-back: %s', async note => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   const diff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-export const count = 0\n+export const count = 1'
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
@@ -287,6 +290,14 @@ it('keeps a send-back that also identifies a real defect', async () => {
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
+})
+
+it('keeps branch feedback when branch creation is the feature', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.projects.updateTask(t.id, { name: 'Add branch creation to the app', prompt: 'Create a branch when a task starts.' })
+  answer = async () => 'Create the branch.\nVERDICT: send back'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.feedback).toBe('Create the branch.')
 })
 
 it('returns Git requirement warnings from coordinator task_create and task_update', async () => {

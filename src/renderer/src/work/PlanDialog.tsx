@@ -124,6 +124,9 @@ export function PlanDialog({ project, agents, crews, board, onClose }: { project
             <p className="dialog-lead">
               {tasks.length === 0 ? 'Sparky has nothing to add right now.' : `Drafted by Sparky on ${shortNodeName(plan.byName)}. Change who does what, drop what you do not want, then add it to the board. Every computer on the project sees this plan.`}
             </p>
+            {(plan.notes?.length ?? 0) > 0 && (
+              <ul className="plan-warning">{plan.notes?.map((note, index) => <li key={index}>{note}</li>)}</ul>
+            )}
             {overlaps.length > 0 && (
               <div className="plan-warning" role="alert">
                 <p>These tasks list the same files. Review their dependencies before starting overlapping work.</p>
