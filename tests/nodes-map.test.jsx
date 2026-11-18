@@ -256,3 +256,10 @@ it('draws directional review totals and separated merge tracks from saved facts'
   expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('6 6')
   expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
 })
+
+it('shows a current command denial in the map panel and clears it when the mark clears', async () => {
+  await render({ local: { ...local, bots: [{ ...local.bots[0], commandDeniedUntil: { p: Date.now() + 60_000 } }] } })
+  expect(panel().textContent).toContain('Cannot run commands')
+  await render()
+  expect(panel().textContent).not.toContain('Cannot run commands')
+})

@@ -190,6 +190,7 @@ const TEST_TIMEOUT_MS = 90_000
 class SubscriptionRuntime implements BotRuntime {
   readonly id: string
   readonly worksInFolders: boolean
+  readonly reportsCommandDenials: boolean
   private stopped = false
   private cached: { at: number; account: Account } | undefined
   private modelCatalog: RuntimeModel[] = []
@@ -235,6 +236,7 @@ class SubscriptionRuntime implements BotRuntime {
   ) {
     this.id = vendor.id
     this.worksInFolders = vendor.agent !== undefined
+    this.reportsCommandDenials = vendor.id === CLAUDE_CODE.id
   }
 
   /**

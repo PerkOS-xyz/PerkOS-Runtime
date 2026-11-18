@@ -114,7 +114,7 @@ it('announces a blocked builder once and names it even in a grouped notice', () 
   const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   try {
-    const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandAttempt: { id: 'run', denied: true, ran: false } }
+    const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandBlockId: 'run', commandAttempt: { id: 'run', denied: true, ran: false } }
     tasks = [blocked, tasks[1]!]
     callbacks.get('tasks/changed')!()
     vi.advanceTimersByTime(500)

@@ -46,7 +46,7 @@ describe('Grok agent (CLI 1.0.77)', () => {
     expect(GROK.read({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: 'repo contents' }] } }, state)).toMatchObject([{ type: 'tool', tool: { id: 'read', state: 'done', output: 'repo contents' } }])
     expect(GROK.read({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'cmd', name: 'run_terminal_command', input: { command: 'gh pr view' } }] } }, state)).toMatchObject([{ type: 'tool', tool: { name: 'run_terminal_command', title: '$ gh pr view', state: 'running' } }])
     expect(GROK.read({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'cmd', content: 'PR details', is_error: false }] } }, state)).toMatchObject([{ type: 'tool', tool: { id: 'cmd', state: 'done', output: 'PR details' } }])
-    expect(GROK.read({ type: 'result', is_error: false, permission_denials: [{ tool_use_id: 'denied', tool_name: 'Bash', tool_input: { command: 'gh pr merge 123' } }] }, state)).toEqual([{ type: 'command', outcome: 'denied' }, { type: 'text', delta: '\n\nDenied: Bash(gh pr merge 123)' }])
+    expect(GROK.read({ type: 'result', is_error: false, permission_denials: [{ tool_use_id: 'denied', tool_name: 'Bash', tool_input: { command: 'gh pr merge 123' } }] }, state)).toEqual([{ type: 'command', outcome: 'denied', input: { command: 'gh pr merge 123' } }, { type: 'text', delta: '\n\nDenied: Bash(gh pr merge 123)' }])
   })
 
   it('surfaces execution errors, including the observed scratch-session failure', () => {

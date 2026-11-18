@@ -230,6 +230,21 @@ it('does not carry the approval to a head that is not git\'s own merge of the ap
   noRepairTry(now())
 }, 60_000)
 
+it('sends an approved catch-up conflict to an able replacement for a marked builder', async () => {
+  const fixture = await approved({ conflict: true })
+  const { ctx: work, now, task, repo } = fixture
+  const replacement = work.bots.create({ name: 'Replacement', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+  work.bots.observeCommand(replacement.id, 'ran')
+  work.bots.observeCommand(now().agentId!, 'denied', task.projectId)
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  await work.work.catchUp(task.id)
+  await expect.poll(() => now().agentId).toBe(replacement.id)
+  expect(start).toHaveBeenCalledWith(task.id, expect.anything())
+  expect(now().feedback).toBe(resolveConflictsNote(['shared.txt']))
+  expect(now().catchUps).toBe(1)
+  expect(() => git(repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD')).not.toThrow()
+}, 60_000)
+
 it('sends a real conflict to its builder, leaves the merge open, counts it and spends no repair try', async () => {
   const fixture = await approved({ conflict: true })
   const { ctx: work, now, journal, task, repo } = fixture

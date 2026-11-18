@@ -8,7 +8,7 @@ import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
-  | { type: 'command'; outcome: CommandOutcome }
+  | { type: 'command'; outcome: CommandOutcome; input?: unknown }
   | { type: 'identity'; identity: RuntimeIdentity }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
@@ -84,6 +84,8 @@ export interface BotRuntime {
   chat(request: RuntimeChatRequest): AsyncIterable<RuntimeChunk>
   /** True when `chat` can work in a folder with the runtime's own agent (Claude Code, Codex), reading `workspace`. */
   readonly worksInFolders?: boolean
+  /** The native runtime reports both command execution and permission denial. */
+  readonly reportsCommandDenials?: boolean
   /** Use native chat even when route metadata is available. */
   readonly chatOnly?: boolean
   /** True when one model answers for the whole computer, whatever model an agent has written on it. */

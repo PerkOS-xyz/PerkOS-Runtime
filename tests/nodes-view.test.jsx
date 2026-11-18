@@ -354,10 +354,11 @@ it('offers advertised effort levels from the linked computer and saves its own s
 
 
 it('shows a command denial on the agent row and clears it after a command runs', async () => {
-  const view = commandOutcome => <NodesView nodes={nodes} teams={{ studio: { bots: [{ ...existing, commandOutcome }], runtimes: [runtime] } }} onChat={() => {}} />
-  await act(async () => root.render(view('denied')))
+  const view = commandDeniedUntil => <NodesView nodes={nodes} teams={{ studio: { bots: [{ ...existing, commandDeniedUntil }], runtimes: [runtime] } }} onChat={() => {}} />
+  localStorage.setItem('perkos.nodes.mode', 'list')
+  await act(async () => root.render(view({ p: Date.now() + 60_000 })))
   const card = [...container.querySelectorAll('.computer-agent')].find(card => card.textContent.includes('Builder'))
   expect(card?.textContent).toContain('Cannot run commands')
-  await act(async () => root.render(view('ran')))
+  await act(async () => root.render(view(undefined)))
   expect(card?.textContent).not.toContain('Cannot run commands')
 })

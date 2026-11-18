@@ -1,3 +1,4 @@
+import { cannotRunCommands } from '../../shared/command-status'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt } from './attempt-journal'
@@ -289,7 +290,7 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && agent.cannotRunCommands !== true && (agent.business === undefined || same(agent.business, business))) }))
+    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent, project.id) && (agent.business === undefined || same(agent.business, business))) }))
     return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 
@@ -877,7 +878,7 @@ export class Coordinator extends Service {
   private escalate(projectId: string, tasks: readonly Task[]): void {
     const self = this.ctx.nodes.self().id
     const failed = tasks.filter(task => task.ownerNode === self && task.dispatchState === 'failed'
-      && !(task.commandAttempt?.denied && !task.commandAttempt.ran))
+      && task.commandBlockId === undefined)
     if (failed.length === 0) return
     const scope = projectScope(projectId)
     const sent = this.ctx.oplog.list(scope, MESSAGE).filter(each => each.fields['kind'] === 'escalation')

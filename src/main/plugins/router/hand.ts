@@ -1,3 +1,4 @@
+import { cannotRunCommands } from '../../../shared/command-status'
 import { statSync } from 'node:fs'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
@@ -74,7 +75,7 @@ export class RouterHand extends Service {
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
         folder: hasFolder(project.folder),
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,
-        builders: byBusiness.get(project.orgId) ?? [],
+        builders: (byBusiness.get(project.orgId) ?? []).filter(id => !cannotRunCommands(this.ctx.bots.get(id), project.id)),
       }])),
     }
   }

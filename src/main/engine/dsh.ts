@@ -278,8 +278,8 @@ export class DshKernel {
       if (exec.agent !== agent || exec.name !== 'bash' || result.isError) return
       const sandbox = field(result.value, 'sandbox')
       if (field(sandbox, 'runnerFailed') === true) return
-      if (field(sandbox, 'denied') === true) onEvent({ type: 'command', outcome: 'denied' })
-      else if (typeof field(result.value, 'exitCode') === 'number') onEvent({ type: 'command', outcome: 'ran' })
+      // The sandbox denial flag can be inferred from stderr. Only report the process exit.
+      if (typeof field(result.value, 'exitCode') === 'number') onEvent({ type: 'command', outcome: 'ran' })
     })
     const offEvents = this.ctx.on('session/event', (session, event) => {
       if (session !== agent.session) return

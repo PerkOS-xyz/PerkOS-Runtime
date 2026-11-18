@@ -64,7 +64,7 @@ export function ShotNodesMap() {
       local={{
         id: 'laptop',
         name: 'MacBook Pro',
-        bots: [bot('sparky', 'Sparky', 'assistant', { avatar: SPARKY_AVATAR }), bot('l1', 'Builder', 'builder'), bot('l2', 'Reviewer', 'reviewer')],
+        bots: [bot('sparky', 'Sparky', 'assistant', { avatar: SPARKY_AVATAR }), bot('l1', 'Builder', 'builder', { commandDeniedUntil: { runtime: Date.now() + 3600_000 } }), bot('l2', 'Reviewer', 'reviewer')],
         runtimes: [runtime('codex', 'Codex', 'macOS', 'Apple M3 Pro', 36)],
         activity: activity(['l1'], ['l2']),
       }}

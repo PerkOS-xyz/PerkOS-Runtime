@@ -119,12 +119,13 @@ it('picks a reviewer other than the author and prefers another runtime', async (
   const { task: t, author } = task(ctx, 'reviewer')
   reviewer(ctx, 'Same', 'ollama')
   const preferred = reviewer(ctx)
-  ctx.bots.observeCommand(preferred.id, 'denied')
+  ctx.bots.observeCommand(preferred.id, 'denied', t.projectId)
+  ctx.bots.observeCommand(author.id, 'denied', t.projectId)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
   await settled(ctx, t.id)
   expect(asked).toHaveLength(1)
   expect(asked[0]!.bot.id).toBe(preferred.id)
-  expect(ctx.bots.get(preferred.id)?.commandOutcome).toBe('denied')
+  expect(ctx.bots.get(preferred.id)?.commandDeniedUntil?.[t.projectId]).toBeGreaterThan(Date.now())
   expect(asked[0]!.bot.id).not.toBe(author.id)
   expect(asked[0]!.reviewOnly).toBe(true)
   expect(asked[0]!.workspace).toBeUndefined()
@@ -288,18 +289,22 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it('send back reruns the author and counts rounds', async () => {
+it.each([false, true])('counts review rounds and sends back to an eligible builder (author marked: %s)', async marked => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const builder = marked ? ctx.bots.create({ name: 'Replacement', role: 'builder', runtime: 'ollama', model: '', instructions: '' }) : author
+  if (marked) {
+    ctx.bots.observeCommand(author.id, 'denied', t.projectId)
+    ctx.bots.observeCommand(builder.id, 'ran')
+  }
   let rounds = 0
   answer = async () => ++rounds === 1 ? 'Add the missing test.\nREASON: evidence, own-tests\nVERDICT: send back' : 'Checked the diff and tests.\nREASON: defect\nVERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
   expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
-  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(1)
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('Add the missing test.')
-  // The builder is told it was the reviewer, not the person.
-  expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
+  expect(asked.filter(request => request.bot.id === builder.id)).toHaveLength(1)
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('Add the missing test.')
+  expect(asked.find(request => request.bot.id === builder.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
   const reviews = ctx.projects.reviews(t.projectId)
   expect(reviews[0]).toMatchObject({ state: 'sent back', note: 'Add the missing test.', reasons: ['evidence', 'own-tests'] })

@@ -116,6 +116,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
+  if (typeof fields.commandBlockId === 'string') optional.commandBlockId = fields.commandBlockId
   const commandAttempt = fields['commandAttempt']
   if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
     && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {

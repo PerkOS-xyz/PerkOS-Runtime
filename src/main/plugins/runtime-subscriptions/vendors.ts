@@ -320,7 +320,7 @@ function readMessages(label: string): Vendor['read'] {
           const label = rawLabel.length > 80 ? `${rawLabel.slice(0, 77)}...` : rawLabel
           if (!seen.has(label)) { seen.add(label); labels.push(label) }
           state.bashResults?.delete(id)
-          if (name.toLowerCase() === 'bash') chunks.push({ type: 'command', outcome: 'denied' })
+          if (name.toLowerCase() === 'bash') chunks.push({ type: 'command', outcome: 'denied', ...(input === undefined ? {} : { input }) })
           const started = state.tools?.get(id)
           if (started === undefined) continue
           state.tools?.delete(id)

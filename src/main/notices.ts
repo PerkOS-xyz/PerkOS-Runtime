@@ -52,8 +52,8 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const held = input.autoRun === true && hold.held && (hold.inReview >= hold.limit || hold.waitingForPerson >= hold.personLimit) && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   const taskIds = [...ids]
   const items = [...found].map(([id, { kind }]) => {
-    const attempt = byId.get(id)?.commandAttempt
-    return { id, kind, ...(kind === 'stopped' && attempt?.denied && !attempt.ran ? { commandAttempt: attempt.id } : {}) }
+    const attempt = byId.get(id)?.commandBlockId
+    return { id, kind, ...(kind === 'stopped' && attempt !== undefined ? { commandAttempt: attempt } : {}) }
   })
   if (count === 0) return { notice: undefined, count, held: false, taskIds, items }
   const holdLine = held ? reviewHoldLine(hold) : undefined
