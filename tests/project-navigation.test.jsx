@@ -75,7 +75,7 @@ async function start(saved, unknown = false, overrides = {}) {
     chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
-    nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }) },
+    nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }), watchLoad: resolved(undefined) },
     onEvent: fn => { listeners.push(fn); return () => {} },
   }
   container = document.createElement('div')

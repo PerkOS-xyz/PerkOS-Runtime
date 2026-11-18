@@ -4,12 +4,13 @@ import type { BrowserWindow } from 'electron'
 import type { Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
-vi.mock('electron', () => ({ Notification: class {
+vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: class {
   static isSupported() { return true }
   on() {}
   show = show
 } }))
 import { notifyWork } from '../src/main/notify'
+import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
 
@@ -18,6 +19,7 @@ function fixture(tasks: Task[] = []) {
   const board = vi.fn(() => tasks)
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Project' }], board },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
     on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
