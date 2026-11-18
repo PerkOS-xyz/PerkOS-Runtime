@@ -88,6 +88,86 @@ it('never reads out an ignored file whose name starts with a colon', async () =>
   expect(await projectFile(folder, 'notes.txt')).toEqual({ path: 'notes.txt', text: 'shared' })
 })
 
+// A Mac app may save an accented name decomposed, while git on a Mac reads and prints it composed.
+it.skipIf(process.platform !== 'darwin')('never reads out an ignored file whose accented name was saved decomposed', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', 'café-secret.txt\n')
+  write('café-secret.txt', 'secret')
+  write('café-menu.txt', 'shared')
+
+  const listing = await projectFolder(folder, '')
+  expect(listing.find(entry => entry.name.normalize('NFC') === 'café-secret.txt')?.reason).toBe('Protected')
+  expect(listing.find(entry => entry.name.normalize('NFC') === 'café-menu.txt')?.reason).toBeUndefined()
+  for (const path of ['café-secret.txt', 'café-secret.txt']) expect(await projectFile(folder, path)).toEqual({ path, reason: 'protected' })
+  for (const path of ['café-menu.txt', 'café-menu.txt']) expect(await projectFile(folder, path)).toEqual({ path, text: 'shared' })
+})
+
+it('never reads out an ignored file whose name reads as a pattern that matches a tracked file', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', '*.csv\n')
+  write('data1.csv', 'tracked')
+  for (const name of ['data[1].csv', 'data?.csv', 'data*.csv']) write(name, 'secret')
+  execFileSync('git', ['-C', folder, 'add', '-f', 'data1.csv'], { stdio: 'pipe' })
+
+  const listing = await projectFolder(folder, '')
+  for (const name of ['data[1].csv', 'data?.csv', 'data*.csv']) {
+    expect(listing.find(entry => entry.name === name)?.reason, name).toBe('Protected')
+    expect(await projectFile(folder, name)).toEqual({ path: name, reason: 'protected' })
+  }
+  expect(listing.find(entry => entry.name === 'data1.csv')?.reason).toBeUndefined()
+  expect(await projectFile(folder, 'data1.csv')).toEqual({ path: 'data1.csv', text: 'tracked' })
+})
+
+it('never reads out a file inside an ignored folder, even one a pattern tries to take back', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  // Git never takes back a file whose folder it ignores.
+  write('.gitignore', 'private/\n!private/deep/notes.txt\n')
+  mkdirSync(join(folder, 'private', 'deep'), { recursive: true })
+  write('private/deep/notes.txt', 'secret')
+  mkdirSync(join(folder, 'docs'))
+  write('docs/guide.md', '# Guide\n')
+
+  const listing = await projectFolder(folder, '')
+  expect(listing.find(entry => entry.name === 'private')?.reason).toBe('Protected')
+  expect(listing.find(entry => entry.name === 'docs')?.reason).toBeUndefined()
+  for (const path of ['private', 'private/deep']) await expect(projectFolder(folder, path)).rejects.toThrow('This folder is protected.')
+  expect(await projectFile(folder, 'private/deep/notes.txt')).toEqual({ path: 'private/deep/notes.txt', reason: 'protected' })
+  expect(await projectFile(folder, 'docs/guide.md')).toEqual({ path: 'docs/guide.md', text: '# Guide\n' })
+})
+
+it('reads a repository inside the project repository by its own rules, and nothing in one the project ignores', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', 'vendor/\n')
+  execFileSync('git', ['init', '-q', join(folder, 'app')], { stdio: 'pipe' })
+  write('app/.gitignore', 'local-notes.txt\n')
+  write('app/local-notes.txt', 'private')
+  write('app/README.md', '# App\n')
+  execFileSync('git', ['init', '-q', join(folder, 'vendor', 'lib')], { stdio: 'pipe' })
+  write('vendor/lib/index.js', 'secret')
+  execFileSync('git', ['-C', join(folder, 'vendor', 'lib'), 'add', 'index.js'], { stdio: 'pipe' })
+
+  const listing = await projectFolder(folder, '')
+  expect(listing.find(entry => entry.name === 'app')?.reason).toBeUndefined()
+  expect(listing.find(entry => entry.name === 'vendor')?.reason).toBe('Protected')
+  expect((await projectFolder(folder, 'app')).find(entry => entry.name === 'local-notes.txt')?.reason).toBe('Protected')
+  expect(await projectFile(folder, 'app/local-notes.txt')).toEqual({ path: 'app/local-notes.txt', reason: 'protected' })
+  expect(await projectFile(folder, 'app/README.md')).toEqual({ path: 'app/README.md', text: '# App\n' })
+  await expect(projectFolder(folder, 'vendor/lib')).rejects.toThrow('This folder is protected.')
+  expect(await projectFile(folder, 'vendor/lib/index.js')).toEqual({ path: 'vendor/lib/index.js', reason: 'protected' })
+})
+
+it('keeps a file protected when git cannot answer for its repository', async () => {
+  // A workspace that is no repository, holding one whose git folder is gone.
+  mkdirSync(join(folder, 'broken'))
+  write('broken/.git', `gitdir: ${join(dir, 'missing')}\n`)
+  write('broken/notes.txt', 'private')
+  write('README.md', '# Shop\n')
+
+  expect(await projectFile(folder, 'broken/notes.txt')).toEqual({ path: 'broken/notes.txt', reason: 'protected' })
+  expect((await projectFolder(folder, 'broken')).find(entry => entry.name === 'notes.txt')?.reason).toBe('Protected')
+  expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
+})
+
 it('never reads out what a repository inside the project folder ignores, when the folder itself is in none', async () => {
   // A workspace of several repositories: the folder is no repository, one inside it is.
   execFileSync('git', ['init', '-q', join(folder, 'app')], { stdio: 'pipe' })
