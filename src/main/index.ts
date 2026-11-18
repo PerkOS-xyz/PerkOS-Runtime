@@ -8,7 +8,7 @@ import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, Menu, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -45,9 +45,10 @@ async function main(): Promise<void> {
   process.once('exit', release)
   let primaryWindow: BrowserWindow | undefined
   let openRequested = false
+  let windowPainted = false
   const showPrimary = (): void => {
     openRequested = true
-    if (!primaryWindow) return
+    if (!primaryWindow || !windowPainted) return
     if (primaryWindow.isMinimized()) primaryWindow.restore()
     primaryWindow.show()
     primaryWindow.focus()
@@ -87,7 +88,11 @@ async function main(): Promise<void> {
   const restartFile = join(dataDir, 'update-window.json')
   const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
   writeJson(restartFile, {})
-  window.once('ready-to-show', () => { if (openRequested || !restart.hidden) window.show() })
+  window.once('ready-to-show', () => {
+    windowPainted = true
+    if (openRequested) showPrimary()
+    else if (!restart.hidden) window.show()
+  })
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
     return { action: 'deny' }
@@ -96,6 +101,14 @@ async function main(): Promise<void> {
 
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
   const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
+  // In system mode Electron follows macOS and updates the renderer's media query.
+  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
+      || !ownUrl(event.senderFrame.url)) return
+    if (source === 'system' || source === 'dark' || source === 'light') nativeTheme.themeSource = source
+  }
+  ipcMain.on('perkos:appearance', setAppearance)
+  window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
   })
