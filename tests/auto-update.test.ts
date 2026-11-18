@@ -118,7 +118,7 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const relaunch = vi.fn()
   const updater = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, ...timing, relaunched, busy, changed: vi.fn(), relaunch, run, log, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { updater, run, log, relaunch, newer: () => { target = 'newer-commit'; return target } }
+  return { root, updater, run, log, relaunch, newer: () => { target = 'newer-commit'; return target } }
 }
 
 describe('idle source updates', () => {
@@ -630,12 +630,38 @@ it('retries draining on schedule when a newer tip is still settling', async () =
 })
 
 describe('busy update turns', () => {
-  it('retries builder pauses after checks finish and releases a turn after fifteen minutes', async () => {
+  it('installs as soon as active work finishes before the builder grace period ends', async () => {
+    const f = await setup(false, undefined, { settleMs: 600_000 })
+    f.busy()
+    const now = Date.now()
+    await f.updater.check(true)
+    vi.mocked(Date.now).mockReturnValue(now + 40 * 60_000)
+    await f.updater.check(true)
+    expect(f.updater.draining).toBe(true)
+    f.idle()
+    await f.updater.check(true)
+    expect(f.relaunch).toHaveBeenCalledOnce()
+    expect(f.log).toHaveBeenCalledWith('update.turn', { target: f.target, pendingMs: 40 * 60_000, pausedCodes: [] })
+  })
+
+  it('holds for active work past fifteen minutes, retries builder pauses, then installs', async () => {
     const drain = vi.fn((): string[] => [])
-    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain })
+    let busy = true
+    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => busy, { drainForUpdate: drain })
+    const original = f.run.getMockImplementation()!
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'npm' && args.join(' ') === 'run build') {
+        await mkdir(join(cwd, 'out'))
+        return ''
+      }
+      if (command === 'node' || (command === 'git' && args[0] === 'merge')) return ''
+      return original(cwd, command, args)
+    })
+    await mkdir(join(f.root, 'out'))
     const now = Date.now()
     await f.updater.check(true)
     for (const minutes of [40, 50]) {
+      if (minutes === 50) drain.mockReturnValueOnce(['TASK-7'])
       vi.mocked(Date.now).mockReturnValue(now + minutes * 60_000)
       await f.updater.check(true)
     }
@@ -643,16 +669,20 @@ describe('busy update turns', () => {
     drain.mockReturnValueOnce(['TASK-8'])
     vi.mocked(Date.now).mockReturnValue(now + 51 * 60_000)
     await f.updater.check(true)
-    expect(f.log).toHaveBeenCalledWith('update.turn', expect.objectContaining({ pausedCodes: ['TASK-8'] }))
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toHaveLength(0)
     vi.mocked(Date.now).mockReturnValue(now + 55 * 60_000)
     await f.updater.check(true)
-    expect(f.updater.draining).toBe(false)
-    expect(f.updater.updating).toBe(false)
-    const calls = drain.mock.calls.length
+    expect(f.updater.draining).toBe(true)
+    expect(f.updater.updating).toBe(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.deferred')).toHaveLength(0)
+    busy = false
     vi.mocked(Date.now).mockReturnValue(now + 56 * 60_000)
     await f.updater.check(true)
-    expect(drain).toHaveBeenCalledTimes(calls)
-    expect(f.updater.updating).toBe(false)
+    expect(f.relaunch).toHaveBeenCalledOnce()
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toEqual([
+      ['update.turn', { target: 'target-commit', pendingMs: 56 * 60_000, pausedCodes: ['TASK-7', 'TASK-8'] }],
+    ])
   })
 
   it.each([true, false])('takes a turn at forty minutes only when enabled (%s)', async enabled => {
@@ -675,7 +705,7 @@ describe('busy update turns', () => {
       vi.mocked(Date.now).mockReturnValue(now + 50 * 60_000)
       await f.updater.check(true)
       expect(drain).toHaveBeenLastCalledWith(true)
-      expect(f.log).toHaveBeenCalledWith('update.turn', expect.objectContaining({ pendingMs: 50 * 60_000, pausedCodes: ['TASK-7'] }))
+      expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toHaveLength(0)
     }
   })
 

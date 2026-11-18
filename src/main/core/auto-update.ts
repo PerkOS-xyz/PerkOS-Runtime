@@ -82,7 +82,7 @@ export class AutoUpdate {
   private target = ''
   private pendingSince = 0
   private forcedAt?: number
-  private paused = false
+  private readonly pausedCodes = new Set<string>()
   private lastTurnAt: number
   private firstSeen = 0
   private lastSeen = 0
@@ -98,7 +98,7 @@ export class AutoUpdate {
       this.target = ''
       this.forcedAt = undefined
       delete this.status.updateDraining
-      this.paused = false
+      this.pausedCodes.clear()
       this.drainingAt = undefined
       this.retryAt = 0
       this.manual = false
@@ -120,7 +120,7 @@ export class AutoUpdate {
     this.drainingAt = undefined
     this.forcedAt = undefined
     delete this.status.updateDraining
-    this.paused = false
+    this.pausedCodes.clear()
     this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
     this.status.updatePending = true
     this.options.changed()
@@ -169,10 +169,10 @@ export class AutoUpdate {
     }
     if (this.forcedAt !== undefined && now - this.forcedAt >= 10 * 60_000) {
       const codes = this.options.drainForUpdate?.(true) ?? []
-      if (!this.paused || codes.length) this.options.log?.('update.turn', { target: this.target, pendingMs: now - this.pendingSince, pausedCodes: codes })
-      this.paused = true
+      for (const code of codes) this.pausedCodes.add(code)
     }
-    if (this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - (this.forcedAt ?? this.drainingAt) >= (this.options.drainMs ?? drainMs)) {
+    // Forced turns hold through active reviews, merges and checks until the computer is free.
+    if (this.forcedAt === undefined && this.drainingAt !== undefined && !this.manual && !requested && this.options.busy() && now - this.drainingAt >= (this.options.drainMs ?? drainMs)) {
       this.deferUpdate()
       return
     }
@@ -254,9 +254,8 @@ export class AutoUpdate {
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined
       if (this.drainingAt === undefined || this.options.busy()) return
-      if (this.forcedAt !== undefined && !this.paused) {
-        this.paused = true
-        this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [] })
+      if (this.forcedAt !== undefined) {
+        this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
       }
       waiting = false
       this.installing = true
@@ -332,7 +331,7 @@ export class AutoUpdate {
         this.drainingAt = undefined
         this.forcedAt = undefined
         delete this.status.updateDraining
-        this.paused = false
+        this.pausedCodes.clear()
       }
       this.installing = this.running = ready
       this.options.changed()
@@ -353,7 +352,7 @@ export class AutoUpdate {
         this.drainingAt = undefined
         this.forcedAt = undefined
         delete this.status.updateDraining
-        this.paused = false
+        this.pausedCodes.clear()
         this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
         this.options.changed()
       }
