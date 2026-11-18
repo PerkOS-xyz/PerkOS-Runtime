@@ -34,7 +34,7 @@ import { startCore } from '../main/core/app'
 import { accountName } from '../main/core/account-name'
 import { fileBox } from '../main/core/file-box'
 import { closedNotice } from '../main/core/nodes'
-import { REMOTE_PORT, RemoteAccess } from '../main/remote'
+import { REMOTE_PORT } from '../main/remote'
 import { board } from './board'
 import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
 import { keyboard } from './keyboard'
@@ -50,8 +50,11 @@ if (!release) { console.error('PerkOS Runtime is already running for ' + dataDir
 process.once('exit', release)
 
 const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
-const ctx = await startCore({ dataDir, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`), ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }) })
-const remote = new RemoteAccess(ctx, { dataDir, webRoot, port, forceOn: true })
+const { ctx, remote } = await startCore({
+  dataDir, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`),
+  ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }),
+  remote: { webRoot, port, forceOn: true },
+})
 await remote.start()
 
 /**
