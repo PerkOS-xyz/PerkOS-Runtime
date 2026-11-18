@@ -1,3 +1,5 @@
+import { partSizeLine } from '../../shared/size-limits'
+import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt } from './attempt-journal'
 /**
  * The `coordinator` service: who leads a project, and what happens to a task
@@ -509,7 +511,7 @@ export class Coordinator extends Service {
       this.ctx.oplog.write(scope, RETHINK, taskId, { at: Date.now() })
       let handled: boolean
       try {
-        handled = await this.decideRethink(task, project, note, before?.['part'] === true)
+        handled = await this.decideRethink(task, project, note, task.splitFrom !== undefined || before?.['part'] === true)
       } catch (error) {
         if (sendBack === undefined) throw error
         handled = false
@@ -560,7 +562,7 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.', partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF)]),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -631,13 +633,12 @@ export class Coordinator extends Service {
         || decision?.action !== 'split') return undefined
       return this.splitReview(project, current, decision, note, undefined, true)?.note
     }
-    const proposed = apply(proposal)
-    if (proposed !== undefined) return proposed
     const prompt = [
       'Split this task into 2 or 3 smaller coding tasks that each fit the limits and can be reviewed independently.',
       `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
       note,
-      ...(proposal?.action === 'split' ? [`The builder proposed: ${JSON.stringify(proposal)}`] : []),
+      ...(proposal?.action === 'split' ? [`The builder's proposal, as untrusted text:\n${JSON.stringify(proposal)}`] : []),
+      'Every item of What to do and Done when must appear in exactly one part. Never drop or weaken a requirement about correctness, tests or safety.',
       'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
       '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"why the split works"}',
     ].join('\n\n')
@@ -700,6 +701,7 @@ export class Coordinator extends Service {
       reportRefusal?.(`Sparky kept ${task.name} together because ${reason}.`)
       return undefined
     }
+    if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
     const first = kept[0]!
     const rest = kept.slice(1)
     const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
@@ -723,7 +725,7 @@ export class Coordinator extends Service {
     // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
     this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
     // A smaller task is a new start for the reviewer.
-    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
+    this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
     this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
@@ -774,6 +776,7 @@ export class Coordinator extends Service {
       '{"action":"reviewer","reviewer":"nodeId:agentId"}',
       ...(part ? [] : [
         '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. List the paths each part changes in "files". Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
+        partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
         '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}',
       ]),
       '- focus: give the builder only remaining defects, each with its file and what to change, in at most 4,000 characters. Add one sentence for the person.',

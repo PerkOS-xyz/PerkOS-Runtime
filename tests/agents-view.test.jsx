@@ -110,6 +110,26 @@ it('refreshes no more than every five seconds and makes no activity calls while 
   expect(call).toHaveBeenCalledTimes(6)
 })
 
+it('opens Nodes directly with local agents and refreshes linked activity while it stays open', async () => {
+  localStorage.setItem('perkos.nodes.mode', 'list')
+  await render('nodes')
+  const here = section('This computer')
+  const studioSection = section('Mac Studio')
+  expect(here.querySelector('.agent-card-name').textContent).toBe('Local Codex')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
+  expect(section('Mac mini').textContent).toContain('Offline since 14:32')
+  act(() => button(here, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(undefined, local.agents[0].id)
+  act(() => button(studioSection, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(studio.id, bot.id)
+
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [] } : method === 'chats.live' ? [{ botId: bot.id }] : [])
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Answering in a chat')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+})
+
 it('uses the same status line in both views for the same agent activity', async () => {
   const reviewing = [{ ...work[0], activity: 'Reviewing Fix the board' }]
   call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [load] } : method === 'tasks.work' ? reviewing : [])

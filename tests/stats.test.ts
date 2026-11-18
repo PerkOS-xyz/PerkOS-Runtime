@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { median, p90, type StatFacts, type StatReview, type StatStep, statsTable } from '../src/shared/stats'
+import { mergedRecords, median, networkFlows, p90, type StatFacts, type StatReview, type StatStep, statsTable } from '../src/shared/stats'
 import { repairOf, stepOf } from '../src/main/core/stats'
 
 const DAY = 86_400_000
@@ -103,4 +103,90 @@ it('counts each recorded category once per send-back and keeps older reviews as 
   ]) {
     expect(row(table, `sentBack:${reason}`)).toMatchObject({ label: `Sent back for: ${label}`, combined: 1, values: { a: 1, b: 0, c: 0 } })
   }
+})
+
+// ----- networkFlows. Computers: a builds, b reviews (and merges).
+const flows = (list: StatFacts[]) => networkFlows(list, { mergerId: 'm', now: to })
+
+it('keeps every review record once by id and exports the rule', () => {
+  const one = record('r1', 'approved')
+  expect(mergedRecords([facts('a', { reviews: [one] }), facts('b', { reviews: [{ ...one }] })])).toHaveLength(1)
+})
+
+it('picks the builder from the owner copy, then from the journal that started the task', () => {
+  const list = [
+    facts('a', { tasks: [{ taskId: 't1', status: 'Done', ownerNode: 'b' }, { taskId: 't2', status: 'Done' }], steps: [step('task.started', 10, { taskId: 't2' }), step('task.started', 10, { taskId: 't3' })] }),
+    facts('b', { tasks: [{ taskId: 't1', status: 'Done', ownerNode: 'b' }] }),
+    facts('c', { tasks: [{ taskId: 't1', status: 'Done', ownerNode: 'a' }] }),
+  ]
+  const result = flows(list)
+  // b's copy of t1 is its owner's own, so it wins over a's and c's.
+  expect(result.builders['t1']).toBe('b')
+  expect(result.builders['t2']).toBe('a')
+  expect(result.builders['t3']).toBe('a')
+  const none = flows([facts('a', { reviews: [record('r', 'approved', { taskId: 'x', nodeId: 'b' })] })])
+  expect(none.builders['x']).toBeUndefined()
+  expect(none.pairs).toEqual([])
+})
+
+it('counts reviews per pair in each direction, once, with only verdicts in the range, and no self pair', () => {
+  const reviews = [
+    record('r1', 'approved', { taskId: 't1', nodeId: 'b' }),
+    record('r2', 'sent back', { taskId: 't1', nodeId: 'b', round: 2 }),
+    record('r3', 'approved', { taskId: 't2', nodeId: 'a' }),
+    record('r4', 'approved', { taskId: 't3', nodeId: 'a' }),
+    record('r5', 'approved', { taskId: 't1', nodeId: 'b', finishedAt: from - 5 }),
+    record('r6', 'failed', { taskId: 't1', nodeId: 'b' }),
+  ]
+  const tasks = [{ taskId: 't1', status: 'Done', ownerNode: 'a' }, { taskId: 't2', status: 'Done', ownerNode: 'b' }, { taskId: 't3', status: 'Done', ownerNode: 'a' }]
+  const result = flows([facts('a', { reviews, tasks }), facts('b', { reviews: reviews.map(item => ({ ...item })), tasks })])
+  expect(result.pairs).toEqual(expect.arrayContaining([{ builder: 'a', reviewer: 'b', count: 2 }, { builder: 'b', reviewer: 'a', count: 1 }]))
+  expect(result.pairs).toHaveLength(2)
+  expect(result.nodes.find(item => item.nodeId === 'b')?.reviews).toBe(2)
+  expect(result.nodes.find(item => item.nodeId === 'a')?.reviews).toBe(2)
+})
+
+it('counts a merge once per task for its builder, by the app or by hand', () => {
+  const merger = facts('m', { steps: [step('merge.merging', 100, { taskId: 't1' }), step('merge.merged', 200, { taskId: 't1' }), step('merge.merged', 100, { taskId: 't2' }), step('merge.merged', 100, { taskId: 't3', app: true })] })
+  const same = facts('b', { steps: [step('merge.merged', 150, { taskId: 't1', app: true })] })
+  const tasks = [{ taskId: 't1', status: 'Done', ownerNode: 'a' }, { taskId: 't2', status: 'Done', ownerNode: 'a' }, { taskId: 't3', status: 'Done', ownerNode: 'b' }]
+  const result = flows([facts('a', { tasks }), merger, same])
+  expect(result.merges).toEqual(expect.arrayContaining([{ builder: 'a', byApp: 1, byHand: 1 }, { builder: 'b', byApp: 1, byHand: 0 }]))
+  expect(result.nodes.find(item => item.nodeId === 'm')?.merged).toBe(2)
+  expect(result.nodes.find(item => item.nodeId === 'b')?.merged).toBe(1)
+})
+
+it('measures first pass per builder computer and per agent, with done, reviews and sent back', () => {
+  const reviews = [
+    record('r1', 'sent back', { taskId: 't1', nodeId: 'b', agentId: 'rv' }),
+    record('r2', 'approved', { taskId: 't1', nodeId: 'b', agentId: 'rv', round: 2, finishedAt: from + 3000 }),
+    record('r3', 'approved', { taskId: 't2', nodeId: 'b', agentId: 'rv' }),
+  ]
+  const tasks = [{ taskId: 't1', status: 'Done', ownerNode: 'a' }, { taskId: 't2', status: 'Done', ownerNode: 'a' }]
+  const steps = [step('task.started', 1, { taskId: 't1', agentId: 'a1' }), step('task.started', 1, { taskId: 't2', agentId: 'a1' }), step('task.done', 9, { taskId: 't1', agentId: 'a1' }), step('task.run_finished', 5, { ms: 4000, agentId: 'a1' })]
+  const result = flows([facts('a', { reviews, tasks, steps }), facts('b', { agents: [{ id: 'rv', name: 'Rev' }] })])
+  expect(result.nodes.find(item => item.nodeId === 'a')).toMatchObject({ done: 1, firstPass: 0.5, building: 4000 })
+  expect(result.nodes.find(item => item.nodeId === 'b')).toMatchObject({ reviews: 3, firstPass: null })
+  expect(result.agents.find(item => item.agentId === 'a1')).toMatchObject({ done: 1, firstPass: 0.5, busyMs: 4000 })
+  expect(result.agents.find(item => item.agentId === 'rv')).toMatchObject({ reviews: 3, sentBack: 1 })
+})
+
+it('lists live reviews and merges running, and names a task with no code "a task"', () => {
+  const reviews = [
+    record('q', 'queued', { taskId: 't1', nodeId: 'b', agentId: 'rv', finishedAt: undefined }),
+    record('g', 'reviewing', { taskId: 't2', nodeId: 'a', agentId: 'rv2', finishedAt: undefined }),
+    record('d', 'approved', { taskId: 't1', nodeId: 'b' }),
+  ]
+  const tasks = [{ taskId: 't1', status: 'Review', ownerNode: 'a', code: 'TASK-117' }, { taskId: 't2', status: 'Review', ownerNode: 'b' }, { taskId: 't3', status: 'Done', ownerNode: 'b', code: 'TASK-5' }, { taskId: 't4', status: 'Done', ownerNode: 'a' }]
+  const steps = [
+    step('merge.merging', 10, { taskId: 't3' }), step('merge.merging', 10, { taskId: 't4' }), step('merge.merged', 20, { taskId: 't4' }),
+    step('merge.merging', 10, { taskId: 't1' }), step('merge.blocked', 20, { taskId: 't1' }),
+  ]
+  const result = flows([facts('a', { reviews, tasks }), facts('m', { steps })])
+  expect(result.live.reviews).toEqual(expect.arrayContaining([
+    { id: 'q', taskId: 't1', code: 'TASK-117', builder: 'a', reviewer: 'b', agentId: 'rv', state: 'queued' },
+    { id: 'g', taskId: 't2', code: 'a task', builder: 'b', reviewer: 'a', agentId: 'rv2', state: 'reviewing' },
+  ]))
+  expect(result.live.reviews).toHaveLength(2)
+  expect(result.live.merges).toEqual([{ taskId: 't3', code: 'TASK-5', builder: 'b', merger: 'm' }])
 })
