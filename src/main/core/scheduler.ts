@@ -115,6 +115,7 @@ export class Scheduler extends Service {
         local ? this.ctx.work.states() : call('tasks.work') as Promise<WorkState[]>,
         local ? this.ctx.work.builderStatus() : call('nodes.builderStatus') as Promise<{ cores: number; limit: number; running: number }>,
         local ? this.ctx.orgs.list() : (call('orgs.list') as Promise<{ orgs: Org[] }>).then(result => result.orgs),
+        // Silent: an older computer without `nodes.load` is placed by its slots alone.
         local ? this.ctx.get('nodeLoad')?.read() : call('nodes.load').catch(() => undefined) as Promise<NodeLoad | undefined>,
       ])
       const reservations = reserved.get(computer.id) ?? new Set<string>()

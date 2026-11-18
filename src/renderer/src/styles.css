@@ -780,6 +780,7 @@ button { cursor: pointer; }
 .task-dialog-header h2 { margin: 0 0 4px; font-size: 20px; letter-spacing: -0.02em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.3; }
 
 .task-dialog-header .task-summary-line { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.task-dialog-header .task-summary-line[data-review-pace="true"] { white-space: normal; overflow-wrap: anywhere; }
 
 .task-dialog-actions { grid-area: actions; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 16px 20px 14px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg-raised); }
 
@@ -1219,8 +1220,8 @@ button { cursor: pointer; }
   transition: border-color 140ms ease, background 140ms ease;
 }
 .board-col[data-over='true'] { border-color: var(--ember-soft-55); background: var(--ember-06); }
-.board-col-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; font-weight: 700; font-size: 13.5px; }
-.board-col-head i { width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
+.board-col-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; padding: 12px 14px 10px; font-weight: 700; font-size: 13.5px; }
+.board-col-head i { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--off); }
 /* Why nothing new starts: Review is at its limit. */
 .board-col-hold { margin: 0 12px 8px; padding: 6px 9px; border-radius: 9px; border: 1px solid var(--warn-35); background: var(--warn-07); color: var(--warn); font-family: var(--font-mono); font-size: 11px; line-height: 1.4; }
 .board-col-hold::before { content: '◷ '; }
@@ -1228,6 +1229,11 @@ button { cursor: pointer; }
 .board-col[data-status='Review'] .board-col-head i { background: var(--warn); }
 .board-col[data-status='Done'] .board-col-head i { background: var(--ok); }
 .board-count { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
+.board-typical, .board-queue { color: var(--text-muted); font-size: 11px; font-weight: 500; }
+.board-typical { white-space: nowrap; }
+.board-queue { margin: 0 12px 8px; padding: 0; background: none; border: 0; text-align: left; line-height: 1.4; overflow-wrap: anywhere; }
+.board-queue:hover { text-decoration: underline; }
+.board-slow { display: block; color: var(--warn); font-size: 11px; }
 .board-cards { list-style: none; margin: 0; padding: 0 10px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 40px; }
 .board-cards li { animation: rise 320ms cubic-bezier(.2,.8,.2,1) both; }
 .board-card {
@@ -2469,6 +2475,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-total { font-size: 15px; font-weight: 600; color: var(--text); }
 .netmap-live { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
 .netmap-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+.netmap-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.netmap-toolbar .segmented button { white-space: nowrap; }
+.netmap-totals, .netmap-stats-status { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-muted); font-size: 12px; }
+.netmap-totals strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.netmap-stats-status { flex-basis: 100%; color: var(--text-faint); }
+.netmap-stats-status:empty { display: none; }
 .netmap-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 12px; color: var(--text-muted); }
 .netmap-key li { display: inline-flex; align-items: center; gap: 6px; }
 .netmap-key .netmap-mark, .netmap-key .netmap-role { position: static; }
@@ -2481,6 +2493,32 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap .netmap-halo { stroke: var(--ember); stroke-width: 1.5; stroke-dasharray: 6 8; fill: none; opacity: 0.6; animation: netmap-halo 14s linear infinite; }
 @keyframes netmap-relay { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
 @keyframes netmap-halo { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -280; } }
+.netmap .netmap-pair[data-dimmed='true'] { opacity: 0.26; }
+.netmap .netmap-track[data-kind='review'] { --track-color: var(--warn); }
+.netmap .netmap-track[data-kind='merge'] { --track-color: var(--ok); }
+.netmap .netmap-track-line { fill: none; stroke: var(--track-color); transition: stroke-width 220ms ease; }
+.netmap .netmap-pair[data-offline='true'] .netmap-track-line { stroke-dasharray: 6 6; }
+.netmap .netmap-merge-arrow { fill: var(--ok); }
+.netmap .netmap-beads {
+  stroke: var(--ok); stroke-width: 4; stroke-dasharray: 1 23; stroke-linecap: round;
+  animation: netmap-relay 1.4s linear infinite;
+}
+.netmap .netmap-track-chip, .netmap .netmap-pulse { pointer-events: auto; }
+.netmap .netmap-track-chip rect { fill: var(--bg-raised); stroke: var(--track-color); }
+.netmap .netmap-track-chip text { fill: var(--track-color); font: 600 11px var(--font-mono); }
+.netmap .netmap-pulse {
+  fill: var(--track-color); stroke: var(--bg-raised); stroke-width: 1.5;
+  transform-box: fill-box; transform-origin: center; animation: netmap-track-pulse 1.6s ease-out infinite;
+}
+.netmap .netmap-reach { stroke: var(--lavender); stroke-width: 2; stroke-dasharray: 3 5; }
+@keyframes netmap-track-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  65% { opacity: 0.55; transform: scale(1.65); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .netmap .netmap-beads, .netmap .netmap-pulse { animation: none; }
+  .netmap .netmap-track-line { transition: none; }
+}
 .netmap-computers { position: absolute; inset: 0; margin: 0; padding: 0; border: 0; min-width: 0; pointer-events: none; }
 .netmap-card { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; padding: 14px; border-radius: 18px; border: 1px solid var(--line-strong); background: var(--bg-raised); cursor: pointer; pointer-events: auto; transition: border-color 160ms ease, box-shadow 160ms ease; }
 .netmap-card:hover { border-color: var(--ember-35); }

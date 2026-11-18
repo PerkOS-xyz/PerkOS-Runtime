@@ -154,9 +154,11 @@ async function projectLimitsWorkers(folder: string, runner: string): Promise<boo
   if (OWN_LIMIT.test(runner) || /(?:^| )-[wi](?: |=|$)/.test(runner)) return true
   const named = /(?:^| )(?:--config|-c)[ =]([\w:./@-]+)/.exec(runner)?.[1]
   for (const name of [...(named ? [named] : []), ...TEST_CONFIGS]) {
+    // Silent: most of these config names do not exist in a project; a missing one sets no limit.
     const text = await readFile(resolve(folder, name), 'utf8').catch(() => '')
     if (OWN_LIMIT.test(text)) return true
   }
+  // Silent: a project without a readable package.json sets no Jest limit there.
   const pkg = await readJsonFile(join(folder, 'package.json')).catch(() => undefined) as { jest?: unknown } | undefined
   return pkg?.jest !== undefined && OWN_LIMIT.test(JSON.stringify(pkg.jest))
 }

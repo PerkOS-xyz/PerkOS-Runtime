@@ -2,9 +2,11 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Reac
 import { Check, Code, Laptop, MessageSquare, Monitor, Server, Sparkles, SquareTerminal, type LucideIcon } from 'lucide-react'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import { AgentWeekLine } from '../agents/AgentTaskCounts'
-import type { Bot } from '../../../shared/contract'
+import type { Bot, NodeView } from '../../../shared/contract'
+import { networkFlows, type NetworkFlows } from '../../../shared/stats'
 import { AgentOrb } from '../avatars/AgentOrb'
-import { networkLayout, ORB } from './networkLayout'
+import { networkLayout, ORB, reviewOrder, type LayoutCard, type NetworkLayout } from './networkLayout'
+import { useNetworkStats, type NetworkStatsRange } from './useNetworkStats'
 import { countsText, stateCounts, type AgentState, type DeviceKind, type NetworkAgent, type NetworkComputer, type NetworkModel, type RoleKind } from './networkModel'
 
 const DEVICE_ICON: Record<DeviceKind, LucideIcon> = { linux: SquareTerminal, desktop: Monitor, 'small-desktop': Server, laptop: Laptop }
@@ -45,18 +47,209 @@ function RoleBadge({ role }: { role: RoleKind }) {
   return <span className="netmap-role" data-role={role} title={ROLE_NAME[role]}><Icon size={10} strokeWidth={3} aria-hidden="true" /></span>
 }
 
+const RANGE_KEY = 'perkos.nodes.statsRange'
+const RANGES = [
+  { value: 'today', label: 'Today' },
+  { value: '7d', label: '7 days' },
+  { value: '30d', label: '30 days' },
+] as const
+
+function readRange(): NetworkStatsRange {
+  try {
+    const value = window.localStorage.getItem(RANGE_KEY)
+    return RANGES.find(range => range.value === value)?.value ?? '7d'
+  } catch {
+    return '7d'
+  }
+}
+
+const NO_NODES: readonly NodeView[] = []
+
+function NetworkStatsToolbar({ model, stats, flows, range, setRange, working, agents }: {
+  model: NetworkModel
+  stats: ReturnType<typeof useNetworkStats>
+  flows: NetworkFlows | undefined
+  range: NetworkStatsRange
+  setRange: (range: NetworkStatsRange) => void
+  working: number
+  agents: number
+}) {
+  const choose = (next: NetworkStatsRange) => {
+    setRange(next)
+    try { window.localStorage.setItem(RANGE_KEY, next) } catch { /* The choice then lasts while the map is open. */ }
+  }
+
+  const done = flows?.nodes.reduce((sum, node) => sum + node.done, 0)
+  const reviews = flows?.pairs.reduce((sum, pair) => sum + pair.count, 0)
+  const merged = flows?.nodes.reduce((sum, node) => sum + node.merged, 0)
+  const name = (id: string) => model.computers.find(computer => id === '' ? computer.here : computer.id === id)?.name
+
+  return (
+    <div className="netmap-toolbar">
+      <div className="segmented" role="radiogroup" aria-label="Statistics range">
+        {RANGES.map(({ value, label }, index) => (
+          <button key={value} type="button" role="radio" aria-checked={range === value} tabIndex={range === value ? 0 : -1}
+            onClick={() => choose(value)}
+            onKeyDown={event => {
+              const offset = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : 0
+              if (offset === 0) return
+              event.preventDefault()
+              const next = (index + offset + RANGES.length) % RANGES.length
+              choose(RANGES[next]!.value)
+              event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus()
+            }}>{label}</button>
+        ))}
+      </div>
+      <div className="netmap-totals" aria-label="Network totals">
+        <span><strong>{done ?? '—'}</strong> {done === 1 ? 'task' : 'tasks'} done</span>
+        <span><strong>{reviews ?? '—'}</strong> {reviews === 1 ? 'review' : 'reviews'} across computers</span>
+        <span><strong>{merged ?? '—'}</strong> merged into main</span>
+        <span><strong>{working}/{agents}</strong> working now</span>
+      </div>
+      <div className="netmap-stats-status" role="status">
+        {Array.from(stats.saved, ([id, at]) => <span key={id}>{name(id)} · saved {clock(at)}</span>)}
+        {stats.loading
+          ? flows === undefined && <span>Loading numbers…</span>
+          : stats.unavailable.map(id => <span key={id}>{name(id)} · Numbers not available</span>)}
+      </div>
+    </div>
+  )
+}
+
+
+function trackGeometry(from: LayoutCard, to: LayoutCard, offset: number) {
+  const x = from.x + from.w / 2
+  const y = from.y + from.h / 2
+  const dx = to.x + to.w / 2 - x
+  const dy = to.y + to.h / 2 - y
+  const length = Math.hypot(dx, dy)
+  const ux = dx / length
+  const uy = dy / length
+  const ox = -uy * offset
+  const oy = ux * offset
+  const edge = (card: LayoutCard, direction: number) => Math.min(
+    ux === 0 ? Infinity : (card.w / 2 - Math.sign(ux * direction) * ox) / Math.abs(ux),
+    uy === 0 ? Infinity : (card.h / 2 - Math.sign(uy * direction) * oy) / Math.abs(uy),
+  )
+  const start = edge(from, 1) + 3
+  const end = length - edge(to, -1) - 3
+  const at = (fraction: number) => {
+    const distance = start + (end - start) * fraction
+    return { x: x + ox + ux * distance, y: y + oy + uy * distance }
+  }
+  const first = at(0)
+  const last = at(1)
+  return { at, line: { x1: first.x, y1: first.y, x2: last.x, y2: last.y } }
+}
+
+function NetworkTracks({ model, layout, flows, selectedId }: {
+  model: NetworkModel
+  layout: NetworkLayout
+  flows: NetworkFlows
+  selectedId: string
+}) {
+  const arrow = useId()
+  const computers = new Map(model.computers.map(computer => [computer.id, computer]))
+  const cards = new Map(layout.cards.map(card => [card.id, card]))
+  const pairs = new Map<string, {
+    from: string; to: string; forward: number; reverse: number; byApp: number; byHand: number
+    reviewing: string[]; merging: string[]
+  }>()
+  const pairFor = (a: string, b: string) => {
+    if (a === b || !cards.has(a) || !cards.has(b)) return
+    // Keep the merger at the end so the arrow always points toward it.
+    const [from, to] = a === model.mergerId || (b !== model.mergerId && a > b) ? [b, a] : [a, b]
+    const key = JSON.stringify([from, to])
+    const pair = pairs.get(key) ?? { from, to, forward: 0, reverse: 0, byApp: 0, byHand: 0, reviewing: [], merging: [] }
+    pairs.set(key, pair)
+    return pair
+  }
+  for (const { reviewer, builder, count } of flows.pairs) {
+    const pair = pairFor(reviewer, builder)
+    if (pair !== undefined) pair[reviewer === pair.from ? 'forward' : 'reverse'] += count
+  }
+  for (const merge of flows.merges) {
+    const pair = pairFor(merge.builder, model.mergerId)
+    if (pair !== undefined) {
+      pair.byApp += merge.byApp
+      pair.byHand += merge.byHand
+    }
+  }
+  for (const review of flows.live.reviews) {
+    if (review.builder !== undefined) pairFor(review.builder, review.reviewer)?.reviewing.push(`${review.code} · ${review.state}`)
+  }
+  for (const merge of flows.live.merges) pairFor(merge.builder, merge.merger)?.merging.push(merge.code)
+  const maxReviews = Math.max(1, ...Array.from(pairs.values(), pair => pair.forward + pair.reverse))
+
+  return <>
+    <defs>
+      <marker id={arrow} markerWidth={8} markerHeight={8} refX={8} refY={4} orient="auto" markerUnits="userSpaceOnUse">
+        <path className="netmap-merge-arrow" d="M0 0 L8 4 L0 8 Z" />
+      </marker>
+    </defs>
+    {Array.from(pairs, ([key, pair]) => {
+      const from = computers.get(pair.from)!
+      const to = computers.get(pair.to)!
+      const reviews = pair.forward + pair.reverse
+      const merges = pair.byApp + pair.byHand
+      const split = (reviews > 0 || pair.reviewing.length > 0) && (merges > 0 || pair.merging.length > 0)
+      return <g key={key} className="netmap-pair" data-from={from.id} data-to={to.id}
+        data-dimmed={selectedId !== from.id && selectedId !== to.id} data-offline={!from.online || !to.online}>
+        {(['review', 'merge'] as const).map(kind => {
+          const review = kind === 'review'
+          const count = review ? reviews : merges
+          const live = review ? pair.reviewing : pair.merging
+          if (count === 0 && live.length === 0) return null
+          const { at, line } = trackGeometry(cards.get(from.id)!, cards.get(to.id)!, split ? (review ? -5 : 5) : 0)
+          const chip = at(split ? (review ? 0.32 : 0.68) : 0.5)
+          const pulse = at(count === 0 ? 0.5 : review ? 0.68 : 0.32)
+          const label = review ? `${count} ${count === 1 ? 'review' : 'reviews'}` : `${count} ${count === 1 ? 'merge' : 'merges'}`
+          const title = review
+            ? `${from.name} → ${to.name}: ${pair.forward} · ${to.name} → ${from.name}: ${pair.reverse}`
+            : `${from.name} → ${to.name}: ${pair.byApp} by the app · ${pair.byHand} by hand`
+          const chipWidth = label.length * 7 + 12
+          return <g key={kind} className="netmap-track" data-kind={kind}>
+            {count > 0 && <>
+              <line className="netmap-track-line" {...line} strokeWidth={review ? 1.6 + 4.2 * (count / maxReviews) : 2}
+                markerEnd={review ? undefined : `url(#${arrow})`} />
+              {!review && from.online && to.online && <line className="netmap-beads" {...line} />}
+              <g className="netmap-track-chip" transform={`translate(${chip.x} ${chip.y})`} role="img" aria-label={`${label}. ${title}`}>
+                <title>{title}</title>
+                <rect x={-chipWidth / 2} y={-9} width={chipWidth} height={18} rx={9} />
+                <text textAnchor="middle" dominantBaseline="central">{label}</text>
+              </g>
+            </>}
+            {live.length > 0 && <circle className="netmap-pulse" cx={pulse.x} cy={pulse.y} r={5}
+              role="img" aria-label={live.join(', ')}><title>{live.join(', ')}</title></circle>}
+          </g>
+        })}
+      </g>
+    })}
+  </>
+}
+
 /**
- * Every computer and its agents as one map, with what each agent does now. Drawn from its props only.
+ * Every computer and its agents as one map, with what each agent does now.
  * The computers are a native radio group: choosing one shows it in the panel beside the map.
  */
-export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
+export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes }: {
   model: NetworkModel
+  nodes?: readonly NodeView[]
   selectedId: string
   onSelect: (computerId: string, botId?: string) => void
   updatedAt?: number | undefined
 }) {
   const group = useId()
-  const layout = useMemo(() => networkLayout(model.computers, model.mergerId), [model])
+  const [range, setRange] = useState(readRange)
+  const stats = useNetworkStats(range, nodes ?? NO_NODES, nodes !== undefined)
+  // The shared counters use the newest answer's bounds.
+  const facts = nodes === undefined ? [] : [...stats.facts].sort((a, b) => b.to - a.to)
+  const flows = facts.length === 0 ? undefined : networkFlows(facts, { mergerId: model.mergerId })
+  const order = flows === undefined ? undefined : reviewOrder(model.computers, model.mergerId, flows.pairs)
+  const orderKey = JSON.stringify(order ?? [])
+  const layout = useMemo(() => networkLayout(model.computers, model.mergerId, JSON.parse(orderKey)), [model, orderKey])
+  const [hoveredReviewer, setHoveredReviewer] = useState<{ computerId: string; botId: string }>()
+  const [focusedReviewer, setFocusedReviewer] = useState<{ computerId: string; botId: string }>()
   const frame = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState<number | undefined>()
   useLayoutEffect(() => {
@@ -73,25 +266,35 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
   const working = agents.filter(agent => agent.state === 'working').length
   const byId = new Map(model.computers.map(computer => [computer.id, computer]))
   const merger = layout.cards.find(card => card.id === model.mergerId)
+  const reviewer = hoveredReviewer ?? focusedReviewer
+  const origin = reviewer === undefined ? undefined : layout.agents.find(point => point.computerId === reviewer.computerId && point.botId === reviewer.botId)
+  const reach = origin === undefined ? [] : layout.cards.filter(card => card.id !== origin.computerId && (
+    flows?.pairs.some(pair => pair.reviewer === origin.computerId && pair.builder === card.id)
+    || flows?.live.reviews.some(review => review.reviewer === origin.computerId && review.agentId === origin.botId && review.builder === card.id)
+  ))
   return (
     <section className="netmap" aria-label="Map of the computers">
       <header className="netmap-head">
         <p className="netmap-total">{agents.length} {agents.length === 1 ? 'agent' : 'agents'} on {model.computers.length} {model.computers.length === 1 ? 'computer' : 'computers'} · {working} working now</p>
         <p className="netmap-live"><i aria-hidden="true" />Live{updatedAt === undefined ? '' : ` · updated ${clock(updatedAt)}`}</p>
       </header>
+      {nodes !== undefined && <NetworkStatsToolbar model={model} stats={stats} flows={flows} range={range} setRange={setRange} working={working} agents={agents.length} />}
       <ul className="netmap-key" aria-label="Key">
         {(['working', 'review', 'free', 'offline'] as const).map(state => <li key={state}><i className="netmap-mark" data-state={state} aria-hidden="true" />{STATE_NAME[state]}</li>)}
         {(['builder', 'reviewer', 'coordinator'] as const).map(role => <li key={role}><RoleBadge role={role} />{ROLE_NAME[role]}</li>)}
       </ul>
       <div className="netmap-frame" ref={frame} style={{ height: layout.height * scale }}>
         <div className="netmap-stage" style={{ width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
-          <svg className="netmap-lines" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`} aria-hidden="true">
+          <svg className="netmap-lines" width={layout.width} height={layout.height} viewBox={`0 0 ${layout.width} ${layout.height}`}>
             {layout.lines.map(line => <line key={line.id} className="netmap-link" data-offline={byId.get(line.id)?.online === false} x1={line.x1} y1={line.y1} x2={line.x2} y2={line.y2} />)}
             {layout.agents.map(point => {
               const agent = byId.get(point.computerId)?.agents.find(item => item.bot.id === point.botId)
               return agent?.state === 'working' && <line key={`${point.computerId}:${point.botId}`} className="netmap-tether" x1={point.x} y1={point.y} x2={point.anchor.x} y2={point.anchor.y} />
             })}
             {model.mergerNamed && merger !== undefined && <rect className="netmap-halo" x={merger.x - 7} y={merger.y - 7} width={merger.w + 14} height={merger.h + 14} rx={24} />}
+            {flows !== undefined && <NetworkTracks model={model} layout={layout} flows={flows} selectedId={selectedId} />}
+            {origin !== undefined && reach.map(card =>
+              <line key={card.id} className="netmap-reach" aria-hidden="true" x1={origin.x} y1={origin.y} x2={card.x + card.w / 2} y2={card.y + card.h / 2} />)}
           </svg>
           <fieldset className="netmap-computers">
             <legend className="netmap-sr">Computers</legend>
@@ -127,6 +330,10 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
             const { bot } = agent
             return [
               <button key={`${computer.id}:${bot.id}`} type="button" className="netmap-agent" data-state={agent.state ?? 'unknown'} style={style} onClick={() => onSelect(computer.id, bot.id)}
+                onMouseEnter={agent.role === 'reviewer' ? () => setHoveredReviewer({ computerId: computer.id, botId: bot.id }) : undefined}
+                onMouseLeave={agent.role === 'reviewer' ? () => setHoveredReviewer(undefined) : undefined}
+                onFocus={agent.role === 'reviewer' ? () => setFocusedReviewer({ computerId: computer.id, botId: bot.id }) : undefined}
+                onBlur={agent.role === 'reviewer' ? () => setFocusedReviewer(undefined) : undefined}
                 aria-label={`${bot.name}, ${ROLE_NAME[agent.role]} on ${computer.name}${agent.state === undefined ? '' : `, ${STATE_NAME[agent.state].toLowerCase()}`}`} title={agent.doing}>
                 <AgentOrb name={bot.name} role={bot.role} {...(bot.avatar === undefined ? {} : { avatar: bot.avatar })} size={ORB} status={null} />
                 <RoleBadge role={agent.role} />
