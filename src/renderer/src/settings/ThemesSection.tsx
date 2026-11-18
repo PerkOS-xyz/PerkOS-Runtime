@@ -1,22 +1,34 @@
 import { useState } from 'react'
 import { Check } from 'lucide-react'
 
+type ThemeScheme = 'dark' | 'light'
+
 declare global {
   interface Window {
-    perkosTheme: {
-      themes: Readonly<Record<string, { label: string; scheme: 'light' | 'dark' }>>
+    perkosTheme?: {
+      themes: Readonly<Record<string, { label: string; scheme: ThemeScheme }>>
       getPreference: () => string
+      getSystemTheme: (scheme: ThemeScheme) => string
       choose: (id: string) => void
+      chooseSystemTheme: (scheme: ThemeScheme, id: string) => void
     }
   }
 }
 
 export function ThemesSection() {
   const appearance = window.perkosTheme
+  if (!appearance) return <section className="settings-section"><h3>Themes</h3><p>Theme controls are unavailable.</p></section>
+  return <ThemeControls appearance={appearance} />
+}
+
+function ThemeControls({ appearance }: { appearance: NonNullable<Window['perkosTheme']> }) {
   const [selected, setSelected] = useState(appearance.getPreference)
+  const readSystemThemes = () => ({ dark: appearance.getSystemTheme('dark'), light: appearance.getSystemTheme('light') })
+  const [systemThemes, setSystemThemes] = useState(readSystemThemes)
   const choose = (id: string): void => {
     appearance.choose(id)
     setSelected(appearance.getPreference())
+    setSystemThemes(readSystemThemes())
   }
 
   return (
@@ -26,9 +38,24 @@ export function ThemesSection() {
         <input type="checkbox" checked={selected === 'system'} onChange={event => choose(event.target.checked ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
         <span>
           <strong>Match the system</strong>
-          <span>Use Ember night or Ember day to match your computer’s appearance.</span>
+          <span>Switch between your dark and light themes when your computer’s appearance changes.</span>
         </span>
       </label>
+      <div className="theme-system-pickers">
+        {(['dark', 'light'] as const).map(scheme => (
+          <label className="field" key={scheme}>
+            {scheme === 'dark' ? 'Dark theme' : 'Light theme'}
+            <select value={systemThemes[scheme]} onChange={event => {
+              appearance.chooseSystemTheme(scheme, event.target.value)
+              setSystemThemes(readSystemThemes())
+            }}>
+              {Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme).map(([id, { label }]) => (
+                <option key={id} value={id}>{label}</option>
+              ))}
+            </select>
+          </label>
+        ))}
+      </div>
       <div className="theme-grid" role="group" aria-label="Built-in themes">
         {Object.entries(appearance.themes).map(([id, { label }]) => (
           <button key={id} type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}>

@@ -62,25 +62,37 @@ it.each([
   ['rosewood', true, 'rosewood'],
   ['system', false, 'ember-day'],
   ['system', true, 'ember-night'],
+  ['system', false, 'golden-hour', { dark: 'copper', light: 'golden-hour' }],
+  ['system', true, 'copper', { dark: 'copper', light: 'golden-hour' }],
+  ['system', true, 'ember-night', { dark: 'golden-hour', light: 'missing' }],
   ['missing', false, 'ember-night'],
-])('applies saved %s before rendering with dark appearance %s', (saved, dark, expected) => {
+])('applies saved %s before rendering with dark appearance %s (%s)', (saved, dark, expected, pair) => {
   const script = '<script src="/theme-start.js" blocking="render"></script>'
   expect(html.slice(0, html.indexOf('</head>'))).toContain(script)
   // Inline the external script into the test fixture to exercise parser order without a web server.
   const fixture = html
     .replace(script, () => `<script>${boot}\nwindow.bootBeforeBody = document.body === null;</script>`)
     .replace('<script type="module" src="./src/main.tsx"></script>', '<script>window.firstRenderTheme = document.documentElement.dataset.theme;</script>')
+  let query
   const { window: page } = new JSDOM(fixture, {
     url: 'https://perkos.test',
     runScripts: 'dangerously',
     beforeParse(target) {
-      mockAppearance(target, dark)
+      query = mockAppearance(target, dark)
       target.localStorage.setItem('perkos.theme', saved)
+      for (const [scheme, id] of Object.entries(pair ?? {})) target.localStorage.setItem(`perkos.theme.${scheme}`, id)
     },
   })
   try {
     expect(page.bootBeforeBody).toBe(true)
     expect(page.firstRenderTheme).toBe(expected)
+    if (pair?.dark === 'copper') {
+      for (const matches of [!dark, dark]) {
+        query.matches = matches
+        query.dispatchEvent(new page.Event('change'))
+        expect(page.document.documentElement.dataset.theme).toBe(matches ? pair.dark : pair.light)
+      }
+    }
   } finally {
     page.close()
   }
@@ -103,10 +115,41 @@ it('updates both ways when matching the system and stops following when a card i
   setDark(true)
   expect(document.documentElement.dataset.theme).toBe('ember-night')
 
-  act(() => document.querySelector('.theme-card[aria-pressed="false"] .theme-preview[data-theme="copper"]').closest('button').click())
+  const [darkPicker, lightPicker] = document.querySelectorAll('.theme-system-pickers select')
+  expect([...darkPicker.options].map(option => option.value)).toEqual(['ember-night', 'high-contrast', 'copper', 'rosewood'])
+  expect([...lightPicker.options].map(option => option.value)).toEqual(['ember-day', 'golden-hour'])
+  for (const [picker, id] of [[darkPicker, 'copper'], [lightPicker, 'golden-hour']]) {
+    act(() => {
+      picker.value = id
+      picker.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+  }
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+  setDark(false)
+  expect(document.documentElement.dataset.theme).toBe('golden-hour')
+  setDark(true)
+  expect(document.documentElement.dataset.theme).toBe('copper')
+
+  act(() => document.querySelector('.theme-preview[data-theme="copper"]').closest('button').click())
   expect(checkbox.checked).toBe(false)
   setDark(false)
   expect(document.documentElement.dataset.theme).toBe('copper')
+})
+
+it('uses the current theme for its scheme when enabling system matching for the first time', () => {
+  window.perkosTheme.choose('rosewood')
+  openThemes()
+  act(() => document.querySelector('.theme-system input').click())
+  expect(document.documentElement.dataset.theme).toBe('rosewood')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('rosewood')
+})
+
+it('shows a fallback when the startup script is unavailable', () => {
+  delete window.perkosTheme
+  openThemes()
+  expect(document.body.textContent).toContain('Theme controls are unavailable.')
 })
 
 function luminance(value) {
