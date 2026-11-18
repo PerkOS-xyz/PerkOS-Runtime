@@ -133,7 +133,7 @@ export const RULES: readonly Rule[] = [
   {
     id: 'signed-out',
     cause: entry => {
-      if (entry.event !== 'review.failed') return undefined
+      if (entry.event !== 'review.failed' && entry.event !== 'review.not_started') return undefined
       return /^Sign in to (.+?) to use your plan/.exec(reasonOf(entry))?.[1]
     },
     limit: 3,
@@ -471,7 +471,7 @@ export class Health extends Service {
    * worked and what stopped, which otherwise somebody has to put together by hand.
    */
   private async day(now: number): Promise<HealthDay> {
-    const day: HealthDay = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0, causes: [] }
+    const day = { finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, reviewsNotStarted: 0, reviewsCancelled: 0, mergesStopped: 0, moved: 0, asked: 0 } satisfies Omit<HealthDay, 'causes'>
     const causes = new Map<string, { count: number; tasks: Set<string> }>()
     // A failure counts once per task and reason: the same one written again and again is still one failure.
     const counted = new Set<string>()
@@ -502,14 +502,15 @@ export class Health extends Service {
       else if (entry.event === 'task.approved') day.approved += 1
       else if (entry.event === 'task.sent_back') day.sentBack += 1
       else if (entry.event === 'review.failed') { if (stopped(entry)) day.reviewsFailed += 1 }
+      else if (entry.event === 'review.not_started') day.reviewsNotStarted += 1
+      else if (entry.event === 'review.cancelled') day.reviewsCancelled += 1
       else if (entry.event === 'merge.blocked') { if (stopped(entry)) day.mergesStopped += 1 }
     }
     const reviewers = new Set(this.ctx.projects.list().filter(project => project.review === 'reviewer').map(project => project.id))
     const totals = selfRepairTotals(repairs, reviewers)
     day.moved = totals.repaired
     day.asked = totals.handed
-    day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
-    return day
+    return { ...day, causes: [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6) }
   }
 
   private async readWindow(now: number, window: number, cap = Infinity, filter: { eventPrefix?: string } = {}): Promise<LogEntry[]> {
@@ -731,7 +732,7 @@ export class Health extends Service {
           priority: 'High',
           healthCause: cause,
           name,
-          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
+          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.not_started or review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
         })
       } else {

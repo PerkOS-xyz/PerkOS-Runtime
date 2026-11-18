@@ -110,8 +110,8 @@ export interface Project {
 
 /** Board columns, as PerkOS Cloud names them. */
 /** One shared board entity per review round. The reviewer writes progress; the owner applies it. */
-/** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
-export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
+/** A review as a task carries it to windows and other computers: without the review evidence. */
+export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims'>
 
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
@@ -122,6 +122,8 @@ export interface TaskAttempt {
   runNumber: number
   agentId: string
 }
+
+export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export interface ReviewRecord {
   attempt?: TaskAttempt
@@ -143,7 +145,7 @@ export interface ReviewRecord {
   firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed' | 'cancelled' | 'not started'
   /** Feedback, or the actual failure reason for the person. */
   note: string
   /** On a send-back: reason categories, main reason first. Absent on older records. */
@@ -166,6 +168,8 @@ export interface ReviewRecord {
   deadlineMs?: number
   /** Bounded evidence supplied by the owner computer. */
   prompt: string
+  /** Reductions made to the queued review evidence before delivery. */
+  promptTrims?: ContextTrim[]
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
   /** Owner-selected reader budget, kept only for review records without covers. */
@@ -972,6 +976,8 @@ export interface HealthDay {
   sentBack: number
   /** Reviews that could not finish, and merges that stopped. */
   reviewsFailed: number
+  reviewsNotStarted?: number
+  reviewsCancelled?: number
   mergesStopped: number
   /** Times Sparky moved stuck work by itself, and times it asked the person. */
   moved: number

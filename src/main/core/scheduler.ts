@@ -159,7 +159,7 @@ export class Scheduler extends Service {
   private async startReady(): Promise<string[]> {
     // The emergency stop: nothing starts on its own until Resume.
     if (this.ctx.get('brakes')?.stopped === true || this.ctx.get('nodeLoad')?.pressure === true) return []
-    try { await this.ctx.work.reviewTasks() } catch (error) { this.ctx.get('log')?.write('error', 'review.failed', { msg: 'Review reconciliation failed', data: error }) }
+    await this.ctx.work.reviewTasks().catch(() => undefined)
     if (await this.ctx.nodes.updater?.beforeWork()) return []
     const self = this.ctx.nodes.self().id
     const started: string[] = []

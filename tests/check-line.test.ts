@@ -213,7 +213,7 @@ it('journals one wait and one admission with milliseconds waited, naming the tas
   const b = line.run({ code: 'B', waiting, log: { write } as any, fields: { taskCode: 'B' } }, async () => {})
   hold.release(); await Promise.all([a, b])
   expect(write.mock.calls.map(call => call[1])).toEqual(['check.waiting', 'check.started'])
-  expect(write.mock.calls[0]![2]).toMatchObject({ taskCode: 'B', data: { runningTaskCode: 'A', durationMs: 0 } })
+  expect(write.mock.calls[0]![2]).toMatchObject({ taskCode: 'B', data: { runningTaskCode: 'A', tasksAhead: 1 } })
   expect(write.mock.calls[1]![2]).toMatchObject({ taskCode: 'B', data: { durationMs: expect.any(Number) } })
   expect(waiting).toHaveBeenCalledWith('A')
 })
@@ -251,7 +251,8 @@ it('does not journal a wait when a slot is free', async () => {
   const line = lineOf(2), hold = latch(), write = vi.fn()
   const a = line.run({ code: 'A' }, () => hold.promise)
   await line.run({ code: 'B', log: { write } as any }, async () => {})
-  expect(write).not.toHaveBeenCalled()
+  expect(write.mock.calls.map(call => call[1])).toEqual(['check.started'])
+  expect(write.mock.calls[0]?.[2]).toMatchObject({ data: { waited: false, tasksAhead: 0, durationMs: 0 } })
   hold.release(); await a
 })
 

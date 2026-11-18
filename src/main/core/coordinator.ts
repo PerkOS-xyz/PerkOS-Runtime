@@ -1,6 +1,6 @@
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
-import { readTaskAttempt } from './attempt-journal'
+import { readTaskAttempt, taskJournal } from './attempt-journal'
 /**
  * The `coordinator` service: who leads a project, and what happens to a task
  * that keeps failing.
@@ -367,10 +367,11 @@ export class Coordinator extends Service {
       while (finished < 50) {
         const next = finishedSplits(this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
         if (next === undefined) break
+        const started = performance.now()
         const parts = next.parts.map(part => part.code ?? part.name).join(', ')
         this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
         finished += 1
-        this.ctx.get('log')?.write('info', 'repair.split_done', { projectId, taskId: next.task.id, taskCode: next.task.code, msg: `Done through its parts: ${parts}` })
+        this.ctx.get('log')?.write('info', 'repair.split_done', { ...taskJournal(next.task), msg: `Done through its parts: ${parts}`, data: { durationMs: Math.round(performance.now() - started) } })
       }
     } finally { this.finishing = false }
     return finished
@@ -547,6 +548,7 @@ export class Coordinator extends Service {
   }
 
   private async decideRethink(task: Task, project: Project, note: string, part: boolean): Promise<boolean> {
+    const started = performance.now()
     // One split per task: what came out of a split is rewritten, reassigned or asked about, never split again.
     const notes = (task.reviews ?? []).filter(review => review.state === 'sent back' && review.note !== '').map(review => review.note).slice(-2)
     if (!notes.includes(note)) notes.push(note)
@@ -590,14 +592,14 @@ export class Coordinator extends Service {
     if (decision.action === 'rewrite') {
       this.ctx.projects.updateTask(task.id, { prompt: decision.prompt, acceptance: decision.acceptance })
       told(`Sparky changed ${task.name}: ${decision.note}`)
-      this.ctx.get('log')?.write('info', 'repair.rewrote', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
+      this.ctx.get('log')?.write('info', 'repair.rewrote', { ...taskJournal(task), msg: decision.note, data: { durationMs: Math.round(performance.now() - started) } })
       back(`${note}\n\nSparky changed the task: ${decision.note} Do it as it reads now.`)
       return true
     }
     if (decision.action === 'split') {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
-      const split = this.splitReview(project, task, decision, note, told)
+      const split = this.splitReview(project, task, decision, note, told, false, started)
       if (split === undefined) return false
       told(split.answer)
       back(split.note)
@@ -612,7 +614,7 @@ export class Coordinator extends Service {
       this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: null, reviewAttempt: null })
       this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
       told(`Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}: ${decision.note}`)
-      this.ctx.get('log')?.write('info', 'repair.reassigned', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note })
+      this.ctx.get('log')?.write('info', 'repair.reassigned', { ...taskJournal(task), msg: decision.note, data: { durationMs: Math.round(performance.now() - started) } })
       return true
     }
     this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: 'Sparky asked you about it.' })
@@ -622,6 +624,7 @@ export class Coordinator extends Service {
 
   /** Use the same split rules for a builder that cannot keep its change inside the limits. */
   async splitOversized(project: Project, task: Task, note: string, proposal: Rethink | undefined, signal: AbortSignal): Promise<string | undefined> {
+    const started = performance.now()
     const isPart = (current: Task): boolean => current.splitFrom !== undefined
       || this.ctx.oplog.get(projectScope(project.id), RETHINK, current.id)?.['part'] === true
     if (isPart(task)) return undefined
@@ -631,7 +634,7 @@ export class Coordinator extends Service {
       if (current?.status !== 'In progress' || !this.ctx.projects.owns(current) || isPart(current)
         || current.agentId !== task.agentId || current.name !== task.name || current.prompt !== task.prompt || current.acceptance !== task.acceptance
         || decision?.action !== 'split') return undefined
-      return this.splitReview(project, current, decision, note, undefined, true)?.note
+      return this.splitReview(project, current, decision, note, undefined, true, started)?.note
     }
     const prompt = [
       'Split this task into 2 or 3 smaller coding tasks that each fit the limits and can be reviewed independently.',
@@ -661,7 +664,7 @@ export class Coordinator extends Service {
   }
 
   private splitReview(project: Project, task: Task, decision: Extract<Rethink, { action: 'split' }>, note: string,
-    reportRefusal?: (answer: string) => void, sizeRepair = false): { answer: string; note: string } | undefined {
+    reportRefusal: ((answer: string) => void) | undefined, sizeRepair: boolean, started: number): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
     const removals: string[] = []
     const proposed = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
@@ -727,7 +730,7 @@ export class Coordinator extends Service {
     // A smaller task is a new start for the reviewer.
     this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
-    this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
+    this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { ...taskJournal(task), msg: splitNote, data: { into: codes, keeps: first.name, durationMs: Math.round(performance.now() - started) } })
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
@@ -760,6 +763,7 @@ export class Coordinator extends Service {
   }
 
   private async decideRoundLimit(project: Project, task: Task, rounds: number): Promise<void> {
+    const started = performance.now()
     const reviews = attemptReviews(task)
     const senders = new Set(reviews.filter(review => countedSendBack(task, review)).map(review => `${review.nodeId}:${review.agentId}`))
     const reviewers = this.ctx.work.reviewCandidates(task, project)
@@ -812,7 +816,7 @@ export class Coordinator extends Service {
     const told = (answer: string): void => {
       this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
       this.ctx.get('log')?.write('info', 'repair.round_limit', {
-        projectId: project.id, taskId: task.id, taskCode: task.code, data: { action: decision?.action, rounds, uncounted: task.uncountedReviews?.length ?? 0 },
+        projectId: project.id, taskId: task.id, taskCode: task.code, data: { action: decision?.action, rounds, uncounted: task.uncountedReviews?.length ?? 0, durationMs: Math.round(performance.now() - started) },
       })
     }
     const back = (note: string): void => {
@@ -836,7 +840,7 @@ export class Coordinator extends Service {
       told(note)
       return
     } else if (decision?.action === 'split' && !part) {
-      const split = this.splitReview(project, task, decision, latest)
+      const split = this.splitReview(project, task, decision, latest, undefined, false, started)
       if (split !== undefined) {
         this.ctx.projects.record(task.id, { repair: { ...repair(split.answer), prefer: undefined } })
         back(split.note)

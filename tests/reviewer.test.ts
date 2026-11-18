@@ -17,6 +17,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -102,6 +103,18 @@ async function settled(ctx: Context, id: string) {
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy).not.toBeUndefined()
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice).not.toBe('Reviewer is reading this task.')
 }
+it('journals reconciliation exceptions once as scheduler failures', async () => {
+  const ctx = await machine()
+  const { project } = task(ctx)
+  await ctx.work.reviewTasks()
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  vi.spyOn(ctx.projects, 'reviewSummaries').mockImplementationOnce(() => { throw new Error('Review index unavailable') })
+  await expect(ctx.work.reviewTasks()).rejects.toThrow('Review index unavailable')
+  const { entries } = await ctx.log.query({ eventPrefixes: ['review.failed', 'scheduler.failed'] })
+  expect(entries).toEqual([expect.objectContaining({ event: 'scheduler.failed', data: { phase: 'review', error: 'Review index unavailable' } })])
+  expect(ctx.projects.reviews(project.id)).toEqual([])
+})
+
 it('shares one more review pass among the asks made during a pass', async () => {
   const ctx = await machine(); task(ctx)
   await ctx.work.reviewTasks()
@@ -697,7 +710,7 @@ it('project mode changes cancel pending reviews and abort the reviewer', async (
   await expect.poll(() => ctx.work.states().length).toBe(0)
   expect(asked[0]?.signal.aborted).toBe(true)
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
-  expect(ctx.projects.reviews(project.id)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(project.id)[0]?.state).toBe('cancelled')
 })
 it('moving a card cancels its pending review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -961,7 +974,7 @@ it.each(['status', 'merge', 'attempt'] as const)('invalidates pending review by 
   ctx.projects.recordReview(record, { state: 'reviewing' })
   await ctx.work.reviewTasks()
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
-  expect(ctx.projects.reviews(t.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(t.projectId)[0]?.state).toBe('cancelled')
 })
 it('a non-owner cannot apply a verdict even when it has the whole board', async () => {
   const a = await machine(); const b = await machine(); const { task: t, project } = task(a)
@@ -1091,20 +1104,20 @@ it('resumes a review that a restart cut, once, and fails it the second time', as
   ctx.work.recover()
   // Back in this computer's queue instead of failed: the owner does not spend another attempt on it.
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'queued', note: REVIEW_RESUMED })
-  // Cut again while it ran the second time: now it is a failure.
+  // A second interruption cancels the review.
   const secondStart = Date.now()
   // Use the original snapshot too: persistence must retain earlier starts.
   ctx.projects.recordReview(record, { state: 'reviewing', startedAt: secondStart })
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ starts: [firstStart, secondStart], startedAt: secondStart })
   ctx.work.recover()
-  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'failed', note: expect.stringContaining('Review was interrupted') })
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'cancelled', note: expect.stringContaining('Review was interrupted') })
 })
 it('does not resume a review its owner has already given up on', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id, createdAt: Date.now() - 25 * 60_000 })
   ctx.projects.recordReview(record, { state: 'reviewing' })
   ctx.work.recover()
-  expect(ctx.projects.reviews(t.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(t.projectId)[0]?.state).toBe('cancelled')
 })
 it('createReview cannot overwrite an existing request', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); const record = pending(ctx, t)
@@ -1627,10 +1640,10 @@ it('refuses a queued diff when the reviewer runtime reports a smaller window', a
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviewRecord(project.id, record.id)?.finishedAt).toBeDefined()
   const failed = b.projects.reviewRecord(project.id, record.id)!
-  expect(failed.state).toBe('failed')
+  expect(failed.state).toBe('not started')
   expect(failed.note).toBe("Waiting for you: diff too large for this reviewer's model (10000 characters; it reads 8192 characters)")
   expect(failed).not.toHaveProperty('read')
-  expect(recordReview.mock.calls.map(([, patch]) => patch.state).filter(Boolean)).toEqual(['reviewing', 'failed'])
+  expect(recordReview.mock.calls.map(([, patch]) => patch.state).filter(Boolean)).toEqual(['not started'])
   expect(asked).toHaveLength(0)
   expect(reviewExit(failed.note)).toMatchObject({ kind: 'another reviewer' })
 })
@@ -1783,7 +1796,10 @@ it('keeps an oversized diff waiting without spending review attempts', async () 
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100002 characters, 33334 changed lines; the largest reviewer reads 60000 characters in all')
   await ctx.work.reviewTasks()
   await ctx.work.reviewTasks()
-  expect(write.mock.calls.filter(call => call[1] === 'review.failed')).toHaveLength(1)
+  expect(write.mock.calls.filter(call => call[1] === 'review.not_started')).toHaveLength(1)
+  expect(write.mock.calls.filter(call => call[1] === 'review.failed')).toHaveLength(0)
+  await ctx.plugin(Health, { dataDir: machines.at(-1)!.dir })
+  expect((await ctx.health.report()).day).toMatchObject({ reviewsFailed: 0, reviewsNotStarted: 1 })
   expect(ctx.projects.task(t.id)?.reviewRetry).toBeUndefined()
   expect(asked).toHaveLength(0)
 })
@@ -1816,6 +1832,36 @@ it.each([false, true])('uses the largest remote window and skips missing windows
   await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ nodeId: 'remote', agentId: 'large' })
   expect(ctx.projects.task(t.id)?.reviewNotice).toBeUndefined()
+})
+
+it('journals trims only for the reviewer who receives the prompt, once across retries with three candidates', async () => {
+  const ctx = await machine()
+  const { task: t, author } = task(ctx)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const small = reviewer(ctx, 'SmallContext', 'builtin')
+  const first = reviewer(ctx, 'FirstLarge', 'ollama')
+  const second = reviewer(ctx, 'SecondLarge', 'ollama')
+  const route = ctx.runtimes.get('builtin')!.route!
+  ctx.runtimes.get('builtin')!.route = async model => ({ ...(await route(model))!, contextWindow: 8192 })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(10_000))
+  let reads = 0
+  answer = async () => ++reads === 1 ? 'Open a PR.\nVERDICT: send back' : 'Checked the change.\nVERDICT: approve'
+  const attempt = { attemptId: `${t.id}:1`, runId: 'builder-run', runNumber: 1, agentId: author.id }
+  ctx.projects.record(t.id, { attempt, status: 'Review', result: 'R'.repeat(13_000), worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  const [recipient, retry] = asked.filter(request => request.reviewOnly)
+  expect(asked).toHaveLength(2)
+  expect([first.id, second.id]).toContain(recipient?.bot.id)
+  expect(recipient?.bot.id).not.toBe(small.id)
+  expect(retry?.bot.id).toBe(recipient?.bot.id)
+  const { entries: choices } = await ctx.log.query({ eventPrefix: 'reviewer.chosen', attemptId: attempt.attemptId })
+  expect(choices).toHaveLength(2)
+  for (const choice of choices) expect((choice.data as { skipped: unknown[] }).skipped).toHaveLength(2)
+  const { entries } = await ctx.log.query({ eventPrefix: 'context.trimmed' })
+  expect(entries).toEqual([expect.objectContaining({
+    taskId: t.id, attemptId: attempt.attemptId, runId: attempt.runId, agentId: recipient?.bot.id,
+    data: expect.objectContaining({ cut: expect.arrayContaining([{ name: 'Review result', characters: 1000 }]) }),
+  })])
 })
 
 it('when the diff is too large for one reviewer, tries the other reviewer next', async () => {
@@ -2218,7 +2264,7 @@ it('keeps a running review on priority edits and replaces it once after text edi
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(2)
   expect(asked[1]?.messages[0]?.content).toContain('Final edited prompt')
-  expect(ctx.projects.reviews(project.id).map(record => [record.state, record.round])).toEqual([['failed', 1], ['approved', 1]])
+  expect(ctx.projects.reviews(project.id).map(record => [record.state, record.round])).toEqual([['cancelled', 1], ['approved', 1]])
   expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
   expect(notices.join('\n')).not.toContain('The person needs to review')
 })
@@ -2559,7 +2605,7 @@ it('a non-owner whose copy has no review attempt yet waits, then starts the revi
 it('a non-owner whose copy names another attempt cancels at once and journals it', async () => {
   const { ctx, t, record } = await otherComputersTask(() => ({ reviewAttempt: 'another-attempt' }))
   await ctx.work.reviewTasks()
-  expect(ctx.projects.reviews(record.projectId)[0]).toMatchObject({ state: 'failed', note: 'Review cancelled because the task or project changed.' })
+  expect(ctx.projects.reviews(record.projectId)[0]).toMatchObject({ state: 'cancelled', note: 'Review cancelled because the task or project changed.' })
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({ taskCode: t.code, reason: 'attempt mismatch', node: record.nodeName })])
 })
 it.each(['work', 'text'] as const)('a non-owner whose copy differs in the %s for 60 seconds cancels and journals the half', async half => {
@@ -2571,14 +2617,14 @@ it.each(['work', 'text'] as const)('a non-owner whose copy differs in the %s for
     vi.setSystemTime(Date.now() + 60_000)
     await ctx.work.reviewTasks()
   } finally { vi.useRealTimers() }
-  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('cancelled')
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({ reason: 'waited 60 seconds', half })])
 })
 
 it('cancels immediately with left Review when the reviewer has no task copy', async () => {
   const { ctx, t, record } = await otherComputersTask(() => undefined)
   await ctx.work.reviewTasks()
-  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('cancelled')
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({
     taskId: t.id, taskCode: 'unknown', node: record.nodeName, reason: 'left Review',
   })])
@@ -2587,7 +2633,7 @@ it('cancels immediately with left Review when the reviewer has no task copy', as
 it('cancels a matching review with left Review when the task is settling', async () => {
   const { ctx, t, record } = await otherComputersTask(() => ({ reviewNotice: REVIEW_AGAIN }))
   await ctx.work.reviewTasks()
-  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('cancelled')
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({
     taskCode: t.code, node: record.nodeName, reason: 'left Review',
   })])
@@ -2600,10 +2646,12 @@ it('journals a cancellation when the reviewer also owns the task', async () => {
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
   ctx.projects.record(t.id, { status: 'Backlog' })
   await ctx.work.reviewTasks()
-  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('failed')
+  expect(ctx.projects.reviews(record.projectId)[0]?.state).toBe('cancelled')
   expect(await cancelledLines(ctx)).toEqual([expect.objectContaining({
-    taskCode: t.code, node: record.nodeName, reason: 'left Review',
+    taskCode: t.code, node: record.nodeName, reason: 'left Review', durationMs: expect.any(Number),
   })])
+  await ctx.plugin(Health, { dataDir: machines.at(-1)!.dir })
+  expect((await ctx.health.report()).day).toMatchObject({ reviewsFailed: 0, reviewsCancelled: 1 })
 })
 
 const CANCELLED = 'Review cancelled because the task or project changed.'

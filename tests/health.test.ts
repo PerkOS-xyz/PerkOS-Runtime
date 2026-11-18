@@ -559,7 +559,7 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
   expect((await ctx.health.report()).day).toEqual({
-    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
+    finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, reviewsNotStarted: 0, reviewsCancelled: 0, mergesStopped: 1, moved: 1, asked: 1,
     causes: [{ text: 'the diff was too large for the reviewer', count: 2, tasks: 2 }, { text: 'the work changed during the review', count: 1, tasks: 1 }],
   })
 })
