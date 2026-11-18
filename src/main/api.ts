@@ -800,6 +800,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)
     },
+    'nodes.builderLimit': () => {
+      if (!host.local) throw new Error('Read this setting on this computer.')
+      return ctx.work.getBuilderLimit()
+    },
+    'nodes.setBuilderLimit': limit => {
+      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
+        throw new Error('Choose Auto or 1 to 8 builder runs.')
+      }
+      return ctx.work.setBuilderLimit(limit)
+    },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.rename': name => {
       // The window names its own computer. A paired phone, a linked computer and an agent do not.

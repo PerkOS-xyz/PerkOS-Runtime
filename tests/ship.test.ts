@@ -392,7 +392,7 @@ describe('approving work done in a repository', () => {
     await ctx.plugin(Chats, { dataDir })
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests, mergeCheckMs: 60_000 })
+    await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests, mergeCheckMs: 60_000 })
     ctx.effect(() => ctx.runtimes.add(fake))
     const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
     try {
