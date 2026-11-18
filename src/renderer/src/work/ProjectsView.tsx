@@ -25,7 +25,7 @@ function NeedsYouChip({ waiting, waitingSince }: { waiting: number; waitingSince
   return waiting > 0 ? <span className="needs-you">{waiting} need you{waitingSince !== undefined && <span className="needs-you-age"> · {took(Date.now() - waitingSince)}</span>}</span> : null
 }
 
-export function ProjectsView({ projects, progress, org, bots, elsewhere = [], states = {}, waitingElsewhere = [], onOpen, onOpenIn, onOpenElsewhere, onNew }: {
+export function ProjectsView({ projects, progress, org, bots, elsewhere = [], states = {}, waitingElsewhere = [], sparkyUnread = {}, onOpen, onOpenIn, onOpenElsewhere, onNew }: {
   projects: Project[]
   progress: ProjectProgress[] | undefined
   org: Org | undefined
@@ -36,6 +36,8 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
   states?: Record<string, { waiting: number; waitingSince?: number | undefined; working: boolean }>
   /** Projects of the person's other businesses that wait for them. */
   waitingElsewhere?: Array<{ projectId: string; orgId: string; name: string; business: string }>
+  /** Sparky's messages each project's own chat with him has that the person did not read. */
+  sparkyUnread?: Record<string, number>
   onOpen: (projectId: string) => void
   /** Open a project of another business, switching to it. */
   onOpenIn?: (projectId: string, orgId: string) => void
@@ -89,6 +91,7 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
                     {/* On any computer it lives on: an agent asks for something, or one is at work beyond the board here. */}
                     <NeedsYouChip waiting={states[project.id]?.waiting ?? 0} waitingSince={states[project.id]?.waitingSince} />
                     {states[project.id]?.working === true && (item?.working ?? 0) === 0 && <span data-stage="working">Working now</span>}
+                    {(sparkyUnread[project.id] ?? 0) > 0 && <span data-stage="sparky">Sparky · {sparkyUnread[project.id]} new</span>}
                   </span>
                   <span className="project-card-foot">
                     <span className="project-card-team">
