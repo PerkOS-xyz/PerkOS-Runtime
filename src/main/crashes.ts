@@ -12,6 +12,8 @@
  */
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { readJson, writeJson } from './core/store'
+import { watchdogEvents } from './watchdog'
 import type { LogFields, LogLevel } from './core/log'
 
 /** Where the crash reporter keeps its dumps, under the data folder. They can hold memory contents: they stay here. */
@@ -60,6 +62,25 @@ export class CrashKeeper {
       this.journal.write(level, event, fields)
       this.journal.flush()
     } catch { /* Keeping a crash must never cause another. */ }
+  }
+}
+
+/** Report each unread recovery to the journal and to this computer's projects. */
+export function reportWatchdogEvents(dataDir: string, keeper: CrashKeeper, computer: string, notify: (text: string) => void): void {
+  const cursor = join(dataDir, 'watchdog', 'reported.json')
+  const reported = readJson(cursor, 0)
+  const events = watchdogEvents(dataDir)
+  let index = typeof reported === 'number' && Number.isInteger(reported) && reported >= 0 && reported <= events.length ? reported : 0
+  for (const event of events.slice(index)) {
+    const minutes = Math.max(1, Math.floor((event.silentMs ?? 0) / 60_000))
+    const message = event.kind === 'hung'
+      ? `The app on ${computer} stopped answering for ${minutes} minutes and was restarted. Tasks that were running start again from their folders.`
+      : event.kind === 'ended'
+        ? `The app on ${computer} ended by itself and was started again.`
+        : `The app on ${computer} stopped trying to restart after two restarts in an hour.`
+    keeper.record('warn', event.kind === 'gave_up' ? 'watchdog.gave_up' : 'watchdog.restarted', message, { ...event, ...(event.kind === 'ended' ? { silentMs: 0 } : {}) })
+    notify(message)
+    writeJson(cursor, ++index)
   }
 }
 

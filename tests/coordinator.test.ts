@@ -42,6 +42,86 @@ afterEach(async () => {
 let answers: Record<string, (prompt: string) => string>
 const asked: Array<{ agent: string; prompt: string }> = []
 
+it('only lets the person at the window enable updates through a question', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  for (const by of [{ kind: 'coordinator', name: 'program' }, { kind: 'person', device: 'phone' }, { kind: 'agent', agentId: 'agent' }] as const) {
+    expect(() => ctx.coordinator.act(project.id, id, by)).toThrow(/own window/)
+  }
+  expect(keep).not.toHaveBeenCalled()
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).toHaveBeenCalledWith(true)
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+  keep.mockRestore()
+})
+
+it('carries a window request to the named computer', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'other' })
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).not.toHaveBeenCalled()
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carry: true, ok: true })
+  keep.mockRestore()
+})
+
+const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('requires agent-management permission and starts a review pass after creating a local reviewer', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviews' })
+  const review = vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const agent = { name: 'Reviewer', role: 'Reviewer' as const, runtime: 'ollama', model: 'default', orgId: project.orgId }
+  const id = ctx.coordinator.notify(project.id, 'Add a reviewer?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: ctx.nodes.self().id, agent,
+  })
+  const denied = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  expect(() => denied['coordination.act']?.(project.id, id)).toThrow(/allowed to manage agents/)
+  expect(ctx.bots.list().find(bot => bot.role === 'Reviewer')).toBeUndefined()
+  const allowed = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', manageAgents: true }).handlers
+  await allowed['coordination.act']?.(project.id, id)
+  expect(ctx.bots.list()).toContainEqual(expect.objectContaining(agent))
+  expect(review).toHaveBeenCalled()
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+})
+
+it('changes the proposed reviewer’s model and runtime in place', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviews' })
+  const reader = ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'fake', model: 'old', instructions: 'Keep these instructions.' })
+  const id = ctx.coordinator.notify(project.id, 'Switch Reader?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: ctx.nodes.self().id,
+    agent: { id: reader.id, name: reader.name, role: 'Reviewer', runtime: 'builtin', model: 'default', orgId: project.orgId },
+  })
+  const window = createApi(ctx, { ...apiHost, local: true }).handlers
+  await window['coordination.act']?.(project.id, id)
+  expect(ctx.bots.list().filter(bot => bot.role === 'Reviewer')).toEqual([
+    expect.objectContaining({ id: reader.id, runtime: 'builtin', model: 'default', instructions: reader.instructions }),
+  ])
+})
+
+it('adds the reviewer in the linked computer’s business, once even if the question is pressed twice', async () => {
+  const studio = await machine(true)
+  const laptop = await machine()
+  const node = await laptop.ctx.nodes.link(`127.0.0.1:${studio.port}`, studio.remote?.pair().pairing?.code ?? '')
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'), { timeout: 3000 })
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Reviews' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const agent = { name: 'Reviewer', role: 'Reviewer' as const, runtime: 'builtin', model: 'default', orgId: project.orgId }
+  const id = studio.ctx.coordinator.notify(project.id, 'Add a reviewer?', {
+    kind: 'add-reviewer', label: 'Add this reviewer', nodeId: node.id, agent,
+  })
+  await laptop.ctx.oplogSync.sync(node.id)
+  const window = createApi(laptop.ctx, { ...apiHost, local: true }).handlers
+  await Promise.all([window['coordination.act']?.(project.id, id), window['coordination.act']?.(project.id, id)])
+  expect(laptop.ctx.bots.list().find(bot => bot.role === 'Reviewer')).toBeUndefined()
+  expect(studio.ctx.bots.list().filter(bot => bot.role === 'Reviewer')).toEqual([expect.objectContaining(agent)])
+  expect(laptop.ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+}, 20_000)
+
 const fake: BotRuntime = {
   id: 'fake',
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
@@ -112,7 +192,7 @@ describe('the lead of a project', () => {
 
     // This computer leads now (as when it plans): the next failure goes to the lead, whose Sparky hands it to Codex.
     expect(ctx.coordinator.take(project.id).holder).toBe(ctx.nodes.self().id)
-    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id, pin: true })
     await expect.poll(() => ctx.projects.task(second.id)?.agentId, { timeout: 8000 }).toBe(codex.id)
     const escalation = ctx.coordinator.messages(project.id).find(each => each.taskId === second.id)
     expect(escalation).toMatchObject({ to: 'lead', ok: true })
@@ -122,6 +202,7 @@ describe('the lead of a project', () => {
     await expect.poll(() => ctx.projects.task(second.id)?.status, { timeout: 5000 }).toBe('Review')
     expect(ctx.projects.task(second.id)).toMatchObject({ agentName: 'Codex', result: 'Booking API added.' })
     expect(ctx.projects.task(second.id)?.failures).toBeUndefined()
+    expect(ctx.projects.task(second.id)?.pin).toBeUndefined()
   })
 
   it('asks the person when only they can unblock a task, and the person settles it', async () => {

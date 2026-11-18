@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { git } from '../src/main/core/git'
 import { runShell } from '../src/main/core/shell'
 import { mergeReviewedTask } from '../src/main/core/reviewer-merge'
+import { runWorktreeSetup } from '../src/main/core/worktree-setup'
 import { reviewExit } from '../src/shared/review-exits'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 
@@ -161,7 +162,7 @@ it('uses the explicit base in a detached worktree for retries and proof', async 
   ])
 })
 
-function failingMerge(file: string, changed = 'tests/own.test.ts\0') {
+function failingMerge(file: string, changed = 'tests/own.test.ts\0', label = 'Tests', additionalChecks: { label: string; command: string }[] = []) {
   const project = { access: 'full', review: 'reviewer' } as Project
   const task = { id: 'task', ownerNode: 'owner', agentId: 'builder', branch: 'task', pr: 'https://github.com/a/b/pull/1', pushRepo: 'a/b', reviewTree: 'tree' } as Task
   const review = { state: 'approved', finishedAt: 1, agentId: 'reviewer' } as ReviewRecord
@@ -174,7 +175,7 @@ function failingMerge(file: string, changed = 'tests/own.test.ts\0') {
     if (args[0] === 'rev-parse') stdout = args[1] === 'HEAD' ? 'head' : args[1] === 'head^{tree}' ? 'tree' : 'base'
     if (args[0] === 'write-tree') stdout = 'merged-tree'
     if (args[0] === 'merge-base') stdout = 'base'
-    if (args[0] === 'show' && args[1] === 'base:perkos.json') stdout = '{"checks":[{"label":"Tests","command":"npx vitest run"}]}'
+    if (args[0] === 'show' && args[1] === 'base:perkos.json') stdout = JSON.stringify({ checks: [{ label, command: label === "Tests" ? "npx vitest run" : "npm run typecheck" }, ...additionalChecks] })
     if (args[0] === 'diff' && args.includes('--name-only')) stdout = changed
     return { code: 0, stderr: '', stdout }
   })
@@ -189,7 +190,8 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   let waiting!: (value: string) => void
   const scheduled = new Promise<string>(resolve => { waiting = resolve })
   const write = vi.fn()
-  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, checkTurn: { code: 'T', log: { write } as never } })
+  const filesRetried = vi.fn()
+  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, filesRetried, checkTurn: { code: 'T', log: { write } as never } })
   expect(await scheduled).toBe(`${notice}. Retrying in 10 minutes.`)
   expect(reviewExit(`${notice}. Retrying in 10 minutes.`).kind).toBe('none')
   expect(review.state).toBe('approved')
@@ -201,6 +203,7 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   expect(reviewExit(notice).kind).toBe('none')
   expect(review.state).toBe('approved')
   expect(runShell).toHaveBeenCalledTimes(2)
+  expect(filesRetried).not.toHaveBeenCalled()
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
     taskId: task.id,
     data: expect.objectContaining({ kind: 'merge', tree: 'merged-tree', durationMs: expect.any(Number), untouchedFailedFiles: ['tests/quiet.test.ts'] }),
@@ -214,15 +217,87 @@ it('routes a merge failure in a changed file to repair', async () => {
   const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
   expect(reviewExit(notice).kind).toBe('send back')
   expect(waitingToRetry).not.toHaveBeenCalled()
+  expect(vi.mocked(git).mock.calls.some(([, args]) => args[1] === 'add' && args[3]?.includes('perkos-merge-base-'))).toBe(false)
 })
 
-it.each(['No test files found', 'FAIL tests/quiet.test.ts\nTest Files 2 failed'])('keeps the existing merge failure route for incomplete attribution: %s', async output => {
+it.each([true, false])('checks Typecheck on the base and cleans up both worktrees (base fails: %s)', async baseFails => {
+  const error = "error TS2688: Cannot find type definition file for 'node'."
+  const { project, task, review, stillApproved, github } = failingMerge('unused', 'src/own.ts\0', 'Typecheck')
+  const failedWithout = vi.fn()
+  const failed = vi.fn()
+  vi.mocked(runShell).mockImplementation(async ({ cwd }) => ({
+    code: baseFails || !cwd.includes('perkos-merge-base-') ? 1 : 0, signal: null, timedOut: false,
+    output: '> tsc --noEmit\n' + error,
+  }))
+  const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { failed, failedWithout })
+  expect(notice).toBe(baseFails ? `Checks fail without this change: Typecheck: ${error}` : 'Waiting for you: checks: Typecheck')
+  expect(failed).toHaveBeenCalledWith([expect.objectContaining({ output: expect.stringContaining(error) })])
+  if (baseFails) expect(failedWithout).toHaveBeenCalledExactlyOnceWith({ checks: ['Typecheck'], firstError: error, base: 'base', key: expect.any(String) })
+  else expect(failedWithout).not.toHaveBeenCalled()
+  const added = vi.mocked(git).mock.calls.map(([, args]) => args).filter(args => args[0] === 'worktree' && args[1] === 'add')
+  expect(added).toHaveLength(baseFails ? 2 : 3)
+  expect(added[1]).toEqual(['worktree', 'add', '--detach', expect.stringContaining('perkos-merge-base-'), 'base'])
+  expect(runShell).toHaveBeenCalledTimes(baseFails ? 2 : 3)
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: added[1]![3], command: 'npm run typecheck' }))
+  for (const args of added) expect(git).toHaveBeenCalledWith('/task', ['worktree', 'remove', '--force', args[3]])
+})
+
+it('only reruns failed checks on the base and runs setup in both worktrees', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', '', 'Typecheck', [{ label: 'Lint', command: 'npm run lint' }])
+  vi.mocked(runShell).mockImplementation(async ({ command }) => ({
+    code: command === 'npm run lint' ? 0 : 1, signal: null, timedOut: false, output: 'error TS2688: Cannot find types',
+  }))
+  const failedWithout = vi.fn()
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { failedWithout }))
+    .toBe('Checks fail without this change: Typecheck: error TS2688: Cannot find types')
+  expect(failedWithout).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ checks: ['Typecheck'] }))
+  expect(vi.mocked(runShell).mock.calls.map(([options]) => options.command)).toEqual(['npm run typecheck', 'npm run lint', 'npm run typecheck'])
+  expect(vi.mocked(runWorktreeSetup).mock.calls.map(([options]) => options.worktreePath))
+    .toEqual([vi.mocked(runShell).mock.calls[0]![0].cwd, vi.mocked(runShell).mock.calls[2]![0].cwd])
+})
+
+it('removes both worktrees after the base comparison is interrupted', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', '', 'Typecheck')
+  const controller = new AbortController()
+  vi.mocked(runShell).mockImplementation(async ({ cwd }) => {
+    if (cwd.includes('perkos-merge-base-')) controller.abort()
+    return { code: 1, signal: null, timedOut: false, output: 'error TS2688' }
+  })
+  const failedWithout = vi.fn()
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { checkTurn: { code: 'task', signal: controller.signal }, failedWithout }))
+    .toBe('Merge stopped by the person.')
+  expect(failedWithout).not.toHaveBeenCalled()
+  const added = vi.mocked(git).mock.calls.map(([, args]) => args).filter(args => args[0] === 'worktree' && args[1] === 'add')
+  expect(added).toHaveLength(2)
+  for (const args of added) expect(git).toHaveBeenCalledWith('/task', ['worktree', 'remove', '--force', args[3]])
+})
+
+it('retains the first diagnostic when it scrolls out of the base check output', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', '', 'Typecheck')
+  const error = 'error TS2688: ' + 'Missing type definition. '.repeat(8)
+  vi.mocked(runShell).mockImplementation(streamed(`> tsc --noEmit\n${error}\n${'more output\n'.repeat(100)}`))
+  expect(await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved))
+    .toBe(`Checks fail without this change: Typecheck: ${error.slice(0, 160)}`)
+})
+
+it('shares a cause key across tasks, line numbers and commit IDs', async () => {
+  const { project, task, review, stillApproved, github } = failingMerge('unused', '', 'Typecheck')
+  const failedWithout = vi.fn()
+  for (const [id, line, commit] of [['one', '12', 'abcdef123'], ['two', '93', 'aabbcc456']]) {
+    vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output: `src/main.ts(${line},1): error TS2688: Cannot find types at ${commit}` })
+    await mergeReviewedTask('/task', project, { ...task, id: id! }, review, 'owner', github, stillApproved, undefined, { failedWithout })
+  }
+  expect(failedWithout).toHaveBeenCalledTimes(2)
+  expect(failedWithout.mock.calls[0]?.[0].key).toBe(failedWithout.mock.calls[1]?.[0].key)
+})
+
+it.each(['No test files found', 'FAIL tests/quiet.test.ts\nTest Files 2 failed'])('compares incomplete attribution against the base: %s', async output => {
   const { project, task, review, stillApproved, github } = failingMerge('tests/quiet.test.ts')
   vi.mocked(runShell).mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
   const waitingToRetry = vi.fn()
   const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
-  expect(notice).toBe('Waiting for you: checks: Tests')
-  expect(reviewExit(notice).kind).toBe('send back')
+  expect(notice).toMatch(/^Checks fail without this change: Tests: /)
+  expect(reviewExit(notice).kind).toBe('none')
   expect(waitingToRetry).not.toHaveBeenCalled()
 })
 

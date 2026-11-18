@@ -8,9 +8,12 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, reviewSource } from '../src/main/core/work'
 import { checkLine } from '../src/main/core/check-line'
+import { Coordinator } from '../src/main/core/coordinator'
+import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import { Log } from '../src/main/core/log'
 import type { Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
@@ -104,3 +107,34 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
     if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
   } finally { release(); await busy; checkLine.setting = 'auto' }
 }, 90_000)
+
+it('records each task and keeps one project question for a shared base failure', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-merge-question-'))
+  ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(Work, { dataDir: dir })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  const tasks = ['First', 'Second'].map(name => ctx!.projects.createTask({ projectId: project.id, name }))
+  const work = ctx.work as unknown as { mergeOptions(task: Task, controller: AbortController): MergeOptions }
+  const failure = { checks: ['Typecheck'], firstError: 'error TS2688: Cannot find types', base: 'base', key: 'abcdef0123456789' }
+  for (const task of tasks) {
+    const options = work.mergeOptions(task, new AbortController())
+    options.failedWithout!(failure)
+    options.failedWithout!(failure)
+    expect(ctx.projects.task(task.id)?.checksWithout).toMatchObject({ ...failure, at: expect.any(Number) })
+  }
+  const questions = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.ok !== true)
+  expect(questions).toEqual([expect.objectContaining({
+    key: failure.key,
+    text: expect.stringContaining(`Approved tasks wait for it: ${tasks.map(task => task.code).join(', ')}.`),
+  })])
+  const journal = await ctx.log.query({ eventPrefix: 'merge.checks_without' })
+  expect(journal.entries).toHaveLength(2)
+  expect(journal.entries.map(entry => entry.taskId).sort()).toEqual(tasks.map(task => task.id).sort())
+  for (const entry of journal.entries) expect(entry.data).toEqual({ key: failure.key, base: failure.base, checks: failure.checks })
+})

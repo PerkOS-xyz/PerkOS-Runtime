@@ -1,3 +1,4 @@
+import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
@@ -13,6 +14,7 @@ import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Desks } from '../plugins/desks'
 import * as nodeLoad from '../plugins/node-load'
+import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
@@ -25,6 +27,7 @@ import { Home } from './home'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
+import { SparkyDesk } from './sparky-desk'
 import { Projects } from './projects'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -56,6 +59,8 @@ export interface CoreOptions {
   appLoad?: () => nodeLoad.AppLoad
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
+  /** Enable the built-in router. Defaults to true. */
+  router?: boolean
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -111,7 +116,10 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(ProjectChat)
+  // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
+  await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
   watchMilestones(ctx, options.dataDir)
+  watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.health.ready
@@ -128,6 +136,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
+  if (options.router !== false) await ctx.plugin(router)
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.
