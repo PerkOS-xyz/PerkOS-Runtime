@@ -484,10 +484,25 @@ export class Work extends Service {
     return moved
   }
 
-  private shipping = 0
+  private readonly shipping = new Map<string, number>()
+
+  taskFileSaveRefusal(task: Task): string | undefined {
+    if (task.status === 'Done') return 'This task is Done.'
+    if (this.shipping.has(task.id)) return 'This task is being approved.'
+    // A merge scan can pick up any owned task before it enters the per-task merge queue.
+    // Keep saves blocked across the scan so the checked files cannot change underneath it.
+    if (this.checking !== undefined) return 'This computer is checking pull requests. Wait for its checks to finish before saving.'
+    if (task.dispatchState === 'awaiting_merge' && task.pr !== undefined) return 'This task’s pull request is waiting to merge.'
+    if (this.runs.has(task.id) || this.deferred.has(task.id) || this.reviewing.has(task.id)
+      || this.merging.has(task.id) || this.mergeBusy.has(task.id) || task.reviewAttempt !== undefined
+      || task.dispatchState === 'queued' || task.dispatchState === 'working' || task.dispatchState === 'after_update') {
+      return 'This task is busy. Wait for its work to finish before saving.'
+    }
+    return undefined
+  }
 
   computerBusy(): boolean {
-    return this.shipping > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
+    return this.shipping.size > 0 || this.runs.size > 0 || this.reviewing.size > 0 || this.mergeBusy.size > 0 || this.merging.size > 0 || this.checking !== undefined
   }
 
   /** @returns the reachable reviewer agents and their runtimes, as one string to compare. */
@@ -790,11 +805,13 @@ export class Work extends Service {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
-    this.shipping += 1
+    this.shipping.set(taskId, (this.shipping.get(taskId) ?? 0) + 1)
     try {
       return await this.ship(taskId, reviewer, by)
     } finally {
-      this.shipping -= 1
+      const remaining = (this.shipping.get(taskId) ?? 1) - 1
+      if (remaining === 0) this.shipping.delete(taskId)
+      else this.shipping.set(taskId, remaining)
     }
   }
 

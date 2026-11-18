@@ -90,7 +90,7 @@ it('lets view devices and coordinators read summaries and refuses changes by vie
 
 it('preserves the protected call lists', () => {
   expect([...COMPUTER_ONLY]).toEqual([
-    'bots.create', 'bots.update', 'bots.remove',
+    'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
     'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
     'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
     'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
