@@ -8,6 +8,7 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import type { ReviewRecord } from './contract'
 import type { ActivityStats } from './activity-stats'
 import { REVIEW_REASON_LABELS } from './review-reasons'
 import type { RepairStep } from './self-repair'
@@ -16,7 +17,7 @@ import type { RepairStep } from './self-repair'
 export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
   | 'merge.ready' | 'merge.merging' | 'merge.blocked' | 'merge.merged'
-  | 'review.started' | 'review.verdict' | 'review.failed' | 'review.resumed' | 'check.finished' | 'check.waiting' | 'check.started'
+  | 'review.started' | 'review.verdict' | 'review.failed' | 'review.resumed' | 'review.not_started' | 'review.cancelled' | 'check.abandoned' | 'check.finished' | 'check.waiting' | 'check.started'
   | 'scheduler.held' | 'scheduler.released'
 
 /** A task that reached Done, from the history of its status in the shared records; only ids, a code and a name. */
@@ -48,6 +49,8 @@ export interface StatStep {
   projectId: string
   agentId?: string
   reviewId?: string
+  /** False when a check started immediately. */
+  waited?: boolean
   /** `data.durationMs` of a run, a check, or a wait for a check. */
   ms?: number
   /** Who set the step going, as the journal writes it. */
@@ -66,7 +69,7 @@ export interface StatReview {
   round: number
   agentId: string
   nodeId: string
-  state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  state: ReviewRecord['state']
   reasons?: string[]
   /** A failed record whose note says the reviewer ran out of time; decided where the note is read. */
   timedOut: boolean
@@ -256,6 +259,7 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('approved', 'Approved', states('approved'))
   countRow('askedPerson', 'Asked the person', states('asked the person'))
   countRow('failed', 'Failed', states('failed'))
+  countRow('cancelled', 'Cancelled', states('cancelled'))
   countRow('timedOut', 'Timed out', recordsInRange.filter(record => record.state === 'failed' && record.timedOut).map(record => ofRecord(record)))
 
   // A task's rows count in the column of the computer that gave its latest verdict.
@@ -295,6 +299,8 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   const ofStep = (item: Line, extra: Partial<Sample> = {}): Sample => ({ project: item.step.projectId, node: item.node, v: 1, ...extra })
   const lines = (name: StatStepName, test: (step: StatStep) => boolean = () => true): Line[] => all.filter(item => item.step.step === name && inRange(item.step.at) && test(item.step))
 
+  const refused = lines('review.not_started', step => step.reviewId === undefined).map(item => ofStep(item))
+  countRow('notStarted', 'Not started', [...states('not started'), ...refused])
   countRow('created', 'Tasks created', lines('task.created').map(item => ofStep(item)))
   countRow('startedTasks', 'Tasks started', lines('task.started').map(item => ofStep(item, { key: item.step.taskId })))
   countRow('runs', 'Runs', lines('task.started').map(item => ofStep(item)))
@@ -329,7 +335,9 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   countRow('busyMs', 'Agent busy time', busySamples, 'ms')
 
   countRow('checkWaits', 'Check waits', lines('check.waiting').map(item => ofStep(item)))
-  const waitSamples = lines('check.started').filter(item => item.step.ms !== undefined).map(item => ofStep(item, { v: item.step.ms! }))
+  countRow('checkWaitsAbandoned', 'Abandoned check waits', lines('check.abandoned').map(item => ofStep(item)))
+  const waitSamples = [...lines('check.started', step => step.waited !== false), ...lines('check.abandoned')]
+    .filter(item => item.step.ms !== undefined).map(item => ofStep(item, { v: item.step.ms! }))
   countRow('checkWaitMs', 'Time waiting for checks', waitSamples, 'ms')
 
   // ----- Timings: an end pairs with the latest earlier start of the same task, from any computer.

@@ -37,6 +37,7 @@ import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
+import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
@@ -529,8 +530,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.projects.setMerger(text(id, 'project'), merger)
     },
     'projects.setRouter': (id, value) => {
+      const projectId = text(id, 'project')
+      const current = ctx.projects.router(projectId)
+      const moves = field(value, 'moves')
+      if (typeof moves === 'boolean') {
+        if (current === undefined) throw new Error('Choose a routing computer first.')
+        return ctx.projects.setRouter(projectId, { ...current, moves })
+      }
       const self = ctx.nodes.self()
-      return ctx.projects.setRouter(text(id, 'project'), value == null ? null : { nodeId: self.id, name: self.name })
+      return ctx.projects.setRouter(projectId, value == null ? null : {
+        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+      })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
@@ -988,6 +998,39 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const status = ctx.get('router')?.status()
       if (status === undefined) throw new Error('The router is off on this computer.')
       return status
+    },
+    'router.handover': (taskId, target, why) => {
+      if (typeof taskId !== 'string') return { moved: false, reason: 'invalid handover' }
+      const task = ctx.projects.task(taskId)
+      const to = target as Record<string, unknown> | null | undefined
+      const explanation = why as Record<string, unknown> | null | undefined
+      const refuse = (reason: string) => {
+        journalHandover(ctx, taskId, task, typeof to?.ownerNode === 'string' ? to.ownerNode : undefined,
+          typeof explanation?.rule === 'string' ? explanation.rule : undefined, reason, false)
+        return { moved: false, reason }
+      }
+      if (host.local || host.peer === undefined || behind?.for.kind !== 'sparky'
+        || (task !== undefined && ctx.projects.router(task.projectId)?.nodeId !== host.peer)) {
+        const refusal = refuse('only the project router may ask by itself')
+        if (paired && coordinate) throw new Error(refusal.reason)
+        return refusal
+      }
+      if (task === undefined) return refuse('task missing')
+      if (typeof to?.ownerNode !== 'string' || to.ownerNode === '' || typeof to.ownerName !== 'string'
+        || (to.agentId !== undefined && typeof to.agentId !== 'string')
+        || (to.agentName !== undefined && typeof to.agentName !== 'string')
+        || typeof explanation?.rule !== 'string' || typeof explanation.text !== 'string') return refuse('invalid handover')
+      const router = ctx.get('router')
+      if (router === undefined) return refuse('router is off')
+      return router.handover(taskId, {
+        ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName: to.agentName,
+      }, {
+        rule: explanation.rule, text: explanation.text,
+        ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
+        ...(typeof explanation.expectedPlacementAt === 'number' ? { expectedPlacementAt: explanation.expectedPlacementAt } : {}),
+        ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
+          ? { expectedAgentId: explanation.expectedAgentId } : {}),
+      })
     },
     'nodes.link': (address, code) => {
       linksHere()

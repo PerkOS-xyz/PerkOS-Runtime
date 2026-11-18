@@ -147,6 +147,20 @@ it('saves this computer or nobody as the project router', async () => {
   expect(api.setRouter).toHaveBeenLastCalledWith('p', null)
 })
 
+it('shows Move tasks only with a router and saves both switch positions', async () => {
+  await render({ localId: 'mac' })
+  expect(container.querySelector('[role="switch"]')).toBeNull()
+  const router = { nodeId: 'studio', name: 'Studio' }
+  await render({ localId: 'mac', project: { ...project, router } })
+  expect(field('Move tasks').checked).toBe(false)
+  await act(async () => field('Move tasks').click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: true })
+  await render({ localId: 'mac', project: { ...project, router: { ...router, moves: true } } })
+  expect(field('Move tasks').checked).toBe(true)
+  await act(async () => field('Move tasks').click())
+  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: false })
+})
+
 it('shows the selected remote router on a paired device with the control disabled', async () => {
   const shared = { ...project, router: { nodeId: 'kitchen', name: 'Kitchen Mac' } }
   await act(async () => root.render(<OnDevice.Provider value>

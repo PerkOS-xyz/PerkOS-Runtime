@@ -68,19 +68,23 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
   const write = vi.fn()
   const install = vi.spyOn(setup, 'runWorktreeSetup')
   task.reviewTree = tree
+  task.attempt = { attemptId: 't:2', runId: 'new-run', runNumber: 2, agentId: 'author' }
+  task.mergeApproval = { at: 100, attempt: { ...task.attempt, attemptId: 't:1', runNumber: 1, runId: 'approved-run' } }
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
-  const data = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
-  expect(data).toHaveLength(1)
-  expect(data[0]).toMatchObject({ kind: 'merge', status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
+  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
+  expect(finished).toHaveLength(1)
+  expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
+  const data = finished[0]![2].data
+  expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
   if (moved) {
     expect(install).toHaveBeenCalledOnce()
-    expect(data[0].tree).not.toBe(tree)
-    expect(data[0].reused).toBeUndefined()
+    expect(data.tree).not.toBe(tree)
+    expect(data.reused).toBeUndefined()
   } else {
     expect(install).not.toHaveBeenCalled()
-    expect(data[0]).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
+    expect(data).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
   }
 })
 

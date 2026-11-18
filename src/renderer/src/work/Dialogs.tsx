@@ -316,7 +316,8 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, router }: {
+  router?: Project['router']
   sparky?: boolean
   reviewTypical?: number
   onOpen?: (task: Task) => void
@@ -340,7 +341,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [choice, setChoice] = useState(task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
+  const routed = router?.moves === true
+  const [awaitingPlacement] = useState(routed && task?.placement !== undefined)
+  const [choice, setChoice] = useState(awaitingPlacement ? '' : task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
   const [parents, setParents] = useState<string[]>(task?.parents ?? [])
   const [parentText, setParentText] = useState((task?.parents ?? []).map(id => tasks.find(each => each.id === id)?.code ?? '').filter(Boolean).join(', '))
   const [parentError, setParentError] = useState<string>()
@@ -363,7 +366,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
-  const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
+  const routerChoice = routed && choice === ''
+  const fields = {
+    name, prompt, priority, status: column,
+    ...(routerChoice && (task === undefined || awaitingPlacement) ? {} : { agentId }),
+    ...(ownerNode === '' ? {} : { ownerNode }),
+  }
   const commitParents = (): string[] | undefined => {
     try {
       const resolved = resolveTaskParents(parentText, tasks.filter(each => each.projectId === projectId), task?.id)
@@ -629,22 +637,22 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     ? <span className="task-agent-empty" aria-hidden="true">?</span>
                     : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
                   <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
-                    <option value="">Nobody yet</option>
+                    <option value="">{routed ? 'Router decides' : 'Nobody yet'}</option>
                     {crews.length === 1
                       ? (
                         <>
-                          <option value={pick(crews[0]?.nodeId ?? '', '')}>Sparky picks</option>
+                          <option value={pick(crews[0]?.nodeId ?? '', '')}>{routed ? `Picked on ${crews[0]?.short} when it starts` : 'Sparky picks'}</option>
                           {crews[0]?.agents.map(item => <option key={item.id} value={pick(crews[0]?.nodeId ?? '', item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
                         </>
                       )
                       : crews.map(each => (
                         <optgroup key={each.nodeId} label={each.local ? 'This computer' : `${each.short}${each.offline ? ' (offline)' : ''}`}>
-                          <option value={pick(each.nodeId, '')}>Sparky picks{each.local ? '' : ` on ${each.short}`}</option>
+                          <option value={pick(each.nodeId, '')}>{routed ? `Picked on ${each.short} when it starts` : `Sparky picks${each.local ? '' : ` on ${each.short}`}`}</option>
                           {each.agents.map(item => <option key={item.id} value={pick(each.nodeId, item.id)}>{item.name}{item.role === '' ? '' : ` · ${item.role}`}</option>)}
                         </optgroup>
                       ))}
                     {task?.agentId === undefined && task?.ownerNode !== undefined && crew === undefined && choice === pick(task.ownerNode, '') && (
-                      <option value={choice}>Sparky picks{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
+                      <option value={choice}>{routed ? `Picked on ${task.ownerName ?? task.ownerNode} when it starts` : `Sparky picks${task.ownerName === undefined ? '' : ` on ${task.ownerName}`}`}</option>
                     )}
                     {task?.agentId !== undefined && agent === undefined && choice === pick(task.ownerNode ?? '', task.agentId) && (
                       <option value={choice}>{task.agentName ?? 'An agent'}{task.ownerName === undefined ? '' : ` on ${task.ownerName}`}</option>
@@ -655,9 +663,13 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
                 </p>}
-                {sparkyPicks
+                {routerChoice && <p className="field-hint">The router gives it to a free agent when it is ready. Choose an agent to pin it to that agent.</p>}
+                {sparkyPicks && !routed
                   ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
+                {task?.route?.last && [...task.route.last].sort((a, b) => b.at - a.at).map(move =>
+                  <p key={move.at} className="field-hint">Moved from {move.fromName} to {move.toName}{move.agentName === undefined ? '' : `, ${move.agentName}`}: {move.text}</p>
+                )}
               </div>
 
               {task !== undefined && ['Predecessors', 'Successors'].map(label => {
