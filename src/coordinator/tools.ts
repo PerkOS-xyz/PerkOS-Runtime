@@ -1,6 +1,8 @@
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
 import { Coordinator } from './client'
 import type { LogPage, LogQuery } from '../shared/logs'
+import { selfRepairScore } from '../shared/self-repair'
+import type { StatFacts } from '../shared/stats'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -11,7 +13,8 @@ function tool(name: string, description: string, properties: Record<string, unkn
 }
 export const tools = [
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
-  tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
+  tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
+  tool('pair','Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
@@ -51,6 +54,24 @@ export async function callTool(client: Coordinator, name: string, input: Record<
       } catch (error) { return { computer: node.id, answered: false, error: error instanceof Error ? error.message : String(error), entries: [] } }
     }))
     return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
+  }
+  if (name === 'self_repair') {
+    const days = (input.days as number | undefined) ?? 7
+    const to = Date.now()
+    const start = new Date(to)
+    start.setHours(0, 0, 0, 0)
+    start.setDate(start.getDate() - (days - 1))
+    const range = { from: start.getTime(), to, projectId: s('project') }
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const nodes = await client.call<Array<{ id: string; name: string }>>('nodes.list')
+    const answers = await Promise.all([self, ...nodes].map(async node => {
+      try { return { node, facts: await client.call<StatFacts>(node.id === self.id ? 'stats.get' : 'nodes.call', node.id === self.id ? [range] : [node.id, 'stats.get', [range]]) } } catch { return { node, facts: undefined } }
+    }))
+    const facts = answers.flatMap(each => (each.facts === undefined ? [] : [each.facts]))
+    const project = facts.flatMap(each => each.projects).find(each => each.id === range.projectId) ?? { id: range.projectId, name: range.projectId }
+    const [score] = selfRepairScore(facts.flatMap(each => each.repairs ?? []), [project], range)
+    const empty = { repaired: 0, handed: 0, byHand: 0, share: 0, stuck: null, settledMs: null, topHanded: [] }
+    return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.filter(each => each.facts === undefined).map(each => ({ id: each.node.id, name: each.node.name })) }
   }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)

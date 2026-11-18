@@ -1912,6 +1912,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-pick-group { display: flex; flex-direction: column; gap: 2px; }
 .home-pick-group h3 { display: flex; align-items: center; gap: 7px; margin: 0 0 4px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
 .home-pick-group h3 svg { width: 13px; height: 13px; color: var(--ember-soft); }
+.self-repair-project { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; }
+.self-repair-project .resume-meta { white-space: normal; }
+.self-repair-bars { display: flex; align-items: flex-end; gap: 3px; height: 24px; margin: 4px 0; }
+.self-repair-bars i { position: relative; display: flex; flex-direction: column; justify-content: flex-end; width: 10px; min-height: 2px; border-radius: 2px; background: var(--text-faint); overflow: hidden; }
+.self-repair-bars b { display: block; width: 100%; background: var(--ember-soft); }
+.self-repair-reasons { margin: 2px 0 0; padding-left: 16px; }
 
 .home-starts { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .home-start { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text-muted); font-size: 12.5px; font-weight: 600; transition: color 150ms ease, border-color 150ms ease; }
