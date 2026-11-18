@@ -28,6 +28,8 @@ async function journal(dataDir = mkdtempSync(join(tmpdir(), 'perkos-errors-')), 
   await ctx.plugin(Log, { dataDir, now: () => new Date(clock.at) })
   return { ctx, dataDir, clock, file: join(dataDir, 'logs', '2026-11-17.jsonl') }
 }
+/** The journal lines for a filter, oldest first. */
+const ask = async (ctx: Context, filter: Parameters<Log['query']>[0] = {}): Promise<LogEntry[]> => (await ctx.log.query(filter)).entries.reverse()
 const lines = (file: string): LogEntry[] => readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line) as LogEntry)
 
 function boom(which: number): Error {
@@ -38,7 +40,7 @@ function boom(which: number): Error {
 it('journals an error with its code, place, a relative frame and a stack hash', async () => {
   const { ctx } = await journal()
   ctx.log.error('work.reconcile', 'work.ts reviewTasks', boom(1), { taskId: 'task-1' })
-  const [entry] = ctx.log.query({ eventPrefix: 'error.caught' })
+  const [entry] = await ask(ctx, { eventPrefix: 'error.caught' })
   expect(entry).toMatchObject({ level: 'error', event: 'error.caught', taskId: 'task-1' })
   const data = entry!.data as { code: string; where: string; errorName: string; message: string; stackHash: string; frames: string[] }
   expect(data).toMatchObject({ code: 'work.reconcile', where: 'work.ts reviewTasks', errorName: 'Error', message: 'first' })
@@ -52,7 +54,7 @@ it('gives the same stack hash to two errors thrown from the same place on differ
   const { ctx } = await journal()
   ctx.log.error('link.socket', 'node-link.ts socket', boom(1), { expected: true })
   ctx.log.error('link.socket', 'node-link.ts socket', boom(2))
-  const entries = ctx.log.query({ eventPrefix: 'error.caught' })
+  const entries = await ask(ctx, { eventPrefix: 'error.caught' })
   expect(entries.map(entry => entry.level)).toEqual(['warn', 'error'])
   const [first, second] = entries.map(entry => entry.data as { stackHash: string; frames: string[] })
   expect(first!.frames[0]).not.toBe(second!.frames[0])
@@ -90,8 +92,8 @@ it('writes 50 identical lines in 9 minutes as one, then one repeated line when a
     ctx.log.write('warn', 'review.failed', { taskId: 'task-71', reviewId: 'r-1', msg: 'diff too large for every reviewer' })
     clock.at += 10_000
   }
-  expect(ctx.log.query().filter(entry => entry.event === 'review.failed')).toHaveLength(1)
-  expect(ctx.log.query().filter(entry => entry.event === 'review.failed.repeated')).toHaveLength(0)
+  expect((await ask(ctx)).filter(entry => entry.event === 'review.failed')).toHaveLength(1)
+  expect((await ask(ctx)).filter(entry => entry.event === 'review.failed.repeated')).toHaveLength(0)
   // A different line of the same kind ends the run.
   ctx.log.write('warn', 'review.failed', { taskId: 'task-71', reviewId: 'r-1', msg: 'No reviewer reachable' })
   ctx.log.flush()
@@ -116,9 +118,16 @@ it('sums up a run that lasts every 10 minutes, and does not fold a line that car
   // About 29 minutes: the first line, and a sum-up each 10 minutes, not 130 lines.
   expect(written.length).toBeLessThanOrEqual(8)
   expect(written.filter(entry => entry.event === 'review.failed.repeated').reduce((sum, entry) => sum + (entry.data as { count: number }).count, 0)).toBeGreaterThanOrEqual(120)
+  // The rule: the data counts too, but with every number left out. Another number folds, another string does not.
+  const send = (data: unknown): void => ctx.log.write('info', 'knowledge.sent', { taskId: 'task-1', msg: 'Sent', data })
+  send({ titles: ['A'], chars: 10, nested: { size: 1 } })
+  send({ titles: ['A'], chars: 99, nested: { size: 7 } })
+  send({ titles: ['B'], chars: 10, nested: { size: 1 } })
+  expect(await ask(ctx, { eventPrefix: 'knowledge.sent' })).toHaveLength(2)
+  // `task.*` steps are state changes and are never folded.
   ctx.log.write('info', 'task.finished', { taskId: 'task-1', msg: 'Done', data: { n: 1 } })
   ctx.log.write('info', 'task.finished', { taskId: 'task-1', msg: 'Done', data: { n: 2 } })
-  expect(ctx.log.query({ eventPrefix: 'task.finished' })).toHaveLength(2)
+  expect(await ask(ctx, { eventPrefix: 'task.finished' })).toHaveLength(2)
 })
 
 it('folds 208 identical lines of TASK-71 into 1 line, even when their data changes', async () => {
@@ -194,7 +203,7 @@ it('says how the last run ended when it starts: crash when its marker was left, 
   writeFileSync(join(dataDir, 'running.json'), JSON.stringify({ bootId: 'old', pid: 1, startedAt: 1_000, aliveAt: 61_000 }))
   const first = await journal(dataDir)
   noteStarted(first.ctx, { dataDir, build, now: () => T0 })
-  const [crashed] = first.ctx.log.query({ eventPrefix: 'app.started' })
+  const [crashed] = await ask(first.ctx, { eventPrefix: 'app.started' })
   expect(crashed!.data).toMatchObject({ version: '0.1.0', commit: 'abc1234', pid: process.pid, previousExit: 'crash', previousUptimeMs: 60_000 })
   expect(typeof (crashed!.data as { bootId: string }).bootId).toBe('string')
   noteStopping(first.ctx, 'quit')
@@ -203,7 +212,7 @@ it('says how the last run ended when it starts: crash when its marker was left, 
   // A clean stop removed the marker: the next start reads clean, with how long the run lasted.
   const second = await journal(dataDir, { at: T0 + 5 * 60_000 })
   noteStarted(second.ctx, { dataDir, build, now: () => T0 + 5 * 60_000 })
-  const started = second.ctx.log.query({ eventPrefix: 'app.' })
+  const started = await ask(second.ctx, { eventPrefix: 'app.' })
   expect(started.map(entry => entry.event)).toEqual(['app.started', 'app.stopping', 'app.started'])
   expect(started[1]!.data).toMatchObject({ reason: 'quit', uptimeMs: 0 })
   expect(started[2]!.data).toMatchObject({ previousExit: 'clean', previousUptimeMs: 0 })
@@ -212,7 +221,7 @@ it('says how the last run ended when it starts: crash when its marker was left, 
 it('reads unknown when there was no earlier run', async () => {
   const { ctx, dataDir } = await journal()
   noteStarted(ctx, { dataDir, now: () => T0 })
-  expect(ctx.log.query({ eventPrefix: 'app.started' })[0]!.data).toMatchObject({ previousExit: 'unknown', previousUptimeMs: null, version: 'unknown' })
+  expect((await ask(ctx, { eventPrefix: 'app.started' }))[0]!.data).toMatchObject({ previousExit: 'unknown', previousUptimeMs: null, version: 'unknown' })
 })
 
 it('writes app.stopping to the disk before the update restart exits', async () => {
@@ -221,7 +230,7 @@ it('writes app.stopping to the disk before the update restart exits', async () =
   mkdirSync(dataDir, { recursive: true })
   let onDisk = ''
   const app = { relaunch: vi.fn(), exit: vi.fn(() => { onDisk = readFileSync(file, 'utf8') }) }
-  await restartAfterUpdate(app, dataDir, dataDir, {}, () => noteStopping(ctx, 'update'))
+  await restartAfterUpdate(app, dataDir, dataDir, async () => undefined, {}, () => noteStopping(ctx, 'update'))
   expect(app.relaunch).toHaveBeenCalled()
   expect(app.exit).toHaveBeenCalledWith(0)
   const stopping = onDisk.trim().split('\n').map(line => JSON.parse(line) as LogEntry).find(entry => entry.event === 'app.stopping')
