@@ -173,6 +173,8 @@ export interface TaskProof {
   image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
+  /** Git tree verified by this passing project check. */
+  tree?: string
   /** The command that ran, such as `npm test`. */
   command?: string
   note?: string
