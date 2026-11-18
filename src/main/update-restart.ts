@@ -2,11 +2,12 @@ import { spawn } from 'node:child_process'
 import { openSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** Dev's parent exits with Electron, so restart the entire dev server in its own process group. */
+/** A dev server started by hand dies with Electron, so a detached launcher restarts the app from the built files (`npm run start`), never the dev server. */
 export async function restartAfterUpdate(
   app: { relaunch(): void; exit(code: number): void },
   root: string,
   dataDir: string,
+  stopServer: () => Promise<void>,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (env.ELECTRON_RENDERER_URL !== undefined) {
@@ -29,7 +30,11 @@ export async function restartAfterUpdate(
   } else {
     app.relaunch()
   }
-  app.exit(0)
+  try {
+    await stopServer()
+  } finally {
+    app.exit(0)
+  }
 }
 
 /** The detached launcher cannot start Electron until the old process and listener are gone. */
@@ -55,8 +60,8 @@ const portFree = () => new Promise(resolve => {
     if (!locked && await portFree()) break;
     await sleep();
   }
-  const child = require('node:child_process').spawn('npm', ['run', 'dev'], {
-    cwd: root, detached: true, stdio: 'inherit', env: { ...process.env, PERKOS_DATA_DIR: dataDir }
+  const child = require('node:child_process').spawn('npm', ['run', 'start'], {
+    cwd: root, detached: true, stdio: 'inherit', env: { ...process.env, PERKOS_DATA_DIR: dataDir, ELECTRON_RENDERER_URL: undefined }
   });
   child.once('error', error => { console.error(error); process.exitCode = 1; });
   child.unref();

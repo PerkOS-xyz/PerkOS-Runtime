@@ -239,12 +239,12 @@ class OllamaRuntime implements BotRuntime {
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const runtime = new OllamaRuntime((config.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, ''), () => {
-    void ctx.runtimes.refresh()
+    void ctx.runtimes.refresh('ollama')
   }, message => ctx.logger.info(message))
   ctx.effect(() => ctx.runtimes.add(runtime))
   ctx.effect(() => {
     const timer = setInterval(() => {
-      void ctx.runtimes.refresh()
+      void ctx.runtimes.refresh('ollama')
     }, POLL_MS)
     return () => clearInterval(timer)
   })

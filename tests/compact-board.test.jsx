@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { waitingNotice } from '../src/main/notices'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 import { REVIEW_AGAIN } from '../src/shared/review-exits'
@@ -194,4 +195,41 @@ it('shows shared merge check output on the full and compact board notices', asyn
   expect(host.querySelector('.board-card [title="Merger assertion"]').textContent).toContain('Merge blocked')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task [title="Merger assertion"]').textContent).toContain('Merge blocked')
+})
+
+it('matches the board header and notices on work that still needs a person', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const now = Date.now()
+  const tasks = [
+    { ...task, id: 'waiting', name: 'Oldest task', status: 'Review', statusAt: now - 3 * 60 * 60_000 },
+    { ...task, id: 'checks', status: 'Review', reviewNotice: 'Waiting for checks on TASK-88' },
+    { ...task, id: 'failed', dispatchState: 'failed', statusAt: now },
+    { ...task, id: 'done', status: 'Done', statusAt: now },
+  ]
+  const hold = { ...project, autoRun: true, reviewLimit: 2 }
+  await act(async () => root.render(<ProjectBoard project={hold} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const button = host.querySelector('.project-head .needs-you')
+  expect(button.textContent).toBe('2 need you · oldest 3 h · holding 1')
+  expect(host.querySelector('.board-progress .done-today').textContent).toBe('+1 today')
+  expect(tasks.filter(task => compactTaskState(project, task, []).kind === 'attention')).toHaveLength(2)
+  expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: 'local', hub: true }).count).toBe(2)
+  await act(async () => button.click())
+  expect(host.querySelector('[role="dialog"]').textContent).toBe('Oldest task')
+})
+
+it('hides the header control at zero and opens a standalone coordinator question', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  let event
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: listener => { event = listener; return () => {} } }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.project-control-needsYou')).toBeNull()
+  await act(async () => event({
+    type: 'coordination', projectId: project.id,
+    messages: [{ id: 'q', from: 'local', fromName: 'Sparky', to: 'person', kind: 'question', text: 'Which release should go first?', ts: Date.now() }],
+  }))
+  await act(async () => host.querySelector('.project-head .needs-you').click())
+  expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })

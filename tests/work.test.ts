@@ -299,6 +299,32 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each(['answer', 'error'])('handles a pending agent %s after the runtime is disposed', async outcome => {
+  const ctx = await core()
+  let release!: () => void
+  let started!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const asking = new Promise<void>(resolve => { started = resolve })
+  reply = async function* () {
+    started()
+    await pending
+    if (outcome === 'error') throw new Error('Runtime stopped')
+    yield 'Finished'
+  }
+  try {
+    const item = setup(ctx).task('Finish after shutdown')
+    ctx.work.start(item.id)
+    await asking
+    await ctx.fiber.dispose()
+    release()
+    // Flush the reply and completion callbacks after their services are gone.
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('allows approval while an update waits for the computer', async () => {
   const ctx = await core()
   try {
@@ -753,6 +779,8 @@ describe('agents working their tasks', () => {
     git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
+    const command = 'node -e "process.exit(0)"'
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -807,6 +835,9 @@ describe('agents working their tasks', () => {
         await until(() => reloaded.work.states().length === 0)
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved.proof).toContainEqual(expect.objectContaining({
+          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+        }))
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
@@ -953,7 +984,9 @@ describe('agents working their tasks', () => {
     expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
     expect(ctx.work.states()).toEqual([])
 
-    expect((await ctx.work.approve(menu.id)).status).toBe('Done')
+    const approved = await ctx.work.approve(menu.id)
+    expect(approved.status).toBe('Done')
+    expect(approved.changeSummary).toBeUndefined()
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     await ctx.fiber.dispose()
   })

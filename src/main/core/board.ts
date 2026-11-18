@@ -59,7 +59,8 @@ function readProof(value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
-    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
+    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(tree === undefined ? {} : { tree }), ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -88,6 +89,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const changeSummary = text(fields['changeSummary'])
+  if (changeSummary !== undefined) optional.changeSummary = changeSummary.slice(0, 600)
   if (Array.isArray(fields['notes'])) {
     optional.notes = fields['notes'].filter((note): note is import('../../shared/contract').TaskNote =>
       typeof note === 'object' && note !== null &&
@@ -126,6 +129,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
     ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
     ...(mine.length === 0 ? {} : { conflicts: mine }),
+    ...(typeof fields.statusAt === 'number' ? { statusAt: fields.statusAt } : {}),
     createdAt,
     updatedAt: Number.isFinite(updatedAt) ? Math.max(updatedAt, createdAt) : createdAt,
   }

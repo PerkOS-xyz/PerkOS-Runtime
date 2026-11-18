@@ -191,3 +191,130 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
     style.remove()
   }
 })
+
+function themeData(tokens = { '--text': '#123456' }) {
+  return { version: 1, name: 'Shared theme', scheme: 'dark', tokens }
+}
+
+function action(label, scope = document) {
+  return [...scope.querySelectorAll('button')].find(button => button.textContent === label)
+}
+
+async function importFile(text) {
+  const input = document.querySelector('input[type=file]')
+  const file = new File([text], 'shared.perkos-theme.json', { type: 'application/json' })
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+  await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+}
+
+it.each([
+  [JSON.stringify(themeData({ '--unknown': '#000' })), 'Unknown theme token: --unknown.'],
+  [JSON.stringify(themeData({ '--text': 'url(https://example.com/image)' })), 'Invalid value for --text.'],
+  [JSON.stringify(themeData({ '--font-display': 'expression(alert(1))' })), 'Invalid value for --font-display.'],
+  ['é'.repeat(16385), 'Theme files must be 32 KB or smaller.'],
+])('refuses an invalid file and leaves the window unchanged (%#)', async (text, reason) => {
+  openThemes()
+  await importFile(text)
+  expect(document.querySelector('[role=alert]').textContent).toBe(reason)
+  expect(action('Use')).toBeUndefined()
+  expect(document.documentElement.dataset.theme).toBe('ember-night')
+})
+
+it('exports every built-in palette and round-trips one through the import preview', async () => {
+  const stylesheet = document.head.appendChild(document.createElement('style'))
+  stylesheet.textContent = css
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:theme')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  try {
+    openThemes()
+    const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
+    for (const button of exports) act(() => button.click())
+    expect(createUrl).toHaveBeenCalledTimes(6)
+    const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
+      const text = await blob.text()
+      return window.perkosTheme.parseTheme(text, blob.size)
+    }))
+    const day = palettes[1]
+    expect(day).toMatchObject({ name: 'Ember day', version: 1, scheme: 'light', tokens: { '--bg-rgb': '#fff8ef' } })
+    expect(click.mock.contexts[1].download).toBe('ember-day.perkos-theme.json')
+    const file = await createUrl.mock.calls[1][0].text()
+    await importFile(file)
+    expect(document.querySelector('.theme-form .theme-preview').dataset.themeScheme).toBe('light')
+    expect(document.documentElement.dataset.theme).toBe('ember-night')
+    act(() => action('Cancel').click())
+    expect(Object.keys(window.perkosTheme.themes)).toHaveLength(6)
+    await importFile(file)
+    act(() => action('Use').click())
+    const id = window.perkosTheme.getPreference()
+    expect(window.perkosTheme.getCustomTheme(id)).toEqual(day)
+    expect(document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('255, 248, 239')
+    expect(document.documentElement.dataset.themeScheme).toBe('light')
+    expect(native.setSource).toHaveBeenLastCalledWith('light')
+    await new Promise(resolve => setTimeout(resolve, 0))
+  } finally {
+    stylesheet.remove()
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+    click.mockRestore()
+  }
+})
+
+function changeInput(input, value) {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+}
+
+it('previews color edits, resets them, and restores a saved copy before rendering', () => {
+  const stylesheet = document.head.appendChild(document.createElement('style'))
+  stylesheet.textContent = css
+  try {
+    openThemes()
+    const night = document.querySelector('.theme-entry')
+    expect(action('Delete', night)).toBeUndefined()
+    act(() => action('Duplicate', night).click())
+    const documentRoot = document.documentElement
+    const picker = () => [...document.querySelectorAll('.theme-color')].find(label => label.textContent === 'bg-rgb').querySelector('input')
+    const initial = picker().value
+    changeInput(picker(), '#224466')
+    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
+    act(() => action('Reset').click())
+    expect(picker().value).toBe(initial)
+    act(() => action('Cancel').click())
+    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
+    act(() => action('Duplicate').click())
+    changeInput(picker(), '#336699')
+    act(() => action('Save').click())
+    const id = window.perkosTheme.getPreference()
+    const copy = document.querySelector('[aria-label="Ember night copy"]')
+    act(() => action('Rename', copy).click())
+    changeInput(document.querySelector('.theme-form input'), 'My palette')
+    act(() => action('Save').click())
+    const { window: page } = new JSDOM(`<head><script>${boot}</script></head>`, {
+      url: 'https://perkos.test',
+      runScripts: 'dangerously',
+      beforeParse(target) {
+        mockAppearance(target, true)
+        for (const key of ['perkos.theme', 'perkos.theme.custom']) {
+          target.localStorage.setItem(key, localStorage.getItem(key))
+        }
+      },
+    })
+    try {
+      expect(page.document.documentElement.dataset.theme).toBe(id)
+      expect(page.document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('51, 102, 153')
+      expect(page.perkosTheme.themes[id].label).toBe('My palette')
+    } finally {
+      page.close()
+    }
+    act(() => action('Delete', document.querySelector('[aria-label="My palette"]')).click())
+    expect(window.perkosTheme.getCustomTheme(id)).toBeUndefined()
+    expect(documentRoot.dataset.theme).toBe('ember-night')
+    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
+  } finally {
+    stylesheet.remove()
+  }
+})

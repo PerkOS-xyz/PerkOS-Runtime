@@ -12,7 +12,8 @@ it('restarts dev detached with the same PATH and log output, without app.relaunc
   const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  const restarting = restartAfterUpdate(app, '/checkout', '/data', {
+  const stopServer = vi.fn(async () => { expect(app.exit).not.toHaveBeenCalled() })
+  const restarting = restartAfterUpdate(app, '/checkout', '/data', stopServer, {
     ELECTRON_RENDERER_URL: 'http://localhost:5173', PATH: '/custom/bin', ELECTRON_RUN_AS_NODE: '1',
   })
   expect(app.exit).not.toHaveBeenCalled()
@@ -27,22 +28,29 @@ it('restarts dev detached with the same PATH and log output, without app.relaunc
   expect(child.unref).toHaveBeenCalledOnce()
   expect(app.relaunch).not.toHaveBeenCalled()
   expect(app.exit).toHaveBeenCalledOnce()
+  expect(stopServer).toHaveBeenCalledBefore(app.exit)
 })
 
 it('keeps the app running when the dev launcher fails', async () => {
   const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  const restarting = restartAfterUpdate(app, '/checkout', '/data', { ELECTRON_RENDERER_URL: 'http://localhost:5173' })
+  const stopServer = vi.fn(async () => {})
+  const restarting = restartAfterUpdate(app, '/checkout', '/data', stopServer, { ELECTRON_RENDERER_URL: 'http://localhost:5173' })
   child.emit('error', new Error('npm missing'))
   await expect(restarting).rejects.toThrow('npm missing')
   expect(app.exit).not.toHaveBeenCalled()
+  expect(stopServer).not.toHaveBeenCalled()
   expect(closeSync).toHaveBeenCalledWith(42)
 })
 
 it('relaunches built runs once', async () => {
   const app = { relaunch: vi.fn(), exit: vi.fn() }
-  await restartAfterUpdate(app, '/checkout', '/data', {})
+  let stopped!: () => void
+  const restart = restartAfterUpdate(app, '/checkout', '/data', () => new Promise<void>(resolve => { stopped = resolve }), {})
+  expect(app.exit).not.toHaveBeenCalled()
+  stopped()
+  await restart
   expect(spawn).not.toHaveBeenCalled()
   expect(app.relaunch).toHaveBeenCalledOnce()
   expect(app.exit).toHaveBeenCalledOnce()
@@ -52,6 +60,7 @@ it('waits for the old PID, folder owner and port before launching', async () => 
   const { runInNewContext } = await import('node:vm')
   const { restartScript } = await import('../src/main/update-restart')
   const events: string[] = []
+  const launched: string[] = []
   let tick = 0
   class Server extends EventEmitter {
     listen() {
@@ -70,7 +79,7 @@ it('waits for the old PID, folder owner and port before launching', async () => 
         const listen = server.listen.bind(server)
         return Object.assign(server, { callback: () => {}, listen: (port: number, callback: () => void) => { server.once('listening', callback); listen() } })
       } }
-      return { spawn: () => { events.push('spawn'); return { once() {}, unref() {} } } }
+      return { spawn: (command: string, args: string[]) => { events.push('spawn'); launched.push([command, ...args].join(' ')); return { once() {}, unref() {} } } }
     },
     process: { env: {}, kill: (pid: number) => {
       if ((pid === 123 && tick < 1) || (pid === 456 && tick < 2)) return
@@ -79,4 +88,6 @@ it('waits for the old PID, folder owner and port before launching', async () => 
     setTimeout: (done: () => void) => { tick++; events.push('wait'); done() }, console,
   })
   expect(events).toEqual(['wait', 'wait', 'port', 'wait', 'port', 'spawn'])
+  // The built files, not the development server.
+  expect(launched).toEqual(['npm run start'])
 })

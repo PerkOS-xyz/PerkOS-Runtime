@@ -4,6 +4,7 @@ import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
 import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { wasMerged } from '../../../shared/leftover'
+import { latestSendBackReason } from '../../../shared/review-reasons'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
 const MORE: Record<NoticeKind, string> = { computer: 'details', wait: 'why it waits', rounds: 'reviewer note', attention: 'details' }
@@ -34,6 +35,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
   const busy = working || blocked
   const detailId = useId()
   const { kind, headline, detail } = noticeParts(message, task)
+  const reason = kind === 'rounds' ? latestSendBackReason(task, message.ts) : undefined
   const Icon = ICON[kind]
   const run = (work: () => Promise<void>): void => {
     setBusy(true)
@@ -48,7 +50,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
           <span className="sparky-note-task">{task?.name ?? 'Computer health'}</span>
           {same.length > 1 && <span className="sparky-note-times" title={`Reported ${same.length} times`}>×{same.length}</span>}
         </div>
-        <p className="sparky-note-headline" title={headline}>{headline}</p>
+        <p className="sparky-note-headline" title={headline}>{headline}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</p>
         {detail !== undefined && (
           <>
             <button type="button" className="sparky-note-more" aria-expanded={open} aria-controls={detailId} onClick={() => setOpen(value => !value)}>
@@ -72,16 +74,17 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
  * What Sparky needs from the person in this project, above the board: a
  * short list that folds away, with what Sparky handled lately underneath.
  */
-export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError }: {
+export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOpen, onError, initiallyExpanded = false }: {
   projectId: string
   sparky: Bot | undefined
   questions: readonly CoordinationMessage[]
   handled: readonly CoordinationMessage[]
+  initiallyExpanded?: boolean
   tasks: readonly Task[]
   onOpen: (task: Task) => void
   onError: (message: string) => void
 }) {
-  const [isFolded, setFolded] = useState(() => folded(projectId))
+  const [isFolded, setFolded] = useState(() => !initiallyExpanded && folded(projectId))
   const desktop = window.runtimeLifecycle !== undefined
   const [selected, setSelected] = useState<string[]>([])
   const [removed, setRemoved] = useState<string[]>([])

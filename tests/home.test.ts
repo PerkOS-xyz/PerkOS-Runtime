@@ -1,3 +1,4 @@
+import { waitingNotice } from '../src/main/notices'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -42,6 +43,33 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('home', () => {
+  it('rebuilds the summary from known runtime health after work and turn events', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    const known = vi.spyOn(ctx.runtimes, 'known')
+    const statuses = vi.spyOn(ctx.runtimes, 'statuses')
+    try {
+      const first = ctx.home.summary()
+      expect(ctx.home.summary()).toBe(first)
+      await first
+      ctx.emit('work/changed', [])
+      await ctx.home.summary()
+      expect(known).toHaveBeenCalledTimes(2)
+      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
+      await ctx.home.summary()
+      expect(known).toHaveBeenCalledTimes(3)
+      expect(statuses).not.toHaveBeenCalled()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('gathers what to pick up from every business, and draws the system around Sparky', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)
@@ -64,7 +92,10 @@ describe('home', () => {
     ctx.chats.send(barista.id, 'Hello')
     for (let i = 0; i < 100 && ctx.chats.history(barista.id).length < 2; i++) await new Promise(resolve => setTimeout(resolve, 5))
 
+    const readStatuses = vi.spyOn(ctx.runtimes, 'statuses')
     const summary = await ctx.home.summary()
+    expect(readStatuses).not.toHaveBeenCalled()
+    readStatuses.mockRestore()
     expect(summary.review).toEqual([expect.objectContaining({ taskId: menu.id, orgId: home, agentId: scout.id })])
     expect(summary.projects.map(project => project.name).sort()).toEqual(['Launch day', 'Menu board'])
     expect(summary.projects.find(project => project.name === 'Launch day')).toMatchObject({ total: 1, review: 1, done: 0, agentIds: [scout.id] })
@@ -246,4 +277,30 @@ describe('home', () => {
     ]))
     await ctx.fiber.dispose()
   })
+})
+
+it('counts the same board work on Home, compact cards, and in notices', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Home)
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const add = (name: string) => ctx.projects.createTask({ projectId: project.id, name, status: 'Review' })
+    const waiting = add('Review me')
+    ctx.projects.record(add('Checks').id, { reviewNotice: 'Waiting for checks on TASK-88' })
+    ctx.projects.record(add('Failed').id, { status: 'Backlog', dispatchState: 'failed' })
+    const tasks = ctx.projects.board(project.id)
+    const count = 2
+    const overview = ctx.home.projects().find(item => item.projectId === project.id)
+    expect(overview).toMatchObject({ waiting: count, waitingSince: waiting.statusAt })
+    expect((await ctx.home.summary()).review).toHaveLength(count)
+    expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: ctx.nodes.self().id, hub: false }).count).toBe(count)
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

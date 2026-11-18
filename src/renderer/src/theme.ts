@@ -5,12 +5,12 @@ export function onThemeChange(listener: () => void): () => void {
   return () => window.removeEventListener('perkos:theme-change', listener)
 }
 
-function currentTheme(): string | undefined {
-  return document.documentElement.dataset.theme
+function currentRevision(): number {
+  return window.perkosTheme?.getRevision() ?? 0
 }
 
-export function useThemeId(): string | undefined {
-  return useSyncExternalStore(onThemeChange, currentTheme, () => undefined)
+export function useThemeRevision(): number {
+  return useSyncExternalStore(onThemeChange, currentRevision, () => 0)
 }
 
 /** Resolve custom properties for consumers that cannot accept CSS var() values. */

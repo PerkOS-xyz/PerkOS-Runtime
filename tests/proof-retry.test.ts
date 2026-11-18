@@ -172,6 +172,7 @@ function failingMerge(file: string, changed = 'tests/own.test.ts\0') {
   vi.mocked(git).mockImplementation(async (_folder, args) => {
     let stdout = ''
     if (args[0] === 'rev-parse') stdout = args[1] === 'HEAD' ? 'head' : args[1] === 'head^{tree}' ? 'tree' : 'base'
+    if (args[0] === 'write-tree') stdout = 'merged-tree'
     if (args[0] === 'merge-base') stdout = 'base'
     if (args[0] === 'show' && args[1] === 'base:perkos.json') stdout = '{"checks":[{"label":"Tests","command":"npx vitest run"}]}'
     if (args[0] === 'diff' && args.includes('--name-only')) stdout = changed
@@ -187,20 +188,25 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   const notice = 'Merge checks failed in tests this task did not change: tests/quiet.test.ts'
   let waiting!: (value: string) => void
   const scheduled = new Promise<string>(resolve => { waiting = resolve })
+  const write = vi.fn()
   const filesRetried = vi.fn()
-  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, filesRetried })
+  const merge = mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry: waiting, filesRetried, checkTurn: { code: 'T', log: { write } as never } })
   expect(await scheduled).toBe(`${notice}. Retrying in 10 minutes.`)
   expect(reviewExit(`${notice}. Retrying in 10 minutes.`).kind).toBe('none')
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(runShell).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(599_999)
-  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(runShell).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(1)
   expect(await merge).toBe(notice)
   expect(reviewExit(notice).kind).toBe('none')
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(4)
-  expect(filesRetried.mock.calls).toEqual([[['tests/quiet.test.ts'], false], [['tests/quiet.test.ts'], false]])
+  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(filesRetried).not.toHaveBeenCalled()
+  expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
+    taskId: task.id,
+    data: expect.objectContaining({ kind: 'merge', tree: 'merged-tree', durationMs: expect.any(Number), untouchedFailedFiles: ['tests/quiet.test.ts'] }),
+  }))
   expect(vi.getTimerCount()).toBe(0)
 })
 
@@ -254,10 +260,8 @@ it('keeps many untouched timeouts away from the builder when their headings scro
   expect(reviewExit(notice).kind).toBe('none')
   expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(4)
-  // The retry may carry the check slot's worker limit before the files.
-  const files = slow.map(file => `'./${file}'`).join(' ')
-  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(new RegExp(`^npx vitest run (?:--maxWorkers=\\d+ )?${files.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`)) }))
+  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+)?$/) }))
 })
 
 /** Vitest's output for one failure thrown from a source file, with a stack frame there and in node_modules. */
