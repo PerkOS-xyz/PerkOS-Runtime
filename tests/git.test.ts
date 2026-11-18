@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, parseStatus } from '../src/main/core/git'
+import * as projectEnv from '../src/main/core/project-env'
 
 import { scratchPush } from './scratch-push'
 
@@ -41,7 +42,7 @@ describe('reading git', () => {
     expect(parsed.files).toEqual([
       { path: 'src/app.ts', status: 'modified', staged: false },
       { path: 'menu.md', status: 'added', staged: true },
-      { path: 'new.md', status: 'renamed', staged: true },
+      { path: 'new.md', oldPath: 'old.md', status: 'renamed', staged: true },
       { path: 'notes/today.md', status: 'untracked', staged: false },
       { path: 'conflict.txt', status: 'conflict', staged: true },
     ])
@@ -54,7 +55,18 @@ describe('reading git', () => {
   it('says when a folder is not a repository', async () => {
     const plain = join(dir, 'plain')
     mkdirSync(plain)
-    expect(await gitStatus(plain)).toEqual({ repo: false, ahead: 0, behind: 0, files: [] })
+    // Apply the fixture's discovery boundary after Git's environment isolation.
+    const { projectEnvironment } = projectEnv
+    const ceiling = realpathSync(dir)
+    const environment = vi.spyOn(projectEnv, 'projectEnvironment').mockImplementation(source => ({
+      ...projectEnvironment(source),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }))
+    try {
+      expect(await gitStatus(plain)).toEqual({ repo: false, ahead: 0, behind: 0, files: [] })
+    } finally {
+      environment.mockRestore()
+    }
     await expect(gitStatus(join(dir, 'missing'))).rejects.toThrow(/folder is gone/)
   })
 })
@@ -71,6 +83,39 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     expect(diff).toContain('+- Soup')
     expect(await gitDiff(repo, 'menu.md')).not.toContain('Open on Friday')
     await expect(gitPush(repo)).rejects.toThrow(/This is main\. Start a branch/)
+  })
+
+  it('commits two selected files and preserves unchecked and previously staged changes', async () => {
+    writeFileSync(join(repo, 'README.md'), '# Updated cafe site\n')
+    writeFileSync(join(repo, 'menu[1].md'), '- Soup\n- Salad\n')
+    writeFileSync(join(repo, 'menu1.md'), 'Unchecked\n')
+    writeFileSync(join(repo, 'terminal.md'), 'Staged in the terminal\n')
+    sh(repo, 'add', 'terminal.md')
+
+    const status = await gitCommit(repo, 'Update the cafe', ['README.md', 'menu[1].md'])
+
+    expect(sh(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim().split('\n')).toEqual(['README.md', 'menu[1].md'])
+    expect(sh(repo, 'show', 'HEAD:menu[1].md')).toBe('- Soup\n- Salad\n')
+    expect(status.files).toEqual([
+      { path: 'terminal.md', status: 'added', staged: true },
+      { path: 'menu1.md', status: 'untracked', staged: false },
+    ])
+  })
+
+  it('commits both paths of a selected staged rename', async () => {
+    sh(repo, 'mv', 'README.md', 'renamed.md')
+    await gitCommit(repo, 'Rename the readme', ['renamed.md'])
+    expect(sh(repo, 'diff-tree', '--no-commit-id', '--name-status', '-r', '-M', 'HEAD').trim()).toBe('R100\tREADME.md\trenamed.md')
+  })
+
+  it('unstages only the selected files when a selected file contains a key', async () => {
+    writeFileSync(join(repo, '.env.local'), 'OPENAI_API_KEY=sk' + '-proj-' + 'a'.repeat(40) + '\n')
+    writeFileSync(join(repo, 'terminal.md'), 'Staged in the terminal\n')
+    sh(repo, 'add', 'terminal.md')
+
+    await expect(gitCommit(repo, 'Add settings', ['.env.local'])).rejects.toThrow(/look like they carry a key/)
+    expect(sh(repo, 'diff', '--cached', '--name-only').trim()).toBe('terminal.md')
+    expect(sh(repo, 'status', '--porcelain', '--', '.env.local').trim()).toBe('?? .env.local')
   })
 
   it('starts a branch, commits with the person\'s message alone, pushes it, and refuses a commit with a key', async () => {
@@ -121,7 +166,9 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     await gitCommit(repo, 'Update adjacent setting')
     expect(sh(repo, 'show', 'HEAD:settings.txt')).toBe(existing + 'new setting\n')
     writeFileSync(file, existing + 'new setting\n' + existing)
-    await expect(gitCommit(repo, 'Add key')).rejects.toThrow(/settings\.txt.*look like they carry a key/)
+    const refused = gitCommit(repo, 'Add key')
+    await expect(refused).rejects.toThrow(/settings\.txt.*look like they carry a key/)
+    await expect(refused).rejects.toMatchObject({ matches: [{ path: 'settings.txt', lines: [3] }] })
     expect((await gitStatus(repo)).files.every(file => !file.staged)).toBe(true)
   })
 

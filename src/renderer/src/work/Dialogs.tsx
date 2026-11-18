@@ -3,7 +3,8 @@ import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
 import { mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
-import { TaskFiles } from './TaskFiles'
+import { diffRowLines } from '../../../shared/diff-lines'
+import { TaskFiles, type FileJump } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
@@ -212,6 +213,7 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
   const [failed, setFailed] = useState<string | undefined>()
   const [loading, setLoading] = useState(false)
   const [versionIndex, setVersionIndex] = useState(0)
+  const [jump, setJump] = useState<FileJump | undefined>()
   const show = (): void => {
     setVersionIndex(0)
     setFailed(undefined)
@@ -228,10 +230,14 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
   const version = diff?.versions?.[versionIndex]
   const files = version?.files ?? diff?.files ?? []
   const file = files.find(each => each.path === selected) ?? files[0]
+  // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
+  const isCurrent = version === undefined || version.name === 'Now in the folder'
+  const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
+  const rows = file ? diffRowLines(file.diff) : []
   return <section className="task-changes" aria-label="Task changes">
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
-    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} /> : <>
+    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} jump={jump} /> : <>
     <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
     {working && <span className="field-hint">Work in progress</span>}
     {failed && <p role="alert" className="error-line">{failed}</p>}
@@ -255,7 +261,18 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
         </button>)}</nav>
         {file && (file.diff === ''
           ? <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>No textual diff available.</pre>
-          : <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path} />)}
+          : <div>
+            <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path}
+              onLineClick={canOpen ? row => {
+                const target = rows[row - 1]
+                if (!target) return
+                setJump({ path: file.path, line: target.line })
+                setAllFiles(true)
+              } : undefined} />
+            <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
+              : file.state === 'deleted' && isCurrent ? 'This file was deleted, so there is no file to open. The full file can be read only as it is now in the task’s folder.'
+                : 'The full file can be read only as it is now in the task’s folder.'}</p>
+          </div>)}
       </div>}
     </>}
     </>}
@@ -626,7 +643,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
                 </p>}
                 {sparkyPicks
-                  ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
+                  ? <p className="field-hint">Sparky picks a free agent{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
               </div>
 

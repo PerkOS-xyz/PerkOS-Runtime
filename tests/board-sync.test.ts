@@ -70,6 +70,36 @@ afterEach(async () => {
 })
 
 describe('one board across linked computers', () => {
+  it('keeps fields from same-code tasks on their own boards through sync and deletion', async () => {
+    const source = await machine(true)
+    const target = await machine(false)
+    const projects = ['Cafe', 'Bakery'].map(name => source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name }))
+    const tasksToSync = projects.map(project => {
+      target.ctx.projects.adopt({ id: project.id, name: project.name })
+      const tasks = Array.from({ length: 4 }, (_, index) => source.ctx.projects.createTask({ projectId: project.id, name: `Step ${index + 1}` }))
+      return source.ctx.projects.createTask({
+        projectId: project.id, name: project.name, prompt: `Build ${project.name}`, acceptance: `Check ${project.name}`, parents: [tasks[3]!.id],
+      })
+    })
+    const first = tasksToSync[0]!
+    const second = tasksToSync[1]!
+    expect(first.code).toBe('TASK-5')
+    expect(second.code).toBe(first.code)
+
+    const node = await target.ctx.nodes.link(`127.0.0.1:${source.port}`, source.remote!.pair().pairing!.code)
+    await until(() => target.ctx.nodes.list()[0]?.state === 'online')
+    await target.ctx.oplogSync.sync(node.id)
+    const boardTask = (task: typeof first) => target.ctx.projects.board(task.projectId).find(each => each.code === 'TASK-5')
+    const fields = ({ id, name, prompt, acceptance, parents }: typeof first) => ({ id, name, prompt, acceptance, parents })
+    expect(boardTask(first)).toMatchObject(fields(first))
+    expect(boardTask(second)).toMatchObject(fields(second))
+
+    source.ctx.projects.removeTask(second.id)
+    await target.ctx.oplogSync.sync(node.id)
+    expect(boardTask(first)).toMatchObject(fields(first))
+    expect(boardTask(second)).toBeUndefined()
+  }, 20_000)
+
   it('shows a task made on the laptop on the studio, runs it there, and brings the work back', async () => {
     const studio = await machine(true)
     const laptop = await machine(false)

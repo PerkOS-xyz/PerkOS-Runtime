@@ -1,3 +1,4 @@
+import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
@@ -91,6 +92,7 @@ export interface Project {
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
   merger?: { nodeId: string; agentId: string; name: string }
+  router?: { nodeId: string; name: string }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -321,6 +323,8 @@ export interface Task {
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
+  /** Merge checks that also failed on the default branch. */
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   reviewRoundLimit?: number
@@ -443,6 +447,8 @@ export interface KnowledgeDraft {
 /** A file that changed in a project's repository. */
 export interface GitFile {
   path: string
+  /** Original path of a rename. */
+  oldPath?: string
   status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'
   /** Already staged for the next commit. */
   staged: boolean
@@ -575,6 +581,8 @@ export interface TaskRepair {
   done: string[]
   /** When each recent repair happened, for the project's daily budget. */
   times: number[]
+  /** Files already sent back after a commit secret check refused them. */
+  secretFiles?: string[]
   /** What Sparky did last, in one sentence, shown on the card. */
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
@@ -588,6 +596,7 @@ export interface TaskRepair {
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
+  | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
@@ -600,6 +609,7 @@ export interface CoordinationMessage {
   /** `lead` for whoever leads, `person` for the person. */
   to: 'lead' | 'person'
   taskId?: string
+  key?: string
   text: string
   /** Settled: the lead decided, or the person dealt with it. */
   ok?: boolean
@@ -1037,7 +1047,9 @@ export interface ComputerVersion {
   versionDate?: string
   version?: string
   updatesSupported?: boolean
+  updateEvenWhenBusy?: boolean
   keepLatest?: boolean
+  updateDraining?: boolean
   updatePending?: boolean
   updatingTo?: string
   updateError?: string
@@ -1359,6 +1371,7 @@ export interface PerkosApi {
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
+    setRouter(id: string, router: true | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
@@ -1370,8 +1383,8 @@ export interface PerkosApi {
       /** The diff against the last commit, new files included; one file, or all. */
       diff(id: string, path?: string): Promise<string>
       branch(id: string, name: string): Promise<GitStatus>
-      /** Commit every change with this message. */
-      commit(id: string, message: string): Promise<GitStatus>
+      /** Commit the listed paths with this message, or every change when no list is given. */
+      commit(id: string, message: string, paths?: string[]): Promise<GitStatus>
       push(id: string): Promise<GitStatus>
       /** Bring the branch up to date from origin, when it can move forward without a merge. */
       pull(id: string): Promise<GitStatus>
@@ -1582,6 +1595,7 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
+    updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
     builderLimit(): Promise<BuilderLimit>

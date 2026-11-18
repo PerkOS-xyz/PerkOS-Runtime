@@ -116,6 +116,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
+  const checksWithout = fields['checksWithout'] as Record<string, unknown> | null | undefined
+  if (checksWithout && typeof checksWithout.key === 'string' && typeof checksWithout.base === 'string'
+    && typeof checksWithout.firstError === 'string' && typeof checksWithout.at === 'number'
+    && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
+    optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
+  }
   for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
@@ -194,6 +200,7 @@ function isRepair(value: unknown): value is TaskRepair {
   return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
     && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
     && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['secretFiles'] === undefined || (Array.isArray(each['secretFiles']) && each['secretFiles'].every(item => typeof item === 'string')))
     && (each['prefer'] === undefined || typeof each['prefer'] === 'string')
     && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

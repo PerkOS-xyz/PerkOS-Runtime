@@ -1,16 +1,16 @@
 import { computerLabel, useComputer } from '../nodes/useComputer'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
+import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../../shared/work-assignments'
 import { sameSnapshot } from '../snapshots'
-import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
 
-/** Inner events that change what `projects.overview()` would return. */
+/** Events that refresh the overview outside the chat. */
 const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
   'turn/start',
+  'turn/approval',
   'turn/done',
   'turn/error',
-  'turn/approval',
   'projects',
   'tasks',
   'tasks/delta',
