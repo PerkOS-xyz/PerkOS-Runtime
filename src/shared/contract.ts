@@ -161,6 +161,10 @@ export interface ReviewRecord {
   changedLines?: number
   /** Owner-selected reader budget; retained for the host merge gate. */
   diffLimit?: number
+  /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
+  covers?: { chars: number; sha: string } | null
+  /** Reviewer’s digest of the diff supplied to its model. */
+  read?: { chars: number; sha: string }
   /** Full diff stored when the reviewer's context window was unknown at scheduling time. */
   diff?: string
 }
@@ -304,7 +308,7 @@ export interface Task {
   /** Automatic size recovery already attempted for this change. */
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
-  splitFrom?: { name: string; prompt: string }
+  splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
@@ -331,6 +335,8 @@ export interface Task {
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string
