@@ -268,6 +268,24 @@ it('rejects a missing reviewed tree', async () => {
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github)).toContain('changed after review')
   expect(merged).toBe(false)
 })
+it.each([
+  { maxDiff: undefined, budget: 90_000, expected: 'limit', limit: 60_000 },
+  { maxDiff: 80_000, budget: 90_000, expected: 'merge' },
+  { maxDiff: 80_000, budget: 65_000, expected: 'reviewer' },
+  { maxDiff: 50_000, budget: 90_000, expected: 'limit', limit: 50_000 },
+  { maxDiff: 50_000, budget: 65_000, expected: 'reviewer' },
+])('applies project ceiling $maxDiff and reviewer budget $budget', async ({ maxDiff, budget, expected, limit }) => {
+  project.mergeMaxDiff = maxDiff
+  review.diffLimit = budget
+  write('large', 'x'.repeat(70_000) + '\n'); commit()
+  const length = sh(repo, 'diff', base, head).length + 1
+  const notice = await run()
+  if (expected === 'limit') expect(notice).toBe(`Waiting for you: the diff has ${length} characters, over the ${limit}-character limit for automatic merge`)
+  else if (expected === 'reviewer') expect(notice).toBe('Waiting for you: diff too large for the reviewer')
+  else expect(notice).toContain('Merged by')
+  expect(merged).toBe(expected === 'merge')
+})
+
 it('rejects one long line the reviewer could not see', async () => {
   write('long', 'x'.repeat(40_000)); commit()
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
@@ -289,7 +307,8 @@ it('prunes stale worktree registrations before adding validation worktree', asyn
   expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
 })
 
-it.each([1e9, -1, NaN, '60000', undefined, 1.5, Infinity, 60000])('bounds untrusted review diffLimit %s on the host', async limit => {
+it.each([1_000_001, 0, -1, NaN, '60000', undefined, 1.5, Infinity, 60_000])('bounds untrusted review diffLimit %s on the host', async limit => {
+  project.mergeMaxDiff = 100_000
   review.diffLimit = limit as number
   write('large', 'x'.repeat(40000) + '\n'); commit()
   const result = await run()

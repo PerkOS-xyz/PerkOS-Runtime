@@ -91,6 +91,8 @@ export interface Project {
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
+  /** Maximum diff size in characters for automatic merge after reviewer approval. */
+  mergeMaxDiff?: number
   merger?: { nodeId: string; agentId: string; name: string }
   router?: { nodeId: string; name: string }
   review?: 'person' | 'reviewer'
@@ -1364,7 +1366,7 @@ export interface PerkosApi {
     setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
-    setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
+    setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>

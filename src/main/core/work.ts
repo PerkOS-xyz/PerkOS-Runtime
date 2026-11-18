@@ -18,7 +18,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffSize, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { changedLineCount, diffBudget, diffSize, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1446,6 +1446,7 @@ export class Work extends Service {
                   && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
                   && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
                   && settings?.review === 'reviewer' && JSON.stringify(settings.mergeSensitivePaths) === JSON.stringify(project.mergeSensitivePaths) && settings.mergeMaxLines === project.mergeMaxLines
+                  && settings.mergeMaxDiff === project.mergeMaxDiff
               }, undefined, options))
               if (this.gone()) return
               const merged = notice.startsWith('Merged by') || notice === 'Already merged'
@@ -1782,7 +1783,7 @@ export class Work extends Service {
         if (this.ctx.projects.reviewSummaries(project.id).some(record => record.id === id)) return
         this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
         source = reviewSource(this.ctx.projects.task(task.id)!)
-        this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), REVIEW_MERGE_DIFF_CAP), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+        this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source, prompt, tree, runtime: candidate.agent.runtime, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
         this.ctx.get('log')?.write('info', 'reviewer.chosen', { taskId: task.id, taskCode: task.code, projectId: project.id, agentId: candidate.agent.id, data: { reviewerNode: candidate.node.nodeId, chosenWaiting: waitingFor(candidate), chosenExpectedWaitMs: waitOf(candidate), skipped: eligible.filter(c => c !== candidate).map(c => ({ nodeId: c.node.nodeId, agentId: c.agent.id, waiting: waitingFor(c), expectedWaitMs: waitOf(c) })) } })
       }
       try {

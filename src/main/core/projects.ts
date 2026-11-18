@@ -17,7 +17,7 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
-import { waitingForReviewer } from '../../shared/review'
+import { DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MIN_MERGE_MAX_DIFF, waitingForReviewer } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
 import { isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
@@ -333,10 +333,16 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
-  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeAfterApproval'> {
+  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'mergeAfterApproval'> {
     const saved = this.ctx.oplog.get(projectScope(id), PROJECT, id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
-    return { mergeAfterApproval: saved?.['mergeAfterApproval'] === true, mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults, mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : 600 }
+    const maxDiff = saved?.['mergeMaxDiff']
+    return {
+      mergeAfterApproval: saved?.['mergeAfterApproval'] === true,
+      mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults,
+      mergeMaxLines: typeof saved?.['mergeMaxLines'] === 'number' ? saved['mergeMaxLines'] : 600,
+      mergeMaxDiff: isMergeMaxDiff(maxDiff) ? maxDiff : DEFAULT_MERGE_MAX_DIFF,
+    }
   }
 
   private seedMergePolicy(id: string): void {
@@ -347,10 +353,15 @@ export class Projects extends Service {
     }
   }
 
-  setMergePolicy(id: string, paths: string[], maxLines: number): Project {
+  setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (!Number.isSafeInteger(maxLines) || maxLines < 0) throw new Error('Changed lines must be a nonnegative integer.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean), mergeMaxLines: maxLines })
+    if (maxDiff !== undefined && !isMergeMaxDiff(maxDiff)) throw new Error(`Diff size must be a whole number from ${MIN_MERGE_MAX_DIFF.toLocaleString('en-US')} to ${MAX_MERGE_MAX_DIFF.toLocaleString('en-US')} characters.`)
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+      mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean),
+      mergeMaxLines: maxLines,
+      ...(maxDiff === undefined ? {} : { mergeMaxDiff: maxDiff }),
+    })
     return this.project(id)!
   }
 

@@ -12,7 +12,13 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
-export const REVIEW_MERGE_DIFF_CAP = 60_000
+export const DEFAULT_MERGE_MAX_DIFF = 60_000
+export const MIN_MERGE_MAX_DIFF = 1_000
+export const MAX_MERGE_MAX_DIFF = 1_000_000
+
+export function isMergeMaxDiff(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_MERGE_MAX_DIFF && value <= MAX_MERGE_MAX_DIFF
+}
 
 type ReviewProject = Pick<Project, 'orgId' | 'sharedBusiness'>
 type ReviewOrg = Pick<Org, 'id' | 'name'>

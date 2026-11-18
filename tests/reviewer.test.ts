@@ -1,7 +1,7 @@
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
-import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
+import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -1552,7 +1552,7 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   const record = a.projects.reviews(project.id)[0]!
   expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(size))
-  expect(record.diffLimit).toBe(REVIEW_MERGE_DIFF_CAP)
+  expect(record.diffLimit).toBe(262_144)
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
   b.oplog.apply(scope, a.oplog.since(scope, {}))
@@ -1566,9 +1566,10 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBeDefined()
 })
 
-it('a 131072-token reviewer approves a 40,000-char diff and the host merges it', async () => {
+it('a 131072-token reviewer approves a 70,000-character diff and the host merges it', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 131072, maxTokens: 1000 })
+  const policy = ctx.projects.setMergePolicy(project.id, [], 600, 80_000)
   const folder = machines.at(-1)!.dir
   const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
   const origin = join(folder, 'origin')
@@ -1580,18 +1581,18 @@ it('a 131072-token reviewer approves a 40,000-char diff and the host merges it',
   const base = sh('rev-parse', 'HEAD')
   sh('remote', 'add', 'origin', origin); sh('push', '-q', 'origin', 'main')
   sh('switch', '-qc', 'task')
-  writeFileSync(join(folder, 'large'), 'x'.repeat(40_000))
+  writeFileSync(join(folder, 'large'), 'x'.repeat(70_000))
   sh('add', 'large'); sh('commit', '-qm', 'Change')
   const head = sh('rev-parse', 'HEAD'), tree = sh('rev-parse', 'HEAD^{tree}')
   const diff = sh('diff', base, head)
-  expect(diff.length).toBeGreaterThan(40_000)
+  expect(diff.length).toBeGreaterThan(70_000)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: folder })
   await settled(ctx, t.id)
   const record = ctx.projects.reviews(project.id)[0]!
   expect(record.state).toBe('approved')
-  expect(record.prompt).toContain('x'.repeat(40_000))
-  expect(record.diffLimit).toBe(60_000)
+  expect(record.prompt).toContain('x'.repeat(70_000))
+  expect(record.diffLimit).toBe(131_072)
   const github = vi.fn(async (args: string[]) => {
     if (args.includes('PUT')) return JSON.stringify({ merged: true })
     const route = args.find(a => a.startsWith('repos/'))!
@@ -1599,7 +1600,7 @@ it('a 131072-token reviewer approves a 40,000-char diff and the host merges it',
     if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: 'open', head: { ref: 'task', sha: head, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
     return JSON.stringify({ default_branch: 'main' })
   })
-  const result = await mergePolicy.mergeReviewedTask(folder, { ...project, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
+  const result = await mergePolicy.mergeReviewedTask(folder, { ...policy, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
   expect(result).toContain('Merged by PerkOS Runtime')
   expect(github.mock.calls.some(([args]) => args.includes('PUT'))).toBe(true)
 })
