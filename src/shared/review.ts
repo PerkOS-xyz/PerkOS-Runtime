@@ -12,6 +12,11 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
+export const DEFAULT_MERGE_MAX_LINES = 600
+
+/** Character length of the raw Git patch used for the automatic merge limit. */
+export const diffCharacters = (diff: string): number => diff.length
+
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
 export const MAX_MERGE_MAX_DIFF = 1_000_000

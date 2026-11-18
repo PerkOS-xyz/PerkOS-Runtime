@@ -128,6 +128,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
   const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
   if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
+  const sizeRepair = fields['sizeRepair']
+  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))

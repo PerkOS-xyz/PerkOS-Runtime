@@ -808,6 +808,30 @@ async function workBase(folder: string): Promise<string | undefined> {
   return merge.code === 0 && merge.stdout.trim() !== '' ? merge.stdout.trim() : undefined
 }
 
+/** Match the merge comparison using the latest locally known default branch. */
+export async function gitDefaultComparisonBase(folder: string, signal?: AbortSignal): Promise<string> {
+  const run = (args: string[]) => git(folder, args, undefined, signal)
+  const ancestor = async (ref: string): Promise<string | undefined> => {
+    const base = await run(['merge-base', 'HEAD', ref])
+    return base.code === 0 ? base.stdout.trim() || undefined : undefined
+  }
+  const remote = await ancestor('refs/remotes/origin/HEAD')
+  if (remote !== undefined) return remote
+  const current = (await run(['branch', '--show-current'])).stdout.trim()
+  const stored = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-base`])).stdout.trim()
+  if (stored.startsWith('origin/')) {
+    const base = await ancestor(`refs/remotes/${stored}`)
+    if (base !== undefined) return base
+  }
+  const branch = await baseBranch(folder)
+  if (branch !== undefined) {
+    const base = await ancestor(`refs/remotes/origin/${branch}`) ?? await ancestor(`refs/heads/${branch}`)
+    if (base !== undefined) return base
+  }
+  const start = current === '' ? '' : (await run(['config', '--get', `branch.${current}.perkos-start`])).stdout.trim()
+  return start || 'HEAD'
+}
+
 /**
  * @param folder - a task's worktree.
  * @returns everything its branch changed since it started, committed or not, new files included.
