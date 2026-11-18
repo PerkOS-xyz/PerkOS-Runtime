@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
-import type { Task, TaskDiff } from '../src/shared/contract'
+import type { Task, TaskDiff, TaskFileRead } from '../src/shared/contract'
 import { gitTaskComparisonPoints, gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
+import { Chats } from '../src/main/core/chats'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
@@ -109,6 +112,109 @@ it('routes folder and file reads through the owner for a paired viewer', async (
     expect(await handlers(false)[method]!(value.id, 'nested')).toEqual({ text: 'remote' })
     expect(call).toHaveBeenLastCalledWith('away', method, [value.id, 'nested'], expect.objectContaining({ scope: 'view' }))
   }
+})
+
+describe('saving a task file', () => {
+  beforeEach(async () => {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Chats, { dataDir: dir })
+    await ctx.plugin(Work, { dataDir: dir, tidyMs: 0 })
+  })
+
+  const readFile = async (id: string): Promise<TaskFileRead> => await handlers()['tasks.file']!(id, 'changed') as TaskFileRead
+  const save = (id: string, path: string, hash: string | undefined, contents = 'edited\n') =>
+    handlers()['tasks.writeFile']!(id, path, hash, contents)
+  const contents = () => readFileSync(join(repo, 'changed'), 'utf8')
+
+  it('replaces an existing file with its current hash and preserves executable permissions', async () => {
+    const value = task()
+    chmodSync(join(repo, 'changed'), 0o755)
+    const { hash } = await readFile(value.id)
+    expect(hash).toMatch(/^[a-f0-9]{64}$/)
+    const saved = await save(value.id, 'changed', hash, '\uFEFFedit 🌱\r\n') as TaskFileRead
+    expect(contents()).toBe('\uFEFFedit 🌱\r\n')
+    expect(statSync(join(repo, 'changed')).mode & 0o777).toBe(0o755)
+    expect(await readFile(value.id)).toMatchObject({ hash: saved.hash, text: saved.text })
+    expect(saved.hash).not.toBe(hash)
+  })
+
+  it('accepts one of two saves from the same snapshot', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    const first = save(value.id, 'changed', hash, 'first')
+    const second = save(value.id, 'changed', hash, 'second')
+    await expect(second).rejects.toThrow('changed on disk')
+    await expect(first).resolves.toMatchObject({ text: 'first' })
+    expect(contents()).toBe('first')
+  })
+
+  it('refuses a stale hash and leaves the file, inode and directory intact', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    write('changed', 'external edit\n')
+    const before = statSync(join(repo, 'changed'))
+    const entries = readdirSync(repo)
+    await expect(save(value.id, 'changed', hash)).rejects.toThrow('changed on disk')
+    expect(contents()).toBe('external edit\n')
+    expect(statSync(join(repo, 'changed')).ino).toBe(before.ino)
+    expect(readdirSync(repo)).toEqual(entries)
+  })
+
+  it('refuses escapes, protected paths, symlinks, absent files and invalid text', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    write('.env', 'changed\n')
+    symlinkSync(join(repo, 'changed'), join(repo, 'alias'))
+    symlinkSync(repo, join(repo, 'alias-dir'))
+    write('binary', '\0')
+    write('large', 'a'.repeat(200_001))
+    for (const [path, message] of [
+      ['../repo/changed', 'inside the task folder'], ['.env', 'protected'], ['.git/config', 'protected'],
+      ['alias', 'Symbolic links'], ['alias-dir/changed', 'Symbolic links'], ['absent', 'no longer exists'],
+      ['binary', 'existing UTF-8 text'], ['large', 'existing UTF-8 text'],
+    ]) await expect(save(value.id, path!, hash)).rejects.toThrow(message!)
+    await expect(save(value.id, 'changed', hash, '\0')).rejects.toThrow('Only UTF-8 text')
+    await expect(save(value.id, 'changed', hash, 'é'.repeat(100_001))).rejects.toThrow('too large')
+    expect(contents()).toBe('changed\n')
+    expect(readFileSync(join(repo, '.env'), 'utf8')).toBe('changed\n')
+  })
+
+  it('refuses queued, working, reviewing, awaiting-merge, folderless and Done tasks', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    const lookup = vi.spyOn(ctx.projects, 'task')
+    const states: [Partial<Task>, string][] = [
+      [{ dispatchState: 'queued' }, 'busy'],
+      [{ dispatchState: 'working' }, 'busy'],
+      [{ reviewAttempt: 'review' }, 'busy'],
+      [{ dispatchState: 'awaiting_merge', pr: 'https://github.com/example/repo/pull/1' }, 'waiting to merge'],
+      [{ worktree: undefined }, 'folder no longer exists'],
+      [{ status: 'Done' }, 'Done'],
+    ]
+    for (const [state, message] of states) {
+      lookup.mockReturnValue({ ...value, ...state })
+      await expect(save(value.id, 'changed', hash)).rejects.toThrow(message)
+    }
+    expect(contents()).toBe('changed\n')
+  })
+
+  it('forwards the window’s save to the owner and refuses paired devices and agents', async () => {
+    const value = task()
+    const { hash } = await readFile(value.id)
+    vi.spyOn(ctx.projects, 'task').mockReturnValue({ ...value, ownerNode: 'away' })
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'away', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]])
+    const result = { path: 'changed', text: 'edited\n', hash: 'new hash' }
+    const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(result)
+    const args = [value.id, 'changed', hash, 'edited\n']
+    const host = { local: false, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const paired = createApi(ctx, { ...host, scope: 'act' }).handlers
+    const agent = createApi(ctx, { ...host, peer: 'away', asking: { for: { kind: 'agent', agentId: 'test-agent' } } }).handlers
+    expect(() => paired['tasks.writeFile']!(...args)).toThrow()
+    expect(() => agent['tasks.writeFile']!(...args)).toThrow()
+    expect(call).not.toHaveBeenCalled()
+    expect(await save(value.id, 'changed', hash)).toBe(result)
+    expect(call).toHaveBeenCalledWith('away', 'tasks.writeFile', args, expect.objectContaining({ for: { kind: 'person' } }))
+  })
 })
 
 beforeEach(async () => {

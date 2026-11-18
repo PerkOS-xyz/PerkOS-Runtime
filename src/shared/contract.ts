@@ -202,6 +202,7 @@ export interface TaskFolderEntry {
 export interface TaskFileRead {
   path: string
   text?: string
+  hash?: string
   reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
   changedLines?: number[]
 }
@@ -1298,6 +1299,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>

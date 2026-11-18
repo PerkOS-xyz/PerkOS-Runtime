@@ -2930,6 +2930,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 .changes-context { margin: 8px 0; font-size: 12px; overflow-wrap: anywhere; }
 .changes-browser { display: grid; grid-template-columns: minmax(120px, 30%) minmax(0, 1fr); gap: 8px; }
+.task-file-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+.task-file-actions strong { overflow-wrap: anywhere; }
 .changes-browser nav { max-height: 360px; overflow: auto; }
 .changes-browser nav ul { list-style: none; margin: 0; padding-left: 0; }
 .changes-browser nav ul ul { padding-left: 12px; }

@@ -188,7 +188,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false }: { taskId: string; working?: boolean }) {
+export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: string; working?: boolean; editBlocked?: string }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
@@ -214,7 +214,7 @@ export function TaskChanges({ taskId, working = false }: { taskId: string; worki
   return <section className="task-changes" aria-label="Task changes">
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
-    {allFiles ? <TaskFiles taskId={taskId} /> : <>
+    {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked ?? (working ? 'Work is in progress.' : undefined)} /> : <>
     <button type="button" className="ghost" disabled={loading} onClick={show}>{loading ? 'Reading…' : diff ? 'Refresh' : 'Show the changes'}</button>
     {working && <span className="field-hint">Work in progress</span>}
     {failed && <p role="alert" className="error-line">{failed}</p>}
@@ -516,7 +516,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
 
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+                editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
+                  : merging ? 'This task’s pull request is waiting to merge.'
+                    : task.reviewAttempt ? 'This task is being reviewed.' : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
               {task && <ManualMerge task={task} sparky={sparky} />}
             </div>

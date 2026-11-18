@@ -81,10 +81,10 @@ export interface CodeEditorProps {
   /** Lines of a file to mark as changed, counted from 1. */
   changedLines?: number[]
   label: string
+  onChange?: (text: string) => void
 }
 
-/** A read only CodeMirror view of a file or a diff. */
-export default function CodeEditor({ text, path, diff, changedLines, label }: CodeEditorProps) {
+export default function CodeEditor({ text, path, diff, changedLines, label, onChange }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null)
   const changedKey = changedLines?.join(',')
   const marks = useMemo(() => lineMarks(text, diff ?? false, changedLines), [text, diff, changedKey]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -93,20 +93,25 @@ export default function CodeEditor({ text, path, diff, changedLines, label }: Co
     // A very long line (a minified file) is shown plain, so the view stays smooth.
     const plain = text.split('\n').some(line => line.length > LONG_LINE)
     const language = plain || diff ? undefined : languageFor(path)
-    const doc = Text.of(text.split('\n'))
+    const separator = onChange && text.includes('\r\n') && !/(?<!\r)\n/.test(text) ? '\r\n' : '\n'
+    const doc = Text.of(text.split(separator))
     const view = new EditorView({
       parent: host.current,
       state: EditorState.create({
         doc,
         extensions: [
-          EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }),
+          ...(onChange ? [
+            EditorState.lineSeparator.of(separator),
+            EditorView.contentAttributes.of({ 'aria-label': label }),
+            EditorView.updateListener.of(update => { if (update.docChanged) onChange(update.state.sliceDoc()) }),
+          ] : [EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' }), marked(marks, doc)]),
           lineNumbers(), drawSelection(), search({ top: true }), highlightSelectionMatches(), keymap.of(searchKeymap),
-          theme, syntaxHighlighting(colors), marked(marks, doc),
+          theme, syntaxHighlighting(colors),
           ...(language ? [language] : []),
         ],
       }),
     })
     return () => view.destroy()
-  }, [text, path, diff, marks])
+  }, [text, path, diff, marks, label, onChange])
   return <div ref={host} className="code-view" role="region" aria-label={label} />
 }
