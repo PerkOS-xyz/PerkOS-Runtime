@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -174,4 +175,84 @@ it('draws lines, tethers for working agents and the merger mark from props alone
   expect(container.querySelector('.netmap-card[data-selected="true"] .netmap-counts').textContent).toBe('1 working · 0 reviewing · 0 free')
   expect(container.querySelector('.netmap-card[data-online="false"] .netmap-counts')).toBeNull()
   expect(container.querySelector('.netmap-agent[aria-label^="Scout"]').dataset.state).toBe('offline')
+})
+
+it('draws directional review totals and separated merge tracks from saved facts', async () => {
+  const linked = [...nodes, { ...nodes[0], id: 'other', name: 'Other' }, { ...nodes[0], id: 'unused', name: 'Unused' }]
+  const buildModel = currentNodes => networkModel({
+    local, nodes: currentNodes, activity: {}, slots: {},
+    teams: { ...teams, studio: { ...teams.studio, bots: [agent('s1', 'Reviewer', { role: 'reviewer' })] } },
+    projects: [{ id: 'p', merger: { nodeId: 'studio', agentId: 's1', name: 'Reviewer' } }],
+  })
+  const draw = (selectedId, currentNodes = linked) => act(async () => root.render(
+    <NetworkMap model={buildModel(currentNodes)} nodes={currentNodes} selectedId={selectedId} onSelect={() => {}} />,
+  ))
+  const facts = (nodeId, range) => ({ nodeId, ...range, projects: [], agents: [], tasks: [], reviews: [], steps: [] })
+  const review = (range, id, taskId, nodeId, state = 'approved') =>
+    ({ id, taskId, nodeId, state, projectId: 'p', agentId: 's1', createdAt: range.to, finishedAt: range.to })
+  window.perkos.stats = { get: async range => ({
+    ...facts('here', range),
+    tasks: [
+      { taskId: 't', ownerNode: 'here', code: 'TASK-1' },
+      { taskId: 'u', ownerNode: 'studio' },
+      { taskId: 'v', ownerNode: 'mini', code: 'TASK-3' },
+      { taskId: 'w', ownerNode: 'here' },
+    ],
+    reviews: [
+      review(range, 'light1', 't', 'studio'), review(range, 'light2', 'u', 'here'),
+      ...Array.from({ length: 4 }, (_, index) => review(range, `heavy${index}`, 't', 'other')),
+      review(range, 'live', 'v', 'other', 'reviewing'),
+    ],
+    steps: [{ step: 'merge.merged', at: range.to, taskId: 't', projectId: 'p', app: true },
+      { step: 'merge.merging', at: range.to, taskId: 'w', projectId: 'p' }],
+  }) }
+  const otherCall = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'stats.get' ? Promise.resolve(facts(id, args[0])) : otherCall(id, method))
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const style = document.createElement('style')
+  style.textContent = css.slice(css.indexOf('.netmap .netmap-pair'), css.indexOf('.netmap-computers {'))
+  await draw('unused')
+  container.append(style)
+  const pair = container.querySelector('.netmap-pair[data-from="here"][data-to="studio"]')
+  const reviewTrack = pair.querySelector('[data-kind="review"]')
+  const mergeTrack = pair.querySelector('[data-kind="merge"]')
+  const line = track => track.querySelector('.netmap-track-line')
+  const chip = track => track.querySelector('.netmap-track-chip')
+  expect(Number(line(reviewTrack).getAttribute('stroke-width'))).toBeCloseTo(3.7)
+  expect(Number(container.querySelector('[data-to="other"] .netmap-track-line').getAttribute('stroke-width'))).toBeCloseTo(5.8)
+  expect(chip(reviewTrack).querySelector('text').textContent).toBe('2 reviews')
+  expect(chip(reviewTrack).querySelector('title').textContent).toBe('MacBook Pro → Mac Studio: 1 · Mac Studio → MacBook Pro: 1')
+  expect(chip(mergeTrack).querySelector('text').textContent).toBe('1 merge')
+  expect(chip(mergeTrack).querySelector('title').textContent).toBe('MacBook Pro → Mac Studio: 1 by the app · 0 by hand')
+  expect(chip(reviewTrack).getAttribute('transform')).not.toBe(chip(mergeTrack).getAttribute('transform'))
+  const coordinates = track => ['x1', 'y1', 'x2', 'y2'].map(attr => Number(line(track).getAttribute(attr)))
+  const [x1, y1, x2, y2] = coordinates(reviewTrack)
+  const [mx, my] = coordinates(mergeTrack)
+  expect(Math.abs((mx - x1) * (y2 - y1) - (my - y1) * (x2 - x1)) / Math.hypot(x2 - x1, y2 - y1)).toBeCloseTo(10)
+  expect(line(mergeTrack).getAttribute('marker-end')).toMatch(/^url\(#/)
+  expect(mergeTrack.querySelector('.netmap-beads')).not.toBeNull()
+  expect(mergeTrack.querySelector('.netmap-pulse title').textContent).toBe('a task')
+  const liveOnly = container.querySelector('[data-from="mini"][data-to="other"]')
+  expect(liveOnly.querySelector('.netmap-pulse title').textContent).toBe('TASK-3 · reviewing')
+  expect(liveOnly.querySelector('.netmap-track-line, .netmap-track-chip')).toBeNull()
+  expect(getComputedStyle(pair).opacity).toBe('0.26')
+  expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('none')
+  const arc = [...container.querySelectorAll('.netmap-card:not([data-merger="true"])')]
+    .sort((a, b) => parseFloat(a.style.left) - parseFloat(b.style.left))
+    .map(card => card.querySelector('input').value)
+  expect(Math.abs(arc.indexOf('here') - arc.indexOf('other'))).toBe(1)
+
+  const reviewer = container.querySelector('.netmap-agent[aria-label^="Reviewer, Reviewer"]')
+  await act(async () => reviewer.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })))
+  expect(container.querySelector('.netmap-reach')).not.toBeNull()
+  await act(async () => reviewer.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })))
+  expect(container.querySelector('.netmap-reach')).toBeNull()
+  await act(async () => reviewer.focus())
+  expect(container.querySelector('.netmap-reach')).not.toBeNull()
+  await act(async () => reviewer.blur())
+  expect(container.querySelector('.netmap-reach')).toBeNull()
+  await draw('here', linked.map(node => node.id === 'studio' ? { ...node, state: 'offline' } : node))
+  expect(pair.dataset.dimmed).toBe('false')
+  expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('6 6')
+  expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
 })
