@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { installNodesMapShotApi, ShotNodesMap } from '../src/renderer/src/ShotNodesMap'
 import { NetworkMap } from '../src/renderer/src/nodes/NetworkMap'
 import { networkModel } from '../src/renderer/src/nodes/networkModel'
 import { OnDevice } from '../src/renderer/src/remote/device'
@@ -43,6 +44,29 @@ const render = (props = {}, onDevice = false) => act(async () => root.render(
 const radio = name => [...container.querySelectorAll('[role="radio"]')].find(item => item.textContent === name)
 const panel = () => container.querySelector('.netmap-panel')
 const buttonIn = (element, label) => [...element.querySelectorAll('button')].find(item => item.getAttribute('aria-label') === label || item.textContent.trim() === label)
+
+it('renders the map shot with work tracks and numbers for all four computers', async () => {
+  installNodesMapShotApi()
+  await act(async () => root.render(<ShotNodesMap />))
+
+  const titles = kind => [...container.querySelectorAll(`[data-kind="${kind}"] .netmap-track-chip title`)].map(title => title.textContent)
+  expect(titles('review')).toContain('MacBook Pro → Mac Studio: 1 · Mac Studio → MacBook Pro: 1')
+  expect(titles('merge')).toContain('MacBook Pro → Mac Studio: 1 by the app · 1 by hand')
+  const cards = [...container.querySelectorAll('.netmap-card')]
+  expect(cards).toHaveLength(4)
+  const numbers = id => cards.find(card => card.querySelector('input').value === id).querySelector('.netmap-card-numbers').textContent
+  expect(numbers('laptop')).toContain('2 Done')
+  expect(numbers('studio')).toContain('2 Merged')
+  expect(numbers('mini')).toContain('1 Done')
+  expect(numbers('box')).toContain('1 Done')
+  expect(container.querySelectorAll('.netmap-card[data-online="false"]')).toHaveLength(1)
+  expect(container.querySelector('.netmap-range-tiles').textContent).toContain('Typical build')
+  expect(container.querySelector('.netmap-explainer h2').textContent).toBe('How work moves')
+  const active = container.querySelector('.netmap-live-work').textContent
+  expect(active).toContain('Queued for review TASK-216')
+  expect(active).toContain('Reviewing TASK-217')
+  expect(active).toContain('Merging TASK-218')
+})
 
 it('opens on the map when a computer is linked, on the list otherwise, and remembers the choice', async () => {
   await render()
