@@ -171,3 +171,38 @@ it('converges when two computers close the same cycle offline', async () => {
   expect(ctx.projects.task(pending.id)?.cycleId).toBe(next)
   await ctx.fiber.dispose()
 })
+
+
+it('pins personal assignments, preserves edits and rebalancing, and honors explicit overrides', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Pins' })
+    const a = ctx.bots.create({ name: 'First', role: 'developer', runtime: 'free', model: '', instructions: '' })
+    const b = ctx.bots.create({ name: 'Second', role: 'developer', runtime: 'free', model: '', instructions: '' })
+    const nodeId = ctx.nodes.self().id
+    const person = { kind: 'person' } as const
+    const coordinator = { kind: 'coordinator', name: 'Planner' } as const
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Pinned', agentId: a.id }, person)
+    expect(task.pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { name: 'Renamed', prompt: 'Text' }).pin).toEqual(task.pin)
+    expect(ctx.projects.reassign(task.id, { ownerNode: nodeId, ownerName: 'Here', agentId: b.id, agentName: b.name }).pin).toEqual(task.pin)
+    expect(ctx.projects.updateTask(task.id, { agentId: a.id }, coordinator).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { pin: true }, coordinator).pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { agentId: b.id, pin: false }, person).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { pin: true }).pin).toEqual({ nodeId, agentId: b.id })
+    expect(ctx.projects.updateTask(task.id, { pin: false }).pin).toBeUndefined()
+    expect(ctx.projects.updateTask(task.id, { agentId: a.id }, person).pin).toEqual({ nodeId, agentId: a.id })
+    expect(ctx.projects.updateTask(task.id, { agentId: b.id }, { kind: 'sparky' }).pin).toBeUndefined()
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Computer', ownerNode: nodeId }, { kind: 'computer', nodeId: 'remote', for: person }).pin).toEqual({ nodeId })
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Program', agentId: a.id }, coordinator).pin).toBeUndefined()
+    expect(() => ctx.projects.createTask({ projectId: project.id, name: 'Empty', pin: true })).toThrow('Give the task an agent or a computer before pinning it.')
+    expect(ctx.projects.createTask({ projectId: project.id, name: 'Explicit', agentId: a.id, pin: true }, coordinator).pin).toEqual({ nodeId, agentId: a.id })
+  } finally { await ctx.fiber.dispose() }
+})
+
+
+it('reads legacy tasks without a pin and validates a shared pin', () => {
+  expect(readTask('p', 'old', { name: 'Old' })?.pin).toBeUndefined()
+  expect(readTask('p', 'bad', { name: 'Bad', pin: { nodeId: 1 } })?.pin).toBeUndefined()
+  expect(readTask('p', 'new', { name: 'New', pin: { nodeId: 'computer', agentId: 'agent' } })?.pin).toEqual({ nodeId: 'computer', agentId: 'agent' })
+})

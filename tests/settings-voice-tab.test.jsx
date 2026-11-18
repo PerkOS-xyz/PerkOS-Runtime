@@ -46,7 +46,7 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
-  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
+  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
@@ -89,7 +89,7 @@ it('handles a failed model refresh when Settings opens', async () => {
 it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
+  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Logs', 'Devices', 'Themes', 'Profile'])
   // Were it ever opened on that tab, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')

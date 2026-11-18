@@ -180,3 +180,12 @@ it.each([undefined, '', 'Owner assertion'])('shows failed merge output with task
   expect(summary.parentElement.open).toBe(true)
   expect(summary.parentElement.querySelector('pre').textContent).toBe(mergeCheckOutput || 'Merger assertion')
 })
+
+
+it.each([undefined, 'builder'])('shows a pin and lets the person unpin it (%s)', async agentId => {
+  const task = { ...board[0], ownerNode: 'computer', ownerName: 'Studio', agentId, agentName: 'Builder', pin: { nodeId: 'computer', ...(agentId ? { agentId } : {}) } }
+  const { node, update } = await mount(task)
+  expect(node.textContent).toContain(agentId ? 'Pinned: this task stays with Builder on Studio.' : 'Pinned: this task stays on Studio.')
+  await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === 'Unpin').click())
+  expect(update).toHaveBeenCalledWith(task.id, { pin: false })
+})

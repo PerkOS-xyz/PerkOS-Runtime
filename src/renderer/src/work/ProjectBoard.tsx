@@ -585,8 +585,8 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 }
 
 const CARD_TASK_FIELDS = [
-  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
-  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt',
+  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
+  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
   'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
 ] as const satisfies readonly (keyof Task)[]
@@ -638,6 +638,7 @@ const TaskCard = memo(function TaskCard({
       <span className="priority" data-priority={task.priority}>{task.priority}</span>
       {/* With other computers on the project, or a task one of them does, the card says which computer. */}
       {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
+      {task.pin !== undefined && <small className="muted">Pinned</small>}
       {agentName === undefined
         ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
         : (
@@ -676,7 +677,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -691,6 +692,7 @@ const TaskCard = memo(function TaskCard({
         onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
       >
         <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+        {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
         {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
@@ -721,6 +723,7 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
         )}
+        {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}

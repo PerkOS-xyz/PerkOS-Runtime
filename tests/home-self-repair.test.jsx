@@ -1,0 +1,47 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, expect, it } from 'vitest'
+import { SelfRepairCard } from '../src/renderer/src/home/SelfRepair'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+let root
+let host
+afterEach(() => {
+  act(() => root?.unmount())
+  host?.remove()
+})
+
+const now = new Date(2026, 10, 18, 15).getTime()
+const at = now - 60_000
+const facts = (nodeId, repairs) => ({ nodeId, nodeName: nodeId, from: now - 7 * 86_400_000, to: now, projects: [{ id: 'p', name: 'Runtime', review: 'reviewer' }], agents: [], steps: [], reviews: [], tasks: [], repairs })
+const line = (event, taskId, patch = {}) => ({ at, event, taskId, taskCode: taskId.toUpperCase(), projectId: 'p', ...patch })
+
+function render(element) {
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  act(() => root.render(element))
+  return host
+}
+
+it('shows what the app repaired alone, handed to the person and was moved by hand, from every computer that answered', () => {
+  // Twelve repairs, split over two computers.
+  const repaired = Array.from({ length: 12 }, (_, index) => line('repair.retried', `task-${index}`, { reason: 'the review was cancelled', stuckMs: 20 * 60_000 }))
+  const handed = Array.from({ length: 5 }, (_, index) => line('repair.asked', `ask-${index}`, { reason: 'checks failed' }))
+  // A question asked again for the same task and reason counts once.
+  handed.push(line('repair.asked', 'ask-0', { reason: 'checks failed', at: at + 1 }))
+  const byHand = [line('task.sent_back', 'hand-1', { by: 'person:window' }), line('task.stopped', 'hand-2', { by: 'computer:n2/coordinator:Claude' }), line('review.asked_again', 'hand-3', { by: 'person:Phone' }), line('task.sent_back', 'hand-4', { by: 'reviewer' })]
+  const page = render(<SelfRepairCard facts={[facts('here', [...repaired.slice(0, 6), ...handed]), facts('there', [...repaired.slice(6), ...byHand])]} missing={['Studio']} now={now} />)
+  expect(page.textContent).toContain('Today: 12 repaired alone, 5 handed to you, 3 moved by hand (60%)')
+  expect(page.textContent).toContain('7 days: 12 repaired alone, 5 handed to you, 3 moved by hand (60%)')
+  expect(page.textContent).toContain('Typically stuck 20 min')
+  expect(page.textContent).toContain('checks failed: ASK-0, ASK-1, ASK-2, ASK-3, ASK-4')
+  expect(page.querySelectorAll('.self-repair-bars i')).toHaveLength(7)
+  expect(page.textContent).toContain('Without Studio: it did not answer.')
+})
+
+it('shows nothing when there is nothing to count and every computer answered', () => {
+  const page = render(<SelfRepairCard facts={[facts('here', [])]} missing={[]} now={now} />)
+  expect(page.textContent).toBe('')
+})

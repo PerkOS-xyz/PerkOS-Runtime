@@ -23,6 +23,7 @@ import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, type WatchedComputer } from '../../shared/computer-watch'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
+import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
 import type {} from '../plugins/node-load/sampler'
 import { projectScope, TASK } from './board'
 import type { LogEntry } from './log'
@@ -404,17 +405,23 @@ export class Health extends Service {
       if (entry.taskId) cause.tasks.add(entry.taskId)
       causes.set(text, cause)
     }
+    // Moved and asked are counted as the self-repair score on Home counts them, so both views agree.
+    const repairs: RepairStep[] = []
     for (const entry of await this.readWindow(now, DAY_MS)) {
       const at = Date.parse(entry.ts)
       if (!Number.isFinite(at) || at > now || now - at >= DAY_MS) continue
+      const repair = repairStepOf(entry as unknown as Record<string, unknown>)
+      if (repair !== undefined) repairs.push(repair)
       if (entry.event === 'task.finished') day.finished += 1
       else if (entry.event === 'task.approved') day.approved += 1
       else if (entry.event === 'task.sent_back') day.sentBack += 1
       else if (entry.event === 'review.failed') { day.reviewsFailed += 1; stopped(entry) }
       else if (entry.event === 'merge.blocked') { day.mergesStopped += 1; stopped(entry) }
-      else if (['repair.retried', 'repair.reviewer', 'repair.sent_back', 'repair.merging_main', 'repair.rewrote', 'repair.split', 'repair.reassigned'].includes(entry.event)) day.moved += 1
-      else if (entry.event === 'repair.asked' || entry.event === 'review.asked_person') day.asked += 1
     }
+    const reviewers = new Set(this.ctx.projects.list().filter(project => project.review === 'reviewer').map(project => project.id))
+    const totals = selfRepairTotals(repairs, reviewers)
+    day.moved = totals.repaired
+    day.asked = totals.handed
     day.causes = [...causes.entries()].map(([text, each]) => ({ text, count: each.count, tasks: each.tasks.size })).sort((a, b) => b.count - a.count).slice(0, 6)
     return day
   }

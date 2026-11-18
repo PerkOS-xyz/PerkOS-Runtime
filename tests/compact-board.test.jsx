@@ -402,3 +402,44 @@ it('hides the header control at zero and opens a standalone coordinator question
   await act(async () => host.querySelector('.project-head .needs-you').click())
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
+
+it('shows the move reason on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const rebalanceNotice = 'Moved from Opus on Studio: Opus was busy'
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, rebalanceNotice }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card').textContent).toContain(rebalanceNotice)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain(rebalanceNotice)
+})
+
+it('shows and refreshes the Backlog slot wait on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const notice = 'Waits: every builder slot is taken (3 of 3 working)'
+  const render = waitNotice => act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, waitNotice }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await render()
+  await render(notice)
+  expect(host.querySelector('.board-card-waits').textContent).toBe(notice)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-waits').textContent).toBe(notice)
+  await render()
+  expect(host.querySelector('.board-compact-task .board-card-waits')).toBeNull()
+})
+
+
+it('shows and clears the pin beside the agent in full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const assigned = { ...task, ownerNode: 'local', agentId: 'a', pin: { nodeId: 'local', agentId: 'a' } }
+  const render = value => root.render(<ProjectBoard project={project} tasks={[value]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />)
+  await act(async () => render(assigned))
+  expect(host.querySelector('.board-card').textContent).toContain('Pinned')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain('Pinned')
+  await act(async () => render({ ...assigned, pin: undefined }))
+  expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
+})

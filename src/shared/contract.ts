@@ -80,6 +80,7 @@ export interface Project {
   /** How far its agents may reach in that folder; `ask` when absent. */
   access?: AccessMode
   /** Each computer's agents start the board's ready tasks on their own; shared by every computer on the project. */
+  rebalanceWaiting?: boolean
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -123,6 +124,10 @@ export interface ReviewRecord {
   agentName: string
   nodeId: string
   nodeName: string
+  /** Runtime of the reviewing agent when the review was queued; absent on older records. */
+  runtime?: string
+  /** Milliseconds from start to the first line of output; absent when none came. */
+  firstLineMs?: number
   /** Progress and verdict, written only by the reviewing computer. */
   /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
@@ -226,6 +231,7 @@ export interface TaskFolderEntry {
 export interface TaskFileRead {
   path: string
   text?: string
+  hash?: string
   reason?: 'protected' | 'size-limit' | 'binary' | 'unsupported'
   changedLines?: number[]
 }
@@ -262,6 +268,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
   cycleId?: string
@@ -284,6 +291,8 @@ export interface Task {
   /** The computer whose agent does the task, and its name as last known. */
   ownerNode?: string
   ownerName?: string
+  /** Assignment explicitly pinned by a person or program. */
+  pin?: { nodeId: string; agentId?: string }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
@@ -325,9 +334,11 @@ export interface Task {
   healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
+  firstStartedAt?: number
+  rebalanceNotice?: string
   reviewNotice?: string
   /** Deterministic id of the pending review record. */
   reviewAttempt?: string
@@ -627,7 +638,7 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>>
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>> & { pin?: boolean }
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
@@ -1341,6 +1352,7 @@ export interface PerkosApi {
     setAccess(id: string, access: AccessMode): Promise<void>
     /** Let each computer's agents start the board's ready tasks on their own, or not. */
     closeCycle(id: string, cycleId: string): Promise<Project>
+    setRebalanceWaiting(id: string, on: boolean): Promise<Project>
     setAutoRun(id: string, on: boolean): Promise<Project>
     /** The commands the project's agents may also run in Ask first; refused with a sentence when one is not a single plain command. */
     setMergePolicy(id: string, paths: string[], maxLines: number): Promise<Project>
@@ -1459,6 +1471,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
@@ -1532,6 +1545,7 @@ export interface PerkosApi {
   logs: {
     query(filter?: LogQuery): Promise<LogPage>
     queryAll(filter?: LogQuery, computers?: 'all' | string[]): Promise<LogResults>
+    export(filter?: LogQuery, computers?: 'all' | string[]): Promise<boolean>
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
@@ -1572,6 +1586,7 @@ export interface PerkosApi {
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
+    builderStatus(): Promise<{ cores: number; limit: number; running: number; queued: number }>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
