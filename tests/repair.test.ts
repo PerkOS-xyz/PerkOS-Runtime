@@ -217,6 +217,19 @@ it('applies a carried keep-latest request only on its named computer and once', 
   expect(ctx.oplog.get(`project:${project.id}`, 'coordination', other)?.['carried']).not.toBe(true)
 })
 
+it('does nothing while the owner is due to merge an approved task again, and acts when the tries are spent', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const retry = vi.spyOn(ctx.work, 'repairReview')
+  ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedBy: 'Reviewer', mergeAgain: { tries: 1, at: Date.now() } })
+  stuck(ctx, task.id, 'Waiting for you: default branch changed during checks', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  ctx.projects.record(task.id, { mergeAgain: { tries: 4, at: Date.now() } })
+  await ctx.repair.pass()
+  expect(retry).toHaveBeenCalledTimes(1)
+})
+
 it('knows a way out of every notice the code writes', () => {
   const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
   const gates = [...sources[1]!.matchAll(/wait\('([^']+)'\)/g)].map(match => `Waiting for you: ${match[1]}`)
@@ -227,6 +240,7 @@ it('knows a way out of every notice the code writes', () => {
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
     'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', 'Waiting for you: fetch: fatal: unable to access',
+    'Merge checks keep failing in tests this task did not change: tests/a.test.ts',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
   ]

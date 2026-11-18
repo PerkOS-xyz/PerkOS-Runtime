@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { commitSecretDetails, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { commitSecretDetails, mergeAgainTries, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -60,7 +60,7 @@ export function reviewCardLine(mode: Project['review'], task: Task, pending?: Ta
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
-  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
+  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task))
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
   const limit = task.reviewRoundLimit ?? 3
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
@@ -185,7 +185,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   const failed = checks.filter(line => line.status !== 'passed').length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
-    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair)
+    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task))
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
     : 'Waiting for its review.'
   return {
