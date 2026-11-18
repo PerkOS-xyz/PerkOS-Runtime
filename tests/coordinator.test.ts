@@ -42,6 +42,32 @@ afterEach(async () => {
 let answers: Record<string, (prompt: string) => string>
 const asked: Array<{ agent: string; prompt: string }> = []
 
+it('only lets the person at the window enable updates through a question', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  for (const by of [{ kind: 'coordinator', name: 'program' }, { kind: 'person', device: 'phone' }, { kind: 'agent', agentId: 'agent' }] as const) {
+    expect(() => ctx.coordinator.act(project.id, id, by)).toThrow(/own window/)
+  }
+  expect(keep).not.toHaveBeenCalled()
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).toHaveBeenCalledWith(true)
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+  keep.mockRestore()
+})
+
+it('carries a window request to the named computer', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'other' })
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).not.toHaveBeenCalled()
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carry: true, ok: true })
+  keep.mockRestore()
+})
+
 const fake: BotRuntime = {
   id: 'fake',
   status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),

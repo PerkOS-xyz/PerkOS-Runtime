@@ -122,6 +122,23 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
 }
 
 describe('idle source updates', () => {
+  it.each(['not on main', 'uncommitted changes'] as const)('publishes and journals %s only once, then clears it', async reason => {
+    const f = await policySetup('target-commit')
+    const run = f.run.getMockImplementation()!
+    let blocked = true
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (blocked && command === 'git' && args[0] === 'branch') return reason === 'not on main' ? 'feature' : 'main'
+      if (blocked && command === 'git' && args[0] === 'status') return ' M source'
+      return run(cwd, command, args)
+    })
+    await f.updater.check(true, true)
+    await f.updater.check(true, true)
+    expect(f.updater.status.updateBlocked).toBe(reason)
+    expect(f.log.mock.calls.filter(([event]) => event === 'update.blocked')).toEqual([['update.blocked', { reason }]])
+    blocked = false
+    await f.updater.check(true, true)
+    expect(f.updater.status.updateBlocked).toBeUndefined()
+  })
   it('holds automatic checks after relaunch, with a bypass for a person requesting an update', async () => {
     const f = await policySetup('old', true)
     expect(await f.updater.beforeWork()).toBe(false)

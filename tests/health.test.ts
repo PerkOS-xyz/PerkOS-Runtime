@@ -54,6 +54,33 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('watches a silent computer across versions and settles after five minutes answering', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx)
+  const now = Date.now()
+  const node = { id: 'other', name: 'Studio', url: '', state: 'offline' as 'offline' | 'online', linkedAt: 0, lastSeenAt: now - 600_000, queued: [], version: 'first' }
+  vi.spyOn(ctx.nodes, 'list').mockImplementation(() => [{ ...node }])
+  for (const task of tasks) {
+    ctx.projects.record(task.id, { status: 'In progress' })
+    ctx.projects.updateTask(task.id, { ownerNode: 'other' })
+  }
+  vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: [], latest: null })
+  await ctx.health.watchComputers(now)
+  const first = questions(ctx, made.id)[0]!.id
+  expect(questions(ctx, made.id)[0]!.text).toContain(tasks[0]!.code)
+  node.version = 'second'
+  await ctx.health.watchComputers(now + 60_000)
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  node.state = 'online'
+  await ctx.health.watchComputers(now + 120_000)
+  await ctx.health.watchComputers(now + 420_000)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  node.state = 'offline'
+  await ctx.health.watchComputers(now + 480_000)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
+})
+
 it('treats the same failure with other numbers or ids as one cause', () => {
   expect(causeOf('Diff too large: 31200 chars in 4f60a52')).toBe(causeOf('Diff too large: 30010 chars in cbd8283'))
 })
