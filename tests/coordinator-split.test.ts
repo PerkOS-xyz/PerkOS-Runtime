@@ -60,17 +60,23 @@ function board(ctx: Context) {
 }
 
 
-it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('drops a PR part (%s) and continues with the note when only one part remains', async prompt => {
+it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('keeps a split part while removing its Git instruction (%s)', async prompt => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
-    { name: 'Publish work', prompt, acceptance: 'PR opened' },
+    { name: 'Handle PR #312', prompt: 'Fix the regression introduced in PR #312. ' + prompt, acceptance: 'Tests pass. PR opened.' },
   ], note: 'Fix the test first.' }))
   const back = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
   expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(true)
-  expect(ctx.projects.board(project.id)).toHaveLength(1)
-  expect(ctx.projects.task(task.id)).toMatchObject({ name: task.name, prompt: task.prompt })
+  expect(ctx.projects.board(project.id)).toHaveLength(2)
+  expect(ctx.projects.task(task.id)).toMatchObject({ name: 'Fix test', prompt: 'Edit the failing test' })
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Handle PR #312')).toMatchObject({
+    prompt: 'Fix the regression introduced in PR #312.', acceptance: 'Tests pass.', parents: [task.id],
+  })
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringContaining('removed the app-managed Git instruction “' + prompt + '”'),
+  }))
   expect(back.mock.calls[0]![1]).toContain('Fix the test.')
   expect(consult.mock.calls[0]![0]).toContain('If the task requires any of those Git steps, choose "rewrite" and remove that requirement.')
 })
@@ -113,10 +119,10 @@ it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 
   expect(reviewPrompt(evidence, evidence.diff)).toContain(`Part of: ${task.name}. The whole task was: ${task.prompt}`)
 })
 
-it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git commit', 'gh pr create', 'gh pr edit'])('recognizes git work in %s', text => {
+it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git commit', 'gh pr create', 'gh pr edit', 'Open a PR.', 'Done means: the change is in a pull request', 'commit the change', 'Create a branch.'])('recognizes git work in %s', text => {
   expect(beyondAnAgent(text).some(problem => problem.what === 'git commands')).toBe(true)
 })
 
-it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences'])('allows ordinary work in %s', text => {
+it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences', 'Fix the regression introduced in PR #312.', 'Commit the changes to the settings store', 'Create the pull request with the task title', 'Explain the commit that added X', 'Show the pull request title'])('allows ordinary work in %s', text => {
   expect(beyondAnAgent(text)).toEqual([])
 })

@@ -496,6 +496,8 @@ export interface ProjectPlan {
   projectId: string
   state: PlanState
   tasks: PlanTask[]
+  /** Changes Sparky made when reading the draft. */
+  notes?: string[]
   /** The computer whose Sparky drafted it. */
   byName: string
   createdAt: number

@@ -1,4 +1,4 @@
-import { APP_OWNS_GIT } from '../../shared/auto-run-check'
+import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
@@ -1222,13 +1222,13 @@ export class Work extends Service {
 
         } else if (record.finishedAt !== undefined && (
           (record.state === 'failed' && record.note === GIT_ONLY_REVIEW) ||
-          (record.state === 'sent back' && withoutPublicationRequests(record.note) === '')
+          (record.state === 'sent back' && withoutPublicationRequests(record.note, task) === '')
         )) {
           // Spend an attempt on the same work without advancing the builder's round.
           const exhausted = (task.reviewRetry?.attempts ?? 0) >= MAX_REVIEW_ATTEMPTS
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: exhausted ? REVIEW_ATTEMPTS_EXHAUSTED : null })
         } else if (record.state === 'sent back' && record.finishedAt !== undefined) {
-          const note = withoutPublicationRequests(record.note)
+          const note = withoutPublicationRequests(record.note, task)
           const rounds = (task.reviewRounds ?? 0) + 1
           this.ctx.projects.record(task.id, { reviewRounds: rounds, reviewAttempt: null })
           const coordinator = this.ctx.get('coordinator')
@@ -1485,7 +1485,7 @@ export class Work extends Service {
         verdict = readVerdict(followUp)
       }
       if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
-      const note = verdict.kind === 'send back' ? withoutPublicationRequests(verdict.note) : verdict.note
+      const note = verdict.kind === 'send back' ? withoutPublicationRequests(verdict.note, this.ctx.projects.task(record.taskId)) : verdict.note
       if (note === '') {
         this.ctx.projects.recordReview(record, { state: 'failed', note: GIT_ONLY_REVIEW, finishedAt: Date.now() }, REVIEWER)
         return
@@ -2059,22 +2059,39 @@ const CHECK_PROOF_INSTRUCTIONS = 'The proof is the app’s own run of the checks
 
 const GIT_ONLY_REVIEW = 'Review verdict ignored because it only requested app-managed Git steps.'
 
-const gitArtifact = /(?:(?:a|an|the|your|git)\s+)?(?:pull requests?|PRs?|commits?|(?:task )?branch)/.source
+const gitArtifact = /(?:(?:a|an|the|your|git)\s+)?(?:pull requests?|PRs?|commits?|push(?:es)?|(?:task )?branch)/.source
+const gitOutcome = /(?:opened|created|made|provided|found|present|submitted|pushed|visible|available|exists?|recorded)/.source
 const publicationReasons = [
-  /(?:commit|push)\s+(?:(?:the|your)\s+)?(?:changes?|work|code|branch)/.source,
-  /(?:the\s+)?(?:changes?|work|code)\s+(?:is|are|was|were|has|have)\s+not\s+(?:been\s+)?(?:committed|pushed|in\s+(?:a|the)\s+(?:pull request|PR))/.source,
+  /(?:commit|push)(?:\s+(?:(?:the|your)\s+)?(?:changes?|work|code|branch))?/.source,
+  /(?:(?:the|your)\s+)?(?:changes?|work|code)\s+(?:(?:is|are|was|were|has|have)\s+not|(?:is|are|was|were|has|have)n['’]t)\s+(?:yet\s+)?(?:been\s+)?(?:committed|pushed|in\s+(?:a|the)\s+(?:pull request|PR))/.source,
   '(?:open|create|push|provide|add|make)\\s+' + gitArtifact,
-  '(?:no|missing)\\s+' + gitArtifact + '(?:\\s+(?:was|has been|is)\\s+(?:opened|created|made|provided|found|present|pushed))?',
-  gitArtifact + '\\s+(?:(?:is|was)\\s+missing|(?:is|was|has)\\s+not\\s+(?:been\\s+)?(?:opened|created|made|provided|found|present|pushed))',
+  '(?:(?:there (?:is|are|was|were)|I (?:see|found|could not find|cannot find|can[’\\x27]t find))\\s+)?(?:no|missing)\\s+' + gitArtifact + '(?:\\s+(?:(?:was|has been|is)\\s+)?' + gitOutcome + ')?',
+  '(?:there (?:is not|isn[’\\x27]t|was not)|I (?:could not|cannot|can[’\\x27]t|don[’\\x27]t) (?:see|find))\\s+(?:any\\s+)?' + gitArtifact,
+  '(?:you (?:have not|haven[’\\x27]t|did not|didn[’\\x27]t)\\s+(?:yet\\s+)?)' + gitOutcome + '\\s+' + gitArtifact,
+  gitArtifact + '\\s+(?:(?:is|was)\\s+(?:still\\s+)?missing|(?:(?:does|do|is|was|has)\\s+not|(?:does|do|is|was|has)n[’\\x27]t)\\s+(?:yet\\s+)?(?:been\\s+)?' + gitOutcome + ')',
 ].join('|')
 const publicationRequest = new RegExp('^(?:(?:please|must|need to|you need to)\\s+)?(?:' + publicationReasons +
-  ')(?:\\s+(?:yet|first|before (?:approval|review|merging)))?$', 'i')
+  ')(?:\\s+(?:yet|first|before (?:approval|review|merging)|on (?:the remote|GitHub)))?$', 'i')
+const incomplete = /^(?:(?:so|therefore|as a result)[, ]+)?(?:(?:the (?:task|work|change)|this|it) (?:is (?:not (?:done|complete|finished|ready(?: for review)?)|(?:still )?incomplete)|(?:isn['’]t|cannot be|can['’]t be) (?:done|complete|finished|approved|reviewed))|I (?:cannot|can['’]t) (?:approve|review)(?: (?:it|this|the task))?(?: yet)?)$/i
 
 /** Remove clear publication requests while keeping any separate findings. */
-function withoutPublicationRequests(note: string): string {
+function withoutPublicationRequests(note: string, task: Task | undefined): string {
+  const work = task === undefined ? undefined : stripGitInstructions({ ...task, acceptance: task.acceptance ?? '' }, [])
+  const branchFeature = work !== undefined && /\bbranch(?:es|ing)?\b/i.test([task?.name, work.prompt, work.acceptance].join('\n'))
   const clauses = note.split(/(?<=[.!?;])\s+|\n+|\s+and\s+/i).map(clause => clause.trim()).filter(Boolean)
-  const remaining = clauses.filter(clause => !publicationRequest.test(clause
-    .replace(/[*_\x60]/g, '').replace(/^(?:[-•]|\d+[.)])\s+/, '').replace(/[,.!?;]+$/, '')))
+  const normalize = (clause: string): string => clause.replace(/[*_\x60]/g, '').replace(/^(?:[-•]|\d+[.)])\s+/, '').replace(/[,.!?;]+$/, '')
+  const remaining = clauses.filter(clause => {
+    const text = normalize(clause)
+    const consequence = /,?\s+(?=so\b|therefore\b)/i.exec(text)
+    const cause = /\s+because\s+/i.exec(text)
+    const reason = consequence !== null && incomplete.test(text.slice(consequence.index + consequence[0].length))
+      ? text.slice(0, consequence.index)
+      : cause !== null && incomplete.test(text.slice(0, cause.index))
+        ? text.slice(cause.index + cause[0].length)
+        : text
+    return !publicationRequest.test(reason) || (branchFeature && /\bbranch\b/i.test(reason))
+  })
+  if (remaining.length < clauses.length && remaining.every(clause => incomplete.test(normalize(clause)))) return ''
   return remaining.length === clauses.length ? note : remaining.join('\n')
 }
 

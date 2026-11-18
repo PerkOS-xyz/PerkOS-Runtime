@@ -19,7 +19,7 @@ import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, Ros
 import { settledBy } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
-import { APP_OWNS_GIT, beyondAnAgent } from '../../shared/auto-run-check'
+import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
@@ -417,15 +417,9 @@ export class Coordinator extends Service {
     if (decision.action === 'split') {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
-      const parts = decision.tasks.filter(each => {
-        const text = `${each.name}\n${each.prompt}`
-        return !beyondAnAgent(text).some(problem => problem.what === 'git commands')
-      })
-      if (parts.length < 2) {
-        back(`${note}\n\nSparky continues the task: ${decision.note}`)
-        return true
-      }
-      const [first, ...rest] = parts as [typeof decision.tasks[number], ...typeof decision.tasks]
+      const removals: string[] = []
+      const [first, ...rest] = decision.tasks.map(each => stripGitInstructions(each, removals)) as [typeof decision.tasks[number], ...typeof decision.tasks]
+      const splitNote = [decision.note, ...removals].join(' ')
       // What waited for the whole task waits for its last part too.
       const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
       let previous = task.id
@@ -441,8 +435,8 @@ export class Coordinator extends Service {
       this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
       // A smaller task is a new start for the reviewer.
       this.ctx.projects.record(task.id, { reviewRounds: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
-      told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${decision.note}`)
-      this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: decision.note, data: { into: codes, keeps: first.name } })
+      told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${splitNote}`)
+      this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
       back(`${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.`)
       return true
     }
