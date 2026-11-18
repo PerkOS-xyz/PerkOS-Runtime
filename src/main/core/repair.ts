@@ -73,7 +73,7 @@ const EVENT: Record<RepairKind, string> = {
   'send back': 'repair.sent_back',
 }
 
-/** @returns a short, stable id for one appearance of a cause on one task in one version. */
+/** @returns a short, stable id for one appearance of a cause on one task. */
 export function repairSignature(...parts: string[]): string {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
 }
@@ -107,7 +107,7 @@ export class Repair extends Service {
   reviewAgain(task: Task, by?: Initiator): boolean {
     if (!this.ctx.projects.owns(task)) return false
     const version = this.version()
-    const current = task.repair?.version === version ? task.repair : this.fresh(version)
+    const current = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
     // The person's own ask is a new start: a task stopped after three rounds is read again.
     const started = this.ctx.work.repairReview(task.id, { ...current, note: ASKED_AGAIN }, true)
     if (started) this.ctx.get('log')?.write('info', 'review.asked_again', { projectId: task.projectId, taskId: task.id, taskCode: task.code, by })
@@ -121,12 +121,12 @@ export class Repair extends Service {
       // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
       this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
+      this.carryRequests(project, self)
       if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
       const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
-      this.carryRequests(project, self)
       for (const task of board) {
         if (task.ownerNode !== self) continue
         if (project.review === 'reviewer' && task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
@@ -136,6 +136,7 @@ export class Repair extends Service {
   }
 
   private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
+    if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
     if (notice === undefined || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const since = Date.parse(noticeAt.get(task.id) ?? '')
@@ -143,10 +144,15 @@ export class Repair extends Service {
     const exit = reviewExit(notice)
     if (exit.kind === 'none') return
     const version = this.version()
-    const repair = task.repair?.version === version ? task.repair : this.fresh(version)
+    const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
     // One action per time the notice appeared: the same cause coming back later is a new one to act on.
-    const signature = repairSignature(task.id, exit.kind, exit.reason, version, new Date(since).toISOString())
+    const signature = repairSignature(task.id, exit.kind, exit.reason, new Date(since).toISOString())
     if (repair.done.includes(signature)) return
+    // Recognize questions recorded before signatures stopped including the app version.
+    if (task.repair !== undefined && repair.done.includes(repairSignature(task.id, exit.kind, exit.reason, task.repair.version, new Date(since).toISOString()))) {
+      this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature] } })
+      return
+    }
     // The review pass already looks for a reviewer every time; the person hears about it after a long wait.
     if (waitingForReviewer(notice)) {
       if (now - since < NO_REVIEWER_MS) return
@@ -229,9 +235,9 @@ export class Repair extends Service {
       const since = Date.parse(noticeAt.get(parent.id) ?? '')
       if (!Number.isFinite(since) || now - since < PARENT_STUCK_MS) continue
       const version = this.version()
-      const repair = task.repair?.version === version ? task.repair : this.fresh(version)
-      const signature = repairSignature(task.id, 'drop-wait', parent.id, version)
-      if (repair.done.includes(signature)) continue
+      const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+      const signature = repairSignature(task.id, 'drop-wait', parent.id)
+      if (repair.done.includes(signature) || (task.repair !== undefined && repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id, task.repair.version)))) continue
       this.askPerson(task, repair, signature, `Waits for ${label(parent)}, stuck in Review for ${hours(now - since)}`, { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id }, `${parent.reviewNotice}\n\nDrop the wait so it can start?`)
     }
   }
@@ -241,7 +247,15 @@ export class Repair extends Service {
     const scope = projectScope(project.id)
     for (const message of this.ctx.oplog.list(scope, MESSAGE)) {
       const fields = message.fields
-      if (fields['carry'] !== true || fields['carried'] === true || typeof fields['taskId'] !== 'string') continue
+      if (fields['carry'] !== true || fields['carried'] === true) continue
+      const action = fields['action'] as { kind?: string; nodeId?: string } | undefined
+      if (action?.kind === 'keep-latest' && action.nodeId === self) {
+        this.ctx.nodes.keepLatest(true)
+        this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
+        continue
+      }
+      if (typeof fields['taskId'] !== 'string') continue
+      if (project.selfRepair === false) continue
       const task = this.ctx.projects.task(fields['taskId'])
       if (task === undefined || task.ownerNode !== self) continue
       this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
@@ -273,8 +287,8 @@ export class Repair extends Service {
     return this.ctx.nodes.self().version ?? 'unknown'
   }
 
-  private fresh(version: string): TaskRepair {
-    return { version, count: 0, done: [], times: [], note: '' }
+  private fresh(version: string, earlier?: TaskRepair): TaskRepair {
+    return { version, count: 0, done: earlier?.done ?? [], times: earlier?.times ?? [], note: '' }
   }
 }
 

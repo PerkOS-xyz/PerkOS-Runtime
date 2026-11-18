@@ -192,6 +192,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     health: {
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),
+      setWatchdog: enabled => call('health.setWatchdog', enabled),
     },
     remote: {
       status: () => call('remote.status'),

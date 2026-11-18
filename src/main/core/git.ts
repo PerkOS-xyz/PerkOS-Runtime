@@ -14,6 +14,7 @@ import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVe
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
+import { projectEnvironment } from './project-env'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -34,8 +35,8 @@ function run(binary: string, args: readonly string[], cwd: string, timeoutMs = L
       signal,
       timeout: timeoutMs,
       maxBuffer,
-      // Never stop to ask for a password in a terminal nobody sees.
-      env: { ...(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
+      // Never stop to ask for a password in a terminal nobody sees. Nothing git or gh starts sees the app's build mode.
+      env: { ...projectEnvironment(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
       const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })

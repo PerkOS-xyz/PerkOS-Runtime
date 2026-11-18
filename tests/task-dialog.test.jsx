@@ -133,3 +133,39 @@ it.each(['99', '60'])('rejects an unknown or other-project number on a new task:
   expect(create).not.toHaveBeenCalled()
   expect(onClose).not.toHaveBeenCalled()
 })
+
+const reviewTask = { ...board[0], status: 'Review', result: 'Work done' }
+const attempt = { id: 'r1', round: 1, agentName: 'Reviewer', nodeName: 'Here', state: 'failed', createdAt: 1, note: 'Review stopped.' }
+const reviewAgainButton = node => [...node.querySelectorAll('button')].find(button => button.textContent === 'Review again')
+
+it('asks for another review when the attached attempt has ended', async () => {
+  const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
+  const reviewAgain = vi.fn(async () => {})
+  window.perkos.tasks.reviewAgain = reviewAgain
+  const button = reviewAgainButton(node)
+  expect(button).toBeDefined()
+  await act(async () => button.click())
+  expect(reviewAgain).toHaveBeenCalledWith(reviewTask.id)
+})
+
+it('hides Review again while a review is running', async () => {
+  const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [{ ...attempt, state: 'reviewing' }] })
+  expect(reviewAgainButton(node)).toBeUndefined()
+})
+
+it('shows Review again when five minutes pass with no queued review', async () => {
+  vi.useFakeTimers()
+  try {
+    const { node } = await mount({ ...reviewTask, statusAt: Date.now() - 299_999 })
+    expect(reviewAgainButton(node)).toBeUndefined()
+    await act(async () => vi.advanceTimersByTime(1))
+    expect(reviewAgainButton(node)).toBeDefined()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('hides Review again when the task is awaiting its merge', async () => {
+  const { node } = await mount({ ...reviewTask, statusAt: Date.now() - 300_000, dispatchState: 'awaiting_merge', pr: 'https://github.com/acme/demo/pull/1' })
+  expect(reviewAgainButton(node)).toBeUndefined()
+})

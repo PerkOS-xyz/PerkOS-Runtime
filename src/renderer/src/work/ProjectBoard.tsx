@@ -70,6 +70,43 @@ export function saveChatHidden(hidden: boolean): void {
   }
 }
 
+function BatchedCards({ rows, batchSize, showAll, renderCard }: {
+  rows: Task[]
+  batchSize: number
+  showAll: boolean
+  renderCard: (task: Task, index: number) => ReactNode
+}) {
+  const [limit, setLimit] = useState(batchSize)
+  const list = useRef<HTMLUListElement>(null)
+  const end = useRef<HTMLLIElement>(null)
+  const hasMore = typeof IntersectionObserver !== 'undefined' && rows.length > limit
+
+  useEffect(() => {
+    const target = end.current
+    if (!hasMore || !target) return
+    let active = true
+    const observer = new IntersectionObserver(entries => {
+      if (!active || !entries.some(entry => entry.isIntersecting)) return
+      active = false
+      observer.disconnect()
+      setLimit(current => current + batchSize)
+    }, { root: list.current, rootMargin: '0px 0px 120px 0px' })
+    observer.observe(target)
+    return () => {
+      active = false
+      observer.disconnect()
+    }
+  }, [batchSize, hasMore, limit])
+
+  return <>
+    <ul className="board-cards" ref={list}>
+      {(hasMore ? rows.slice(0, limit) : rows).map(renderCard)}
+      {hasMore && <li ref={end} aria-hidden="true" data-static="true" style={{ flex: '0 0 1px' }} />}
+    </ul>
+    {showAll && hasMore && <button type="button" className="board-add" onClick={() => setLimit(Infinity)}>Show all {rows.length}</button>}
+  </>
+}
+
 /**
  * A project's board: one column per status, as in PerkOS Cloud. Drag a card to
  * move it, or open it to change anything, its column included. Agents work
@@ -133,7 +170,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
       setApprovalBusy(previous => ({ ...previous, [task.id]: false }))
     }
   }, [])
-  const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const openTask = useCallback((task: Task) => setDialog({ task }), [])
   const runs = new Map(work.map(run => [run.taskId, run]))
@@ -428,8 +464,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                 const count = counts.get(kind)
                 return count ? [`${count} ${kind === 'attention' ? 'needs you' : kind}`] : []
               }).join(' · ')
-              const doneKey = `${project.id}:${shown}`
-              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, allDone === doneKey ? undefined : 10) : column
+              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt) : column
               return (
                 <section
                   key={status}
@@ -448,8 +483,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
-                  <ul className="board-cards">
-                    {rows.map((task, index) => (
+                  <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
+                    renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork}
                         run={suppliedRun(task.id)}
@@ -457,9 +492,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
                         approve={approve} openTask={openTask}
                       />
-                    ))}
-                  </ul>
-                  {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
+                    )} />
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
               )
