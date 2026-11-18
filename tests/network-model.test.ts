@@ -12,7 +12,7 @@ const runtime = (system: string, extra: Partial<RuntimeStatus> = {}): RuntimeSta
 const node = (id: string, name: string, extra: Partial<NodeView> = {}): NodeView => ({ id, name, url: `http://${id}:3170`, state: 'online', linkedAt: 0, queued: [], ...extra })
 const idle: AgentActivity = { loads: [], work: [], live: new Set() }
 const local = { id: 'here', name: 'MacBook Pro', bots: [bot('l1')], runtimes: [runtime('macOS')], activity: idle }
-const project = (nodeId?: string): Project => ({ id: `p-${Math.random()}`, orgId: 'o', name: 'p', goal: '', ...(nodeId === undefined ? {} : { merger: { nodeId, agentId: 'a', name: 'a' } }) })
+const project = (nodeId?: string): Project => ({ id: `p-${Math.random()}`, orgId: 'o', name: 'p', goal: '', createdAt: 0, updatedAt: 0, ...(nodeId === undefined ? {} : { merger: { nodeId, agentId: 'a', name: 'a' } }) })
 const build = (extra: Partial<Parameters<typeof networkModel>[0]> = {}) => networkModel({ local, nodes: [], teams: {}, activity: {}, projects: [], slots: {}, ...extra })
 
 describe('networkModel', () => {

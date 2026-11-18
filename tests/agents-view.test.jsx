@@ -117,6 +117,8 @@ it('uses the same status line in both views for the same agent activity', async 
   expect(expected).toBe('Reviewing Fix the board')
   await render('agents')
   expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
+  // The list's cards; the map shows the same text in its own tests.
+  localStorage.setItem('perkos.nodes.mode', 'list')
   await render('nodes')
   expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
 })

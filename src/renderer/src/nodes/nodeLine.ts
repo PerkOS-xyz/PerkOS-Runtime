@@ -1,5 +1,23 @@
-import type { NodeView } from '../../../shared/contract'
-import { ago } from './useNodes'
+import type { Bot, NodeView, RuntimeStatus } from '../../../shared/contract'
+
+/** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
+export interface NodeTeam {
+  bots: Bot[]
+  runtimes: RuntimeStatus[]
+}
+
+/**
+ * @param at - when something last happened.
+ * @returns how long ago, in a few words.
+ */
+export function ago(at: number | undefined): string {
+  if (at === undefined) return 'not yet'
+  const minutes = Math.round((Date.now() - at) / 60000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes} min ago`
+  const hours = Math.round(minutes / 60)
+  return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
+}
 
 /** What a linked computer is doing, in one line. */
 export function nodeLine(node: NodeView): string {
