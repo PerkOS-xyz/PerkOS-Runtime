@@ -87,6 +87,7 @@ const named = (task: Pick<Task, 'code' | 'name'>): string => task.code ?? task.n
  */
 export function settledBy(message: Asked, find: (taskId: string) => Known | undefined): string | undefined {
   if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId === undefined) return undefined
+  if (message.action?.kind === 'accept-rule') return undefined
   const task = find(message.taskId)
   if (task === undefined) return 'The task was deleted.'
   if (task.status === 'Done') return `${named(task)} is done.`

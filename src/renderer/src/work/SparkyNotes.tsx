@@ -62,7 +62,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
         {decisions}
         {message.action !== undefined && <button type="button" className="sparky-note-primary" disabled={busy} onClick={() => run(() => window.perkos.coordination.act(projectId, message.id))}>{message.action.label}</button>}
         {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>Open</button>}
-        <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label="Done" title="Done: I dealt with it" onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
+        <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done'} title={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done: I dealt with it'} onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
       </div>
     </li>
   )

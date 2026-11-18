@@ -89,7 +89,7 @@ export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
   sparky: 'Sparky, who coordinates the project,',
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
   const { project, business, task } = input
   const notes = (task.notes ?? []).filter(note => note.state === 'queued').map(note => ({
     name: 'Notes from the person while you worked',
@@ -106,15 +106,16 @@ export function workContext(input: { project: Project; business: string; task: T
     task.acceptance === undefined || task.acceptance.trim() === '' ? '' : `Done when: ${task.acceptance}`,
     task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
+    input.rules ?? '',
     input.knowledge ?? '',
     input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
       : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].map((text, i) => ({
-    name: i === 7 ? 'Knowledge' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
-    priority: i === 7 ? 4 : i === 6 ? 2 : i < 2 ? 3 : 1,
-    required: i >= 2 && i !== 6 && i !== 7,
+    name: i === 8 ? 'Knowledge' : i === 7 ? 'Project rules' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
+    priority: i === 8 ? 4 : i === 7 ? 2 : i === 6 ? 2 : i < 2 ? 3 : 1,
+    required: i >= 2 && i !== 6 && i !== 7 && i !== 8,
     text,
   })).filter(part => part.text !== ''))
 }
@@ -603,6 +604,7 @@ export class Work extends Service {
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
+      this.ctx.get('coordinator')?.proposeRule(task)
       this.ctx.projects.recordApproval(task, by)
       return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
     }
@@ -617,6 +619,7 @@ export class Work extends Service {
     const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window))
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
+      this.ctx.get('coordinator')?.proposeRule(task)
       return this.ctx.projects.record(taskId, {
         ...await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree),
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
@@ -624,6 +627,7 @@ export class Work extends Service {
       }, by)
     }
     if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
+    this.ctx.get('coordinator')?.proposeRule(task)
     this.ctx.projects.recordApproval(task, by)
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
@@ -917,7 +921,7 @@ export class Work extends Service {
   }
 
   /** A tools-disabled turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, summaryOnly = false, fullDiff?: string, onIdentity?: (identity: import('../../shared/contract').RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: { taskId: string; projectId: string }): Promise<string> {
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
@@ -939,10 +943,12 @@ export class Work extends Service {
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
       const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
+      let sentRules = ''
       if (!summaryOnly) {
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
         if (data !== undefined) {
-          const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string }
+          const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
+          sentRules = evidence.rules ?? ''
           // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
           // already-trimmed diff from the prompt (local reviewers with known windows).
           prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
@@ -956,6 +962,7 @@ export class Work extends Service {
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
       ], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
       prompt = reviewParts[1]!
+      if (!summaryOnly) this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (signal.aborted) throw new Error('Review stopped or timed out.')
         if (chunk.type === 'identity') { this.ctx.bots.observe(agent.id, chunk.identity); onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? chunk.identity) }
@@ -1213,7 +1220,7 @@ export class Work extends Service {
         const window = picked ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
           : 'contextWindow' in candidate.agent ? candidate.agent.contextWindow as number : undefined
         if (!picked && window === undefined) return undefined
-        return { candidate, picked, window, prompt: reviewPrompt(task, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
+        return { candidate, picked, window, prompt: reviewPrompt({ ...task, rules: this.ctx.get('knowledge')?.rules(project.id) }, diff, window, candidate.agent.runtime, journalTrim(this.ctx.get('log'), { agentId: candidate.agent.id, taskId: task.id })) }
       }
       let selected = await resolve(chosen)
       let largest = selected?.window ?? 0
@@ -1286,7 +1293,7 @@ export class Work extends Service {
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
     this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: Date.now(), observedRuntime: { model: 'default model' } }, REVIEWER)
     try {
-      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs)
+      const answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => { run.state.text += text; this.push(false) }, false, record.diff, identity => this.ctx.projects.recordReview(record, { observedRuntime: identity }), record.changedLines, record.deadlineMs, { taskId: record.taskId, projectId: record.projectId })
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       let verdict = readVerdict(answer)
       if (verdict === undefined) {
@@ -1461,7 +1468,7 @@ export class Work extends Service {
       throw error
     }
     // The person's own send back is a new start: the reviewer gets its three rounds again.
-    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 200) } })
     this.start(taskId, from)
@@ -1614,7 +1621,7 @@ export class Work extends Service {
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
       const shots = folder !== undefined && await hasShotScript(folder)
       const promptTask = this.ctx.projects.task(taskId) ?? task
-      const context = workContext({ project, business, task: promptTask, agent, knowledge, shots, ...(folder === undefined ? {} : { folder }) })
+      const context = workContext({ project, business, task: promptTask, agent, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
@@ -1735,7 +1742,7 @@ export class Work extends Service {
       : agent.instructions
     const separator = context === undefined ? '' : '\n\n'
     const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? promptContext(prompt))], await modelWindow(picked.runtime, picked.model), texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), journalTrim(this.ctx.get('log'), { agentId: agent.id, taskId: workspace?.taskId }))
-    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && context?.[i - 1]?.name === 'Knowledge').join(separator), { agentId: agent.id, taskId: taskId ?? workspace?.taskId })
+    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && ['Knowledge', 'Project rules'].includes(context?.[i - 1]?.name ?? '')).join(separator), { agentId: agent.id, taskId: taskId ?? workspace?.taskId })
     prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
@@ -1850,10 +1857,10 @@ export const ASKS_THE_PERSON = 'The reviewer asks you to look:'
 export const A_LOOK_IS_THE_PERSONS = 'The builder cannot open the app or take screenshots. If the change is right and only a look at the running app is missing, do not send back: say what to look at and end with VERDICT: ask the person.'
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
-export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
+export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] | string; rules?: string }, diff: string, contextWindow?: number, runtime?: string, trimmed?: (data: ContextTrim) => void): string {
   const budget = diffBudget(contextWindow)
   const evidence = {
-    name: task.name, prompt: task.prompt, acceptance: task.acceptance,
+    name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     result: task.result?.slice(0, 12_000),
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image }) => ({ status, label, command, note, at, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
