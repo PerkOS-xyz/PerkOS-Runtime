@@ -418,8 +418,13 @@ export class Coordinator extends Service {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
       const removals: string[] = []
-      const [first, ...rest] = decision.tasks.map(each => stripGitInstructions(each, removals)) as [typeof decision.tasks[number], ...typeof decision.tasks]
+      const [first, ...rest] = decision.tasks.map(each => stripGitInstructions(each, removals))
+      if (first === undefined || rest.length === 0) return false
       const splitNote = [decision.note, ...removals].join(' ')
+      if ([first, ...rest].some(each => each.prompt === '')) {
+        told([`Sparky kept ${task.name} together because a proposed part had an empty prompt.`, ...removals].join(' '))
+        return false
+      }
       // What waited for the whole task waits for its last part too.
       const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
       let previous = task.id

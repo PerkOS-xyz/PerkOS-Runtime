@@ -93,6 +93,18 @@ describe('reading Sparky\'s draft', () => {
     ])
   })
 
+  it.each([
+    ["Fix the login bug and open a pull request.", "Fix the login bug.", "open a pull request."],
+    ["Update the parser and commit the change.", "Update the parser.", "commit the change."],
+    ["Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed", "Done means: npm run typecheck and the whole test suite pass, and the result says what changed", "the change is committed on the task's branch"],
+  ])('keeps the other work in a draft clause (%s)', (prompt, kept, removed) => {
+    const notes: string[] = []
+    const tasks = readDraft(JSON.stringify({ tasks: [{ name: 'Make the change', prompt }] }), roster, 'laptop', notes)
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]?.prompt).toBe(kept)
+    expect(notes).toEqual([expect.stringContaining('“' + removed + '”')])
+  })
+
   it('cleans draft file lists and finds files shared by distinct tasks', () => {
     const tasks = readDraft(JSON.stringify({ tasks: [
       { key: 'a', name: 'First', files: [' src/shared.ts ', 'src/shared.ts', '', 42, 'src/first.ts'] },

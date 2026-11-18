@@ -42,27 +42,28 @@ const gitImperative = new RegExp('^(?:(?:please|then|you must|you should|you nee
 const completionPrefix = /^(?:(?:done (?:means|when)|acceptance(?: criteria)?)\s*:?\s*|(?:the task is )?done (?:once|after)\s+)/i
 const gitPublication = /^(?:(?:the|your|this)\s+)?(?:changes?|work|code)\s+(?:(?:is|are|has been|have been)\s+)?(?:in\s+(?:a|the)\s+(?:pull request|PR)|committed(?:\s+(?:on|to)\s+(?:the|your|this)\s+(?:task'?s?\s+)?branch)?|pushed(?:\s+to\s+(?:the\s+)?(?:remote|origin))?)$/i
 const gitOutcome = /^(?:(?:a|the)\s+)?(?:pull request|PR|(?:task )?branch|commit)\s+(?:(?:is|has been)\s+)?(?:opened|created|submitted|made|pushed)$/i
-const gitActions = /,?\s+and\s+|,\s+then\s+/i
-
-function isGitInstruction(sentence: string): boolean {
-  const text = sentence.trim().replace(/^(?:[-*•]|\d+[.)])\s+/, '').replace(/[.!?]+$/, '')
-  const instruction = text.replace(completionPrefix, '')
-  if (text !== instruction && /^in (?:a|the) (?:pull request|PR)$/i.test(instruction)) return true
-  return instruction.split(gitActions).every(action => gitImperative.test(action) || gitPublication.test(action) || gitOutcome.test(action))
-}
+const gitClauseSeparator = /(,?\s+and(?:\s+then)?\s+|(?<!\bfinally),\s+(?:then\s+)?)/i
 
 /** Preserve the implementation or check when it shares a sentence with a Git step. */
 function gitInstruction(sentence: string): { kept: string; removed: string } | undefined {
-  if (isGitInstruction(sentence)) return { kept: '', removed: sentence }
-  const separator = /,\s*then\s+|(?<=\b(?:tests|checks) pass)(?:,\s*|\s+and\s+)/gi
-  for (const match of sentence.matchAll(separator)) {
-    const before = sentence.slice(0, match.index)
-    const after = match.index + match[0].length
-    const tail = sentence.slice(after)
-    if (isGitInstruction(tail)) return { kept: before + (sentence.match(/[.!?]+$/)?.[0] ?? ''), removed: tail }
-    if (isGitInstruction(before)) return { kept: (sentence.match(/^\s*/)?.[0] ?? '') + tail, removed: before }
+  const [, leading = '', body = '', punctuation = ''] = sentence.match(/^(\s*(?:(?:[-*•]|\d+[.)])\s+)?)(.*?)([.!?]*)$/s) ?? []
+  const prefix = body.match(completionPrefix)?.[0] ?? ''
+  const pieces = body.slice(prefix.length).split(gitClauseSeparator)
+  const kept: string[] = []
+  const removed: string[] = []
+  for (let index = 0; index < pieces.length; index += 2) {
+    const text = pieces[index]!
+    const instruction = text.trim()
+    if (gitImperative.test(instruction) || gitPublication.test(instruction) || gitOutcome.test(instruction) ||
+        (prefix !== '' && /^in (?:a|the) (?:pull request|PR)$/i.test(instruction))) {
+      removed.push(instruction + (index === pieces.length - 1 ? punctuation : ''))
+    } else {
+      kept.push((kept.length === 0 ? '' : pieces[index - 1]!) + text)
+    }
   }
-  return undefined
+  if (removed.length === 0) return undefined
+  if (kept.length === 0) return { kept: '', removed: sentence }
+  return { kept: leading + prefix + kept.join('') + punctuation, removed: removed.join('; ') }
 }
 
 function taskSentences(text: string): string[] {

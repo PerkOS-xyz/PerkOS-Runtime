@@ -81,6 +81,40 @@ it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull reque
   expect(consult.mock.calls[0]![0]).toContain('If the task requires any of those Git steps, choose "rewrite" and remove that requirement.')
 })
 
+it.each([
+  ["Fix the login bug and open a pull request.", "Fix the login bug.", "open a pull request."],
+  ["Update the parser and commit the change.", "Update the parser.", "commit the change."],
+  ["Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed", "Done means: npm run typecheck and the whole test suite pass, and the result says what changed", "the change is committed on the task's branch"],
+])('keeps the other work in a split clause (%s)', async (prompt, kept, removed) => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First part', prompt: 'Add a regression test', acceptance: 'Tests pass' },
+    { name: 'Second part', prompt, acceptance: 'Tests pass' },
+  ], note: 'Two parts.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Second part')?.prompt).toBe(kept)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringContaining('“' + removed + '”'),
+  }))
+})
+
+it('reports and declines a split that would leave a builder with an empty prompt', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Tests pass' },
+    { name: 'Publish', prompt: 'Open a PR.', acceptance: 'PR opened.' },
+  ], note: 'Two parts.' }))
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(false)
+  expect(ctx.projects.board(project.id)).toHaveLength(1)
+  expect(ctx.projects.task(task.id)?.prompt).toBe(task.prompt)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringMatching(/empty prompt.*Open a PR\./),
+  }))
+})
+
 it('lets rethink rewrite away an app-managed Git requirement while keeping checks', async () => {
   const ctx = await machine(); const { task } = board(ctx)
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
