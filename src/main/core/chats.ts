@@ -616,7 +616,7 @@ export class Chats extends Service {
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: (model, effort) => { if (!this.disposed) this.ctx.bots.observe(botId, { model, ...(effort ? { effort } : bot.effort ? { effortUnavailable: true } : {}) }) },
+        onIdentity: (model, effort) => { if (!this.disposed) this.ctx.bots.observe(botId, { ...resolveRuntimeIdentity({ model: turn.model }, undefined, { model }), ...(effort ? { effort } : bot.effort ? { effortUnavailable: true } : {}) }) },
         onUsage: (route, prompt, output) => {
           if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
         },

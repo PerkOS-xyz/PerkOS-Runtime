@@ -315,7 +315,6 @@ class SubscriptionRuntime implements BotRuntime {
             const help = await runCli(binary, ['--help'], 10_000, this.env()).catch(() => undefined)
             const line = help?.code === 0 ? help.stdout.split('\n').find(line => /--effort\b/.test(line)) : undefined
             this.effortLevels = line ? ['low', 'medium', 'high', 'max'].filter(level => new RegExp('\\b' + level + '\\b').test(line)) : []
-            catalog = ['sonnet', 'opus', 'haiku'].map(slug => ({ slug, displayName: slug, contextWindow: this.vendor.contextWindows?.[slug] ?? 200_000, ...(slug !== 'haiku' && this.effortLevels.length ? { effortLevels: this.effortLevels } : {}) }))
           }
           if (read !== undefined) catalog = await read(binary, this.env())
           if (this.switched !== round || this.stopped) return
@@ -429,7 +428,7 @@ class SubscriptionRuntime implements BotRuntime {
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
     const login = this.loginCommand()
-    return { ...status, ...(this.vendor.id === CLAUDE_CODE.id && this.modelCatalog.length ? { modelCatalog: this.modelCatalog } : {}), ...(installed && this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
+    return { ...status, ...(this.vendor.id === CLAUDE_CODE.id ? { effortLevels: this.effortLevels } : {}), ...(installed && this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
   }
 
   /** What the subscription's card in Settings shows. */
@@ -733,7 +732,7 @@ class SubscriptionRuntime implements BotRuntime {
       if (cliVersion) yield { type: 'identity', identity: { model: '', cliVersion } }
     }
     await this.catalogReading
-    const effort = modelEffort({ defaultModel: this.cached?.account.defaultModel || this.modelCatalog[0]?.slug || '', modelCatalog: this.modelCatalog }, request.model, request.bot.effort)
+    const effort = modelEffort({ defaultModel: this.cached?.account.defaultModel || this.modelCatalog[0]?.slug || '', modelCatalog: this.modelCatalog, effortLevels: this.effortLevels }, request.model, request.bot.effort)
     if (request.bot.effort) yield { type: 'identity', identity: { model: '', ...(effort ? { effort } : { effortUnavailable: true }) } }
     const system = request.bot.instructions === '' ? `You are ${request.bot.name}, an agent in PerkOS. Answer the person directly.` : request.bot.instructions
     // In a folder, the vendor's own agent works there with its tools; otherwise it only talks, from an empty workspace.

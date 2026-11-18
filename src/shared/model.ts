@@ -18,9 +18,9 @@ export function identityLabel(identity?: RuntimeIdentity): string {
 export function agentModel(bot?: Bot): string { return identityLabel(bot?.observedRuntime) }
 
 /** Resolve requested effort only against the model's advertised levels. */
-export function modelEffort(status: Pick<RuntimeStatus, 'defaultModel' | 'modelCatalog'> | undefined, model: string, requested?: string): string | undefined {
+export function modelEffort(status: Pick<RuntimeStatus, 'defaultModel' | 'modelCatalog' | 'effortLevels'> | undefined, model: string, requested?: string): string | undefined {
   if (!requested) return undefined
-  const levels = status?.modelCatalog?.find(each => each.slug === (model || status.defaultModel))?.effortLevels
+  const levels = status?.modelCatalog?.find(each => each.slug === (model || status.defaultModel))?.effortLevels ?? status?.effortLevels
   if (!levels?.length) return undefined
   if (levels.includes(requested)) return requested
   const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']

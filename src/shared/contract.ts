@@ -784,6 +784,8 @@ export interface RuntimeStatus {
   detail: string
   models: string[]
   cliVersion?: string
+  /** Levels accepted by the installed CLI for explicit and alias model ids. */
+  effortLevels?: string[]
   aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */

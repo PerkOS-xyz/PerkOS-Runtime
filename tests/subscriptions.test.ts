@@ -845,9 +845,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
   try {
     const runtime = ctx.runtimes.get('claude-code')!
     const status = await runtime.status()
-    expect(status.modelCatalog?.find(each => each.slug === 'sonnet')?.effortLevels).toEqual(supported ? ['low', 'medium', 'high'] : undefined)
+    expect(status.effortLevels).toEqual(supported ? ['low', 'medium', 'high'] : [])
+    expect(status.modelCatalog).toBeUndefined()
     const chunks: RuntimeChunk[] = []
-    for await (const chunk of runtime.chat({ bot: { ...bot, effort: 'high' }, model: 'sonnet', signal: new AbortController().signal,
+    for await (const chunk of runtime.chat({ reviewOnly: true, bot: { ...bot, effort: 'high' }, model: 'claude-sonnet-full-id', signal: new AbortController().signal,
       messages: [{ role: 'user', content: 'Hello', at: 0 }] })) chunks.push(chunk)
     const args = readFileSync(join(dir, 'effort-claude.args'), 'utf8')
     expect(args.includes('--effort\nhigh')).toBe(supported)

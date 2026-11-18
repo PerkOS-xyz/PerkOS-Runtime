@@ -53,6 +53,7 @@ class FakeEngine extends Service {
 
   async turn(turn: EngineTurn): Promise<{ outcome: { kind: 'completed' }; tools: ToolView[] }> {
     calls.push(turn)
+    turn.onIdentity?.('echo-reported', 'high')
     const tool: ToolView = { id: 'call-1', name: 'bash', title: '$ node test.js', state: 'running' }
     turn.onTool(tool)
     turn.onApproval({ id: 'ask-1', tool: 'bash', reason: 'Needs the network.', state: 'asking' })
@@ -126,6 +127,7 @@ describe('chats on the agent engine', () => {
     expect(forgotten).toEqual([bot.id])
 
     const events = await turnEvents(bot.id, 'Fix the test')
+    expect(ctx.bots.get(bot.id)?.observedRuntime).toMatchObject({ model: 'echo-reported', modelSource: 'reported', effort: 'high' })
     expect(calls).toHaveLength(1)
     expect(calls[0]?.folder).toBe(folder)
     expect(calls[0]?.text).toBe('Fix the test')

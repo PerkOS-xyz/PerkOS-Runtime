@@ -91,7 +91,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
   const runtime = runtimes.find(item => item.id === draft.runtime)
-  const effortLevels = runtime?.modelCatalog?.find(each => each.slug === (draft.model || runtime.defaultModel))?.effortLevels
+  const effortLevels = runtime?.modelCatalog?.find(each => each.slug === (draft.model || runtime.defaultModel))?.effortLevels ?? runtime?.effortLevels
   const cannotReview = reviewerModelWarning(draft.role, draft.runtime, runtime?.label ?? draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
   const avatar = picked ?? defaultAvatar(draft.role, draft.name)
