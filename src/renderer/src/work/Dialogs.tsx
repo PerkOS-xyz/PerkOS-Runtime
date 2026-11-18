@@ -1,3 +1,4 @@
+import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
@@ -206,7 +207,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: string; working?: boolean; editBlocked?: string }) {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles }: { taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[] }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
@@ -224,17 +225,22 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
       const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
       setVersionIndex(initialIndex)
       const files = value.versions?.[initialIndex]?.files ?? value.files
-      setSelected(previous => files.some(file => file.path === previous) ? previous : files[0]?.path ?? '')
+      setSelected(previous => files.some(file => file.path === previous) ? previous : '')
     }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
   const version = diff?.versions?.[versionIndex]
-  const files = version?.files ?? diff?.files ?? []
+  const resolved = new Set(conflictFiles)
+  const files = (version?.files ?? diff?.files ?? []).toSorted((a, b) => Number(resolved.has(b.path)) - Number(resolved.has(a.path)))
   const file = files.find(each => each.path === selected) ?? files[0]
   // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
   const isCurrent = version === undefined || version.name === 'Now in the folder'
   const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
   const rows = file ? diffRowLines(file.diff) : []
   return <section className="task-changes" aria-label="Task changes">
+    {!working && resolved.size > 0 && <section aria-label="Resolved after a conflict with main">
+      <h3>Resolved after a conflict with main</h3>
+      <ul>{[...resolved].map(path => <li key={path}>{path}</li>)}</ul>
+    </section>}
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
     {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} jump={jump} /> : <>
@@ -309,8 +315,9 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical }: {
   sparky?: boolean
+  reviewTypical?: number
   onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
@@ -408,6 +415,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
+  const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now()) : undefined
+  const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
@@ -431,7 +440,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         <div className="task-dialog-header">
           <div className="task-dialog-title-block">
             <h2 id="work-dialog-title" title={heading}>{heading}</h2>
-            {summary !== undefined && <p className="task-summary-line" role="status" title={summary.line}>{summary.line}</p>}
+            {summaryLine && <p className="task-summary-line" data-review-pace={pace !== undefined} role="status" title={summaryLine}>{summaryLine}</p>}
           </div>
         </div>
 
@@ -556,7 +565,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <h3>Review rounds</h3>
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
-                    const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const headline = reviewRoundLine(review)
+                    const date = new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
                     const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
                     const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
@@ -570,12 +580,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )
                     return isLatest ? (
                       <div key={review.id} className="review-round">
-                        <p title={identityLabel(review.observedRuntime)}>{heading}</p>
+                        <p title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</p>
                         {body}
                       </div>
                     ) : (
                       <details key={review.id} className="review-round-folded">
-                        <summary title={identityLabel(review.observedRuntime)}>{heading}</summary>
+                        <summary title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</summary>
                         {body}
                       </details>
                     )
@@ -596,7 +606,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'

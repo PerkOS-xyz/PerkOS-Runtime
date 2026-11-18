@@ -33,7 +33,15 @@ beforeEach(() => {
     if (method === 'tasks.work') return work
     return []
   })
-  vi.stubGlobal('perkos', { nodes: { call, self: async () => ({ id: 'local' }) }, onEvent: () => noop })
+  const facts = (done, firstApproved) => ({ activity: { at: Date.now(), today: { done, reviews: 0, failures: [] }, week: { codex: { done, firstApproved } } } })
+  vi.stubGlobal('perkos', {
+    stats: { get: async () => facts(6, 3) },
+    nodes: {
+      call: (id, method, ...args) => method === 'stats.get' ? Promise.resolve(facts(4, 2)) : call(id, method, ...args),
+      self: async () => ({ id: 'local' }),
+    },
+    onEvent: () => noop,
+  })
   container = document.createElement('div')
   root = createRoot(container)
 })
@@ -64,7 +72,8 @@ it('groups the computers and shows each agent’s activity and counts from its o
   expect(section('This computer').querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
   const online = section('Mac Studio')
   expect(online.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
-  expect([...online.querySelectorAll('dd')].map(item => item.textContent)).toEqual(['3', '1', '2', '7'])
+  expect([...online.querySelectorAll('dd')].map(item => item.textContent)).toEqual(['3', '1', '2', '4'])
+  expect(online.textContent).toContain('4 Done this week · 2 approved first time')
   const offline = section('Mac mini')
   expect(offline.querySelector('.agent-card').dataset.offline).toBe('true')
   expect(offline.textContent).toContain('Offline since 14:32')
@@ -104,10 +113,30 @@ it('refreshes no more than every five seconds and makes no activity calls while 
   await advance(1)
   expect(call).toHaveBeenCalledTimes(6)
   expect(section('Mac Studio').textContent).toContain('Working on The next task')
-  expect(section('Mac Studio').querySelector('[data-stage="done"] dd').textContent).toBe('8')
+  expect(section('Mac Studio').querySelector('[data-stage="done"] dd').textContent).toBe('4')
   await render('home')
   await advance(15000)
   expect(call).toHaveBeenCalledTimes(6)
+})
+
+it('opens Nodes directly with local agents and refreshes linked activity while it stays open', async () => {
+  localStorage.setItem('perkos.nodes.mode', 'list')
+  await render('nodes')
+  const here = section('This computer')
+  const studioSection = section('Mac Studio')
+  expect(here.querySelector('.agent-card-name').textContent).toBe('Local Codex')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free')
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
+  expect(section('Mac mini').textContent).toContain('Offline since 14:32')
+  act(() => button(here, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(undefined, local.agents[0].id)
+  act(() => button(studioSection, 'Chat').click())
+  expect(onChat).toHaveBeenCalledWith(studio.id, bot.id)
+
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [] } : method === 'chats.live' ? [{ botId: bot.id }] : [])
+  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Free')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free')
 })
 
 it('uses the same status line in both views for the same agent activity', async () => {
@@ -137,8 +166,8 @@ it('shows matching local and linked task counts when Nodes is opened first', asy
   expect(call).toHaveBeenCalledWith(studio.id, 'home.summary')
   const localCounts = counts('Local Codex')
   const linkedCounts = counts('Studio Codex')
-  expect(localCounts).toEqual(['Backlog', '8', 'Working', '4', 'Review', '5', 'Done', '9'])
-  expect(linkedCounts).toEqual(['Backlog', '3', 'Working', '1', 'Review', '2', 'Done', '7'])
+  expect(localCounts).toEqual(['Backlog', '8', 'Working', '4', 'Review', '5', 'Done', '6'])
+  expect(linkedCounts).toEqual(['Backlog', '3', 'Working', '1', 'Review', '2', 'Done', '4'])
   expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
   expect(section('Mac Studio').querySelector('.computer-waiting').textContent).toBe('1 waiting')
   await show('agents')

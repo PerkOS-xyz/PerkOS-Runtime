@@ -27,7 +27,7 @@ describe('the Review limit', () => {
     expect(reviewHold({ reviewLimit: 10 }, tasks.slice(1)).held).toBe(false)
   })
 
-  it.each(['diff too large for every reviewer', 'Needs a manual merge on GitHub: merge it yourself'])('counts %s as waiting for the person', reviewNotice => {
+  it.each(['Waiting for you: diff too large for every reviewer (70000 characters, 1315 changed lines; the largest reviewer reads 4096 characters in all). Split the task or review it yourself.', 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'])('counts %s as waiting for the person', reviewNotice => {
     expect(reviewHold({}, [{ status: 'Review', reviewNotice }])).toMatchObject({ inReview: 0, waitingForPerson: 1 })
   })
 

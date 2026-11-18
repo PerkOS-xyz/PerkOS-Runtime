@@ -116,7 +116,16 @@ export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 /** The decisions a reviewer may hand to the person. */
 export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
 
+export interface TaskAttempt {
+  attemptId: string
+  runId: string
+  runNumber: number
+  agentId: string
+}
+
 export interface ReviewRecord {
+  attempt?: TaskAttempt
+  taskCode?: string
   observedRuntime?: RuntimeIdentity
   id: string
   projectId: string
@@ -159,8 +168,10 @@ export interface ReviewRecord {
   prompt: string
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
+  /** A review of only the files the builder resolved after main conflicted with the approved change `from`. */
+  resolves?: { from: string; files: string[] }
   /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
   covers?: { chars: number; sha: string } | null
   /** Reviewer’s digest of the diff supplied to its model. */
@@ -276,6 +287,7 @@ export interface TaskNote {
 }
 
 export interface Task {
+  attempt?: TaskAttempt
   waitNotice?: string
   notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
@@ -306,6 +318,7 @@ export interface Task {
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
+  changeSize?: { chars: number; lines: number; files: number }
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
@@ -322,6 +335,10 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** After main conflicted with the approved change: what the approval covered, until the resolution is reviewed. */
+  catchUp?: { from: string; tree: string; main: string; files: string[]; reviewer: string; reviewedAt: number; diffLimit?: number }
+  /** Builder run and time captured when this head was approved. */
+  mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
@@ -329,14 +346,18 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
-  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
+  /** Times the owner merged this reviewer-approved task again by itself, and when last. Clears with the approval. */
+  mergeAgain?: { tries: number; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
   catchUps?: number
+  conflictFiles?: string[]
+  conflictCardRepair?: string
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string
@@ -399,10 +420,16 @@ export interface Task {
 
 /** A task an agent is on now, or waiting for its turn. Gone once the run ends. */
 export interface WorkState {
+  attemptId?: string
+  runId?: string
   taskId: string
   projectId: string
   agentId: string
   state: 'queued' | 'working'
+  /** The task code, or its name for older tasks. */
+  taskLabel?: string
+  /** The kind of work, independent of the latest tool action. */
+  phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */
@@ -638,6 +665,8 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Forced update drain; relayed so indirect peers do not assign new reviews. */
+  updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
@@ -1598,7 +1627,7 @@ export interface PerkosApi {
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
-    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+    get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
   /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
   diagnostics: {

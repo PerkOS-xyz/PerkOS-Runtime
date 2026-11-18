@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { act, Profiler } from 'react'
+import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
-import { workStore } from '../src/renderer/src/work/work-store'
+import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 import { REVIEW_AGAIN } from '../src/shared/review-exits'
 
@@ -25,6 +26,17 @@ vi.mock('../src/renderer/src/work/Dialogs', () => ({
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
+
+it('updates the local activity snapshot when a task enters or leaves checks', () => {
+  const store = new WorkStore()
+  const run = { taskId: 't', projectId: 'p', agentId: 'a', state: 'working', text: '', taskLabel: 'TASK-42' }
+  expect(store.replace([run])).toBe(true)
+  expect(store.replace([{ ...run, phase: 'checks' }])).toBe(true)
+  expect(store.assignments[0]).toMatchObject({ taskLabel: 'TASK-42', phase: 'checks' })
+  expect(store.replace([{ ...run, phase: 'checks', activity: 'Running tests' }])).toBe(false)
+  expect(store.replace([run])).toBe(true)
+  expect(store.assignments[0]).not.toHaveProperty('phase')
+})
 
 it('uses short labels for waiting, working, queued, reviewing, merging, attention and merged work', () => {
   const state = (patch, run, blockers, asked) => compactTaskState(project, { ...task, ...patch }, crews, run, blockers, asked)
@@ -74,6 +86,18 @@ it('keeps a Review card waiting when its parent is unfinished', async () => {
   expect(column.querySelector('.board-compact-task').dataset.needsYou).toBe('false')
 })
 
+it('counts Review cards without a reviewer as waiting and queued reviews as reviewing', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const waiting = { ...task, status: 'Review', reviewNotice: 'No reachable reviewer other than the author.' }
+  const queued = { ...task, id: 'queued', status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'queued' }] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting, queued]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('[data-status="Review"] .compact-breakdown').textContent).toBe('· 1 waiting · 1 reviewing')
+  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'waits for a reviewer' })
+})
+
 it('switches and remembers each project, counts queues, opens tasks and moves focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -88,7 +112,7 @@ it('switches and remembers each project, counts queues, opens tasks and moves fo
   await click(toggle())
   expect(toggle().textContent).toBe('Full')
   const column = status => host.querySelector(`[data-status="${status}"]`)
-  expect(column('In progress').querySelector('header').textContent).toContain('In progress2· 1 working · 1 queued')
+  expect(column('In progress').querySelector('header').textContent).toContain('In progress 2· 1 working · 1 queued')
   expect(column('Backlog').querySelector('header').textContent).toContain('2· 1 waiting')
   expect(column('Done').querySelectorAll('.board-compact-task')).toHaveLength(37)
   expect(column('Done').querySelector('.compact-title').textContent).toBe('TASK-42 Done 36')
@@ -214,7 +238,7 @@ it('marks notice tasks on memoized full and compact cards and in column counts',
 })
 
 it('keeps the needs-you highlight on hover and shows the full card\'s own line', async () => {
-  const lines = (await import('node:fs')).readFileSync('src/renderer/src/styles.css', 'utf8').split('\n')
+  const lines = readFileSync('src/renderer/src/styles.css', 'utf8').split('\n')
   const need = lines.find(line => line.startsWith(".board-card.board-compact-task[data-needs-you='true']"))
   // Three class/attribute selectors against hover's two (class + pseudo-class): the highlight wins on hover.
   expect(need).toContain('border-color: var(--ember-soft)')
@@ -403,6 +427,51 @@ it('hides the header control at zero and opens a standalone coordinator question
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
 
+it('shows column pace only with enough samples and refreshes when a task reaches Done', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const min = 60_000
+  const now = Date.now()
+  const working = { ...task, id: 'work', name: 'Queued task to reassign', status: 'In progress', dispatchState: 'queued', statusAt: now - 31 * min }
+  const reviewing = { ...task, id: 'review', status: 'Review', statusAt: now - 130 * min }
+  let samples = 4
+  const get = vi.fn(async range => ({
+    ...range, nodeId: 'local', projects: [project], agents: [], reviews: [], tasks: [],
+    steps: Array.from({ length: samples }, (_, i) => [
+      { step: 'task.run_finished', taskId: String(i), projectId: project.id, at: now - 60 * min, ms: 8 * min },
+      { step: 'task.finished', taskId: String(i), projectId: project.id, at: now - 60 * min },
+      { step: 'task.done', taskId: String(i), projectId: project.id, at: now - 6 * min },
+    ]).flat(),
+  }))
+  window.perkos = { stats: { get }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const completing = { ...task, id: 'completing', status: 'Review' }
+  const linkedCrews = [...crews, { nodeId: 'peer', short: 'Mac mini', local: false, offline: false, agents: [] }]
+  const render = async done => act(async () => root.render(<ProjectBoard project={project} tasks={[working, reviewing, { ...completing, ...(done ? { status: 'Done' } : {}) }]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
+  const head = status => host.querySelector(`[data-status="${status}"] header`).textContent
+  await render(false)
+  expect(head('In progress')).toBe('In progress 1')
+  expect(head('Review')).toBe('Review 2')
+  expect(host.querySelector('.board-slow')).toBeNull()
+  expect(get).toHaveBeenCalledTimes(1)
+  const [{ from, to, projectId }] = get.mock.calls[0]
+  expect(to - from).toBe(7 * 86_400_000)
+  expect(projectId).toBe(project.id)
+  samples = 5
+  await render(false)
+  expect(get).toHaveBeenCalledTimes(1)
+  await render(true)
+  expect(get).toHaveBeenCalledTimes(2)
+  expect(head('In progress')).toBe('In progress 1 · typical 8 min')
+  expect(head('Review')).toBe('Review 1 · typical 54 min')
+  const slowReview = () => host.querySelector('[data-status="Review"] .board-slow').textContent
+  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
+  expect(get).toHaveBeenCalledTimes(2)
+  await act(async () => host.querySelector('.board-queue').click())
+  expect(host.querySelector('[role="dialog"]').textContent).toContain(working.name)
+})
+
 it('shows the move reason on full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -442,4 +511,37 @@ it('shows and clears the pin beside the agent in full and compact cards', async 
   expect(host.querySelector('.board-compact-task').textContent).toContain('Pinned')
   await act(async () => render({ ...assigned, pin: undefined }))
   expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
+})
+
+it('updates only the queue line when a linked agent starts or finishes work', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const listeners = new Set()
+  const run = { agentId: 'peer-agent' }
+  const call = vi.fn(async () => [run])
+  window.perkos = {
+    nodes: { call },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const linkedCrews = [...crews, {
+    nodeId: 'peer', short: 'Mac mini', local: false, offline: false,
+    agents: [{ id: run.agentId, runtime: 'codex' }], runtimes: [{ id: 'codex', state: 'ready' }],
+  }]
+  const queued = { ...task, status: 'In progress', dispatchState: 'queued' }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[queued]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = () => host.querySelector('.board-queue').textContent
+  expect(call).toHaveBeenCalledWith('peer', 'tasks.work')
+  expect(line()).toBe('1 queued: Mac Studio 1')
+  const update = async work => act(async () => {
+    for (const listener of listeners) listener({ type: 'node/event', nodeId: 'peer', event: { type: 'work', work } })
+  })
+  await update([])
+  expect(line()).toBe('1 queued: Mac Studio 1 · Mac mini has 1 free agent')
+  await update([run])
+  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(call).toHaveBeenCalledTimes(1)
 })

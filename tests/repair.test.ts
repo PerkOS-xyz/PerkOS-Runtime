@@ -15,14 +15,15 @@ import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUC
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
-import type { GitPullRequest } from '../src/shared/contract'
+import type { GitPullRequest, Project, Task } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
-import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { decideNotice, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { manualMergeLine, reviewCardLine } from '../src/shared/review'
+import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
+import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -80,6 +81,65 @@ function stuck(ctx: Context, taskId: string, notice: string, after: number) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it.each([false, true])('asks immediately about the line limit, replacing an older question: %s', async older => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const lines: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event === 'repair.asked') lines.push(entry) })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedBy: 'Reviewer', reviewedOn: 'Desk' })
+  const old = older ? ctx.coordinator.ask(ctx.projects.task(task.id)!, 'Still stuck: the review was cancelled') : undefined
+  const notice = 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit'
+  ctx.projects.record(task.id, { reviewNotice: notice })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
+  expect(questions(ctx, project.id)[0]).toMatchObject({ text: 'It is larger than the merge limit', detail: expect.stringContaining(notice) })
+  expect(questions(ctx, project.id)[0]?.detail).toContain('\nReviewed whole by Reviewer on Desk: approved.')
+  expect(questions(ctx, project.id)[0]?.detail).toContain('Project settings')
+  if (old) expect(ctx.coordinator.messages(project.id).find(message => message.id === old)).toMatchObject({ ok: true, answer: 'The cause changed.' })
+  expect(lines.at(-1)?.data).toMatchObject({ asked: true })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(1)
+})
+
+it.each([
+  { notice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', oldLines: 1000, lowLines: 1200, raisedLines: 1500, oldDiff: 60_000, lowDiff: 60_000, raisedDiff: 60_000, ask: false },
+  { notice: 'Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge', oldLines: 1000, lowLines: 1000, raisedLines: 1000, oldDiff: 60_000, lowDiff: 80_000, raisedDiff: 100_000, ask: false },
+  { notice: 'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', oldLines: 1000, lowLines: 1200, raisedLines: 1500, oldDiff: 60_000, lowDiff: 60_000, raisedDiff: 60_000, ask: true },
+])('retries after a sufficient raise (ask: $ask): $notice', async limits => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const retry = vi.spyOn(ctx.work, 'repairReview')
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const journal: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event === 'merge.retried') journal.push(entry) })
+  ctx.projects.setSelfRepair(project.id, !limits.ask)
+  ctx.projects.setMergePolicy(project.id, [], limits.oldLines, limits.oldDiff)
+  const repair = { version: ctx.nodes.self().version ?? 'unknown', count: 2, done: [], times: [Date.now()], note: '' }
+  ctx.projects.record(task.id, { status: 'Review', reviewNotice: limits.notice, repair })
+  const question = ctx.coordinator.ask(ctx.projects.task(task.id)!, 'It is larger than the merge limit')
+
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  ctx.projects.setMergePolicy(project.id, [], limits.lowLines, limits.lowDiff)
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(limits.notice)
+  expect(questions(ctx, project.id).map(message => message.id)).toContain(question)
+  expect(journal).toEqual([])
+
+  const beforeRetry = ctx.projects.task(task.id)?.repair
+  expect(beforeRetry?.count).toBe(2)
+  ctx.projects.setMergePolicy(project.id, [], limits.raisedLines, limits.raisedDiff)
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(retry).toHaveBeenCalledTimes(1)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBeUndefined()
+  expect(ctx.projects.task(task.id)?.repair).toEqual({ ...beforeRetry, note: 'The limit was raised: reviewing it again to merge.' })
+  expect(journal).toEqual([expect.objectContaining({ taskId: task.id, data: { reason: 'merge limits changed' } })])
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === question)).toMatchObject({ ok: true, answer: 'The limit was raised.' })
+})
 
 it.each(['tests', 'source', 'mixed', 'across added lines'] as const)('routes a refused task commit containing matches in %s', async scenario => {
   const ctx = await machine()
@@ -158,6 +218,19 @@ it('applies a carried keep-latest request only on its named computer and once', 
   expect(ctx.oplog.get(`project:${project.id}`, 'coordination', other)?.['carried']).not.toBe(true)
 })
 
+it('does nothing while the owner is due to merge an approved task again, and acts when the tries are spent', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const retry = vi.spyOn(ctx.work, 'repairReview')
+  ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedBy: 'Reviewer', mergeAgain: { tries: 1, at: Date.now() } })
+  stuck(ctx, task.id, 'Waiting for you: default branch changed during checks', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(retry).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  ctx.projects.record(task.id, { mergeAgain: { tries: 4, at: Date.now() } })
+  await ctx.repair.pass()
+  expect(retry).toHaveBeenCalledTimes(1)
+})
+
 it('knows a way out of every notice the code writes', () => {
   const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
   const gates = [...sources[1]!.matchAll(/wait\('([^']+)'\)/g)].map(match => `Waiting for you: ${match[1]}`)
@@ -167,7 +240,8 @@ it('knows a way out of every notice the code writes', () => {
     'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
     'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
-    'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
+    'Needs a manual merge on GitHub: 1315 changed lines, over the 1000-line limit', 'Waiting for you: fetch: fatal: unable to access',
+    'Merge checks keep failing in tests this task did not change: tests/a.test.ts',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
   ]
@@ -444,13 +518,18 @@ it('reviews a task again when the person asks, with three fresh rounds', async (
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
 })
 
-it('does nothing when the person turned it off', async () => {
+it('rechecks the base with Stuck work off without spending a repair try', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
+  const check = vi.spyOn(ctx.work, 'recheckBase')
   ctx.projects.setSelfRepair(project.id, false)
   expect(ctx.projects.project(project.id)?.selfRepair).toBe(false)
-  stuck(ctx, task.id, 'Reviewer timed out.', STUCK_MS + 1)
+  const notice = 'Checks fail without this change: Typecheck'
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  const repair = { version: '1', count: 2, times: [Date.now()], done: [], note: 'Earlier repair' }
+  ctx.projects.record(task.id, { repair, checksWithout: { key: 'types', base: 'base', checks: ['Typecheck'], firstError: 'missing types', at: Date.now() } })
   await ctx.repair.pass()
-  expect(ctx.projects.task(task.id)?.repair).toBeUndefined()
+  expect(check).toHaveBeenCalledWith(project.id)
+  expect(ctx.projects.task(task.id)?.repair).toEqual(repair)
   expect(asked).toHaveLength(0)
 })
 
@@ -718,3 +797,101 @@ it('recognizes a standing question saved with the old versioned signature', asyn
   expect(questions(ctx, project.id)).toHaveLength(0)
   expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
 })
+
+
+it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'unavailable'] as const)(
+  'repairs a person-approved conflict card: %s', async outcome => {
+    const pr = 'https://github.com/a/b/pull/1'
+    const view = vi.fn(async () => ({
+      number: 1, url: pr, title: 'Change',
+      state: outcome === 'MERGED' || outcome === 'CLOSED' ? outcome : 'OPEN' as const,
+    }))
+    const ctx = await machine(view)
+    const { project, task, reviewer } = board(ctx)
+    const worktree = machines.at(-1)!.dir
+    await ctx.plugin(Log, { dataDir: worktree })
+    const events: LogEntry[] = []
+    ctx.on('log/entry', entry => { events.push(entry) })
+    if (outcome === 'person') ctx.projects.setReview(project.id, 'person')
+    if (outcome === 'disabled') ctx.projects.setSelfRepair(project.id, false)
+    const node = ctx.nodes.self()
+    ctx.projects.setMerger(project.id, { nodeId: node.id, agentId: 'merger', name: 'Merger' })
+    const now = Date.now()
+    const repair = { count: 2, version: node.version ?? 'unknown', note: '', done: [], times: Array(PER_DAY).fill(now) }
+    const approved = ctx.projects.record(task.id, {
+      status: 'Review', pr, worktree, pushRepo: 'a/b', branch: 'task', approvalBy: 'person', approvedHead: 'head',
+      mergeApproval: { at: now }, dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.', repair,
+      reviewRounds: 3, uncountedReviews: ['uncounted'],
+    })
+    for (let round = 1; round <= 3; round++) {
+      ctx.projects.createReview({
+        id: 'review-' + round, projectId: project.id, taskId: task.id, round, agentId: reviewer.id,
+        agentName: reviewer.name, nodeId: node.id, nodeName: node.name, source: '', prompt: '', createdAt: round, state: 'queued', note: '',
+      })
+      const record = ctx.projects.reviewSummaries(project.id).find(item => item.id === 'review-' + round)!
+      ctx.projects.recordReview(record, { state: 'sent back', note: 'Fix it.', finishedAt: round })
+    }
+    ctx.projects.recordMerge(approved, { id: 'card', pr, head: 'head', state: 'blocked', summary: '', reason: MERGE_CARD_CONFLICT, blockedAt: now })
+    const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+    vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+    const review = vi.spyOn(ctx.work, 'repairReview')
+    const decide = vi.spyOn(ctx.work, 'mergeDecision')
+    const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue(outcome === 'conflicts'
+      ? { kind: 'conflicts', files: ['src/app.ts'], kept: true }
+      : outcome === 'unavailable' ? { kind: 'unavailable' } : { kind: 'merged' })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5 * 60_000 - 1)
+    await ctx.repair.pass()
+    expect(bring).not.toHaveBeenCalled()
+    clock.mockReturnValue(now + 5 * 60_000)
+    await ctx.repair.pass()
+    await ctx.repair.pass()
+    const current = ctx.projects.task(task.id)!
+    expect(current.repair).toMatchObject({ count: repair.count, times: repair.times })
+    expect(decide).not.toHaveBeenCalled()
+    if (outcome === 'MERGED' || outcome === 'CLOSED' || outcome === 'disabled') {
+      expect(bring).not.toHaveBeenCalled()
+      expect(view).toHaveBeenCalledTimes(outcome === 'disabled' ? 0 : 1)
+      if (outcome !== 'disabled') expect(current.dispatchState).toBeUndefined()
+      if (outcome === 'CLOSED') expect(manualMergeLine(current)).toBeUndefined()
+      if (outcome === 'MERGED') expect(current.status).toBe('Done')
+      return
+    }
+    expect(bring).toHaveBeenCalledExactlyOnceWith(task.id, true)
+    expect(events.filter(event => event.event === 'repair.merging_main')).toEqual([expect.objectContaining({ data: expect.objectContaining({ card: true }) })])
+    if (outcome === 'unavailable') {
+      expect(current.approvedHead).toBe('head')
+      // A fresh approval of the same head gets its own attempt without spending a repair.
+      ctx.projects.record(task.id, { mergeApproval: { at: Date.now() } })
+      clock.mockReturnValue(Date.now() + 5 * 60_000)
+      await ctx.repair.pass()
+      expect(bring).toHaveBeenCalledTimes(2)
+      return
+    }
+    expect(current.approvalBy).toBeUndefined()
+    expect(current.approvedHead).toBeUndefined()
+    expect(current.mergeApproval).toBeUndefined()
+    expect(current.dispatchState).toBeUndefined()
+    expect(manualMergeLine(current)).toBeUndefined()
+    if (outcome === 'person') {
+      expect(current.reviewNotice).toBe('Main was merged in. The change itself is the same. Approve it again to merge.')
+      expect(reviewCardLine('person', current)).toBe(current.reviewNotice)
+      expect(review).not.toHaveBeenCalled()
+      return
+    }
+    expect(current.reviewRounds).toBeUndefined()
+    expect(current.uncountedReviews).toBeUndefined()
+    expect(attemptReviews(current)).toEqual([])
+    if (outcome === 'reviewer') expect(review).toHaveBeenCalledOnce()
+    else {
+      expect(start).toHaveBeenCalledWith(task.id, { kind: 'sparky' })
+      expect(current.conflictFiles).toEqual(['src/app.ts'])
+      expect(current.feedback).toContain('stopped at conflicts in src/app.ts')
+      expect(events.some(event => event.event === 'repair.sent_back')).toBe(true)
+      const finished = ctx.projects.record(task.id, { worktree: null, status: 'Review', result: 'Conflicts resolved.' })
+      const work = ctx.work as unknown as { reviewTask(task: Task, project: Project): Promise<void> }
+      await work.reviewTask(finished, ctx.projects.project(project.id)!)
+      const next = ctx.projects.task(task.id)!
+      expect(next.reviews?.find(record => record.id === next.reviewAttempt)).toMatchObject({ round: 1, state: 'queued' })
+    }
+  },
+)

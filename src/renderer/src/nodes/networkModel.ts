@@ -1,5 +1,5 @@
 import { defaultAvatar, SPARKY_AVATAR } from '../../../shared/avatars'
-import type { Bot, CheckSlots, NodeView, Project, RuntimeStatus } from '../../../shared/contract'
+import type { AgentLoad, Bot, CheckSlots, NodeView, Project, RuntimeStatus } from '../../../shared/contract'
 import { agentModel } from '../../../shared/model'
 import { agentActivity, type AgentActivity } from '../agents/agentActivity'
 import { nodeLine, type NodeTeam } from './nodeLine'
@@ -34,6 +34,8 @@ export interface NetworkAgent {
   runtime: string
   model: string
   doing: string
+  load: AgentLoad | undefined
+  busy: boolean
   /** Absent until its computer's first activity arrives. */
   state?: AgentState
 }
@@ -75,13 +77,21 @@ export function roleKind(bot: Bot): RoleKind {
 function agentsOf(bots: Bot[], runtimes: RuntimeStatus[], activity: AgentActivity | undefined, node: NodeView | undefined): NetworkAgent[] {
   return bots.map(bot => {
     const runtime = runtimes.find(item => item.id === bot.runtime)
-    const { busy, doing, load } = agentActivity(bot.id, activity, runtime, node)
+    const { busy, doing: previousDoing, load } = agentActivity(bot.id, activity, runtime, node)
+    const work = activity?.work.filter(item => item.agentId === bot.id) ?? []
+    const run = work.find(item => item.state === 'working')
+    const legacyReview = run?.activity?.startsWith('Reviewing ') ? run.activity.slice('Reviewing '.length) : undefined
+    const reviewing = run?.phase === 'review' || legacyReview !== undefined
     const state: AgentState | undefined = node?.state === 'offline' ? 'offline'
-      : activity === undefined ? undefined
-      : busy ? 'working'
-      : (load?.review ?? 0) > 0 ? 'review'
+      : node !== undefined && activity === undefined ? undefined
+      : reviewing ? 'review'
+      : run !== undefined ? 'working'
       : 'free'
-    return { bot, role: roleKind(bot), runtime: runtime?.label ?? bot.runtime, model: agentModel(bot), doing, ...(state === undefined ? {} : { state }) }
+    const task = run?.taskLabel ?? (reviewing ? legacyReview : load?.current) ?? 'a task'
+    const queued = work.filter(item => item.state === 'queued').length
+    const action = reviewing ? `Reviewing ${task}` : run?.phase === 'checks' ? `Checks for ${task}` : run !== undefined ? `Working on ${task}` : 'Free'
+    const doing = state === undefined || state === 'offline' ? previousDoing : queued > 0 ? `${action} · +${queued} queued` : action
+    return { bot, role: roleKind(bot), runtime: runtime?.label ?? bot.runtime, model: agentModel(bot), busy, doing, load, ...(state === undefined ? {} : { state }) }
   })
 }
 
@@ -148,6 +158,10 @@ export function networkModel({ local, nodes, teams, activity, projects, slots }:
   const tied = computers.filter(item => counts.get(item.id) === most)
   const merger = tied.find(item => item.here) ?? tied[0]!
   return { computers, mergerId: merger.id, mergerNamed: true }
+}
+
+export function countsText(counts: ReturnType<typeof stateCounts>): string {
+  return `${counts.working} working · ${counts.review} reviewing · ${counts.free} free`
 }
 
 /** How many agents are in each state. */

@@ -3,9 +3,10 @@
  * its agents (with the business each works for) and how many tasks they are
  * on, so the leader can plan work across computers it may not be linked to.
  */
+import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { RosterNode } from '../../shared/contract'
+import type { ComputerVersion, RosterNode } from '../../shared/contract'
 import type {} from './bots'
 import type {} from './nodes'
 import type {} from './oplog'
@@ -19,6 +20,8 @@ declare module '@deepseek-ai/cordis' {
 }
 
 const NODE = 'node'
+const COMPUTER = 'computer'
+type Announcement = Pick<ComputerVersion, 'version' | 'versionCommit' | 'largeReviewDiffs'> & { session: string; revision: number }
 
 function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode | undefined {
   if (typeof fields['name'] !== 'string') return undefined
@@ -29,14 +32,17 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
-  return { nodeId, name: fields['name'], agents, reachable, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  return { nodeId, name: fields['name'], agents, reachable, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
   static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
   private lastPublished = ''
+  private lastComputer = ''
   private disposed = false
-
+  private readonly session = randomUUID()
+  private revision = 0
+  private readonly computers = new Map<string, Announcement>()
 
   constructor(ctx: Context) {
     super(ctx, 'roster')
@@ -46,9 +52,46 @@ export class Roster extends Service {
     ctx.on('orgs/changed', () => this.announce())
     ctx.on('nodes/changed', () => this.announce())
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') this.announce() })
+    ctx.on('nodes/version', () => this.publishComputer())
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (scope !== 'global') return
+      if (touched === undefined) {
+        this.computers.clear()
+        return
+      }
+      const self = this.ctx.nodes.self().id
+      let reply = false
+      for (const { entity, entityId, field } of touched) {
+        if (entity !== NODE || field !== COMPUTER || entityId === self) continue
+        const value = this.ctx.oplog.authored(scope, NODE, entityId, entityId)[COMPUTER] as Announcement | undefined
+        if (typeof value?.session !== 'string') {
+          this.computers.delete(entityId)
+          continue
+        }
+        reply ||= this.computers.get(entityId)?.session !== value.session
+        this.computers.set(entityId, value)
+      }
+      // A newly started peer may already have our last announcement on disk. Send it a fresh one.
+      if (reply) this.publishComputer(true)
+    })
     // Only a run starting or ending changes the load; streamed text does not.
     ctx.on('work/changed', () => this.announce())
     this.announce()
+    this.publishComputer()
+  }
+
+  private publishComputer(reply = false): void {
+    const { id, version, versionCommit, largeReviewDiffs } = this.ctx.nodes.self()
+    const published = JSON.stringify([version, versionCommit, largeReviewDiffs])
+    if (!reply && published === this.lastComputer) return
+    const computer: Announcement = { version, versionCommit, largeReviewDiffs, session: this.session, revision: ++this.revision }
+    this.ctx.oplog.write('global', NODE, id, { [COMPUTER]: computer })
+    this.lastComputer = published
+  }
+
+  /** Only announcements received while this service is running can authorize a relayed large diff. */
+  supportsLargeReviewDiffs(nodeId: string): boolean {
+    return this.computers.get(nodeId)?.largeReviewDiffs === true && this.reviewReachable().has(nodeId)
   }
 
   /** Write this computer's agents and load; a value that did not change is not written again. */
@@ -58,7 +101,7 @@ export class Roster extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const bots = this.ctx.bots.list()
     const publish = (agents: RosterNode['agents']): void => {
-      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length }
+      const fields = { name: self.name, agents, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length, updateDraining: this.ctx.nodes.self().updateDraining === true }
       const serialized = JSON.stringify(fields)
       if (serialized === this.lastPublished) return
       this.ctx.oplog.write('global', NODE, self.id, fields)
@@ -76,6 +119,7 @@ export class Roster extends Service {
     })
     publish(bots.map(bot => agent(bot, cached.get(bot.id))))
     const agents = await Promise.all(bots.map(async bot => {
+      // Silent: a reviewer whose model cannot be read is listed without its context window; picking it for work says the error.
       const picked = bot.role.trim().toLowerCase() === 'reviewer' ? await this.ctx.chats.pick(bot).catch(() => undefined) : undefined
       const contextWindow = picked && !('error' in picked) ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model).catch(() => undefined))?.contextWindow : undefined
       return agent(bot, contextWindow)

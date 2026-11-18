@@ -198,15 +198,18 @@ export class NodeLink {
    */
   private async admission(): Promise<{ ticket: string } | { token: string } | { refused: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', this.url)
+    // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
     const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
     const answer = await fetch(page, {
       method: 'POST',
       headers: { authorization: `Bearer ${this.token}`, ...(proof === undefined ? {} : { dpop: proof }) },
       signal: AbortSignal.timeout(15_000),
+    // Silent: no answer is the documented `undefined`; the link journals the failed connection and tries again.
     }).catch(() => undefined)
     if (answer === undefined) return undefined
     if (answer.status === 401) return 'unpaired'
     if (answer.status === 404 || answer.status === 405) return { token: this.token }
+    // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
     if (answer.status === 403 && body.proof === true && typeof body.error === 'string') return { refused: body.error }

@@ -35,6 +35,27 @@ import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  // The reviewer is reachable through a relay, absent from the direct node list.
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([])
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  ctx.oplog.write('global', 'node', 'remote', {
+    name: 'Remote', updateDraining: true, reachable: [], busy: 0,
+    agents: [{ id: 'r', name: 'R', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }],
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  ctx.oplog.write('global', 'node', 'remote', { updateDraining: false })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + REVIEWER_WAIT_MS + 1)
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ nodeId: 'remote', state: 'queued' })])
+})
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
@@ -219,10 +240,12 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   expect(a.nodes.reachable().has(b.nodes.self().id)).toBe(false)
 })
-it('relays a review and verdict A → B → C with no A–C link', async () => {
+it.each([40_000, 100 * 1024])('relays a %i-character review and verdict A → B → C with no A–C link', async size => {
   const a = await machine(); const b = await machine(); const c = await machine()
   const { task: t, project, author } = task(a, 'reviewer')
   const remote = reviewer(c, 'Studio reviewer')
+  c.runtimes.get('builtin')!.contextWindow = () => 262_144
+  await c.roster.announce()
   reviewer(b, 'Unsupported reviewer', 'codex')
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
@@ -247,7 +270,9 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
   expect(a.nodes.list().map(node => node.id)).toEqual([b.nodes.self().id])
   expect(a.nodes.reachable().has(c.nodes.self().id)).toBe(false)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(true)
-  a.projects.record(t.id, { status: 'Review', result: 'Result from A' })
+  const diff = 'd'.repeat(size)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  a.projects.record(t.id, { status: 'Review', result: 'Result from A', worktree: '/fake' })
   await expect.poll(() => a.projects.reviews(project.id).length).toBe(1)
   await a.oplogSync.sync(b.nodes.self().id)
   await c.oplogSync.sync(b.nodes.self().id)
@@ -259,6 +284,7 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
   expect(asked[0]?.bot.id).toBe(remote.id)
   expect(asked[0]?.bot.id).not.toBe(author.id)
   expect(asked[0]?.reviewOnly).toBe(true)
+  expect(asked[0]?.messages[0]?.content).toContain(diff)
   expect(a.projects.reviews(project.id)[0]).toMatchObject({ nodeId: c.nodes.self().id, agentId: remote.id, state: 'approved' })
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
   // The outgoing link is still open; removing the only live first hop removes the route.
@@ -1388,7 +1414,7 @@ it('records the owner captured tree in the review request', async () => {
 it('reviewer shipping without an origin keeps the branch in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local' })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
@@ -1416,7 +1442,7 @@ it.each([500_000, 200_000])('checks the full review diff against a %s-token wind
     expect(prompt).toContain('The diff was not cut.')
     expect(prompt).toContain(diff)
   } else {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer (250000 characters; largest window 200000 tokens)')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer (250000 characters, 0 changed lines; the largest reviewer reads 200000 characters in all)')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   }
   expect(read).toHaveBeenCalledWith(worktree, Infinity)
@@ -1516,7 +1542,7 @@ it.each([8192, 131072])('uses the reading reviewer window %s', async window => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   if (window === 8192) {
     await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
-    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('largest window 8192 tokens')
+    expect(ctx.projects.task(t.id)?.reviewNotice).toContain('the largest reviewer reads 8192 characters in all')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   } else {
     await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
@@ -1577,7 +1603,7 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('d'.repeat(oversized ? 1800 : 100))
   a.projects.record(t.id, { status: 'Review', result: 'x'.repeat(4000), worktree: machines.at(-2)!.dir })
   if (oversized) {
-    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('largest window 2560 tokens')
+    await expect.poll(() => a.projects.task(t.id)?.reviewNotice).toContain('the largest reviewer reads 2560 characters in all')
     expect(a.projects.reviews(project.id)).toHaveLength(0)
     return
   }
@@ -1632,7 +1658,7 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(size))
   expect(record.covers).toEqual({ chars: size, sha: createHash('sha256').update('d'.repeat(size)).digest('hex') })
-  expect(record.diffLimit).toBe(262_144)
+  expect(record.diffLimit).toBe(200_000)
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
   const recordReview = vi.spyOn(b.projects, 'recordReview')
@@ -1674,9 +1700,11 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   expect(diff.length).toBeGreaterThan(70_000)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: folder })
-  await settled(ctx, t.id)
+  await expect.poll(() => ({
+    state: ctx.projects.reviews(project.id)[0]?.state,
+    notice: ctx.projects.task(t.id)?.reviewNotice,
+  }), { timeout: 5000 }).toMatchObject({ state: 'approved' })
   const record = ctx.projects.reviews(project.id)[0]!
-  expect(record.state).toBe('approved')
   expect(record.prompt).toContain('x'.repeat(70_000))
   expect(record.diffLimit).toBe(131_072)
   const github = vi.fn(async (args: string[]) => {
@@ -1689,7 +1717,7 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   const result = await mergePolicy.mergeReviewedTask(folder, { ...policy, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
   expect(result).toContain('Merged by PerkOS Runtime')
   expect(github.mock.calls.some(([args]) => args.includes('PUT'))).toBe(true)
-})
+}, 15000)
 
 it.each(['x'.repeat(11754), '\"\\\n'.repeat(3918)])('preserves an 11754-character diff and proof identities while trimming output first (%#)', async diff => {
   const ctx = await machine(); const { task: t } = task(ctx)
@@ -1755,12 +1783,24 @@ it('rejects empty approval notes and exhausts three attempts', async () => {
 
 it('keeps an oversized diff waiting without spending review attempts', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const write = vi.spyOn(ctx.log, 'write')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('+x\n'.repeat(33_334))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100000 characters; largest window 60000 tokens')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100002 characters, 33334 changed lines; the largest reviewer reads 60000 characters in all')
   await ctx.work.reviewTasks()
+  await ctx.work.reviewTasks()
+  expect(write.mock.calls.filter(call => call[1] === 'review.failed')).toHaveLength(1)
   expect(ctx.projects.task(t.id)?.reviewRetry).toBeUndefined()
   expect(asked).toHaveLength(0)
+})
+
+it('says when no reviewer reading size is known', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 0, maxTokens: 1000 })
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100_000))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain("100000 characters, 0 changed lines; no reviewer's reading size is known")
 })
 
 it.each([false, true])('uses the largest remote window and skips missing windows (oversized: %s)', async oversized => {
@@ -1776,7 +1816,7 @@ it.each([false, true])('uses the largest remote window and skips missing windows
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(oversized ? 200000 : 5000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
   if (oversized) {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('200000 characters; largest window 131072 tokens')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('200000 characters, 0 changed lines; the largest reviewer reads 131072 characters in all')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
     return
   }
@@ -2419,15 +2459,53 @@ it.each(['older peer', 'write failure', 'Sparky repair'])('uses a local reviewer
   expect(writes.mock.calls.some(([, entity, , fields]) => entity === 'review' && fields['diff'] === diff)).toBe(reason === 'write failure')
 })
 
-it.each([[100 * 1024, 64], [2 * 1024 * 1024 + 1, 2048]])('keeps the storage notice for a %i-character diff without a compatible reviewer', async (size, limit) => {
+it.each([
+  [100 * 1024, 'diff is larger than 64 KB. Tried 3 reviewers on 2 computers; none can receive it.'],
+  [2 * 1024 * 1024 + 1, 'diff is larger than 2048 KB.'],
+] as const)('keeps one storage notice for a %i-character diff without a compatible reviewer', async (size, notice) => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
-  remoteOnline(ctx, 'remote')
-  vi.spyOn(ctx.roster, 'list').mockReturnValue([remoteRosterNode('remote', 'remote-r', 'Remote reviewer')])
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const write = vi.spyOn(ctx.log, 'write')
+  vi.spyOn(ctx.nodes, 'reachable').mockReturnValue(new Set(['relay']))
+  ctx.oplog.write('global', 'node', 'relay', { name: 'Relay', reachable: ['remote1', 'remote2'] })
+  const first = remoteRosterNode('remote1', 'first', 'First reviewer')
+  const second = remoteRosterNode('remote1', 'second', 'Second reviewer')
+  ctx.oplog.write('global', 'node', 'remote1', { name: 'Remote 1', agents: [...first.agents, ...second.agents] })
+  ctx.oplog.write('global', 'node', 'remote2', { name: 'Remote 2', agents: remoteRosterNode('remote2', 'third', 'Third reviewer').agents })
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(size))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
-  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(`diff is larger than ${limit} KB.`)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(notice)
+  await ctx.work.reviewTasks()
+  await ctx.work.reviewTasks()
+  expect(write.mock.calls.filter(([, event, fields]) => event === 'review.failed' && fields?.msg === notice)).toHaveLength(1)
   expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+})
+
+it('skips a computer that refused a large diff and asks the next reviewer in the same round', async () => {
+  const a = await machine(); const b = await machine()
+  const { task: t, project } = task(a)
+  const first = reviewer(b, 'First reviewer')
+  b.projects.adopt(project)
+  const bId = b.nodes.self().id
+  remoteOnline(a, bId, 'next')
+  const roster = [remoteRosterNode(bId, first.id, first.name), remoteRosterNode('next', 'next-r', 'Next reviewer')]
+  for (const node of roster) node.agents[0]!.contextWindow = 262_144
+  vi.spyOn(a.roster, 'list').mockReturnValue(roster)
+  vi.spyOn(a.nodes, 'supportsLargeReviewDiffs').mockResolvedValue(true)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(100 * 1024))
+  a.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake', reviewRounds: 1 })
+  await a.work.reviewTasks()
+  const record = a.projects.reviews(project.id)[0]!
+  expect(record).toMatchObject({ nodeId: bId, round: 2 })
+  const scope = `project:${project.id}`
+  b.oplog.apply(scope, a.oplog.since(scope, {}))
+  b.projects.recordReview(record, { state: 'failed', note: 'diff is larger than 64 KB.', finishedAt: Date.now() })
+  a.oplog.apply(scope, b.oplog.since(scope, a.oplog.vector(scope)))
+  await a.work.reviewTasks()
+  const next = a.projects.reviews(project.id).find(review => review.nodeId === 'next')
+  expect(next).toMatchObject({ nodeId: 'next', agentId: 'next-r', round: 2, state: 'queued' })
+  expect(a.projects.task(t.id)).toMatchObject({ reviewRounds: 1, reviewAttempt: next?.id, reviewRetry: { attempts: 1 } })
 })
 
 it.each(['defect', 'own-tests', 'evidence', 'untouched-tests', 'commit-pr', 'no-work', 'other'])('parses a send-back reason: %s', reason => {

@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
+import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
 import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
 import { proposeReviewer } from '../../shared/propose-reviewer'
@@ -100,10 +101,10 @@ function reasonOf(entry: LogEntry): string {
 }
 
 /** The same failure with different numbers, ids or names is one cause. */
-export function causeOf(reason: string): string {
+export function causeOf(reason: string, unknownCause?: string): string {
   const exit = reviewExit(reason)
   if (exit.reason !== 'unknown' && exit.reason !== 'nothing') return exit.reason
-  return reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
+  return unknownCause ?? reason.replace(/\b[0-9a-f]{7,40}\b/gi, '#').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
 interface Failure {
@@ -203,7 +204,7 @@ export class Health extends Service {
     })
     const pending: LogEntry[] = []
     let replaying = true
-    this.ready = this.remember().catch(() => {}).then(() => {
+    this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
       replaying = false
       for (const entry of pending) {
         try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
@@ -222,7 +223,7 @@ export class Health extends Service {
       ctx.effect(() => () => clearInterval(timer))
     }
     if (config.everyMs !== 0) {
-      const timer = setInterval(() => { void this.watchComputers().catch(() => {}) }, 60_000)
+      const timer = setInterval(() => { void this.watchComputers().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts watchComputers', error, { expected: true }) }) }, 60_000)
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
@@ -385,6 +386,7 @@ export class Health extends Service {
     if (log === undefined) return
     const window = Math.max(...RULES.map(rule => this.window(rule)))
     let oldest = now
+    // Silent: the window read below fails the same way and its caller journals it; this only loses the restore notice.
     const restored = log.query({ eventPrefix: UPDATE_RESTORED, level: 'warn', limit: 1 }).catch(() => undefined)
     for (const entry of (await this.readWindow(now, window)).reverse()) {
       const at = Date.parse(entry.ts)
@@ -740,7 +742,8 @@ export class Health extends Service {
       }
     }
     if (!told) return
-    this.ctx.get('log')?.write('warn', `health.${rule.id}`, { msg: text, data: { cause, count, version } })
+    const event = `health.${rule.id}`
+    if (isJournalEvent(event)) this.ctx.get('log')?.write('warn', event, { msg: text, data: { cause, count, version } })
     try {
       const dir = join(this.config.dataDir, 'health')
       mkdirSync(dir, { recursive: true, mode: 0o700 })

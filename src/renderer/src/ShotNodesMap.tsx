@@ -1,8 +1,11 @@
+import { useEffect, useState } from 'react'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, CheckSlots, NodeView, PerkosApi, Project, RuntimeStatus } from '../../shared/contract'
 import { SPARKY_AVATAR } from '../../shared/avatars'
+import { useNetworkStats } from './nodes/useNetworkStats'
+import type { StatFacts, StatReview, StatStep } from '../../shared/stats'
 
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
@@ -24,19 +27,81 @@ const activity = (working: string[], review: string[]): AgentActivity => ({
 })
 const projects = [{ id: 'runtime', orgId: 'demo', name: 'Runtime', goal: '', merger: { nodeId: 'studio', agentId: 's1', name: 'Codex 1' } }] as Project[]
 
-if (new URLSearchParams(location.search).get('shot') === 'nodes-map') {
-  try { window.localStorage.setItem(MODE_KEY, 'map') } catch { /* The map is the default with linked computers. */ }
+const completed = [
+  { taskId: 'task-app', builder: 'laptop', agentId: 'l1', reviewer: 'studio', reviewerId: 's4' },
+  { taskId: 'task-hand', builder: 'laptop', agentId: 'l1', reviewer: 'mini', reviewerId: 'm1' },
+  { taskId: 'task-studio', builder: 'studio', agentId: 's2', reviewer: 'laptop', reviewerId: 'l2' },
+  { taskId: 'task-mini', builder: 'mini', agentId: 'm2', reviewer: 'laptop', reviewerId: 'l2' },
+  { taskId: 'task-box', builder: 'box', agentId: 'b0', reviewer: 'studio', reviewerId: 's4' },
+]
+const live = [
+  { taskId: 'task-queued', code: 'TASK-216', builder: 'laptop', reviewer: 'studio', reviewerId: 's4', state: 'queued' },
+  { taskId: 'task-reviewing', code: 'TASK-217', builder: 'box', reviewer: 'laptop', reviewerId: 'l2', state: 'reviewing' },
+  { taskId: 'task-merging', code: 'TASK-218', builder: 'laptop' },
+] as const
+
+const stats = (nodeId: string, range: { from: number; to: number }): StatFacts => {
+  const projectId = 'runtime'
+  const steps: StatStep[] = []
+  const reviews: StatReview[] = []
+  for (const { taskId, builder, agentId, reviewer, reviewerId } of completed) {
+    if (builder === nodeId) steps.push(
+      { step: 'task.started', at: Math.max(range.from, range.to - 900_000), projectId, taskId, agentId },
+      { step: 'task.run_finished', at: range.to, projectId, taskId, agentId, ms: 720_000 },
+      { step: 'task.done', at: range.to, projectId, taskId, agentId },
+    )
+    if (reviewer === nodeId) reviews.push({
+      id: `review-${taskId}`, projectId, taskId, round: 1, agentId: reviewerId, nodeId, state: 'approved',
+      timedOut: false, createdAt: Math.max(range.from, range.to - 180_000), startedAt: range.to, finishedAt: range.to,
+    })
+  }
+  for (const item of live) if ('reviewer' in item && item.reviewer === nodeId) reviews.push({
+    id: `review-${item.taskId}`, projectId, taskId: item.taskId, round: 1, agentId: item.reviewerId, nodeId,
+    state: item.state, timedOut: false, createdAt: range.to,
+  })
+  if (nodeId === 'studio') steps.push(
+    { step: 'merge.merged', at: range.to, projectId, taskId: 'task-app', app: true },
+    { step: 'merge.merged', at: range.to, projectId, taskId: 'task-hand', app: false },
+    { step: 'merge.merging', at: range.to, projectId, taskId: 'task-merging' },
+  )
+  return {
+    nodeId, nodeName: nodes.find(node => node.id === nodeId)?.name ?? 'MacBook Pro', ...range,
+    projects, agents: [], steps, reviews,
+    tasks: [
+      ...completed.map(({ taskId, builder }) => ({ taskId, ownerNode: builder, status: 'Done' })),
+      ...live.map(({ taskId, builder, code }) => ({ taskId, ownerNode: builder, code, status: 'Review' })),
+    ],
+  }
+}
+
+export function installNodesMapShotApi() {
+  try {
+    window.localStorage.setItem(MODE_KEY, 'map')
+    window.localStorage.setItem('perkos.nodes.statsRange', '7d')
+  } catch { /* Map and 7 days are the defaults. */ }
   window.perkos = {
     nodes: {
       self: async () => ({ name: 'MacBook Pro', version: '0.0.1', versionCommit: '1007917abc' }),
-      call: async (id: string) => (id === 'studio' ? slots(24, 4) : slots(16, 3)),
+      call: async (id: string, method: string, [range]: [{ from: number; to: number }] = [{ from: 0, to: 0 }]) =>
+        method === 'stats.get' ? stats(id, range) : id === 'studio' ? slots(24, 4) : slots(16, 3),
     },
     checks: { slots: async () => slots(12, 2) },
+    stats: { get: async (range: { from: number; to: number }) => stats('laptop', range) },
     onEvent: () => noop,
   } as unknown as PerkosApi
 }
 
+if (new URLSearchParams(location.search).get('shot') === 'nodes-map') installNodesMapShotApi()
+
+const beforeMiniWentOffline = nodes.filter(node => node.id === 'mini').map(node => ({ ...node, state: 'online' as const }))
+
 export function ShotNodesMap() {
+  // Read the mini while reachable so the real map can show its last saved answer offline.
+  const [ready, setReady] = useState(false)
+  const { facts } = useNetworkStats('7d', beforeMiniWentOffline, !ready)
+  const hasMini = facts.some(fact => fact.nodeId === 'mini')
+  useEffect(() => { if (hasMini) setReady(true) }, [hasMini])
+  if (!ready) return null
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={4} projectCount={1} nodeCount={3} onlineNodeCount={2} shotReady>
     <NodesView
       nodes={nodes}

@@ -395,6 +395,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
       if (found === undefined && name !== 'packed-refs' && name !== 'shallow') continue
       // A folder is linked as a junction on Windows, which needs no special right there.
       await symlink(target, join(clean, name), found?.isDirectory() === true ? 'junction' : 'file').catch(async (error: unknown) => {
+        // Silent: a file the repository does not have yet needs no link; git writes its own.
         if (found === undefined) return
         if (found.isDirectory()) throw error
         await copyFile(target, join(clean, name))
@@ -779,6 +780,7 @@ export async function gitFinishMerge(folder: string): Promise<MergeFinish> {
   const unmerged = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
   const marked: string[] = []
   for (const file of unmerged) {
+    // Silent: a file deleted on one side has no text and so no markers.
     const text = await readFile(join(folder, file), 'utf8').catch(() => '')
     if (/^(<{7}|>{7})( |$)/m.test(text)) marked.push(file)
   }
@@ -1065,6 +1067,7 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
   const where = await git(folder, ['rev-parse', '--git-path', 'info/exclude'])
   if (where.code !== 0) throw failure(where, 'Git could not find where this repository keeps its ignores.')
   const file = isAbsolute(where.stdout.trim()) ? where.stdout.trim() : join(folder, where.stdout.trim())
+  // Silent: a repository without an exclude file yet has no patterns; the write below makes it.
   const current = await readFile(file, 'utf8').catch(() => '')
   if (current.split('\n').some(line => line.trim() === pattern)) return
   await mkdir(dirname(file), { recursive: true })
@@ -1337,6 +1340,7 @@ const queues = new Map<string, Promise<unknown>>()
 
 function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
   const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
+  // Silent: only the queue's order is kept here; the caller of `result` gets the error.
   const tail = result.catch(() => undefined)
   queues.set(repoPath, tail)
   void tail.then(() => { if (queues.get(repoPath) === tail) queues.delete(repoPath) })

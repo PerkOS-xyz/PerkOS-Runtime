@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { commitSecretDetails, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { APPROVE_AFTER_MAIN, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -11,15 +11,18 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
     ? Math.floor(contextWindow) : fallback
 }
 
+export const REVIEW_ROUND_CAP = 3
 export const REVIEW_DIFF_LIMIT = diffBudget()
 export const DEFAULT_MERGE_MAX_LINES = 600
+export const MAX_MERGE_MAX_LINES = 5_000
 
 /** Character length of the raw Git patch used for the automatic merge limit. */
 export const diffCharacters = (diff: string): number => diff.length
 
 export const DEFAULT_MERGE_MAX_DIFF = 60_000
 export const MIN_MERGE_MAX_DIFF = 1_000
-export const MAX_MERGE_MAX_DIFF = 1_000_000
+/** The most characters the app merges by itself after a reviewer's approval. This ceiling is never a setting. */
+export const MAX_MERGE_MAX_DIFF = 200_000
 
 export function isMergeMaxDiff(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= MIN_MERGE_MAX_DIFF && value <= MAX_MERGE_MAX_DIFF
@@ -53,14 +56,15 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
+  if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
-  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
+  if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task))
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  const limit = task.reviewRoundLimit ?? 3
+  const limit = task.reviewRoundLimit ?? REVIEW_ROUND_CAP
   if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }
@@ -148,8 +152,11 @@ export function changedLineCount(diff: string): number {
 }
 
 /** The same refusal line on the board, in the dialog and in project chat. */
-export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair'>, sparky = true): string | undefined {
-  const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
+export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair' | 'dispatchState' | 'approvalBy' | 'conflictCardRepair'>, sparky = true): string | undefined {
+  const card = task.mergeRequest
+  const closedConflictCard = card?.reason === MERGE_CARD_CONFLICT && task.dispatchState !== 'awaiting_merge'
+    && (task.approvalBy === 'person' || task.conflictCardRepair !== undefined)
+  const line = card?.state === 'blocked' && !closedConflictCard ? card.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line, sparky, task.repair) : line) : undefined
 }
 
@@ -183,7 +190,7 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   const failed = checks.filter(line => line.status !== 'passed').length
   const line = task.status === 'Done' ? doneLine(task) ?? 'Done.'
     : task.dispatchState === 'awaiting_merge' && (task.reviewNotice === undefined || /^(Merged|Person decided)/.test(task.reviewNotice)) ? 'Approved. Waiting for its merge.'
-    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair)
+    : task.reviewNotice !== undefined ? noticeLine(task.reviewNotice, sparky, task.repair, mergeAgainTries(task))
     : task.reviewedBy !== undefined ? `Approved by ${task.reviewedBy}${task.reviewedOn === undefined ? '' : ` on ${task.reviewedOn}`}.`
     : 'Waiting for its review.'
   return {
