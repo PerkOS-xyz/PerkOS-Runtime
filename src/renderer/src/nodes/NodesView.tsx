@@ -167,6 +167,7 @@ function AgentList({ node, team, activity, saved, onChat, onEdit }: {
               </button>
               {(activity !== undefined || !online) && <p className="agent-card-doing" data-busy={busy}>{doing}</p>}
               {online && (node === undefined || activity !== undefined) && <AgentTaskCounts load={load} />}
+              {bot.commandOutcome === 'denied' && <p className="agent-card-doing">Cannot run commands</p>}
               {onEdit !== undefined && node?.state === 'offline' && <p className="hint" id={`${editHint}-${bot.id}`}>Connect {node.name} to edit its agents.</p>}
               <footer className="agent-card-foot">
                 {waiting > 0 && <span className="computer-waiting">{waiting} waiting</span>}

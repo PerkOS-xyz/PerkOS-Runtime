@@ -496,6 +496,8 @@ export class Chats extends Service {
             afterTool = false
             answer += delta
             emit({ type: 'turn/text', botId, chatId, turnId, delta })
+          } else if (chunk.type === 'command') {
+            if (chunk.outcome === 'ran') this.ctx.bots.observeCommand(botId, 'ran')
           } else if (chunk.type === 'tool') {
             afterTool = true
             const tool = { ...chunk.tool, ...(chunk.tool.output === undefined ? {} : { output: chunk.tool.output.slice(-300) }) }
@@ -615,6 +617,7 @@ export class Chats extends Service {
           answer += text
           emit({ type: 'turn/text', botId, chatId, turnId, delta: text })
         },
+        onCommand: outcome => { if (!this.disposed && outcome === 'ran') this.ctx.bots.observeCommand(botId, outcome) },
         onTool: tool => {
           afterTool = true
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })

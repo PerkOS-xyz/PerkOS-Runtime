@@ -19,6 +19,9 @@ import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
+import type {} from '@deepseek-ai/dsh-tools'
+import type { CommandOutcome } from '../../shared/contract'
+import { field } from '../core/json'
 import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
@@ -31,6 +34,7 @@ export type { EngineRoute }
 export type KernelEvent =
   | { type: 'text'; delta: string }
   | { type: 'thinking' }
+  | { type: 'command'; outcome: CommandOutcome }
   | { type: 'tool-start'; id: string; name: string; args: string }
   | { type: 'tool-end'; id: string; ok: boolean; output: string }
   | { type: 'usage'; prompt: number; output: number }
@@ -270,6 +274,13 @@ export class DshKernel {
       else if (chunk.type === 'reasoning-delta') onEvent({ type: 'thinking' })
       else if (chunk.type === 'usage') onEvent({ type: 'usage', prompt: chunk.usage.inputTokens + (chunk.usage.cacheReadTokens ?? 0), output: chunk.usage.outputTokens })
     })
+    const offCommands = this.ctx.on('tools/result', (exec, result) => {
+      if (exec.agent !== agent || exec.name !== 'bash' || result.isError) return
+      const sandbox = field(result.value, 'sandbox')
+      if (field(sandbox, 'runnerFailed') === true) return
+      if (field(sandbox, 'denied') === true) onEvent({ type: 'command', outcome: 'denied' })
+      else if (typeof field(result.value, 'exitCode') === 'number') onEvent({ type: 'command', outcome: 'ran' })
+    })
     const offEvents = this.ctx.on('session/event', (session, event) => {
       if (session !== agent.session) return
       if (event.type === 'tool/call') {
@@ -296,6 +307,7 @@ export class DshKernel {
       request.signal.removeEventListener('abort', stop)
       offStream()
       offEvents()
+      offCommands()
       this.askers.delete(agent)
     }
     return request.signal.aborted ? { kind: 'stopped' } : outcome

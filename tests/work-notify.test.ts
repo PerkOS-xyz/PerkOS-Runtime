@@ -97,6 +97,35 @@ it('tells a stopped task once when the lead asks the person about it and the esc
   stop()
 })
 
+it('announces a blocked builder once and names it even in a grouped notice', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const log = vi.spyOn(console, 'info').mockImplementation(() => {})
+  const base: Task = { id: 't1', projectId: 'p', name: 'Build', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+  let tasks = [base, { ...base, id: 'review', status: 'Review' as const }]
+  const callbacks = new Map<string, () => void>()
+  const ctx = {
+    projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
+    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
+    coordinator: { messages: () => [] },
+    nodes: { self: () => ({ id: 'local' }), list: () => [] },
+    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+  }
+  const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
+  try {
+    const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandAttempt: { id: 'run', denied: true, ran: false } }
+    tasks = [blocked, tasks[1]!]
+    callbacks.get('tasks/changed')!()
+    vi.advanceTimersByTime(500)
+    expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks wait for you in Runtime changes', body: 'Scout cannot run commands.' })
+    tasks = [blocked]
+    callbacks.get('tasks/changed')!()
+    vi.advanceTimersByTime(60 * 60_000)
+    expect(show).toHaveBeenCalledTimes(2)
+  } finally { stop() }
+})
+
 it('shows a local daily summary while the window is focused', async () => {
   const { Context } = await import('@deepseek-ai/cordis')
   const ctx = new Context()

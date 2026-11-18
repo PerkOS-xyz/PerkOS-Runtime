@@ -52,6 +52,10 @@ export interface ReadState {
   model?: string
   /** Tools started in this answer, by the vendor's id, until they end. */
   tools?: Map<string, ToolView>
+  /** Bash results whose ids still need to be checked against the final denial report. */
+  bashResults?: Set<string>
+  /** A failure to propagate after this line's command reports have been delivered. */
+  resultError?: Error
   /** The folder the agent works in, for shorter paths. */
   folder?: string
 }
@@ -289,6 +293,7 @@ function readMessages(label: string): Vendor['read'] {
         const raw = field(block, 'content')
         const output = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.map(part => text(field(part, 'text')) ?? '').join('\n') : ''
         state.tools?.delete(id)
+        if (started.name === 'bash') (state.bashResults ??= new Set()).add(id)
         chunks.push({ type: 'tool', tool: { ...started, state: field(block, 'is_error') === true ? 'failed' : 'done', output: shortOutput(output) } })
       }
       return chunks
@@ -314,23 +319,28 @@ function readMessages(label: string): Vendor['read'] {
           const rawLabel = rawCmd !== undefined ? `${name}(${rawCmd})` : name
           const label = rawLabel.length > 80 ? `${rawLabel.slice(0, 77)}...` : rawLabel
           if (!seen.has(label)) { seen.add(label); labels.push(label) }
+          state.bashResults?.delete(id)
+          if (name.toLowerCase() === 'bash') chunks.push({ type: 'command', outcome: 'denied' })
           const started = state.tools?.get(id)
           if (started === undefined) continue
           state.tools?.delete(id)
           chunks.push({ type: 'tool', tool: { ...started, name: name.toLowerCase(), state: 'failed', output: 'Refused by the person.' } })
         }
-        // Only append the denial annotation when real content was produced; a run with only denials
-        // must stay empty so work.ts throws "returned an empty answer" rather than moving to Review.
+        // Keep a denial-only result empty. The command reports carry the outcome even without an answer.
         if (labels.length > 0 && state.streamed) {
           let denialText = `\n\nDenied: ${labels.join(', ')}`
           if (denialText.length > 300) denialText = `${denialText.slice(0, 297)}...`
           chunks.push({ type: 'text', delta: denialText })
         }
       }
+      if (state.bashResults?.size) chunks.push({ type: 'command', outcome: 'ran' })
+      state.bashResults?.clear()
       if (field(line, 'is_error') === true) {
         const errors = field(line, 'errors')
         const first = Array.isArray(errors) ? text(errors[0]) : undefined
-        throw new Error(plainError(first ?? text(field(line, 'result')) ?? `${label} could not answer.`))
+        const error = new Error(plainError(first ?? text(field(line, 'result')) ?? `${label} could not answer.`))
+        if (!chunks.some(chunk => chunk.type === 'command')) throw error
+        state.resultError = error
       }
       return chunks
     }
@@ -682,7 +692,9 @@ export const CODEX: Vendor = {
       const exit = field(item, 'exit_code')
       const failed = field(item, 'status') === 'failed' || (typeof exit === 'number' && exit !== 0)
       const output = text(field(item, 'aggregated_output')) ?? ''
-      return [{ type: 'tool', tool: { id, name, title, state: failed ? 'failed' : 'done', ...(output === '' ? {} : { output: shortOutput(output) }) } }]
+      const chunks: RuntimeChunk[] = [{ type: 'tool', tool: { id, name, title, state: failed ? 'failed' : 'done', ...(output === '' ? {} : { output: shortOutput(output) }) } }]
+      if (itemType === 'command_execution' && typeof exit === 'number') chunks.push({ type: 'command', outcome: 'ran' })
+      return chunks
     }
     if (kind === 'item.completed' && field(item, 'type') === 'agent_message') {
       const piece = text(field(item, 'text'))

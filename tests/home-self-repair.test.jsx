@@ -45,3 +45,12 @@ it('shows nothing when there is nothing to count and every computer answered', (
   const page = render(<SelfRepairCard facts={[facts('here', [])]} missing={[]} now={now} />)
   expect(page.textContent).toBe('')
 })
+
+
+it('counts successive command-denial moves and the handoff to the person', () => {
+  const first = line('repair.build_commands_moved', 'build', { runId: 'one' })
+  const second = line('repair.build_commands_moved', 'build', { runId: 'two' })
+  const handed = line('repair.build_commands_asked', 'build', { runId: 'three' })
+  const page = render(<SelfRepairCard facts={[facts('here', [first, first, second, handed])]} missing={[]} now={now} />)
+  expect(page.textContent).toContain('Today: 2 repaired alone, 1 handed to you, 0 moved by hand (67%)')
+})

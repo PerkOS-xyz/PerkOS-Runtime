@@ -3,11 +3,12 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
+  | { type: 'command'; outcome: CommandOutcome }
   | { type: 'identity'; identity: RuntimeIdentity }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }

@@ -29,7 +29,7 @@ function sendBackReason(task: Task): string | undefined {
 export type WaitingKind = 'review' | 'questions' | 'stopped' | 'conflicts'
 
 /** The current work only the person can settle, grouped into one project notice. */
-export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind }> } {
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind; commandAttempt?: string }> } {
   const prefs = input.prefs ?? DEFAULT_NOTICE_PREFS
   // A stop is the lead Sparky's to decide while its escalation is open; it is the person's after that, as a question or not.
   const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true && message.taskId !== undefined).map(message => message.taskId))
@@ -51,7 +51,10 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const hold = reviewHold(input, input.tasks)
   const held = input.autoRun === true && hold.held && (hold.inReview >= hold.limit || hold.waitingForPerson >= hold.personLimit) && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   const taskIds = [...ids]
-  const items = [...found].map(([id, { kind }]) => ({ id, kind }))
+  const items = [...found].map(([id, { kind }]) => {
+    const attempt = byId.get(id)?.commandAttempt
+    return { id, kind, ...(kind === 'stopped' && attempt?.denied && !attempt.ran ? { commandAttempt: attempt.id } : {}) }
+  })
   if (count === 0) return { notice: undefined, count, held: false, taskIds, items }
   const holdLine = held ? reviewHoldLine(hold) : undefined
   // One task waits: its code and the reason, and nothing else.
@@ -61,7 +64,8 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
     return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
   }
   const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
-  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: holdLine ?? 'Open the project to review the waiting work.' } }
+  const commandBlockers = [...new Set(items.flatMap(item => item.commandAttempt === undefined ? [] : [byId.get(item.id)?.error]).filter(Boolean))]
+  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: [...commandBlockers, holdLine].filter(Boolean).join(' ') || 'Open the project to review the waiting work.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */

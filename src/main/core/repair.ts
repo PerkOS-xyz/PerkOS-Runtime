@@ -17,7 +17,7 @@
  */
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
+import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { canRepairTask, commitSecretDetails, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
@@ -34,6 +34,15 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './work'
+
+/** Count one outcome for this build attempt, including when the task has moved away. */
+export function journalCommandRepair(ctx: Context, task: Task, runId: string, agent: Bot, moved: boolean): void {
+  ctx.get('log')?.write('info', moved ? 'repair.build_commands_moved' : 'repair.build_commands_asked', {
+    projectId: task.projectId, taskId: task.id, taskCode: task.code, runId, agentId: agent.id,
+    msg: `${agent.name} cannot run commands.`,
+    data: { reason: 'the builder could not run commands' },
+  })
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

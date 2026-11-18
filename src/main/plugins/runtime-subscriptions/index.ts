@@ -822,6 +822,7 @@ class SubscriptionRuntime implements BotRuntime {
       if (approvals === undefined) {
         for await (const line of this.lines(binary, args, { cwd, signal: request.signal, env, ...(stdin === undefined ? {} : { input: stdin }) })) {
           yield* this.vendor.read(line, state)
+          if (state.resultError) throw state.resultError
         }
       } else {
         yield* this.pumpWithApprovals(binary, args, cwd, stdin, request.signal, state, approvals, { ...env, PERKOS_APPROVAL_MCP_BEARER: approvals.server.token, ...(github ? { [GITHUB_TOKEN_ENV]: github.token } : {}) })
@@ -933,6 +934,7 @@ class SubscriptionRuntime implements BotRuntime {
       try {
         for await (const line of this.lines(binary, args, { cwd, signal, env, ...(stdin === undefined ? {} : { input: stdin }) })) {
           for (const chunk of this.vendor.read(line, state)) queue.push(chunk)
+          if (state.resultError) throw state.resultError
         }
       } catch (error) {
         cliError = error instanceof Error ? error : new Error(String(error))

@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Task } from '../../../shared/contract'
+import type { Bot, Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { buildersFor } from '../../core/work'
@@ -41,11 +41,11 @@ export class RouterHand extends Service {
     return { id, name, runtime, free: !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
   }
 
-  pick(task: Task) {
+  pick(task: Task, eligible?: (bot: Bot) => boolean) {
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id) return undefined
     const { candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
-    return pickBuilder(candidates.map(bot => this.builder(bot)))
+    return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
 
   status(): RouterStatus {

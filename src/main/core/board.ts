@@ -22,7 +22,7 @@ export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
+const DISPATCH: readonly DispatchState[] = ['command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */
@@ -109,6 +109,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
+  const commandAttempt = fields['commandAttempt']
+  if (typeof commandAttempt === 'object' && commandAttempt !== null && 'id' in commandAttempt && 'denied' in commandAttempt
+    && 'ran' in commandAttempt && typeof commandAttempt.id === 'string' && typeof commandAttempt.denied === 'boolean' && typeof commandAttempt.ran === 'boolean') {
+    optional.commandAttempt = { id: commandAttempt.id, denied: commandAttempt.denied, ran: commandAttempt.ran }
+  }
   const identity = readRuntimeIdentity(fields['observedRuntime'])
   if (identity !== undefined) optional.observedRuntime = identity
   if (Array.isArray(fields['uncountedReviews'])) optional.uncountedReviews = fields['uncountedReviews'].filter((id): id is string => typeof id === 'string').slice(-20)

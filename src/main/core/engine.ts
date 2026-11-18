@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { modelEffort } from '../../shared/model'
-import type { ApprovalView, ToolView } from '../../shared/contract'
+import type { ApprovalView, CommandOutcome, ToolView } from '../../shared/contract'
 import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime, EngineRoute } from './runtime'
@@ -46,6 +46,7 @@ export interface EngineTurn {
   onStatus(text: string): void
   onText(delta: string): void
   onTool(tool: ToolView): void
+  onCommand?(outcome: CommandOutcome): void
   onApproval(approval: ApprovalView): void
   /** Tokens one model call took, on the route that answered. */
   onUsage(route: EngineRoute, prompt: number, output: number): void
@@ -157,6 +158,9 @@ export class Engine extends Service {
             case 'thinking':
               if (!thinking) turn.onStatus('Thinking…')
               thinking = true
+              return
+            case 'command':
+              turn.onCommand?.(event.outcome)
               return
             case 'tool-start': {
               produced = true

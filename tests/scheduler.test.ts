@@ -76,6 +76,21 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it('starts a received command-denial retry on a board with automatic starts off', async () => {
+  const ctx = await core()
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Replacement' })
+    ctx.bots.observeCommand(bot.id, 'ran')
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Manual board' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Retry', agentId: bot.id })
+    ctx.projects.record(task.id, { dispatchState: 'command_retry', commandAttempt: { id: 'on-another-computer', denied: true, ran: false } })
+    answer = async () => 'Checked the work.'
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+    expect(took).toEqual(['Retry'])
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('a board that runs on its own', () => {
   it.each(['pending', 'draining', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
     const ctx = await core()

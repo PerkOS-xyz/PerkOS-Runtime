@@ -28,7 +28,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import type { AccessMode, Bot, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, CommandOutcome, BuilderLimit, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
@@ -40,6 +40,8 @@ import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, 
 import { CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
+import { journalCommandRepair } from './repair'
+import type {} from './scheduler'
 import type {} from './knowledge'
 import type {} from './brakes'
 import { looksSecret } from './knowledge/note'
@@ -109,7 +111,7 @@ const NO_BUILDER = 'No agent on this computer can build it: add a builder here o
 export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
   const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
   const sparky = sparkyOf(eligible)
-  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }
+  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.commandOutcome !== 'denied' && bot.role.trim().toLowerCase() !== 'reviewer') }
 }
 
 /**
@@ -144,6 +146,12 @@ export function workContext(input: { project: Project; business: string; task: T
     priority: 1,
     required: true,
     text: `Keep the person's edits in these files when working on the task:\n${task.editedFiles.map(path => JSON.stringify(path)).join('\n')}`,
+  })
+  if (task.commandAttempt?.denied && !task.commandAttempt.ran) notes.push({
+    name: 'Checks after a command denial',
+    priority: 1,
+    required: true,
+    text: 'The last attempt could not run commands, so nothing in the folder was ever run. Run the checks before trusting it.',
   })
   return notes.concat([
     `You are working on a task in the project "${project.name}" for ${business}.`,
@@ -425,6 +433,12 @@ export class Work extends Service {
         if (what === 'keep') continue
         const branch = what === 'folder and branch' && !moved ? task?.branch : undefined
         try {
+          // A command-denial handoff can leave uncommitted work on the former owner's computer.
+          if (moved) {
+            const status = await gitStatus(worktreePath)
+            if (this.gone()) return gone
+            if (!status.repo || status.files.length > 0) continue
+          }
           if (task && !moved) {
             const comparison = await gitTaskComparisonPoints(task, repoPath)
             if (this.gone()) return gone
@@ -879,6 +893,7 @@ export class Work extends Service {
     }
     const agent = this.ctx.bots.get(task.agentId)
     if (agent === undefined) throw new Error('That agent no longer exists.')
+    if (agent.commandOutcome === 'denied') throw new Error(`${agent.name} cannot run commands.`)
     // An agent chosen on another computer is checked here, where it works.
     const project = this.ctx.projects.project(task.projectId)
     if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
@@ -1348,26 +1363,31 @@ export class Work extends Service {
    * when there is more than one candidate.
    * @param taskId - the task.
    * @param freeOnly - let the scheduler wait if the router has no free builder.
+   * @param commandRetry - the signal for a replacement build that requires command evidence.
    * @returns the current task, with the agent recorded when picked.
    */
-  async pickAgent(taskId: string, freeOnly = false): Promise<Task> {
+  async pickAgent(taskId: string, freeOnly = false, commandRetry?: AbortSignal): Promise<Task> {
+    if (commandRetry?.aborted) throw new Error('Stopped.')
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
-    if (task.agentId !== undefined) return task
+    if (task.agentId !== undefined && commandRetry === undefined) return task
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const eligible = commandRetry === undefined ? undefined : (bot: Bot): boolean => bot.id !== task.agentId && bot.commandOutcome === 'ran'
+    const retry = commandRetry === undefined ? {} : { status: 'Backlog' as const, dispatchState: 'command_retry' as const, pin: task.pin === undefined ? null : { nodeId: task.pin.nodeId } }
     const router = this.ctx.get('router')
     if (router !== undefined) {
-      const picked = router.pick(task)
+      const picked = router.pick(task, eligible)
       if (freeOnly && picked?.builder.free !== true) return task
       if (picked === undefined) throw new Error(NO_BUILDER)
       const { builder, rule } = picked
-      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name })
+      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, ...retry })
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }
-    const { sparky, candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
+    const { sparky, candidates: builders } = buildersFor(this.ctx.bots.list(), project.orgId)
+    const candidates = eligible === undefined ? builders : builders.filter(eligible)
     const first = candidates[0]
     if (first === undefined) throw new Error(NO_BUILDER)
     let chosen = first
@@ -1379,10 +1399,17 @@ export class Work extends Service {
         `Teammates, one per line as "name: role":\n${candidates.map(bot => `- ${bot.name}: ${bot.role || 'generalist'}`).join('\n')}`,
         'Reply with the name only.',
       ].filter(line => line !== '').join('\n\n')
-      const reply = await this.ask(sparky, prompt, AbortSignal.timeout(120_000)).catch(() => '')
+      const reply = await this.ask(sparky, prompt, AbortSignal.any([AbortSignal.timeout(120_000), ...(commandRetry === undefined ? [] : [commandRetry])])).catch(() => '')
       chosen = pickByName(reply, candidates) ?? first
     }
-    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name })
+    if (commandRetry?.aborted) throw new Error('Stopped.')
+    if (eligible !== undefined) {
+      const current = this.ctx.projects.task(taskId)
+      const candidate = this.ctx.bots.get(chosen.id)
+      if (current === undefined || current.agentId !== task.agentId || current.dispatchState !== task.dispatchState
+        || !this.ctx.projects.owns(current) || candidate === undefined || !eligible(candidate)) throw new Error(NO_BUILDER)
+    }
+    return this.ctx.projects.record(taskId, { agentId: chosen.id, agentName: chosen.name, ...retry })
   }
 
   /**
@@ -1456,7 +1483,8 @@ export class Work extends Service {
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (this.gone() || signal.aborted) throw new Error('Review stopped or timed out.')
         if (chunk.type === 'identity') observe(chunk.identity)
-        if (chunk.type === 'tool' || chunk.type === 'approval') throw new Error('Reviewer attempted to use tools.')
+        if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran')
+        if (chunk.type === 'tool' || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (chunk.type === 'usage') this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: chunk.route ?? picked.runtime.id, model: picked.model, prompt: chunk.prompt, output: chunk.output })
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
@@ -2176,7 +2204,7 @@ export class Work extends Service {
     const bots = this.ctx.bots.list()
     const sparky = sparkyOf(bots)
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
-    const team = bots.filter(bot => bot.orgId === undefined || bot.orgId === project.orgId)
+    const team = bots.filter(bot => bot.commandOutcome !== 'denied' && (bot.orgId === undefined || bot.orgId === project.orgId))
     const board = this.ctx.projects.board(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const prompt = [
@@ -2240,12 +2268,15 @@ export class Work extends Service {
       }
       if (updating) continue
       const task = this.ctx.projects.task(id)
-      if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || this.ctx.bots.get(agentId) === undefined) {
+      const agent = this.ctx.bots.get(agentId)
+      if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || agent === undefined || agent.commandOutcome === 'denied') {
         this.runs.delete(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
         if (task !== undefined && this.ctx.projects.owns(task) && task.status === 'In progress') {
-          this.ctx.projects.record(id, { status: 'Backlog', dispatchState: 'held', error: 'The assigned agent changed or is no longer here.' })
+          this.ctx.projects.record(id, agent?.commandOutcome === 'denied' && task.agentId === agentId
+            ? { status: 'Backlog', dispatchState: null }
+            : { status: 'Backlog', dispatchState: 'held', error: 'The assigned agent changed or is no longer here.' })
         }
         this.note()
         this.push(true)
@@ -2350,7 +2381,7 @@ export class Work extends Service {
       }
       this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime, ...identity } })
       if (agent !== undefined && picked !== undefined) {
-        await this.work(run, agent, picked, update => { identity = update })
+        await this.work(run, runId, agent, picked, update => { identity = update })
       }
     }
     void start().finally(() => {
@@ -2361,6 +2392,10 @@ export class Work extends Service {
       this.next()
       if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...identity, durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
+      const current = this.ctx.projects.task(run.state.taskId)
+      if (review === undefined && current?.dispatchState === 'command_retry' && this.ctx.projects.owns(current)) {
+        try { this.startTask(current.id, { kind: 'sparky' }) } catch { /* The scheduler retries when work can start here. */ }
+      }
       this.note()
       this.push(true)
       void this.reviewTasks().catch(() => undefined)
@@ -2369,7 +2404,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, agent: Bot, picked: PickedRuntime, onIdentity: (identity: RuntimeIdentity) => void): Promise<void> {
+  private async work(run: Run, runId: string, agent: Bot, picked: PickedRuntime, onIdentity: (identity: RuntimeIdentity) => void): Promise<void> {
     const { taskId } = run.state
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -2441,23 +2476,51 @@ export class Work extends Service {
       const promptTask = this.ctx.projects.task(taskId) ?? task
       const context = workContext({ project, business, task: promptTask, agent, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
-      const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
-        run.state.text += delta
-        this.movement(run, run.state.activity ?? THINKING)
-        this.push(false)
-      }, workspace, activity => {
-        // A tool starting or ending is news, not streamed text: the board hears it at once.
-        this.movement(run, activity)
-        this.push(true)
-      }, identity => {
-        onIdentity(identity)
-        this.ctx.projects.record(taskId, { observedRuntime: identity })
-      }, context, taskId, picked)
+      let ran = false
+      let denied = false
+      let answer: string
+      try {
+        answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
+          run.state.text += delta
+          this.movement(run, run.state.activity ?? THINKING)
+          this.push(false)
+        }, workspace, activity => {
+          // A tool starting or ending is news, not streamed text: the board hears it at once.
+          this.movement(run, activity)
+          this.push(true)
+        }, identity => {
+          onIdentity(identity)
+          this.ctx.projects.record(taskId, { observedRuntime: identity })
+        }, context, taskId, picked, outcome => {
+          if (outcome === 'ran') ran = true
+          else denied = true
+        })
+      } catch (error) {
+        if (!denied || ran) throw error
+        answer = ''
+      } finally {
+        if (!this.gone()) {
+          const current = this.ctx.projects.task(taskId)
+          if (current !== undefined && this.ctx.projects.owns(current)) {
+            this.ctx.projects.record(taskId, { commandAttempt: { id: runId, denied, ran } })
+          }
+          if (!denied && !ran) this.ctx.bots.observeCommand(agent.id, undefined)
+          if (denied && !ran) {
+            this.ctx.bots.observeCommand(agent.id, 'denied')
+            this.ctx.get('log')?.write('warn', 'build.no_commands', { runId, taskId, taskCode: task.code, projectId: project.id, agentId: agent.id })
+          }
+        }
+      }
       if (this.gone()) return
       const noted = this.ctx.projects.task(taskId)
       if (noted?.notes !== undefined) {
         this.ctx.projects.record(taskId, { notes: noted.notes.map(note => included.has(note.id) ? { ...note, state: 'delivered' } : note) })
         for (const noteId of included) this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId, via: 'prompt' } })
+      }
+      if (denied && !ran) {
+        if (run.controller.signal.aborted) throw new Error('Stopped.')
+        await this.retryWithoutCommands(taskId, runId, agent, project, run.controller.signal)
+        return
       }
       if (this.ctx.projects.task(taskId)?.status === 'Done') return
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
@@ -2495,6 +2558,33 @@ export class Work extends Service {
       // Two failed runs in a row: a board that runs on its own stops trying until the person looks.
       const failures = (now.failures ?? 0) + 1
       this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: failures >= RETRIES ? 'failed' : null, failures, error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  private async retryWithoutCommands(taskId: string, runId: string, agent: Bot, project: Project, signal: AbortSignal): Promise<void> {
+    const current = (): Task | undefined => {
+      if (this.gone()) return undefined
+      const task = this.ctx.projects.task(taskId)
+      return task?.status === 'In progress' && task.commandAttempt?.id === runId && this.ctx.projects.owns(task) ? task : undefined
+    }
+    const task = current()
+    if (task === undefined) return
+    const replacement = await this.pickAgent(taskId, false, signal).catch(() => undefined)
+    if (replacement !== undefined) {
+      journalCommandRepair(this.ctx, task, runId, agent, true)
+      return
+    }
+    if (signal.aborted) throw new Error('Stopped.')
+    if (current() === undefined) return
+    const moved = await this.ctx.get('scheduler')?.moveWithoutCommands(task, project, signal)
+    if (this.gone()) return
+    if (moved) {
+      journalCommandRepair(this.ctx, task, runId, agent, true)
+    } else if (signal.aborted) {
+      throw new Error('Stopped.')
+    } else if (current() !== undefined) {
+      this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'failed', error: `${agent.name} cannot run commands.` })
+      journalCommandRepair(this.ctx, task, runId, agent, false)
     }
   }
 
@@ -2549,7 +2639,7 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent)
     if (this.gone()) throw new Error('Stopped.')
@@ -2560,6 +2650,11 @@ export class Work extends Service {
     if (signal.aborted) throw new Error('Stopped.')
     let answer = ''
     let afterTool = false
+    const command = (outcome: CommandOutcome): void => {
+      if (this.gone()) return
+      if (outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran')
+      onCommand?.(outcome)
+    }
     const showTool = (tool: ToolView): void => {
       if (this.gone()) return
       afterTool = true
@@ -2610,6 +2705,7 @@ export class Work extends Service {
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
         onText: add,
         onTool: showTool,
+        onCommand: command,
         onApproval: () => undefined,
         onUsage: (route, promptTokens, output) => {
           if (!this.gone()) this.ctx.get('usage')?.record({ at: Date.now(), botId: agent.id, runtime: picked.runtime.id, route: route.id, model: route.model, prompt: promptTokens, output })
@@ -2624,6 +2720,7 @@ export class Work extends Service {
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       if (chunk.type === 'identity') observe(chunk.identity)
+      if (chunk.type === 'command') command(chunk.outcome)
       if (chunk.type === 'tool') {
         showTool(chunk.tool)
         continue

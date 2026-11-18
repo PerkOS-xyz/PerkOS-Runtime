@@ -49,6 +49,7 @@ export class Scheduler extends Service {
     super(ctx, 'scheduler')
     ctx.on('tasks/changed', () => this.soon())
     ctx.on('projects/changed', () => this.soon())
+    ctx.on('bots/changed', () => this.soon())
     ctx.on('work/changed', work => {
       const runs = work.map(run => `${run.taskId}:${run.state}`).sort().join(',')
       if (runs === this.runs) return
@@ -99,14 +100,20 @@ export class Scheduler extends Service {
   /** The projects whose new tasks wait for the review or merge queue to shrink, to log each hold once. */
   private readonly holding = new Set<string>()
 
-  private async rebalance(task: Task, project: Project, reserved: Map<string, Set<string>>): Promise<boolean> {
-    if (project.rebalanceWaiting === false || !this.ctx.work.canRebalance(task)) return false
+  /** Use the ready-task move for a build that could not run its commands here. */
+  moveWithoutCommands(task: Task, project: Project, signal: AbortSignal): Promise<boolean> {
+    return this.rebalance(task, project, new Map(), signal)
+  }
+
+  private async rebalance(task: Task, project: Project, reserved: Map<string, Set<string>>, commandRetrySignal?: AbortSignal): Promise<boolean> {
+    const commandRetry = commandRetrySignal !== undefined
+    if (project.rebalanceWaiting === false || (!commandRetry && !this.ctx.work.canRebalance(task))) return false
     const self = this.ctx.nodes.self()
     const assigned = this.ctx.bots.get(task.agentId ?? '')
     const runtime = assigned?.runtime
     const agentName = assigned?.name ?? task.agentName ?? 'Assigned agent'
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
-    const computers = [self, ...this.ctx.nodes.list().filter(node => node.state === 'online')]
+    const computers = [...(commandRetry ? [] : [self]), ...this.ctx.nodes.list().filter(node => node.state === 'online')]
     const results = await Promise.allSettled(computers.map(async computer => {
       const local = computer.id === self.id
       const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
@@ -122,7 +129,8 @@ export class Scheduler extends Service {
       const sample = load?.latest
       const use = sample && Date.now() - sample.at < 60_000 ? sample.cpuBusy : 100 * capacity.running / Math.max(1, capacity.cores)
       const sparky = sparkyOf(bots)
-      return bots.filter(bot => bot.id !== sparky?.id && bot.role.trim().toLowerCase() !== 'reviewer'
+      return bots.filter(bot => (commandRetry ? bot.commandOutcome === 'ran' : bot.commandOutcome !== 'denied')
+        && bot.id !== sparky?.id && bot.role.trim().toLowerCase() !== 'reviewer'
         && !(local && this.ctx.work.busy(bot.id))
         && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
         && !states.some(state => state.agentId === bot.id) && !reservations.has(bot.id))
@@ -136,18 +144,20 @@ export class Scheduler extends Service {
     candidates.sort((a, b) => Number(b.bot.runtime === runtime) - Number(a.bot.runtime === runtime) || a.use - b.use || a.bot.id.localeCompare(b.bot.id))
     const chosen = candidates[0]
     const current = this.ctx.projects.task(task.id)
-    if (this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.updating
-      || this.ctx.projects.project(project.id)?.autoRun !== true) return false
+    if (commandRetrySignal?.aborted || this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.updating
+      || (!commandRetry && this.ctx.projects.project(project.id)?.autoRun !== true)) return false
     if (!chosen || !current || current.ownerNode !== self.id || current.agentId !== task.agentId
-      || current.dispatchState !== undefined || !this.ctx.work.canRebalance(current)
+      || (commandRetry
+        ? current.status !== 'In progress' || current.dispatchState !== 'working' || current.commandAttempt?.id !== task.commandAttempt?.id
+        : current.dispatchState !== undefined || !this.ctx.work.canRebalance(current))
       || (waitingFor(this.ctx.projects.board(project.id)).get(task.id)?.length ?? 0) > 0
       || (chosen.computer.id !== self.id && !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online'))
       || this.ctx.projects.project(project.id)?.rebalanceWaiting === false
-      || !this.ctx.work.busy(task.agentId ?? '')) return false
+      || (!commandRetry && !this.ctx.work.busy(task.agentId ?? ''))) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
-    const why = `${agentName} was busy`
-    this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}` })
+    const why = commandRetry ? `${agentName} cannot run commands` : `${agentName} was busy`
+    this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}`, ...(commandRetry ? { commandRetry: true, pin: null } : {}) })
     this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why } })
     this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
     const reservations = reserved.get(to.ownerNode) ?? new Set<string>()
@@ -188,8 +198,18 @@ export class Scheduler extends Service {
         this.ctx.projects.returnToPin(task.id, to)
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
-      if (project.autoRun !== true) continue
       const board = this.ctx.projects.board(project.id)
+      const waiting = waitingFor(board)
+      for (const task of board) {
+        if (task.ownerNode !== self || task.status !== 'Backlog' || task.dispatchState !== 'command_retry'
+          || (waiting.get(task.id)?.length ?? 0) > 0 || this.ctx.work.states().some(run => run.taskId === task.id)) continue
+        try {
+          this.ctx.work.start(task.id, { kind: 'sparky' })
+          started.push(task.id)
+          free -= 1
+        } catch { /* A temporary pause can clear before the next look. */ }
+      }
+      if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
       if (hold.held !== this.holding.has(project.id)) {
@@ -197,7 +217,6 @@ export class Scheduler extends Service {
         else this.holding.delete(project.id)
         this.ctx.get('log')?.write('info', hold.held ? 'scheduler.held' : 'scheduler.released', { projectId: project.id, msg: reviewHoldLine(hold), data: hold })
       }
-      const waiting = waitingFor(board)
       if (free > 0) {
         for (const task of board) {
           if (task.ownerNode === self && task.status === 'Backlog' && task.waitNotice !== undefined
@@ -219,6 +238,7 @@ export class Scheduler extends Service {
           const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id, true)).agentId
           if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
+          if (agentId !== undefined && this.ctx.bots.get(agentId)?.commandOutcome === 'denied') continue
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
             if (hasSlot && task.waitNotice !== undefined) this.ctx.projects.record(task.id, { waitNotice: null })
             if (agentId === undefined) continue

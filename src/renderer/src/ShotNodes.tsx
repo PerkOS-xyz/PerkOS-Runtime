@@ -33,7 +33,7 @@ if (new URLSearchParams(location.search).get('shot') === 'nodes') {
 export function ShotNodes() {
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady>
     <NodesView nodes={nodes}
-      local={{ team: { bots: [{ ...agent, name: 'Codex 1' }], runtimes: [] }, activity, onEdit: noop }}
+      local={{ team: { bots: [{ ...agent, name: 'Codex 1', commandOutcome: 'denied' }], runtimes: [] }, activity, onEdit: noop }}
       teams={{ studio: { bots: [{ ...agent, name: 'Codex 2' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
       activity={{ studio: { ...activity, loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{

@@ -26,7 +26,7 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof item !== 'object' || item === null) return []
     const raw = item as Record<string, unknown>
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
-    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}) }]
+    return [{ id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}), ...(raw['cannotRunCommands'] === true ? { cannotRunCommands: true } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
   return { nodeId, name: fields['name'], agents, reachable, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
@@ -73,6 +73,7 @@ export class Roster extends Service {
       business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId),
       contextWindow,
       ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}),
+      ...(bot.commandOutcome === 'denied' ? { cannotRunCommands: true } : {}),
     })
     publish(bots.map(bot => agent(bot, cached.get(bot.id))))
     const agents = await Promise.all(bots.map(async bot => {

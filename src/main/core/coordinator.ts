@@ -284,7 +284,7 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
-    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && (agent.business === undefined || same(agent.business, business))) }))
+    const roster = this.ctx.roster.list().map(node => ({ ...node, agents: node.agents.filter(agent => agent.sparky !== true && agent.cannotRunCommands !== true && (agent.business === undefined || same(agent.business, business))) }))
     return { roster, computers: roster.map(node => ({ name: node.name, online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 
@@ -807,7 +807,8 @@ export class Coordinator extends Service {
   /** A task this computer does that failed twice, and was not escalated for those failures yet, goes to the lead. */
   private escalate(projectId: string, tasks: readonly Task[]): void {
     const self = this.ctx.nodes.self().id
-    const failed = tasks.filter(task => task.ownerNode === self && task.dispatchState === 'failed')
+    const failed = tasks.filter(task => task.ownerNode === self && task.dispatchState === 'failed'
+      && !(task.commandAttempt?.denied && !task.commandAttempt.ran))
     if (failed.length === 0) return
     const scope = projectScope(projectId)
     const sent = this.ctx.oplog.list(scope, MESSAGE).filter(each => each.fields['kind'] === 'escalation')

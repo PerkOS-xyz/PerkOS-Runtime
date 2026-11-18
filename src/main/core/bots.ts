@@ -64,7 +64,7 @@ function readBot(value: unknown): Bot | undefined {
   const daily = bot['dailyTokens']
   const dailyTokens = typeof daily === 'number' && Number.isFinite(daily) && daily > 0 ? Math.floor(daily) : undefined
   const observedRuntime = readRuntimeIdentity(bot.observedRuntime)
-  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  return { id, name, role, avatar, ...(bot.commandOutcome === 'ran' || bot.commandOutcome === 'denied' ? { commandOutcome: bot.commandOutcome } : {}), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -141,10 +141,18 @@ export class Bots extends Service {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const next: Bot = { ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
+    const next: Bot = { ...(current.commandOutcome === undefined ? {} : { commandOutcome: current.commandOutcome }), ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     this.items[index] = next
     this.save()
     return next
+  }
+
+  observeCommand(id: string, outcome: Bot['commandOutcome']): void {
+    const bot = this.get(id)
+    if (!bot || bot.commandOutcome === outcome || (outcome === undefined && bot.commandOutcome === 'denied')) return
+    if (outcome === undefined) delete bot.commandOutcome
+    else bot.commandOutcome = outcome
+    this.save()
   }
 
   observe(id: string, identity: NonNullable<Bot['observedRuntime']>): void {
