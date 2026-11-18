@@ -2,11 +2,12 @@
  * The window's transport: the API in `api.ts` over Electron IPC, and core
  * events on one channel.
  */
-import { writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
-import { createApi } from './api'
+import { createApi, NOT_FROM_A_DEVICE } from './api'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
@@ -29,6 +30,27 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    saveLogs: async jsonl => {
+      const picked = await dialog.showSaveDialog(window, {
+        title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
+      })
+      if (picked.canceled || !picked.filePath) return false
+      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
+      try {
+        await file.chmod(0o600)
+        await file.truncate()
+        await file.writeFile(jsonl)
+      } finally {
+        await file.close()
+      }
+      return true
+    },
+    saveReport: async (name, json) => {
+      const picked = await dialog.showSaveDialog(window, { title: 'Save a report', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (picked.canceled || !picked.filePath) return false
+      await writeFile(picked.filePath, json, { mode: 0o600 })
+      return true
+    },
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
@@ -47,14 +69,28 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       if (problem !== '') throw new Error(problem)
     },
   })
-  for (const [name, handler] of Object.entries(api.handlers)) {
-    ipcMain.handle(`perkos:${name}`, async (_event, ...args: unknown[]) => handler(...args))
-  }
-  const stop = forwardEvents(ctx, (event: CoreEvent) => {
+  const send = (event: CoreEvent): void => {
     if (!window.isDestroyed()) window.webContents.send(EVENT_CHANNEL, event)
-  })
+  }
+  const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
+  const handlers = { ...api.handlers, 'nodes.watchLoad': load?.watch ?? (() => false) }
+  for (const [name, handler] of Object.entries(handlers)) {
+    ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => {
+      if (name === 'logs.export' && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
+        throw new Error(NOT_FROM_A_DEVICE)
+      }
+      return handler(...args)
+    })
+  }
+  const stop = forwardEvents(ctx, send)
+  if (load !== undefined) {
+    window.webContents.on('did-start-loading', load.dispose)
+    window.webContents.on('render-process-gone', load.dispose)
+    window.once('closed', load.dispose)
+  }
   return () => {
-    for (const name of Object.keys(api.handlers)) ipcMain.removeHandler(`perkos:${name}`)
+    load?.dispose()
+    for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft } from '../../shared/contract'
+import { readRuntimeIdentity } from '../../shared/model'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -62,7 +63,8 @@ function readBot(value: unknown): Bot | undefined {
   const orgId = typeof bot['orgId'] === 'string' ? bot['orgId'] : undefined
   const daily = bot['dailyTokens']
   const dailyTokens = typeof daily === 'number' && Number.isFinite(daily) && daily > 0 ? Math.floor(daily) : undefined
-  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot.observedRuntime === 'object' && bot.observedRuntime !== null && typeof (bot.observedRuntime as Record<string, unknown>).model === 'string' ? { observedRuntime: bot.observedRuntime as Bot['observedRuntime'] } : {}), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  const observedRuntime = readRuntimeIdentity(bot.observedRuntime)
+  return { id, name, role, avatar, ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -133,7 +135,7 @@ export class Bots extends Service {
     const index = this.items.findIndex(bot => bot.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const next: Bot = { ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
+    const next: Bot = { ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     this.items[index] = next
     this.save()
     return next
@@ -142,9 +144,8 @@ export class Bots extends Service {
   observe(id: string, identity: NonNullable<Bot['observedRuntime']>): void {
     const bot = this.get(id)
     if (!bot) return
-    const next = identity.model === 'default model' ? identity : { ...bot.observedRuntime, ...identity }
-    if (JSON.stringify(bot.observedRuntime) === JSON.stringify(next)) return
-    bot.observedRuntime = next
+    if (JSON.stringify(bot.observedRuntime) === JSON.stringify(identity)) return
+    bot.observedRuntime = identity
     this.save()
   }
 
@@ -171,6 +172,7 @@ function clean(draft: BotDraft): BotDraft {
     ...(draft.orgId === undefined ? {} : { orgId: draft.orgId }),
     runtime: draft.runtime,
     model: draft.model.trim(),
+    ...(draft.effort?.trim() ? { effort: draft.effort.trim() } : {}),
     instructions: draft.instructions.trim().slice(0, 8000),
     // A daily limit of zero or none removes it.
     ...(typeof draft.dailyTokens === 'number' && Number.isFinite(draft.dailyTokens) && draft.dailyTokens > 0 ? { dailyTokens: Math.floor(draft.dailyTokens) } : {}),

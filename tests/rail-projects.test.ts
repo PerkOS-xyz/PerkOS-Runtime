@@ -44,7 +44,7 @@ it('lists no unrelated projects when the open project has no overview yet', () =
 
 it('opens a project of other computers on one that is online, and names a computer without its version', () => {
   const chip = (nodeId: string | undefined, offline: boolean) => ({ nodeId, name: 'x', short: 'x', state: 'idle' as const, offline, orgId: 'b' })
-  const on = (nodes: ReturnType<typeof chip>[]) => computerToOpen({ projectId: 'p', orgId: 'b', name: 'P', working: false, waiting: false, nodes, threads: [], updatedAt: 1 })
+  const on = (nodes: ReturnType<typeof chip>[]) => computerToOpen({ projectId: 'p', orgId: 'b', name: 'P', working: false, waiting: 0, nodes, threads: [], updatedAt: 1 })
   // The first by name is off: the one that is on is where a chat shows something.
   expect(on([chip('attic', true), chip('studio', false)])).toBe('studio')
   expect(on([chip(undefined, false), chip('attic', true)])).toBe('attic')

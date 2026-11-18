@@ -14,6 +14,7 @@ import { networkInterfaces } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
+import { BOARD_VERSION } from '../shared/board-events'
 import type { CoreEvent, DeviceScope, DeviceView, RemoteReach, RemoteStatus } from '../shared/contract'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler } from './api'
@@ -23,6 +24,7 @@ import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
+import type {} from './plugins/node-load'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -99,6 +101,8 @@ interface Device {
   nodeId?: string
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create and edit agents. Off unless they turned it on. */
+  manageAgents?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   /**
@@ -218,13 +222,14 @@ export class RemoteAccess {
   private readonly run = randomUUID()
   private readonly replayFile: string
   private readonly sequenceFile: string
-  private readonly recent: ReplayItem[]
+  private readonly recent = new Map<number, CoreEvent>()
+  private readonly snapshots = new Map<string, number>()
   private stopWatchingChats: (() => void) | undefined
   /** The last event the limit dropped from `recent`: a device that saw less than this reloads. */
   private dropped = 0
   /** The last evicted event that would otherwise survive a restart. */
   private replayDropped = 0
-  private readonly listeners = new Set<(seq: number, event: CoreEvent) => void>()
+  private readonly listeners = new Set<(encoded: (deltas: boolean) => string) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
   private readonly sessions = new Map<string, Session>()
   private ticker: NodeJS.Timeout | undefined
@@ -243,11 +248,15 @@ export class RemoteAccess {
     this.reservedThrough = checkpoint?.boot === this.boot ? checkpoint.seq : 0
     this.seq = Math.max(saved?.seq ?? 0, this.reservedThrough)
     this.dropped = this.replayDropped = saved?.dropped ?? 0
-    this.recent = saved?.recent ?? []
+    for (const item of saved?.recent ?? []) {
+      this.recent.set(item.seq, item.event)
+      const key = snapshotKey(item.event)
+      if (key !== undefined) this.snapshots.set(key, item.seq)
+    }
     this.trimReplay()
     this.saveReplay()
     this.port = options.port ?? REMOTE_PORT
-    this.stopEvents = forwardEvents(ctx, event => this.publish(event))
+    this.stopEvents = forwardEvents(ctx, (event, snapshot) => this.publish(event, snapshot))
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('account/list-wanted', want => { if (this.devices().some(device => device.account !== undefined)) want() }),
@@ -317,42 +326,50 @@ export class RemoteAccess {
     this.ctx.emit('nodes/closed', device.name, why)
   }
 
-  private publish(told: CoreEvent): void {
+  private publish(told: CoreEvent, snapshot?: CoreEvent): void {
     // What stays with this computer's own window is not sent and not kept for a device catching up.
     const event = forOthers(told)
     if (event === undefined) return
     const seq = ++this.seq
+    const full = snapshot ?? event
     // Activity is ephemeral: reconnect snapshots recompute its age at send time.
     if (event.type !== 'activity') {
-      // A newer snapshot of the same thing replaces the older one: a device catching up only needs the latest, and
-      // thousands of full boards would otherwise fill the memory.
-      const key = snapshotKey(event)
+      const key = snapshotKey(full)
       if (key !== undefined) {
-        const older = this.recent.findIndex(item => item.key === key)
-        if (older >= 0) this.recent.splice(older, 1)
+        const older = this.snapshots.get(key)
+        if (older !== undefined) this.recent.delete(older)
+        this.snapshots.set(key, seq)
       }
-      this.recent.push({ seq, event, ...(key === undefined ? {} : { key }) })
+      this.recent.set(seq, full)
     }
     const previousReplayFloor = this.replayDropped
     this.trimReplay()
     if (keepAcrossRestart(event) || this.replayDropped !== previousReplayFloor) this.saveReplay()
     // A client can only save a position that we have sent it.
     if (this.listeners.size > 0) this.reserveSequence()
-    for (const listener of this.listeners) listener(seq, event)
+    let encodedFull: string | undefined
+    let encodedDelta: string | undefined
+    const encode = (deltas: boolean): string => deltas && snapshot !== undefined
+      ? (encodedDelta ??= JSON.stringify({ seq, event }))
+      : (encodedFull ??= JSON.stringify({ seq, event: full }))
+    for (const listener of this.listeners) listener(encode)
   }
 
   private trimReplay(): void {
     const keep = this.options.recentEvents ?? RECENT_EVENTS
     // A replaced snapshot does not count as an eviction.
-    if (this.recent.length <= keep) return
-    for (const item of this.recent.splice(0, this.recent.length - keep)) {
-      this.dropped = item.seq
-      if (keepAcrossRestart(item.event)) this.replayDropped = item.seq
+    while (this.recent.size > keep) {
+      const [seq, event] = this.recent.entries().next().value!
+      this.recent.delete(seq)
+      const key = snapshotKey(event)
+      if (key !== undefined) this.snapshots.delete(key)
+      this.dropped = seq
+      if (keepAcrossRestart(event)) this.replayDropped = seq
     }
   }
 
   private saveReplay(): void {
-    const recent = this.recent.filter(item => keepAcrossRestart(item.event))
+    const recent: ReplayItem[] = [...this.recent].filter(([, event]) => keepAcrossRestart(event)).map(([seq, event]) => ({ seq, event }))
     writeJson(this.replayFile, { boot: this.boot, seq: this.seq, dropped: this.replayDropped, recent } satisfies SavedReplay)
   }
 
@@ -371,7 +388,11 @@ export class RemoteAccess {
       const nodeId = paired?.nodeId
       const host: ApiHost = {
         local: false,
-        ...(nodeId === undefined ? { scope: paired?.scope ?? 'act', ...(paired === undefined ? {} : { device: paired.name }) } : { peer: nodeId }),
+        ...(nodeId === undefined ? {
+          scope: paired?.scope ?? 'act',
+          ...(paired === undefined ? {} : { device: paired.name }),
+          ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
+        } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },
@@ -393,7 +414,7 @@ export class RemoteAccess {
         },
         connections: 0,
         said: asking => {
-          const key = JSON.stringify([asking.for, asking.scope])
+          const key = JSON.stringify([asking.for, asking.scope, asking.agents === true])
           let api = said.get(key)
           if (api === undefined) {
             // Names are the other computer's to choose: only so many are kept, the oldest goes first.
@@ -480,6 +501,7 @@ export class RemoteAccess {
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : { computer: true }),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -563,7 +585,37 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     if (device === undefined) throw new Error('That device is no longer paired.')
     if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
-    writeJson(this.devicesFile, this.devices().map(each => (each.id === deviceId ? { ...each, scope } : each)))
+    // Managing agents goes with coordinating: a device that stops coordinating loses it, and gets it back only when
+    // the person turns it on again.
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { manageAgents: _manageAgents, ...rest } = each
+      return scope === 'coordinate' && each.manageAgents === true ? { ...rest, scope, manageAgents: true } : { ...rest, scope }
+    }))
+    return this.restart(deviceId)
+  }
+
+  /**
+   * Let a device that coordinates create agents and edit them, or stop it. Its connection is closed so that it
+   * comes back with the new limits.
+   * @param deviceId - the device.
+   * @param on - true to let it.
+   */
+  setManageAgents(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let create and edit agents.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { manageAgents: _manageAgents, ...rest } = each
+      return on ? { ...rest, manageAgents: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /** End a device's session and connections, so that it comes back with what it may do now. */
+  private restart(deviceId: string): RemoteStatus {
     const session = this.sessions.get(deviceId)
     if (session !== undefined) {
       if (session.idle !== undefined) clearTimeout(session.idle)
@@ -604,7 +656,7 @@ export class RemoteAccess {
           const deviceId = admitted.deviceId
           const since = params.has('since') ? Number(params.get('since')) : NaN
           const boot = params.get('boot') ?? undefined
-          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot))
+          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, params.get('boardVersion') === String(BOARD_VERSION)))
         })
         await new Promise<void>((done, fail) => {
           server.once('error', fail)
@@ -766,7 +818,7 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined): void {
+  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -785,16 +837,40 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
-    // A device names the last event it saw. Reset when its cursor cannot be replayed.
+    const load = peer === undefined ? this.ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, event => send({ event })) : undefined
+    // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
+    // or when its cursor cannot be replayed.
     this.reserveSequence()
     const hello = { seq: this.seq, boot: this.boot, run: this.run }
+    const replayedBoards = new Set<string>()
     if (since === undefined) send({ hello })
-    else if (boot !== this.boot || since < this.dropped || since > this.seq) send({ reset: true, ...hello })
-    else {
-      for (const item of this.recent) if (item.seq > since) send({ seq: item.seq, event: item.event })
+    else if (boot !== this.boot || since > this.seq) send({ reset: true, ...hello })
+    else if (since >= this.seq) send({ hello })
+    else if (since >= this.dropped) {
+      for (const [seq, event] of this.recent) {
+        if (seq <= since) continue
+        if (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks')) {
+          const key = snapshotKey(event)
+          if (key !== undefined) replayedBoards.add(key)
+        }
+        send({ seq, event })
+      }
       send({ hello })
+    } else send({ reset: true, ...hello })
+    const projects = this.ctx.get('projects')
+    if (projects !== undefined) {
+      for (const project of projects.list()) {
+        if (!replayedBoards.has(`tasks:${project.id}`)) send({ event: projects.publishedBoard(project.id) })
+      }
     }
-    const listener = (seq: number, event: CoreEvent): void => send({ seq, event })
+    for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
+      const event = { type: 'node/event', ...board } as const
+      const key = snapshotKey(event)
+      if (key !== undefined && !replayedBoards.has(key)) send({ event })
+    }
+    const listener = (encode: (deltas: boolean) => string): void => {
+      if (client.readyState === client.OPEN) client.send(encode(deltas))
+    }
     this.listeners.add(listener)
     for (const run of this.ctx.get('work')?.states() ?? []) {
       if (run.activityAt !== undefined) send({ event: { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt } })
@@ -828,7 +904,9 @@ export class RemoteAccess {
         }
         handlers = session.said(asking)
       }
-      const handler = Object.hasOwn(handlers, method) ? handlers[method] : undefined
+      const handler = method === 'nodes.watchLoad' && peer === undefined
+        ? load?.watch ?? (() => false)
+        : Object.hasOwn(handlers, method) ? handlers[method] : undefined
       if (handler === undefined) {
         send({ id, error: `Unknown call ${method}.` })
         return
@@ -838,6 +916,7 @@ export class RemoteAccess {
         .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
     })
     client.on('close', () => {
+      load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)
       this.release(deviceId)

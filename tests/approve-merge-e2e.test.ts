@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
+import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { hostGithub } from '../src/main/core/git'
@@ -29,10 +30,14 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner'])('Approve through the window respects merge gates: %s', async scenario => {
-  const remoteOwner = scenario === 'automatic remote owner'
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry'])('Approve through the window respects merge gates: %s', async scenario => {
+  const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
-  const failedChecks = scenario === 'automatic failed checks'
+  const failedChecks = scenario.endsWith('failed checks')
+  const isolatedRetry = scenario === 'automatic isolated retry'
+  const tail = 'x'.repeat(4_100) + ' final assertion'
+  const ownFile = 'feature.test.js'
+  const untouchedFile = 'existing.test.js'
   const sensitive = scenario === 'automatic sensitive'
   const latePush = scenario === 'late push' || scenario === 'automatic late push'
   const mergedElsewhere = scenario === 'merged elsewhere'
@@ -46,16 +51,30 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [failedChecks ? 'node -e "process.exit(1)"' : 'node -e "process.exit(0)"'] }))
+  const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
+    : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  if (failedChecks) writeFileSync(join(repo, untouchedFile), '')
+  if (isolatedRetry) {
+    writeFileSync(join(dir, 'vitest'), `#!${process.execPath}
+import fs from 'node:fs';
+const marker = ${JSON.stringify(join(dir, 'first-suite-run'))};
+if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
+  fs.writeFileSync(marker, 'failed');
+  console.log('FAIL ${ownFile}');
+  process.exitCode = 1;
+}
+`)
+    chmodSync(join(dir, 'vitest'), 0o755)
+  }
   git(repo, 'add', '.')
   git(repo, 'commit', '-qm', 'Initial')
   git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
+  if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
-  const transport = join(dir, 'transport/git')
-  writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
   writeFileSync(join(dir, 'gh'), `#!${process.execPath}
@@ -99,6 +118,7 @@ console.log(JSON.stringify(value));
   await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } } })
+  watchMilestones(ctx, dir)
   const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge test' })
   ctx.projects.setFolder(project.id, repo)
@@ -119,7 +139,11 @@ console.log(JSON.stringify(value));
     git(worktree, 'commit', '-qm', 'Late change')
     git(worktree, 'push', '-q', 'origin', 'task')
   }
-  if (mergedElsewhere) writeFileSync(merged, approvedHead)
+  if (mergedElsewhere) {
+    writeFileSync(merged, approvedHead)
+    // The reviewer left a look for after the merge.
+    ctx.projects.record(task.id, { lookAfterMerge: { note: 'Open the board and read the new line.', reviewer: 'Reviewer', at: 1 } })
+  }
   if (scenario === 'automatic disabled during merge') {
     Object.assign(ctx.work, { github: async (args: string[]) => {
       if (ctx!.projects.task(task.id)?.mergeRequest?.state === 'merging') ctx!.projects.setMergeAfterApproval(project.id, false)
@@ -131,26 +155,38 @@ console.log(JSON.stringify(value));
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
     const record = vi.spyOn(ctx.projects, 'record')
     let release!: () => void
+    // One slot, held by another task, so the merge has to wait for it.
+    checkLine.setting = 1
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
-      await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
-    } finally { release(); await busy }
+      await expect.poll(async () => (await ctx!.log.query({ eventPrefix: 'check.waiting' })).entries.reverse().filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
+    } finally { release(); await busy; checkLine.setting = 'auto' }
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
-    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
-    expect(ctx.log.query({ eventPrefix: 'check.started' }).some(line => line.taskId === task.id)).toBe(true)
-    expect(ctx.log.query({ eventPrefix: 'merge.blocked' })).toEqual([])
-    // The owner observes the merge and completes the task on its next poll.
-    const self = ctx.nodes.self()
-    const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
-    try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe(failedChecks ? 'blocked' : 'merged')
+    expect((await ctx.log.query({ eventPrefix: 'check.started' })).entries.some(line => line.taskId === task.id)).toBe(true)
+    if (!failedChecks) expect((await ctx.log.query({ eventPrefix: 'merge.blocked' })).entries).toEqual([])
+    if (!failedChecks) {
+      // The owner observes the merge and completes the task on its next poll.
+      const self = ctx.nodes.self()
+      const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
+      try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    }
   } else await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
     expect(card.state).toBe('blocked')
     expect(card.reason).toMatch(/^checks:/)
+    expect(card.mergeCheckOutput).toBe((tail + '\n').slice(-4_000))
+    if (remoteOwner) expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    else if (typeof check !== 'string') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBe(`Tests (${check.command})\n${tail.slice(-2_000)}`)
+    const { entries: failures } = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    expect(failures.length).toBeGreaterThan(0)
+    for (const failure of failures) expect(failure.data).toEqual({
+      ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
+    })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
@@ -164,11 +200,26 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'merged', reason: '' })
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
     expect(existsSync(worktree)).toBe(false)
+    // Once Done, the person reads what to look at in the project chat, once.
+    await ctx.work.checkMerges()
+    const code = ctx.projects.task(task.id)!.code
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(code!))).toEqual([
+      expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
+    ])
   } else if (automatic) {
+    if (isolatedRetry) expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
+      expect.objectContaining({ data: { attempt: 1 } }),
+      expect.objectContaining({ data: { files: [ownFile], passed: true } }),
+    ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
-    expect(ctx.projectChat.history(project.id).at(-1)?.content).toMatch(/^TASK-\d+ Add feature: Merged by Test merger after your approval \(PR #\d+\)$/)
+    const line = ctx.projectChat.history(project.id).at(-1)
+    if (remoteOwner) {
+      expect(line).toMatchObject({ source: 'PerkOS Runtime', content: expect.stringMatching(/Merged by Test merger after your approval/) })
+    } else {
+      expect(line).toMatchObject({ source: 'Sparky', content: expect.stringMatching(/^TASK-\d+ merged: .+ https:\/\/github\.com\/a\/b\/pull\/1$/) })
+    }
   } else {
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     await window['tasks.mergeDecision']!(task.id, card.id, true)

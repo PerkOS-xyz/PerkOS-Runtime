@@ -1,37 +1,50 @@
-import { taskFolder, taskFile, taskWriteFile } from './core/task-files'
+import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
+import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
+import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
  * Every argument that arrives is checked here; what only the computer itself
  * can do (a folder picker, opening a browser) comes from the host.
  */
+import { dailyHour, projectDigests, setDailyHour } from './digest'
+import { DIGEST_DAY_MS } from '../shared/reports'
 import { projectAudit } from './core/project-audit'
 import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
+import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
+import type {} from './core/sparky-desk'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
+import type {} from './plugins/node-load'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
+  saveReport?(name: string, json: string): Promise<boolean>
+  /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
+  saveLogs?(jsonl: AsyncIterable<string>): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -49,6 +62,8 @@ export interface ApiHost {
   peer?: string
   /** What a paired phone or browser may do; one paired before there was a choice may act. */
   scope?: DeviceScope
+  /** With `scope` coordinate: the person let this device create and edit agents (Settings, Devices). */
+  manageAgents?: boolean
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -75,8 +90,12 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'desks.create', 'desks.pickFolder', 'desks.look',
 ])
 
-/** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+/**
+ * A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. A
+ * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
+ * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
+ */
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -92,6 +111,24 @@ export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
+/** What a coordinator is told when it asks to write in the person's Sparky chat what was done. */
+export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only what the person did."
+
+/** What a phone, a browser or a linked computer is told when it asks the Sparky chat to say an approval. */
+export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+
+/**
+ * The two calls of `COMPUTER_ONLY` a coordinator makes when the person let that device manage agents, in Settings,
+ * Devices. Removing an agent, its reach, folders and Git stay on the computer.
+ */
+export const COORDINATOR_AGENT_CALLS: ReadonlySet<string> = new Set(['bots.create', 'bots.update'])
+
+/** The fields of an agent a coordinator may set, by the name the call uses. */
+export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'dailyTokens', 'instructions'] as const
+
+/** What a coordinator not let manage agents is told when it asks to create or edit one. */
+export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
+
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
 
@@ -102,8 +139,10 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
  */
 export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
 
+/** Journal reads are reserved for people and their coordinating devices. */
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll'])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
-const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh'])
+const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read'])
 
 /** A linked computer's call stops at the computer it asked: it is never carried on to a third. */
 export const NO_CHAINS = 'That cannot be done through another computer.'
@@ -121,21 +160,25 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
+  'reports.digest', 'reports.dailyHour',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
-  'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
+  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
+  'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.call', 'remote.me', 'openExternal',
-  // Not reads, and still looking: which business is open is where the person is looking, and asking the models
-  // again whether they are ready changes nothing an agent does.
-  'orgs.setActive', 'runtimes.refresh',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal',
+  // Not reads, and still looking: which business is open is where the person is looking, asking the models
+  // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
+  'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
 ])
 
 /** What a device that may only look is told when it asks for anything else. */
 export const VIEW_ONLY = 'This device can only look. To act from it, change what it may do in PerkOS Runtime on the computer, in Settings, under Devices.'
+
+/** The longest range one statistics call covers. */
+const STATS_MAX_RANGE_MS = 31 * 86_400_000
 
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} must be text.`)
@@ -157,6 +200,7 @@ function draft(value: unknown): BotDraft {
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }
@@ -176,6 +220,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
   const status = field(value, 'status')
   const priority = field(value, 'priority')
   const agentId = field(value, 'agentId')
+  const pin = field(value, 'pin')
   const ownerNode = field(value, 'ownerNode')
   const parents = field(value, 'parents')
   const acceptance = field(value, 'acceptance')
@@ -184,6 +229,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     ...(typeof prompt === 'string' ? { prompt } : {}),
     ...(TASK_STATUSES.includes(status as TaskStatus) ? { status: status as TaskStatus } : {}),
     ...(TASK_PRIORITIES.includes(priority as TaskPriority) ? { priority: priority as TaskPriority } : {}),
+    ...(typeof pin === 'boolean' ? { pin } : {}),
     ...(typeof agentId === 'string' ? { agentId } : {}),
     ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
     ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
@@ -216,7 +262,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const taskWithWarning = (task: Task): Task & { warning?: string } => {
+    if (!coordinate) return task
+    const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
+    return warning === undefined ? task : { ...task, warning: warning.instead }
+  }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
+  // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
+  const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
   const agent = behind?.for.kind === 'agent' || behind?.for.kind === 'reviewer'
   const accountHere = (): void => {
@@ -238,7 +291,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (host.peer !== undefined) throw new Error(NO_CHAINS)
     if (host.local) return AT_THE_WINDOW
     const name = sayable(host.device ?? '') || 'a paired device'
-    return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate' }
+    return coordinate ? { for: { kind: 'coordinator', name }, scope: 'coordinate', ...(managesAgents ? { agents: true as const } : {}) }
       : { for: { kind: 'person', device: name }, scope: host.scope ?? 'act' }
   }
   const linkedOnly = (): void => {
@@ -280,6 +333,75 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (project.folder === undefined) throw new Error('This project has no folder yet. Choose one with Work in a folder.')
     return project.folder
   }
+  /**
+   * What a coordinator asks to set on an agent, checked: only the fields it may set, and a runtime and model from
+   * this computer's lists.
+   * @param value - the fields it sent.
+   * @param current - the agent it edits; undefined when it creates one.
+   * @returns the fields to set.
+   */
+  const coordinatorAgentFields = async (value: unknown, current?: Bot): Promise<Partial<BotDraft>> => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('An agent needs its fields.')
+    const fields = value as Record<string, unknown>
+    const allowed: readonly string[] = COORDINATOR_AGENT_FIELDS
+    const other = Object.keys(fields).filter(key => !allowed.includes(key))
+    if (other.length > 0) {
+      throw new Error(`A coordinator cannot set ${other.join(', ')}. It sets only an agent's name, role, runtime, model, daily limit and instructions; the rest is set in PerkOS Runtime on the computer.`)
+    }
+    const patch: Partial<BotDraft> = {}
+    for (const key of ['name', 'role', 'runtime', 'model', 'instructions'] as const) {
+      if (fields[key] !== undefined) patch[key] = text(fields[key], key)
+    }
+    if (patch.name !== undefined && patch.name.trim() === '') throw new Error('An agent needs a name.')
+    const daily = fields['dailyTokens']
+    if (daily !== undefined) {
+      if (typeof daily !== 'number' || !Number.isInteger(daily) || daily < 1) throw new Error('The daily limit must be a whole number of tokens, above 0.')
+      patch.dailyTokens = daily
+    }
+    if (current === undefined && (patch.name === undefined || patch.runtime === undefined)) throw new Error('A new agent needs a name and a runtime.')
+    if (patch.runtime === undefined && patch.model === undefined) return patch
+    const statuses = await ctx.runtimes.statuses()
+    const runtimeId = patch.runtime ?? current?.runtime ?? ''
+    const runtime = statuses.find(status => status.id === runtimeId)
+    if (runtime === undefined) throw new Error(`This computer has no runtime ${runtimeId}. Choose one of: ${statuses.map(status => status.id).join(', ')}.`)
+    // An agent moved to another runtime without a model starts on that runtime's default.
+    if (current !== undefined && patch.runtime !== undefined && patch.runtime !== current.runtime && patch.model === undefined) patch.model = ''
+    const model = patch.model ?? current?.model ?? ''
+    const models = [...new Set([...runtime.models, ...(runtime.modelCatalog ?? []).map(each => each.slug), ...(runtime.defaultModel === '' ? [] : [runtime.defaultModel])])]
+    if (model !== '' && !models.includes(model)) {
+      throw new Error(`${runtime.label} on this computer has no model ${model}. Choose one of: ${models.join(', ') || 'none listed'}; or leave the model out for its default.`)
+    }
+    return patch
+  }
+  /** The journal of a coordinator creating or editing an agent: who, on which computer, and which fields. */
+  const journalAgent = (event: 'agent.created' | 'agent.updated', agent: { id: string; name: string }, fields: readonly string[], computer: { id: string; name: string }): void => {
+    ctx.get('log')?.write('info', event, {
+      agentId: agent.id,
+      data: { computer: computer.name, computerId: computer.id, agent: agent.name, fields: fields.map(each => (each === 'dailyTokens' ? 'daily_limit' : each)) },
+      by,
+    })
+  }
+  const thisComputer = (): { id: string; name: string } => {
+    const self = ctx.get('nodes')?.self()
+    return { id: self?.id ?? '', name: self?.name ?? 'this computer' }
+  }
+  /** Create an agent here for a coordinator the person let manage agents. */
+  const coordinatorCreate = async (value: unknown): Promise<Bot> => {
+    const patch = await coordinatorAgentFields(value)
+    const bot = ctx.bots.create({ name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '', ...(patch.dailyTokens === undefined ? {} : { dailyTokens: patch.dailyTokens }) })
+    journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
+    return bot
+  }
+  /** Edit an agent here for a coordinator the person let manage agents. */
+  const coordinatorUpdate = async (id: unknown, value: unknown): Promise<Bot> => {
+    const current = ctx.bots.get(text(id, 'agent'))
+    if (current === undefined) throw new Error('That agent no longer exists.')
+    const patch = await coordinatorAgentFields(value, current)
+    const changed = (Object.keys(patch) as Array<keyof typeof patch>).filter(key => patch[key] !== current[key])
+    const bot = ctx.bots.update(current.id, patch)
+    journalAgent('agent.updated', bot, changed, thisComputer())
+    return bot
+  }
   /** Start a terminal tied to this client, so it ends with the client's session. */
   const openTerminal = (cwd: string | undefined, cols: unknown, rows: unknown): string => {
     const id = ctx.terminals.open(cwd, Number(cols), Number(rows))
@@ -292,6 +414,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       console.info('[notice] Test requested')
       host.testNotice()
     },
+    'reports.digest': (projectId, sinceMs) => {
+      const until = Date.now()
+      if (sinceMs != null && (typeof sinceMs !== 'number' || !Number.isFinite(sinceMs))) throw new Error('The start time must be a timestamp in milliseconds.')
+      return projectDigests(ctx, optionalText(projectId, 'project'), sinceMs ?? until - DIGEST_DAY_MS, until)
+    },
+    'reports.dailyHour': () => dailyHour(ctx.db.dataDir),
+    'reports.setDailyHour': hour => setDailyHour(ctx.db.dataDir, hour),
+    'notices.prefs': () => ctx.profile.noticePrefs(),
+    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
@@ -301,7 +432,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       onThisComputer()
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
-    'runtimes.refresh': () => ctx.runtimes.refresh(),
+    'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
@@ -317,7 +448,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
-      const audit = projectAudit(ctx, text(id, 'project'))
+      const audit = await projectAudit(ctx, text(id, 'project'))
       return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
     },
     'projects.list': () => ctx.projects.list(),
@@ -365,6 +496,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),
     'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
+    'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
     'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
     'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
@@ -390,6 +522,38 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
     'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
+    // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
+    // its own rule: here Sparky only answers and the chat only says what was done.
+    'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project')),
+    'projects.sparky.send': (id, message) => ctx.sparkyDesk.send(text(id, 'project'), text(message, 'message')),
+    'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project')),
+    'projects.sparky.did': async (id, action, taskIds, failed, note) => {
+      const projectId = text(id, 'project')
+      const done = Array.isArray(taskIds) ? taskIds.map(each => text(each, 'task')) : []
+      // Only the window approves, so only the window says it approved.
+      if (action === 'approve' && !host.local) throw new Error(NOT_AT_THE_WINDOW)
+      // What was done on the computer that does the task is read from there before the chat says it.
+      const owners = new Set(done.flatMap(taskId => {
+        const task = ctx.projects.task(taskId)
+        return task?.ownerNode === undefined || ctx.projects.owns(task) ? [] : [task.ownerNode]
+      }))
+      for (const owner of owners) await ctx.get('oplogSync')?.sync(owner, [projectScope(projectId)]).catch(() => undefined)
+      ctx.sparkyDesk.did(
+        projectId,
+        text(action, 'action') as DeskAction,
+        done,
+        Array.isArray(failed) ? failed.map(each => ({ taskId: text(field(each, 'taskId'), 'task'), reason: text(field(each, 'reason'), 'reason') })) : [],
+        optionalText(note, 'note'),
+      )
+    },
+    'projects.sparky.read': id => ctx.sparkyDesk.read(text(id, 'project')),
+    'projects.sparky.unread': () => ctx.sparkyDesk.unread(),
+    'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
+    'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
+    // The project's folder on this computer, read only and kept inside it. Only the computer's own window reads it
+    // (see `WINDOW_ONLY`): the person there can read every file of their own folder, and nothing leaves the computer.
+    'projects.folder': (id, path) => projectFolder(folderOf(id), path),
+    'projects.file': (id, path) => projectFile(folderOf(id), path),
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.
     'plans.get': projectId => ctx.plans.get(text(projectId, 'project')),
     // Asked by a linked computer, it is planned here: a request goes to the lead once, never around.
@@ -404,14 +568,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
-    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by),
+    'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
+    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
       if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return ctx.projects.updateTask(taskId, update, by)
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
@@ -542,6 +707,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
+    'checks.slots': () => checkLine.status(),
+    'checks.setSlots': setting => {
+      if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
+      return saveCheckSlots(ctx.db.dataDir, setting)
+    },
     'home.summary': () => ctx.home.summary(),
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
@@ -607,6 +777,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (project === undefined) throw new Error('That project no longer exists.')
       return openTerminal(project.folder, cols, rows)
     },
+    'terminal.openTask': (id, cols, rows) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      if (task === undefined) throw new Error('That task no longer exists.')
+      if (!ctx.projects.owns(task)) {
+        const name = ctx.nodes.list().find(node => node.id === task.ownerNode)?.name ?? task.ownerName ?? 'Another computer'
+        throw new Error(`Open this task’s terminal on ${name}.`)
+      }
+      if (!task.worktree) throw new Error('This task has no working folder yet.')
+      if (statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        throw new Error('This task no longer has a working folder on this computer.')
+      }
+      return openTerminal(task.worktree, cols, rows)
+    },
     'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
     'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
     'terminal.close': id => {
@@ -615,7 +798,49 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
+    'health.setWatchdog': enabled => {
+      const health = ctx.get('health')
+      if (!host.local || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
+      health.setWatchdog(enabled)
+    },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
+    'health.saveReport': async () => {
+      const health = ctx.get('health')
+      if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
+      const file = await health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
+    },
+    'logs.query': filter => localJournal(ctx, filter),
+    'logs.queryAll': (filter, computers) => queryAll(ctx, filter, computers, through()),
+    'logs.export': async (value, targets) => {
+      if (!host.local || !host.saveLogs) throw new Error(NOT_FROM_A_DEVICE)
+      const filter = journalFilter(value)
+      const computers = journalComputers(targets)
+      const asking = through()
+      async function* lines(): AsyncIterable<string> {
+        let cursor: string | null = null
+        let remaining = 20_000
+        do {
+          const page = await queryAll(ctx, { ...filter, cursor, limit: 2_000 }, computers, asking)
+          for (const entry of page.entries) {
+            yield JSON.stringify(entry) + '\n'
+            if (--remaining === 0) return
+          }
+          cursor = page.cursor
+        } while (cursor !== null)
+      }
+      return host.saveLogs(lines())
+    },
+    'stats.get': range => {
+      const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
+      const { from, to, projectId } = asked
+      if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
+      if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
+      return ctx.stats.facts({ from, to, ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+    },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
     'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),
@@ -673,9 +898,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const shared = sharedScope(scope)
       return { report: ctx.oplog.apply(shared, Array.isArray(ops) ? ops : []), vector: ctx.oplog.vector(shared) }
     },
+    'nodes.updateNow': () => {
+      if (!host.local) throw new Error('Update on this computer.')
+      return ctx.nodes.updateNow()
+    },
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)
+    },
+    'nodes.builderStatus': () => ctx.work.builderStatus(),
+    'nodes.builderLimit': () => {
+      if (!host.local) throw new Error('Read this setting on this computer.')
+      return ctx.work.getBuilderLimit()
+    },
+    'nodes.setBuilderLimit': limit => {
+      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
+        throw new Error('Choose Auto or 1 to 8 builder runs.')
+      }
+      return ctx.work.setBuilderLimit(limit)
     },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.rename': name => {
@@ -689,6 +930,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.emit('nodes/named', host.peer, name)
     },
     'nodes.list': () => ctx.nodes.list(),
+    'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
@@ -698,7 +940,29 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
+      // A coordinator creates and edits agents on another computer only when the person let it here; that computer
+      // checks the fields and its lists, and both journals keep it.
+      if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
+        if (!managesAgents) throw new Error(COORDINATOR_NO_AGENTS)
+        const computer = text(nodeId, 'computer')
+        const sent = Array.isArray(args) ? args : []
+        return (async () => {
+          const creating = method === 'bots.create'
+          // An edit is journalled here as there: only the fields whose values it changed.
+          const before = creating
+            ? undefined
+            : (await ctx.nodes.call(computer, 'bots.list', [], through()) as Bot[]).find(each => each.id === sent[0])
+          const bot = await ctx.nodes.call(computer, text(method, 'call'), sent, through()) as Bot
+          const fields = creating ? sent[0] : sent[1]
+          const keys = (typeof fields === 'object' && fields !== null ? Object.keys(fields) : []) as Array<keyof Bot>
+          const changed = before === undefined ? keys : keys.filter(key => bot[key] !== before[key])
+          const name = ctx.nodes.list().find(node => node.id === computer)?.name ?? computer
+          journalAgent(creating ? 'agent.created' : 'agent.updated', bot, changed, { id: computer, name })
+          return bot
+        })()
+      }
       // A paired device cannot do through another computer what it cannot do on this one.
       if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
@@ -728,6 +992,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')
       return remoteOf(host).setScope(text(deviceId, 'device'), scope)
     },
+    'remote.setManageAgents': (deviceId, on) => {
+      // Only the person at this computer's window lets a device manage agents: never a device, not even for itself.
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setManageAgents(text(deviceId, 'device'), on === true)
+    },
     'remote.me': () => (paired ? { scope: host.scope ?? 'act' } : undefined),
     openExternal: url => {
       const target = new URL(text(url, 'url'))
@@ -740,10 +1009,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
   for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
+  // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
+  if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }
+  // A coordinator creates and edits agents, under its own rules, only when the person let that device.
+  if (coordinate) {
+    handlers['bots.create'] = managesAgents ? value => coordinatorCreate(value) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
+    handlers['bots.update'] = managesAgents ? (id, patch) => coordinatorUpdate(id, patch) : () => { throw new Error(COORDINATOR_NO_AGENTS) }
+  }
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
+      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name) || READS_CLOSED_TO_AGENTS.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
     }
   }
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.

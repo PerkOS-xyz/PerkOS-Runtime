@@ -32,10 +32,10 @@ afterEach(() => {
 })
 
 /** A stand-in CLI on PATH: a shell script that records its arguments and stdin. */
-function fakeCli(name: string, script: string): void {
+function fakeCli(name: string, script: string, help = "Usage: test CLI"): void {
   const file = join(bin, name)
   mkdirSync(bin, { recursive: true })
-  writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
+  writeFileSync(file, `#!/bin/sh\nif [ "$1" = "--help" ]; then echo "${help}"; exit 0; fi\nif [ "$4" = "--output-format" ] && [ "$5" = "json" ]; then echo "{\\\"modelUsage\\\":{\\\"claude-$3-test\\\":{}}}"; exit 0; fi\nprintf '%s\\n' "$@" >> "${dir}/${name}.args"\n${script}\n`)
   chmodSync(file, 0o755)
 }
 
@@ -54,6 +54,94 @@ async function core(vendors: Vendor[], openUrl?: (url: string) => void, connecte
 }
 
 const bot: Bot = { id: 'b1', name: 'Scout', role: 'researcher', runtime: 'claude-code', model: '', instructions: 'Be brief.', createdAt: 0 }
+
+it.each([true, false])('reuses a signedIn=%s account for ten idle minutes and checks on demand', async signedIn => {
+  fakeCli('idle-account', 'exit 0')
+  const account = vi.fn().mockResolvedValue({ signedIn, detail: '', models: [], defaultModel: '' })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'idle-account', account }])
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now')
+  try {
+    await ctx.runtimes.refresh()
+    const initial = account.mock.calls.length
+    for (let elapsed = 15_000; elapsed <= 600_000; elapsed += 15_000) {
+      clock.mockReturnValue(now + elapsed)
+      await ctx.runtimes.refresh()
+    }
+    expect(account).toHaveBeenCalledTimes(initial)
+    await ctx.runtimes.refresh(undefined, true)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    clock.mockReturnValue(now + 26 * 60_000)
+    await ctx.runtimes.refresh()
+    expect(account).toHaveBeenCalledTimes(initial + 2)
+  } finally {
+    clock.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reads a terminal sign-out when models request fresh statuses', async () => {
+  fakeCli('terminal-account', 'exit 0')
+  const account = vi.fn().mockResolvedValue({ signedIn: true, detail: '', models: [], defaultModel: '' })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'terminal-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    account.mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
+    expect((await ctx.runtimes.statuses())[0]?.cli?.signedIn).toBe(true)
+    expect((await ctx.runtimes.statuses(true))[0]?.cli?.signedIn).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('checks every fifteen minutes and polls quickly only during a requested login', async () => {
+  fakeCli('waiting-account', 'sleep 30')
+  const account = vi.fn().mockResolvedValue({ signedIn: false, detail: '', models: [], defaultModel: '' })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'waiting-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    const initial = account.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial)
+    await ctx.runtimes.refresh(undefined, true)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial + 1)
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(account).toHaveBeenCalledTimes(initial + 2)
+    await ctx.runtimes.act('claude-code', 'login')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(account).toHaveBeenCalledTimes(initial + 3)
+    await ctx.runtimes.act('claude-code', 'cancel')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(account).toHaveBeenCalledTimes(initial + 3)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('does not retry an account probe that finishes after disposal', async () => {
+  fakeCli('closing-account', 'exit 0')
+  const signedIn = { signedIn: true, detail: '', models: [], defaultModel: '' }
+  let resolveProbe!: (account: typeof signedIn) => void
+  const pending = new Promise<typeof signedIn>(resolve => { resolveProbe = resolve })
+  const account = vi.fn().mockResolvedValue(signedIn)
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+  const ctx = await core([{ ...CLAUDE_CODE, binary: 'closing-account', account }])
+  try {
+    await ctx.runtimes.refresh()
+    account.mockReturnValueOnce(pending)
+    await vi.advanceTimersByTimeAsync(15 * 60_000)
+    expect(account).toHaveBeenCalledTimes(2)
+    await ctx.fiber.dispose()
+    resolveProbe({ ...signedIn, signedIn: false })
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(account).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
 
 async function answer(ctx: Context, id: string, model = ''): Promise<string> {
   let text = ''
@@ -181,9 +269,12 @@ if [ -f "${dir}/signed-in-again" ]; then
   exit 0
 fi
 echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"authentication_error\\",\\"message\\":\\"OAuth access token has been revoked.\\"}}"}'`)
-    const ctx = await core([as(CLAUDE_CODE, 'fake-claude')])
+    const account = vi.fn(CLAUDE_CODE.account)
+    const ctx = await core([{ ...as(CLAUDE_CODE, 'fake-claude'), account }])
     expect((await ctx.runtimes.get('claude-code')?.status())?.state).toBe('ready')
+    expect(account).toHaveBeenCalledOnce()
     await expect(answer(ctx, 'claude-code')).rejects.toThrow(/Claude Code on .+ is signed out/)
+    expect(account).toHaveBeenCalledTimes(2)
     const lapsed = await ctx.runtimes.get('claude-code')?.status()
     expect(lapsed?.state).toBe('needs-setup')
     expect(lapsed?.detail).toContain('revoked or expired')
@@ -419,10 +510,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
       const runtime = ctx.runtimes.get('claude-code')!
       await runtime.act?.('own-home')
       await signIn(ctx)
+      expect((await runtime.status()).cliVersion).toBe('2.1.0')
+      expect(runs('every-run')).toContain(`--version  ${own()}`)
       writeFileSync(join(dir, 'every-run.runs'), '')
       expect(await answer(ctx, 'claude-code')).toBe('OK')
-      // The version read and the turn itself.
-      expect(runs('every-run').filter(line => line.startsWith('--version'))).toEqual([`--version  ${own()}`])
+      expect(runs('every-run').some(line => line.startsWith('--version'))).toBe(false)
       expect(runs('every-run').every(line => line.endsWith(` ${own()}`))).toBe(true)
       // Updating is of the program both sign-ins share: it is not sent to look for it in the agents' home.
       await runtime.act?.('update')
@@ -829,5 +921,50 @@ fi`)
     const fullPaths = readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')
     // An array has no partial match in toContain: look at each path, so a Full access turn that got a folder fails here.
     expect(fullPaths.filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))).toEqual([])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('uses Claude effort only when this computer’s CLI advertises the flag: %s', async supported => {
+  fakeCli('effort-claude', `
+if [ "$1" = "--version" ]; then echo '2.1.126'; exit 0; fi
+cat >/dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'
+`, supported ? '--effort <level> Reasoning effort (choices: low, medium, high)' : 'Usage: old CLI')
+  const vendor = { ...CLAUDE_CODE, binary: 'effort-claude',
+    account: async () => ({ signedIn: true, detail: '', models: ['sonnet'], defaultModel: 'sonnet' }) }
+  const ctx = await core([vendor])
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const status = await runtime.status()
+    expect(status.effortLevels).toEqual(supported ? ['low', 'medium', 'high'] : [])
+    expect(status.modelCatalog).toBeUndefined()
+    const chunks: RuntimeChunk[] = []
+    for await (const chunk of runtime.chat({ reviewOnly: true, bot: { ...bot, effort: 'high' }, model: 'claude-sonnet-full-id', signal: new AbortController().signal,
+      messages: [{ role: 'user', content: 'Hello', at: 0 }] })) chunks.push(chunk)
+    const args = readFileSync(join(dir, 'effort-claude.args'), 'utf8')
+    expect(args.includes('--effort\nhigh')).toBe(supported)
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: '', ...(supported ? { effort: 'high' } : { effortUnavailable: true }) } })
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('applies the catalog’s stepped-down Codex effort to the launched CLI', async () => {
+  fakeCli('effort-codex', `
+cat >/dev/null
+echo '{"type":"session_config","model":"reported-codex"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
+`)
+  const vendor = { ...CODEX, binary: 'effort-codex',
+    modelCatalog: async () => [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 10000, effortLevels: ['low', 'high'] }],
+    account: async () => ({ signedIn: true, detail: '', models: ['thinking'], defaultModel: 'thinking' }) }
+  const ctx = await core([vendor])
+  try {
+    const runtime = ctx.runtimes.get('codex')!
+    await runtime.status()
+    const chunks: RuntimeChunk[] = []
+    for await (const chunk of runtime.chat({ bot: { ...bot, runtime: 'codex', effort: 'ultra' }, model: 'thinking',
+      signal: new AbortController().signal, messages: [{ role: 'user', content: 'Hello', at: 0 }] })) chunks.push(chunk)
+    expect(readFileSync(join(dir, 'effort-codex.args'), 'utf8')).toContain('model_reasoning_effort="high"')
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: '', effort: 'high' } })
+    expect(chunks).toContainEqual({ type: 'identity', identity: { model: 'reported-codex', modelSource: 'reported' } })
   } finally { await ctx.fiber.dispose() }
 })

@@ -1,4 +1,4 @@
-import { readTheme, hexColor } from '../theme'
+import { readTheme, hexColor, useThemeRevision } from '../theme'
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
@@ -32,6 +32,7 @@ export function DevicesSection() {
     })
   }, [])
 
+  const themeRevision = useThemeRevision()
   const pairing = status?.pairing !== undefined && status.pairing.expiresAt > now ? status.pairing : undefined
   const link = pairing === undefined || status?.urls[0] === undefined ? undefined : `${status.urls[0]}/?pair=${pairing.code}`
   useEffect(() => {
@@ -40,8 +41,10 @@ export function DevicesSection() {
       return
     }
     const color = readTheme()
-    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(setQr)
-  }, [link])
+    let current = true
+    void QRCode.toDataURL(link, { margin: 1, width: 360, color: { dark: hexColor(color('--qr-dark')), light: hexColor(color('--qr-light')) } }).then(url => { if (current) setQr(url) })
+    return () => { current = false }
+  }, [link, themeRevision])
   useEffect(() => {
     if (status?.pairing === undefined) return
     setNow(Date.now())
@@ -128,6 +131,15 @@ export function DevicesSection() {
                     <button key={scope} type="button" role="radio" aria-checked={device.scope === scope} onClick={() => device.scope !== scope && run(async () => window.perkos.remote.setScope(device.id, scope))}>{label}</button>
                   ))}
                 </div>
+              )}
+              {device.scope === 'coordinate' && (
+                <label className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
+                  <input type="checkbox" role="switch" checked={device.manageAgents === true} onChange={event => {
+                    const on = event.target.checked
+                    run(async () => window.perkos.remote.setManageAgents(device.id, on))
+                  }} />
+                  May create and edit agents
+                </label>
               )}
               <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
             </li>

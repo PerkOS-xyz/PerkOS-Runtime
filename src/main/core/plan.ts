@@ -1,4 +1,4 @@
-import { beyondAnAgent } from '../../shared/auto-run-check'
+import { APP_OWNS_GIT, beyondAnAgent, stripGitInstructions } from '../../shared/auto-run-check'
 import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
 /**
@@ -119,6 +119,7 @@ export function planPrompt(input: { project: Project; business: string; board: A
     describeComputers(computers),
     `Propose up to ${MOST_TASKS - 2} new tasks that ${brief === '' ? 'move the project toward its goal' : 'do what the person asks'} without repeating the board. Give each one to the agent whose role fits best on an online computer that is not too busy; keep the coordinating for yourself. Say what must be true for each to count as done. A task can start after earlier tasks of your list only.`,
     'An agent with the role reviewer gets no task of the plan, since it reviews what the others build.',
+    APP_OWNS_GIT,
     'The plan holds no task that publishes or releases anything to a server: the person does that after the merge.',
     'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
     'Reply with JSON only, no other text, in this form:',
@@ -132,9 +133,10 @@ export function planPrompt(input: { project: Project; business: string; board: A
  * @param reply - what Sparky answered.
  * @param roster - the computers and their agents that may take the tasks.
  * @param selfId - this computer, the one tried first for an agent named without a computer.
+ * @param notes - collects explanations for any changes made to the draft.
  * @returns the plan's tasks.
  */
-export function readDraft(reply: string, roster: readonly RosterNode[], selfId: string): PlanTask[] {
+export function readDraft(reply: string, roster: readonly RosterNode[], selfId: string, notes: string[] = []): PlanTask[] {
   const start = reply.indexOf('{')
   const end = reply.lastIndexOf('}')
   let parsed: unknown
@@ -169,7 +171,13 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
       ...(assigned === undefined ? {} : { agentId: assigned.id, agentName: assigned.name }),
     }
   })
-  const doable = tasks.filter(task => beyondAnAgent(`${task.name}\n${task.prompt}\n${task.acceptance}`).length === 0)
+  const doable = tasks.flatMap(task => {
+    const cleaned = { ...task, ...stripGitInstructions(task, notes) }
+    const problems = beyondAnAgent(`${cleaned.name}\n${cleaned.prompt}\n${cleaned.acceptance}`).filter(problem => problem.what !== 'git commands')
+    if (problems.length === 0) return [cleaned]
+    notes.push(`Sparky omitted “${task.name}” because it asked for ${problems.map(problem => problem.what).join(' and ')}.`)
+    return []
+  })
   const ids = new Map(doable.map(task => [task.key, task.id]))
   return cleanPlanTasks(doable.map(({ key: _key, after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
     .map(task => ({ ...task, files: task.files?.filter(file => !same(file, 'path of each file the task changes')) }))
@@ -195,11 +203,13 @@ export class Plans extends Service {
     const fields = this.ctx.oplog.get(projectScope(projectId), PLAN, planId)
     if (fields === undefined) return undefined
     const state = fields['state']
+    const notes = fields['notes']
     return {
       id: planId,
       projectId,
       state: STATES.includes(state as PlanState) ? (state as PlanState) : 'plan_proposed',
       tasks: cleanPlanTasks(Array.isArray(fields['tasks']) ? fields['tasks'] : []),
+      ...(Array.isArray(notes) ? { notes: notes.filter((note): note is string => typeof note === 'string') } : {}),
       byName: typeof fields['byName'] === 'string' ? fields['byName'] : 'A computer',
       createdAt: typeof fields['createdAt'] === 'number' ? fields['createdAt'] : 0,
     }
@@ -247,9 +257,10 @@ export class Plans extends Service {
     const allTasks = this.ctx.projects.board(projectId)
     const board = cycleTasks(project, allTasks).map(task => ({ name: task.name, status: task.status, code: task.code }))
     const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief, pastFinished: pastCycleLine(project, allTasks) }), options.signal)
-    const tasks = readDraft(reply, roster, self.id)
+    const notes: string[] = []
+    const tasks = readDraft(reply, roster, self.id, notes)
     const id = randomUUID()
-    this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, byName: self.name, createdAt: Date.now() })
+    this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, ...(notes.length > 0 ? { notes } : {}), byName: self.name, createdAt: Date.now() })
     this.ctx.oplog.write(projectScope(projectId), PROJECT, projectId, { planId: id, phase: 'planning' })
     return this.read(projectId, id) as ProjectPlan
   }

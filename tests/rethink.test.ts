@@ -3,15 +3,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import { roundLimitRethinking } from '../src/shared/review-rounds'
 import { waitingFor } from '../src/shared/tasks'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { Coordinator, readRethink } from '../src/main/core/coordinator'
+import { Coordinator, readRethink, RETHINK_NOTICE } from '../src/main/core/coordinator'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime } from '../src/main/core/runtime'
+import { Scheduler } from '../src/main/core/scheduler'
+import { Log } from '../src/main/core/log'
 import { Work } from '../src/main/core/work'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { sharedData } from './shared-data'
@@ -24,7 +27,7 @@ afterEach(async () => {
   verdict = 'Add the missing test.\nVERDICT: send back'
 })
 
-async function machine(): Promise<Context> {
+async function machine(withCoordinator = true): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
@@ -37,7 +40,7 @@ async function machine(): Promise<Context> {
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
-  await ctx.plugin(Coordinator)
+  if (withCoordinator) await ctx.plugin(Coordinator)
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
       id,
@@ -56,6 +59,7 @@ function board(ctx: Context) {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', acceptance: 'Screenshots at three widths and tests pass', agentId: author.id, ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { worktree: process.cwd() })
   return { project, task, author }
 }
 
@@ -85,37 +89,60 @@ it('rethinks a task at the second send-back, once, and rewrites what the tools c
   expect(consult).toHaveBeenCalledTimes(1)
 })
 
-it('splits a task without losing its work: it goes on as the first part and the rest wait for it', async () => {
+it.each([
+  { label: 'no extra needs', needs: undefined, waitsForSecond: false },
+  { label: 'invalid positions', needs: [0, 3, 4, 1.5, '2'], waitsForSecond: false },
+  { label: 'an explicit need for part two', needs: [1, 2, 2, 99], waitsForSecond: true },
+])('splits a task without losing its work, with $label', async ({ needs, waitsForSecond }) => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
-  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"},{"name":"Part three","prompt":"The rest","acceptance":"Tests pass"}],"note":"The reviewer says it is only half done."}')
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { files: ['package.json'], name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Part two', prompt: 'Second half', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
+  ], note: 'The reviewer says it is only half done.' }))
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
-  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: '/work/1', branch: 'task-1' })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: process.cwd(), branch: 'task-1' })
   expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
   // The task keeps its code, folder and branch, and reads as its first part.
   const first = ctx.projects.task(task.id)!
-  expect(first).toMatchObject({ code: task.code, name: 'Part one', prompt: 'First half', acceptance: 'Tests pass', worktree: '/work/1', branch: 'task-1' })
+  expect(first).toMatchObject({ code: task.code, name: 'Part one', prompt: 'First half', acceptance: 'Tests pass', worktree: process.cwd(), branch: 'task-1' })
   expect(first.splitInto).toBeUndefined()
   expect(first.dispatchState).not.toBe('held')
   // A smaller task gets its three reviewer rounds again.
   expect(first.reviewRounds).toBeUndefined()
-  // The rest are new tasks, in order, after it.
+  // All later parts wait for the first part and any explicit dependencies.
   const rest = ctx.projects.board(project.id).filter(each => ['Part two', 'Part three'].includes(each.name))
   expect(rest.map(each => each.name)).toEqual(['Part two', 'Part three'])
   expect(rest[0]!.parents).toEqual([task.id])
-  expect(rest[1]!.parents).toEqual([rest[0]!.id])
-  // What waited for the whole task waits for its last part too.
-  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, rest[1]!.id])
+  expect(rest[1]!.parents).toEqual(waitsForSecond ? [task.id, rest[0]!.id] : [task.id])
+  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, rest[0]!.id, rest[1]!.id])
   // Its builder is told to keep what it did and do only this part.
   expect(sendBack).toHaveBeenCalledTimes(1)
   expect(sendBack.mock.calls[0]![1]).toContain('Do only this part now, in the same folder, keeping what you already did for it: First half')
   expect(sendBack.mock.calls[0]![1]).toContain(`The rest moved to ${rest[0]!.code}, ${rest[1]!.code}.`)
   expect(ctx.coordinator.messages(project.id).some(message => message.ok === true && message.answer?.includes('it goes on as "Part one" with the work already done'))).toBe(true)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    answer: expect.stringContaining(waitsForSecond
+      ? `${rest[1]!.code} also waits for ${rest[0]!.code}.`
+      : `${rest[0]!.code} and ${rest[1]!.code} can run side by side after the first part.`),
+  }))
+})
+
+it('bounds and filters the proposed file lists', () => {
+  const decision = readRethink(JSON.stringify({ action: 'split', note: 'Two changes.', tasks: [
+    { name: 'A', prompt: 'Change A', acceptance: 'Works', files: [false, ...Array(25).fill('x'.repeat(250))] },
+    { name: 'B', prompt: 'Change B', acceptance: 'Works' },
+  ] }))
+  expect(decision?.action).toBe('split')
+  if (decision?.action !== 'split') return
+  expect(decision.tasks[0]!.files).toEqual(Array(20).fill('x'.repeat(200)))
+  expect(decision.tasks[1]!.files).toEqual([])
 })
 
 it('never splits a part again, and does not offer it to Sparky', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
-  const split = '{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
+  const split = '{"action":"split","tasks":[{"files":["package.json"],"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"files":["package.json"],"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(split)
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
@@ -231,4 +258,202 @@ it('asks the person when only they can unblock it', async () => {
   expect(await ctx.coordinator.rethink(task.id, 'It needs a key.')).toBe(true)
   expect(ctx.coordinator.messages(project.id).find(message => message.ok !== true)?.text).toBe('Which API key should the agent use?')
   expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Sparky asked you about it.')
+})
+
+function interruptedRethink(ctx: Context, project: { id: string }, task: { id: string }): number {
+  const at = Date.now() - 30_000
+  for (const [index, note] of ['Earlier note.', 'Latest note.'].entries()) {
+    const review = {
+      id: `review-${index}`, projectId: project.id, taskId: task.id, round: index + 1,
+      agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Local',
+      source: 'result', prompt: 'Review', state: 'sent back' as const, note,
+      createdAt: at + index - 10, finishedAt: at + index - 5,
+    }
+    ctx.projects.createReview(review)
+    ctx.projects.recordReview(review, { state: review.state, note, finishedAt: review.finishedAt })
+  }
+  ctx.projects.record(task.id, { status: 'Review', reviewNotice: RETHINK_NOTICE, reviewRounds: 2 })
+  return at
+}
+
+it('sends back an interrupted rethink at startup and never offers it again', async () => {
+  const ctx = await machine(false); const { project, task } = board(ctx)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const journal = vi.spyOn(ctx.log, 'write')
+  const at = interruptedRethink(ctx, project, task)
+  const scope = `project:${project.id}`
+  ctx.oplog.write(scope, 'rethink', task.id, { at })
+  const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => { ctx.projects.record(task.id, { status: 'In progress' }) })
+  const consult = vi.spyOn(ctx.work, 'consult')
+  await ctx.work.reviewTasks()
+  await ctx.plugin(Coordinator)
+  await ctx.plugin(Scheduler)
+  await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('In progress')
+  expect(ctx.projects.task(task.id)).toMatchObject({ feedback: 'Latest note.', feedbackBy: 'reviewer', sendBackNotes: ['Latest note.'], reviewRounds: 2 })
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBeUndefined()
+  const record = ctx.oplog.get(scope, 'rethink', task.id)
+  expect(record).toMatchObject({ at, endedAt: expect.any(Number), endReason: 'restart' })
+  expect(journal).toHaveBeenCalledWith('warn', 'repair.rethink_lost', expect.objectContaining({
+    taskCode: task.code, data: { waitedMs: Number(record?.['endedAt']) - at },
+  }))
+  await ctx.work.reviewTasks()
+  expect(start).toHaveBeenCalledTimes(1)
+  expect(await ctx.coordinator.rethink(task.id, 'Try again.')).toBe(false)
+  expect(consult).not.toHaveBeenCalled()
+})
+
+it('leaves a running and a normally ended rethink alone on review passes', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  interruptedRethink(ctx, project, task)
+  let finish!: (value: string) => void
+  vi.spyOn(ctx.work, 'consult').mockReturnValue(new Promise(resolve => { finish = resolve }))
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  const rethink = ctx.coordinator.rethink(task.id, 'Latest note.')
+  await ctx.work.reviewTasks()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(RETHINK_NOTICE)
+
+  finish('{"action":"continue"}')
+  expect(await rethink).toBe(false)
+  expect(ctx.oplog.get(`project:${project.id}`, 'rethink', task.id)).toMatchObject({ endedAt: expect.any(Number) })
+  await ctx.work.reviewTasks()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(RETHINK_NOTICE)
+})
+
+function atLimit(ctx: Context, task: ReturnType<typeof board>['task'], rounds = 3) {
+  const sender = ctx.bots.list().find(agent => agent.name === 'Reviewer')!
+  const { id: nodeId, name: nodeName } = ctx.nodes.self()
+  ctx.projects.record(task.id, {
+    status: 'Review', result: 'Author result', reviewRounds: rounds, reviewNotice: roundLimitRethinking(rounds),
+    uncountedReviews: ['uncounted'],
+    proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: ['src/own.ts'], untouchedFailedFiles: ['src/old.ts'] }],
+  })
+  for (const [i, id] of ['uncounted', 'first', 'second', 'third'].entries()) {
+    ctx.projects.createReview({
+      id, projectId: task.projectId, taskId: task.id, round: Math.max(1, i), agentId: sender.id, agentName: sender.name,
+      nodeId, nodeName, state: 'queued', note: '',
+      source: '', prompt: '', createdAt: i + 1,
+    })
+    const review = ctx.projects.reviewSummaries(task.projectId).find(each => each.id === id)!
+    ctx.projects.recordReview(review, { state: 'sent back', note: id === 'third' ? 'Fix src/own.ts.' : 'Earlier feedback.', finishedAt: i + 2 })
+  }
+}
+
+it('asks the named reviewer first, then stops after its counted fourth send-back', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const other = ctx.bots.create({ name: 'Other', role: 'Reviewer', runtime: 'ollama', model: '', instructions: '' })
+  const named = ctx.bots.create({ name: 'Named', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const prefer = `${ctx.nodes.self().id}:${named.id}`
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: prefer }))
+  const approve = vi.spyOn(ctx.work, 'approve')
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(ctx.projects.task(task.id)).toMatchObject({ reviewRoundLimit: 4, repair: { prefer, note: 'Sparky asks another reviewer after 3 send-backs' } })
+  expect(consult).toHaveBeenCalledTimes(1)
+  const evidence = JSON.parse(consult.mock.calls[0]![0].split('\n\n')[1]!)
+  expect(evidence).toMatchObject({
+    doneWhen: task.acceptance, builderResult: 'Author result',
+    proof: [{ check: 'Tests', status: 'failed', ownFailedFiles: ['src/own.ts'], untouchedFailedFiles: ['src/old.ts'] }],
+    reviews: [{ counted: false }, { counted: true }, { counted: true }, { counted: true }],
+    reviewers: [{ reviewer: other.name }, { reviewer: named.name }],
+  })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 4 reviewer rounds/)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)).toMatchObject({ agentId: named.id, round: 4, state: 'sent back' })
+  const messages = ctx.coordinator.messages(project.id)
+  expect(messages.filter(message => message.ok)).toHaveLength(1)
+  expect(messages.filter(message => !message.ok)).toEqual([
+    expect.objectContaining({ detail: expect.stringMatching(/^Sparky asks another reviewer after 3 send-backs/) }),
+  ])
+  expect(consult).toHaveBeenCalledTimes(1)
+  expect(approve).not.toHaveBeenCalled()
+})
+
+it('keeps counted senders behind other reviewers when the named reviewer is unavailable', async () => {
+  const ctx = await machine()
+  const { task } = board(ctx)
+  const other = ctx.bots.create({ name: 'Other', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const named = ctx.bots.create({ name: 'Named', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const pick = ctx.chats.pick.bind(ctx.chats)
+  vi.spyOn(ctx.chats, 'pick').mockImplementation((agent, ...rest) =>
+    agent.id === named.id ? Promise.resolve({ error: 'Unavailable' }) : pick(agent, ...rest))
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: `${ctx.nodes.self().id}:${named.id}` }))
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  await expect.poll(() => ctx.projects.task(task.id)?.reviews?.at(-1)?.round).toBe(4)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)?.agentId).toBe(other.id)
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 4 reviewer rounds/)
+})
+
+it('sends only the focused note back as Sparky and grants one more round', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const note = 'In src/own.ts, fix the undefined input.'
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'focus', note, report: 'The input handling is the remaining defect.' }))
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(sendBack).toHaveBeenCalledExactlyOnceWith(task.id, note, 'sparky')
+  expect(ctx.projects.task(task.id)).toMatchObject({ reviewRoundLimit: 4, repair: { note: expect.stringContaining('The input handling') } })
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ ok: true })])
+})
+
+it('splits at a configured limit and restarts the rounds', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
+    action: 'split', note: 'Too large for one review.',
+    tasks: [{ files: ['package.json'], name: 'First', prompt: 'Change the parser.', acceptance: 'Parser tests pass.' },
+      { files: ['package.json'], name: 'Second', prompt: 'Change the caller.', acceptance: 'Caller tests pass.' }],
+  }))
+  atLimit(ctx, task, 5)
+  ctx.projects.record(task.id, { reviewRoundLimit: 5 })
+  await ctx.coordinator.roundLimit(task.id)
+  const current = ctx.projects.task(task.id)!
+  expect(current.name).toBe('First')
+  expect(current.reviewRounds).toBeUndefined()
+  expect(current.reviewRoundLimit).toBeUndefined()
+  expect(current.repair?.note).toContain('Sparky split')
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ ok: true })])
+  expect(sendBack).toHaveBeenCalledOnce()
+})
+
+it.each([
+  ['ask', '{"action":"ask","question":"Which account?"}', 'Which account?'],
+  ['unreadable', 'No JSON here.', 'Stopped after 3 reviewer rounds'],
+  ['unlisted reviewer', '{"action":"reviewer","reviewer":"other:unknown"}', 'Stopped after 3 reviewer rounds'],
+  ['publication request', '{"action":"focus","note":"Open a pull request.","report":"Needs a PR."}', 'Stopped after 3 reviewer rounds'],
+  ['approval', '{"action":"approve"}', 'Stopped after 3 reviewer rounds'],
+])('stops with one open question for %s', async (_case, response, question) => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(response)
+  const approve = vi.spyOn(ctx.work, 'approve')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ text: question })])
+  expect(ctx.coordinator.messages(project.id)[0]?.ok).toBeUndefined()
+  expect(approve).not.toHaveBeenCalled()
+  expect(sendBack).not.toHaveBeenCalled()
+})
+
+it('stops when the consult times out even if it never returns', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const abort = new AbortController()
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(abort.signal)
+  vi.spyOn(ctx.work, 'consult').mockReturnValue(new Promise(() => {}))
+  atLimit(ctx, task)
+  const deciding = ctx.coordinator.roundLimit(task.id)
+  expect(ctx.coordinator.isRethinking(task.id)).toBe(true)
+  abort.abort()
+  await deciding
+  expect(ctx.coordinator.isRethinking(task.id)).toBe(false)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ text: 'Stopped after 3 reviewer rounds' })])
+  expect(ctx.coordinator.messages(project.id)[0]?.ok).toBeUndefined()
 })

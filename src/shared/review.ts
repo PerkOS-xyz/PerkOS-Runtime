@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { noticeLine, reviewExit } from './review-exits'
+import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Project, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
@@ -25,12 +25,14 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
+  if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
   if (task.reviewNotice !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (task.reviewedBy !== undefined) return `Reviewed by ${task.reviewedBy} on ${task.reviewedOn ?? 'a computer'} · ${identityLabel(task.reviews?.find(review => review.state === 'approved' && review.finishedAt === task.reviewedAt)?.observedRuntime)}`
-  if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, 3)} of 3`
+  const limit = task.reviewRoundLimit ?? 3
+  if (pending !== undefined) return `${pending.agentName} is ${pending.state === 'queued' ? 'queued to review' : 'reviewing'}, round ${Math.min(pending.round, limit)} of ${limit}`
   return task.reviewNotice ?? 'Waiting for you'
 }
 
@@ -117,12 +119,26 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   }
 }
 
-/**
- * Whether the person can ask for another review of a task: it sits in Review with a notice, nobody is reviewing
- * it, and the notice is not news of a merge or a merge only they can do on GitHub.
- */
-export function canReviewAgain(task: Pick<Task, 'status' | 'reviewNotice' | 'reviewAttempt' | 'mergeRequest'>): boolean {
-  if (task.status !== 'Review' || task.reviewNotice === undefined || task.reviewAttempt !== undefined) return false
-  return !/^(Merged|Already merged)/.test(task.reviewNotice) && manualMergeLine(task) === undefined
+type ReviewAgainTask = Pick<Task, 'status' | 'statusAt' | 'dispatchState' | 'reviewNotice' | 'reviewAttempt' | 'reviews' | 'mergeRequest'> & Partial<Pick<Task, 'updatedAt'>>
+
+/** When a review can be requested again. Zero means it can be requested immediately. */
+export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
+  if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merged') return undefined
+  if (/^(Merged|Already merged)/.test(task.reviewNotice ?? '') || manualMergeLine(task) !== undefined) return undefined
+  if (task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return undefined
+
+  if (task.reviewAttempt !== undefined) {
+    const attempt = task.reviews?.find(review => review.id === task.reviewAttempt)
+    return attempt?.state === 'failed' || attempt?.finishedAt !== undefined ? 0 : undefined
+  }
+  if (task.reviewNotice !== undefined) return 0
+
+  const idleSince = (task.reviews ?? []).reduce((since, review) =>
+    Math.max(since, review.finishedAt ?? review.createdAt), task.statusAt ?? task.updatedAt ?? -Infinity)
+  return Number.isFinite(idleSince) ? idleSince + 5 * 60_000 : undefined
 }
 
+export function canReviewAgain(task: ReviewAgainTask, now = Date.now()): boolean {
+  const at = reviewAgainAt(task)
+  return at !== undefined && now >= at
+}

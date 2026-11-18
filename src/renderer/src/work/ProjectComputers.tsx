@@ -1,6 +1,7 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { useId, useState } from 'react'
 import { projectComputers } from '../../../shared/project-computers'
-import type { Project, Task, WorkState } from '../../../shared/contract'
+import type { Project, Task } from '../../../shared/contract'
 import type { Crew } from './crews'
 
 type Counts = { working: number; waiting: number; reviewing: number; free: number }
@@ -15,7 +16,7 @@ export function teamTotals(rows: readonly Counts[]): Counts {
 }
 
 /** Project team with independently remembered computer details. */
-export function ProjectComputers({ project, tasks, work, crews }: { project: Pick<Project, 'id' | 'orgId'>; tasks: readonly Task[]; work: readonly WorkState[]; crews: readonly Crew[] }) {
+export function ProjectComputers({ project, tasks, work, crews }: { project: Pick<Project, 'id' | 'orgId'>; tasks: readonly Task[]; work: readonly RunAssignment[]; crews: readonly Crew[] }) {
   const storageKey = `perkos.projectComputers.open.${project.id}`
   const [expanded, setExpanded] = useState<string[]>(() => {
     try {

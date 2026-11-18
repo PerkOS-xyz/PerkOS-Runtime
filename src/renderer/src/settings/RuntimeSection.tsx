@@ -1,3 +1,4 @@
+import { olderCliNotice } from "../../../shared/cli-version"
 import { useState } from 'react'
 import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { BuiltinModels } from './BuiltinModels'
@@ -36,8 +37,13 @@ function SetupSteps({ steps }: { steps: NonNullable<RuntimeStatus['steps']> }) {
   )
 }
 
+export interface CliComparison {
+  computer: string
+  peers: Array<{ name: string; runtimes: RuntimeStatus[] }>
+}
+
 /** Settings, Models: one group of runtimes, what each can do now and the one next step. */
-export function RuntimeSection({ id, title, lead, runtimes }: { id: string; title: string; lead: string; runtimes: RuntimeStatus[] }) {
+export function RuntimeSection({ id, title, lead, runtimes, cliComparison }: { id: string; title: string; lead: string; runtimes: RuntimeStatus[]; cliComparison?: CliComparison }) {
   const [error, setError] = useState<string | undefined>()
 
   const run = (runtime: RuntimeStatus, action: RuntimeAction): void => {
@@ -62,42 +68,47 @@ export function RuntimeSection({ id, title, lead, runtimes }: { id: string; titl
       </div>
       {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       <div className="local-grid">
-        {runtimes.map(runtime => (
-          <section className={runtime.builtin !== undefined ? 'card builtin' : 'card'} key={runtime.id}>
-            <div className="card-head">
-              <strong>{runtime.label}</strong>
-              <span className="badge" data-state={runtime.state}>{runtime.builtin !== undefined && runtime.state === 'unavailable' ? "Can't run here" : STATE_LABEL[runtime.state]}</span>
-            </div>
-            <div className="where">{runtime.where}</div>
-            {runtime.builtin !== undefined ? <BuiltinModels view={runtime.builtin} onAct={actionId => act(runtime, actionId)} onCheck={() => window.perkos.runtimes.refresh()} /> : (
-              <>
-                <p>{runtime.detail}</p>
-                {runtime.steps !== undefined && runtime.steps.length > 0 && <SetupSteps steps={runtime.steps} />}
-                {runtime.progress !== undefined && (
-                  <>
-                    <div className="progress" role="progressbar" aria-valuenow={runtime.progress.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
-                      <i style={{ width: `${runtime.progress.percent ?? 4}%` }} />
+        {runtimes.map(runtime => {
+          const notice = cliComparison && olderCliNotice(runtime, cliComparison.computer, cliComparison.peers)
+          return (
+            <section className={runtime.builtin !== undefined ? 'card builtin' : 'card'} key={runtime.id}>
+              <div className="card-head">
+                <strong>{runtime.label}</strong>
+                <span className="badge" data-state={runtime.state}>{runtime.builtin !== undefined && runtime.state === 'unavailable' ? "Can't run here" : STATE_LABEL[runtime.state]}</span>
+              </div>
+              <div className="where">{runtime.where}</div>
+              {runtime.builtin !== undefined ? <BuiltinModels view={runtime.builtin} onAct={actionId => act(runtime, actionId)} onCheck={() => window.perkos.runtimes.refresh()} /> : (
+                <>
+                  <p>{runtime.detail}</p>
+                  {runtime.cliVersion && <p>{runtime.label} {runtime.cliVersion}</p>}
+                  {notice && <p>{notice}</p>}
+                  {runtime.steps !== undefined && runtime.steps.length > 0 && <SetupSteps steps={runtime.steps} />}
+                  {runtime.progress !== undefined && (
+                    <>
+                      <div className="progress" role="progressbar" aria-valuenow={runtime.progress.percent ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                        <i style={{ width: `${runtime.progress.percent ?? 4}%` }} />
+                      </div>
+                      <div className="progress-label">
+                        {runtime.progress.label}
+                        {runtime.progress.percent !== undefined ? ` · ${runtime.progress.percent}%` : ''}
+                      </div>
+                    </>
+                  )}
+                  {runtime.models.length > 0 && (
+                    <ul className="models" aria-label={`${runtime.label} models`}>
+                      {runtime.models.map(model => <li key={model}>{model}</li>)}
+                    </ul>
+                  )}
+                  {runtime.actions.length > 0 && (
+                    <div className="actions">
+                      {runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => run(runtime, action)} />)}
                     </div>
-                    <div className="progress-label">
-                      {runtime.progress.label}
-                      {runtime.progress.percent !== undefined ? ` · ${runtime.progress.percent}%` : ''}
-                    </div>
-                  </>
-                )}
-                {runtime.models.length > 0 && (
-                  <ul className="models" aria-label={`${runtime.label} models`}>
-                    {runtime.models.map(model => <li key={model}>{model}</li>)}
-                  </ul>
-                )}
-                {runtime.actions.length > 0 && (
-                  <div className="actions">
-                    {runtime.actions.map(action => <RuntimeActionButton key={action.id} action={action} onRun={() => run(runtime, action)} />)}
-                  </div>
-                )}
-              </>
-            )}
-          </section>
-        ))}
+                  )}
+                </>
+              )}
+            </section>
+          )
+        })}
       </div>
     </section>
   )

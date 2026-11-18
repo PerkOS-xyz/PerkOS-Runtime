@@ -71,6 +71,21 @@ async function reuseDependencies(projectRoot: string, worktreePath: string): Pro
   return false
 }
 
+export async function readSetupCommand(worktreePath: string, projectRoot: string, source?: () => Promise<string | undefined>): Promise<string | undefined> {
+  const read = async (path: string): Promise<string | undefined> => {
+    try { return await readFile(join(path, 'perkos.json'), 'utf8') }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw error
+    }
+  }
+  const configText = (await (source ? source() : read(worktreePath))) ?? await read(projectRoot)
+  if (configText === undefined) return undefined
+  const config: unknown = JSON.parse(configText)
+  const command = typeof config === 'object' && config !== null && 'setup' in config ? config.setup : undefined
+  return typeof command === 'string' && command.trim() !== '' ? command : undefined
+}
+
 /**
  * Run the repository's optional setup once for this worktree. Failed setups can be retried.
  * The command comes from the repository, so `allow` decides whether it may run here.
@@ -86,21 +101,8 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   const markers = join(worktreePath, '.perkos')
   if (existsSync(join(markers, 'setup-done'))) return 'done'
 
-  let source: string
-  try {
-    source = await readFile(join(worktreePath, 'perkos.json'), 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    try {
-      source = await readFile(join(projectRoot, 'perkos.json'), 'utf8')
-    } catch (fallbackError) {
-      if ((fallbackError as NodeJS.ErrnoException).code === 'ENOENT') return 'none'
-      throw fallbackError
-    }
-  }
-  const config: unknown = JSON.parse(source)
-  const command = typeof config === 'object' && config !== null && 'setup' in config ? config.setup : undefined
-  if (typeof command !== 'string' || command.trim() === '') return 'none'
+  const command = await readSetupCommand(worktreePath, projectRoot)
+  if (command === undefined) return 'none'
 
   const started = performance.now()
   const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => onFinished?.({ label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }, Math.round(performance.now() - started), output)

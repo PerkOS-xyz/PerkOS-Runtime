@@ -27,7 +27,7 @@ const github = async (args: string[]) => {
 }
 /** What the merge reported while it ran; pauses between tries are skipped. */
 let pauses: number[], retries: string[], failures: string[][]
-const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ label: string; note?: string }>) => { failures.push(checks.map(check => `${check.label}: ${check.note ?? ''}`)) } }
+const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ check: { label: string; note?: string } }>) => { failures.push(checks.map(({ check }) => `${check.label}: ${check.note ?? ''}`)) } }
 const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
@@ -43,6 +43,30 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+it.each([false, true])('reuses matching proof only if the base is contained in the checked head (base moved: %s)', async moved => {
+  const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const command = 'node -e "process.exit(0)"'
+  task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
+  if (moved) advance('base-change', 'new on main')
+  const write = vi.fn()
+  const install = vi.spyOn(setup, 'runWorktreeSetup')
+  task.reviewTree = tree
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    checkTurn: { code: 'T', log: { write } as never },
+  })).toContain('Merged by PerkOS Runtime')
+  const data = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
+  expect(data).toHaveLength(1)
+  expect(data[0]).toMatchObject({ kind: 'merge', status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
+  if (moved) {
+    expect(install).toHaveBeenCalledOnce()
+    expect(data[0].tree).not.toBe(tree)
+    expect(data[0].reused).toBeUndefined()
+  } else {
+    expect(install).not.toHaveBeenCalled()
+    expect(data[0]).toMatchObject({ tree, reused: true, proofAt: 123, durationMs: 0 })
+  }
+})
+
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
 it('checks fail only after merging the default branch', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(require(\'fs\').existsSync(\'break-check\') ? 1 : 0)"'] }))
@@ -181,6 +205,16 @@ it('waits for GitHub to work out whether a pull request can merge', async () => 
 it('requires setup permission', async () => {
   vi.spyOn(setup, 'runWorktreeSetup').mockResolvedValue('skipped')
   expect(await run()).toContain('dependency setup needs permission'); expect(merged).toBe(false)
+})
+it('keeps the setup permission gate when matching proof exists', async () => {
+  const command = 'npm test'
+  advance('perkos.json', JSON.stringify({ setup: 'node prepare.cjs', checks: [command] }))
+  sh(repo, 'merge', '-q', 'main')
+  head = sh(repo, 'rev-parse', 'HEAD')
+  project.access = 'ask'
+  task.proof = [{ status: 'passed', label: command, command, tree: sh(repo, 'rev-parse', 'HEAD^{tree}'), at: 123 }]
+  expect(await run()).toContain('dependency setup needs permission')
+  expect(merged).toBe(false)
 })
 it('rejects checks modifying tracked files', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "require(\'fs\').writeFileSync(\'readme\', \'changed\')"'] }))

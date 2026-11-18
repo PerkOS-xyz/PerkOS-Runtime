@@ -267,14 +267,14 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   /** @returns the model this computer runs, when it is here to run. */
-  private ready(): LocalModel {
-    const { current } = this.look()
+  private ready(model: string): LocalModel {
+    const current = model === '' ? this.look().current : this.known.find(entry => entry.id === model)
     if (current === undefined || !this.engine.installed(current)) throw new Error(`Download ${current?.label ?? 'a local model'} in Settings, under Models, first.`)
     return current
   }
 
-  async route(): Promise<EngineRoute> {
-    const model = this.ready()
+  async route(requested = ''): Promise<EngineRoute> {
+    const model = this.ready(requested)
     const server = await this.engine.start(model)
     this.onChange()
     // The engine reports one slot's window, not the shared KV pool.
@@ -282,7 +282,7 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    const model = this.ready()
+    const model = this.ready(request.model)
     if (this.engine.running()?.model.id !== model.id) yield { type: 'status', text: `Starting ${model.label} on this computer…` }
     const server = await this.engine.start(model)
     this.onChange()
@@ -327,6 +327,16 @@ function freeDisk(folder: string): number | undefined {
 export function apply(ctx: Context, config: Config): void {
   const root = join(config.dataDir, 'local')
   const engine = new BuiltinEngine(root)
+  ctx.on('node-load/sweep', done => done(engine.sweep()))
+  const sweepTimer = setInterval(() => {
+    try {
+      const stopped = engine.sweep()
+      ctx.get('log')?.write('info', 'pressure.sweep', { data: { stopped } })
+    } catch (error) {
+      ctx.get('log')?.write('warn', 'pressure.sweep_failed', { msg: String(error) })
+    }
+  }, 10 * 60_000).unref()
+  ctx.effect(() => () => clearInterval(sweepTimer))
   const computer = config.computer ?? ((): Computer => {
     const free = freeDisk(config.dataDir)
     const chip = cpus()[0]?.model.trim()
@@ -336,5 +346,5 @@ export function apply(ctx: Context, config: Config): void {
     void ctx.runtimes.refresh()
   })
   ctx.effect(() => ctx.runtimes.add(runtime))
-  ctx.effect(() => () => engine.stop())
+  ctx.effect(() => () => engine.close())
 }

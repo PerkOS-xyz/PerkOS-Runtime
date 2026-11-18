@@ -19,6 +19,10 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Secrets } from '../src/main/core/secrets'
+import { Log } from '../src/main/core/log'
+import { Knowledge } from '../src/main/core/knowledge'
+import { settledBy } from '../src/shared/sparky-notes'
+import { reviewPrompt, workContext } from '../src/main/core/work'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { sharedData } from './shared-data'
@@ -37,6 +41,32 @@ afterEach(async () => {
 /** How each fake agent answers: by the agent's name, from the prompt. */
 let answers: Record<string, (prompt: string) => string>
 const asked: Array<{ agent: string; prompt: string }> = []
+
+it('only lets the person at the window enable updates through a question', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  for (const by of [{ kind: 'coordinator', name: 'program' }, { kind: 'person', device: 'phone' }, { kind: 'agent', agentId: 'agent' }] as const) {
+    expect(() => ctx.coordinator.act(project.id, id, by)).toThrow(/own window/)
+  }
+  expect(keep).not.toHaveBeenCalled()
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).toHaveBeenCalledWith(true)
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+  keep.mockRestore()
+})
+
+it('carries a window request to the named computer', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Updates' })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'other' })
+  ctx.coordinator.act(project.id, id, { kind: 'person' })
+  expect(keep).not.toHaveBeenCalled()
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carry: true, ok: true })
+  keep.mockRestore()
+})
 
 const fake: BotRuntime = {
   id: 'fake',
@@ -63,7 +93,7 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+  await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Plans)
@@ -108,7 +138,7 @@ describe('the lead of a project', () => {
 
     // This computer leads now (as when it plans): the next failure goes to the lead, whose Sparky hands it to Codex.
     expect(ctx.coordinator.take(project.id).holder).toBe(ctx.nodes.self().id)
-    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id, pin: true })
     await expect.poll(() => ctx.projects.task(second.id)?.agentId, { timeout: 8000 }).toBe(codex.id)
     const escalation = ctx.coordinator.messages(project.id).find(each => each.taskId === second.id)
     expect(escalation).toMatchObject({ to: 'lead', ok: true })
@@ -118,6 +148,7 @@ describe('the lead of a project', () => {
     await expect.poll(() => ctx.projects.task(second.id)?.status, { timeout: 5000 }).toBe('Review')
     expect(ctx.projects.task(second.id)).toMatchObject({ agentName: 'Codex', result: 'Booking API added.' })
     expect(ctx.projects.task(second.id)?.failures).toBeUndefined()
+    expect(ctx.projects.task(second.id)?.pin).toBeUndefined()
   })
 
   it('asks the person when only they can unblock a task, and the person settles it', async () => {
@@ -169,4 +200,81 @@ describe('the lead of a project', () => {
     expect(laptop.ctx.plans.get(project.id)?.id).toBe(plan.id)
     expect(studio.ctx.coordinator.lead(project.id)?.holder).toBe(studio.ctx.nodes.self().id)
   }, 20_000)
+})
+
+describe('project rules', () => {
+  it('retains only the eight most recent bounded send-back notes', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Recent feedback' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
+    vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+    for (let index = 0; index < 12; index++) ctx.work.sendBack(task.id, `${index}:` + 'x'.repeat(4100))
+    const notes = ctx.projects.task(task.id)!.sendBackNotes!
+    expect(notes).toHaveLength(8)
+    expect(notes[0]).toMatch(/^4:/)
+    expect(notes.every(note => note.length === 4000)).toBe(true)
+  })
+  it('approves while drafting is pending and consumes the notes after proposing', async () => {
+    const { ctx } = await machine()
+    await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Pending rule' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
+    ctx.projects.record(task.id, { sendBackNotes: ['Check failed'], feedback: 'Check failed', status: 'Review' })
+    let finish!: (rule: string) => void
+    vi.spyOn(ctx.work, 'consult').mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    await expect(ctx.work.approve(task.id)).resolves.toMatchObject({ status: 'Done' })
+    expect(ctx.coordinator.messages(project.id)).toHaveLength(0)
+    finish('Run the type check before handing in.')
+    await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
+    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    ctx.coordinator.proposeRule(ctx.projects.task(task.id)!)
+    expect(ctx.work.consult).toHaveBeenCalledTimes(1)
+  })
+  it('combines repeated approved feedback, requires acceptance, and carries rules to builds and reviews', async () => {
+    const { ctx } = await machine()
+    const dataDir = folders.at(-1)!
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rules project' })
+    answers = {}
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    vi.spyOn(ctx.work, 'consult').mockResolvedValue('Run the type check before handing in.')
+    for (const name of ['First', 'Second']) {
+      const task = ctx.projects.createTask({ projectId: project.id, name, agentId: builder.id })
+      ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
+      await ctx.work.approve(task.id)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
+    }
+    const proposals = ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')
+    expect(proposals).toHaveLength(1)
+    const proposal = proposals[0]!
+    expect(settledBy(proposal, id => ctx.projects.task(id))).toBeUndefined()
+    expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(0)
+    ctx.coordinator.act(project.id, proposal.id)
+    ctx.coordinator.act(project.id, proposal.id)
+    expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(1)
+    const approved = ctx.projects.createTask({ projectId: project.id, name: 'Third', agentId: builder.id })
+    ctx.projects.record(approved.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
+    await ctx.work.approve(approved.id)
+    await vi.waitFor(() => expect(ctx.projects.task(approved.id)?.sendBackNotes).toEqual([]))
+    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    const secretId = ctx.coordinator.ask(approved, 'Secret rule', { kind: 'accept-rule', label: 'Accept', rule: 'key: sk-' + 'x'.repeat(24) })
+    expect(() => ctx.coordinator.act(project.id, secretId)).toThrow(/key, a token/)
+    expect(ctx.coordinator.messages(project.id).find(message => message.id === secretId)?.ok).not.toBe(true)
+    const rules = ctx.knowledge.rules(project.id)
+    expect(rules).toContain('Run the type check')
+    expect(ctx.knowledge.relevant('type check', project.id)).not.toContain('Run the type check')
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: builder.id })
+    const parts = workContext({ project, business: 'Test', task, agent: builder, rules })
+    expect(parts.find(part => part.name === 'Project rules')).toMatchObject({ priority: 2, text: rules })
+    const prompt = reviewPrompt({ ...task, rules }, '')
+    const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
+    expect(reviewPrompt(evidence, '', 8192)).toContain('Run the type check')
+    await ctx.plugin(Log, { dataDir })
+    ctx.work.start(task.id)
+    await vi.waitFor(() => expect(ctx.projects.task(task.id)?.status).toBe('Review'), { timeout: 5000 })
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
+    const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
+    await ctx.work.reviewAnswer(reviewer.id, prompt)
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse().map(entry => entry.data)).toEqual([{ titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }, { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }])
+  })
 })

@@ -87,6 +87,7 @@ const named = (task: Pick<Task, 'code' | 'name'>): string => task.code ?? task.n
  */
 export function settledBy(message: Asked, find: (taskId: string) => Known | undefined): string | undefined {
   if (message.kind !== 'question' || message.to !== 'person' || message.ok === true || message.taskId === undefined) return undefined
+  if (message.action?.kind === 'accept-rule') return undefined
   const task = find(message.taskId)
   if (task === undefined) return 'The task was deleted.'
   if (task.status === 'Done') return `${named(task)} is done.`
@@ -105,6 +106,9 @@ export function settledBy(message: Asked, find: (taskId: string) => Known | unde
 
 /** What a card says once Sparky asked the person about its task. */
 export const ASKED = 'Sparky asked you about it.'
+
+/** What a card says once the person asked for another review of its task. */
+export const ASKED_AGAIN = 'The person asked Sparky to review it again.'
 
 /**
  * Sparky's line on a card. "Asked you" shows only while that question is open:

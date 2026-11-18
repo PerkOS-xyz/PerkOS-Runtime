@@ -15,7 +15,7 @@ import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView }
 import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
-import type { BotRuntime } from './runtime'
+import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -25,6 +25,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A turn started, streamed, finished or failed. */
     'turn/event'(event: CoreEvent): void
+    'chats/changed'(): void
   }
 }
 
@@ -133,15 +134,21 @@ export class Chats extends Service {
     if (this.watched()) return
     const timer = setTimeout(() => {
       // Answered meanwhile, or someone is here now and can answer.
-      if (this.watched() || (!this.pendingApprovals.has(approvalId) && this.ctx.get('engine')?.asks(approvalId) !== true)) return
+      if (this.disposed || this.watched() || (!this.pendingApprovals.has(approvalId) && this.ctx.get('engine')?.asks(approvalId) !== true)) return
       say(NOBODY_HERE)
       this.answer(approvalId, false, NOBODY_HERE)
     }, this.unwatchedMs)
     timer.unref()
   }
 
+  private disposed = false
+
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
+    ctx.effect(() => () => {
+      this.disposed = true
+      for (const controller of this.running.values()) controller.abort()
+    })
     this.unwatchedMs = config.unwatchedMs ?? UNWATCHED_MS
     this.dir = join(config.dataDir, 'chats')
     this.foldersFile = join(config.dataDir, 'folders.json')
@@ -171,7 +178,7 @@ export class Chats extends Service {
         partial: true,
         ...(shared && typeof botId === 'string' ? { botId } : {}),
       }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       closed += 1
     }
     if (entries.length > 0) writeJson(this.runningFile, {})
@@ -242,7 +249,7 @@ export class Chats extends Service {
   postOnce(chatId: string, message: ChatMessage & { id: string }): void {
     const history = this.history(chatId)
     if (history.some(previous => previous.id === message.id)) return
-    writeJson(this.fileOf(chatId), [...history, message])
+    this.saveHistory(chatId, [...history, message])
     this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
 
@@ -258,14 +265,20 @@ export class Chats extends Service {
   /** Append a notice from an agent without starting a model turn. */
   post(chatId: string, botId: string, content: string): void {
     const message: ChatMessage = { role: 'assistant', botId, content, at: Date.now() }
-    writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+    this.saveHistory(chatId, [...this.history(chatId), message])
     this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
+  }
+
+  private saveHistory(chatId: string, messages: ChatMessage[]): void {
+    writeJson(this.fileOf(chatId), messages)
+    this.ctx.emit('chats/changed')
   }
 
   /** @param chatId - conversation to delete. */
   clear(chatId: string): void {
     this.stop(chatId)
     rmSync(this.fileOf(chatId), { force: true })
+    this.ctx.emit('chats/changed')
     this.invalidateGitHub(chatId)
     void this.ctx.get('engine')?.forget(chatId)
   }
@@ -354,24 +367,24 @@ export class Chats extends Service {
     if (content === '') throw new Error('Write a message first.')
 
     const turnId = randomUUID()
-    writeJson(this.fileOf(thread.id), [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
+    this.saveHistory(thread.id, [...this.history(thread.id), { ...(messageId === undefined ? {} : { id: messageId }), role: 'user' as const, content, at: Date.now() }])
     const controller = new AbortController()
     this.running.set(thread.id, controller)
     this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
     void this.runAll(thread, content, turnId, controller).finally(() => {
       this.running.delete(thread.id)
-      this.note(thread.id, undefined)
-    })
+      if (!this.disposed) this.note(thread.id, undefined)
+    }).catch(() => undefined)
     return { turnId }
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
   private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController): Promise<void> {
     const answer = await this.run(thread, thread.botId, turnId, controller)
-    if (thread.shared !== true || thread.next === undefined || answer === '') return
+    if (this.disposed || thread.shared !== true || thread.next === undefined || answer === '') return
     const after = [...new Set(thread.next({ message, answer }))].filter(id => id !== thread.botId).slice(0, FOLLOWERS)
     for (const botId of after) {
-      if (controller.signal.aborted) return
+      if (this.disposed || controller.signal.aborted) return
       await this.run(thread, botId, randomUUID(), controller)
     }
   }
@@ -381,7 +394,7 @@ export class Chats extends Service {
     const { id: chatId } = thread
     const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
-      this.ctx.emit('turn/event', event)
+      if (!this.disposed) this.ctx.emit('turn/event', event)
     }
     const bot = this.ctx.bots.get(botId)
     if (bot === undefined) {
@@ -391,6 +404,7 @@ export class Chats extends Service {
     // In a shared conversation the error says whose it is.
     const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
     const picked = await this.pick(bot)
+    if (this.disposed) return ''
     if ('error' in picked) {
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(picked.error) })
       return ''
@@ -439,7 +453,8 @@ export class Chats extends Service {
       // The conversation's context goes after the agent's own instructions.
       const brief = thread.brief?.(botId, runtime.id) ?? ''
       let speaker = brief === '' ? bot : { ...bot, instructions: [bot.instructions, brief].filter(part => part !== '').join('\n\n') }
-      const history = this.history(chatId)
+      // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
+      const history = this.history(chatId).filter(message => message.card === undefined)
       const recent = history.slice(-HISTORY_WINDOW)
       const nameOf = (id: string | undefined): string => this.ctx.bots.get(id ?? '')?.name ?? 'An agent'
       const asMessages = (texts: string[]): ChatMessage[] => recent.map((message, i) => ({ ...message, content: texts[i]! }))
@@ -454,16 +469,25 @@ export class Chats extends Service {
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
-      const fitted = buildContext(parts, await modelWindow(runtime, model), render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      const window = await modelWindow(runtime, model)
+      if (this.disposed) return ''
+      const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
-      this.ctx.bots.observe(botId, { model: 'default model' })
-      const chunks = runtime.chat({ bot: speaker, model, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
+      const selection = { model, status, effort: bot.effort }
+      let identity = resolveRuntimeIdentity(selection)
+      this.ctx.bots.observe(botId, identity)
+      const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
-          if (chunk.type === 'identity') { this.ctx.bots.observe(botId, chunk.identity); continue }
+          if (this.disposed) return ''
+          if (chunk.type === 'identity') {
+            identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
+            this.ctx.bots.observe(botId, identity)
+            continue
+          }
           if (chunk.type === 'text') {
             // Text after a tool call starts a new paragraph.
             const fresh = afterTool && answer !== ''
@@ -501,11 +525,12 @@ export class Chats extends Service {
       failure = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
     }
 
+    if (this.disposed) return ''
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
@@ -529,7 +554,7 @@ export class Chats extends Service {
   }): Promise<string> {
     const { chatId, bot, turnId, emit } = turn
     const botId = bot.id
-    const history = this.history(chatId)
+    const history = this.history(chatId).filter(message => message.card === undefined)
     const latest = history.at(-1)
     const before = history.slice(-13, -1)
     const earlier = before.length === 0 ? '' : [
@@ -556,12 +581,14 @@ export class Chats extends Service {
     try {
       const briefs = contextBriefs(turn.brief)
       const offset = 1 + briefs.length
+      const window = await modelWindow(turn.runtime, turn.model)
+      if (this.disposed) return ''
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
         ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
-      ], await modelWindow(turn.runtime, turn.model), undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      ], window, undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
       persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, turn.brief].filter(part => part.trim() !== '').join('\n\n')
@@ -570,6 +597,7 @@ export class Chats extends Service {
         folder: turn.folder,
         runtime: turn.runtime,
         model: turn.model,
+        effort: bot.effort,
         persona,
         access,
         text: fitted[offset + 1]!,
@@ -592,11 +620,14 @@ export class Chats extends Service {
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
         onApproval: approval => {
+          if (this.disposed) return
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: model => this.ctx.bots.observe(botId, { model }),
-        onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
+        onIdentity: (model, effort) => { if (!this.disposed) this.ctx.bots.observe(botId, { ...resolveRuntimeIdentity({ model: turn.model }, undefined, { model }), ...(effort ? { effort } : bot.effort ? { effortUnavailable: true } : {}) }) },
+        onUsage: (route, prompt, output) => {
+          if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
+        },
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
       if (result.outcome.kind === 'error') failure = result.outcome.message
@@ -606,10 +637,11 @@ export class Chats extends Service {
       stopped = turn.controller.signal.aborted
     }
 
+    if (this.disposed) return ''
     const partial = stopped || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
-      writeJson(this.fileOf(chatId), [...this.history(chatId), message])
+      this.saveHistory(chatId, [...this.history(chatId), message])
       emit({ type: 'turn/done', botId, chatId, turnId, message })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
@@ -638,9 +670,10 @@ export class Chats extends Service {
    * @param bot - the agent.
    * @returns the runtime, its status and the model, or a sentence saying why none can answer.
    */
-  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string }> {
+  async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
+    if (this.disposed) return { error: 'Chat stopped.' }
     if (own !== undefined && ownStatus !== undefined && answers(ownStatus)) {
       // Codex resolves an empty model itself when launched without -m.
       const model = bot.model !== '' && own.oneModel !== true ? bot.model : own.id === 'codex' ? '' : ownStatus.defaultModel
@@ -650,13 +683,14 @@ export class Chats extends Service {
       for (const id of LOCAL_RUNTIMES) {
         const other = id === bot.runtime ? undefined : this.ctx.runtimes.get(id)
         const otherStatus = other === undefined ? undefined : await other.status()
+        if (this.disposed) return { error: 'Chat stopped.' }
         if (other !== undefined && otherStatus !== undefined && otherStatus.state === 'ready' && otherStatus.defaultModel !== '') {
           return { runtime: other, status: otherStatus, model: otherStatus.defaultModel }
         }
       }
     }
     if (ownStatus === undefined) return { error: 'This agent\'s runtime is not available. Open Settings at the bottom left, under Models.' }
-    return { error: ownStatus.local ? `${ownStatus.detail} Open Settings at the bottom left, under Models.` : ownStatus.detail }
+    return { error: ownStatus.local ? `${ownStatus.detail} Open Settings at the bottom left, under Models.` : ownStatus.detail, status: ownStatus }
   }
 
   private fileOf(chatId: string): string {

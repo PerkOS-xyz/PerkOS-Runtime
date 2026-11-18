@@ -15,11 +15,18 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    reports: {
+      digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
+      dailyHour: () => call('reports.dailyHour'),
+      setDailyHour: hour => call('reports.setDailyHour', hour),
+    },
     notices: {
       test: () => {
         console.info('[notice] Sending test notice')
         return call('notices.test')
       },
+      prefs: () => call('notices.prefs'),
+      setPrefs: patch => call('notices.setPrefs', patch),
     },
     bots: {
       list: () => call('bots.list'),
@@ -59,6 +66,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
+      setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
@@ -83,6 +91,18 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         stop: (id, botId) => call('projects.chat.stop', id, botId),
         clear: (id, botId) => call('projects.chat.clear', id, botId),
       },
+      sparky: {
+        history: id => call('projects.sparky.history', id),
+        send: (id, text) => call('projects.sparky.send', id, text),
+        status: id => call('projects.sparky.status', id),
+        did: (id, action, taskIds, failed, note) => call('projects.sparky.did', id, action, taskIds, failed, note),
+        read: id => call('projects.sparky.read', id),
+        unread: () => call('projects.sparky.unread'),
+        stop: id => call('projects.sparky.stop', id),
+        clear: id => call('projects.sparky.clear', id),
+      },
+      folder: (id, path) => call('projects.folder', id, path),
+      file: (id, path) => call('projects.file', id, path),
     },
     plans: {
       get: projectId => call('plans.get', projectId),
@@ -104,6 +124,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       list: projectId => call('tasks.list', projectId),
+      snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: id => call('tasks.remove', id),
@@ -124,6 +145,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     checks: {
       list: () => call('checks.list'),
+      slots: () => call('checks.slots'),
+      setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
       summary: () => call('home.summary'),
@@ -161,8 +184,18 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    logs: {
+      query: filter => call('logs.query', filter),
+      queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
+      export: (filter, computers) => call('logs.export', filter, computers),
+    },
+    stats: {
+      get: range => call('stats.get', range),
+    },
     health: {
       report: () => call('health.report'),
+      saveReport: () => call('health.saveReport'),
+      setWatchdog: enabled => call('health.setWatchdog', enabled),
     },
     remote: {
       status: () => call('remote.status'),
@@ -172,6 +205,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pair: () => call('remote.pair'),
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
+      setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
       me: () => call('remote.me'),
     },
     knowledge: {
@@ -191,8 +225,14 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     nodes: {
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
+      updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderStatus: () => call('nodes.builderStatus'),
+      builderLimit: () => call('nodes.builderLimit'),
+      setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
+      load: () => call('nodes.load'),
+      watchLoad: open => call('nodes.watchLoad', open),
       link: (address, code) => call('nodes.link', address, code),
       unlink: nodeId => call('nodes.unlink', nodeId),
       call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
@@ -202,6 +242,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),
+      openTask: (taskId, cols, rows) => call('terminal.openTask', taskId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),
       resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
       close: terminalId => call('terminal.close', terminalId),

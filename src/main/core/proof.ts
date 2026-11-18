@@ -23,6 +23,7 @@ export interface Check {
 }
 
 interface FailedFiles { own: string[]; untouched: string[] }
+export type CheckRetried = (files: string[], passed: boolean) => void
 export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
@@ -38,10 +39,10 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields): CheckFinished {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { kind?: 'merge'; tree?: string; reused?: true; proofAt?: number } = {}): CheckFinished {
   return (check, durationMs, output = '', failedFiles) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { ...context, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
@@ -120,6 +121,11 @@ function noteOf(output: string): string {
 
 /** Recognize simple runners that accept files; never append arguments to an unknown script. */
 async function fileCommand(folder: string, command: string): Promise<string | undefined> {
+  return (await testRunner(folder, command))?.append
+}
+
+/** A simple test runner behind a check: the command to append arguments to, and the runner itself. */
+async function testRunner(folder: string, command: string): Promise<{ append: string; runner: string } | undefined> {
   let runner = command
   const script = /^(npm (?:run )?([\w:.-]+)|(?:pnpm|yarn|bun)(?: run)? ([\w:.-]+))$/.exec(command)
   if (script) {
@@ -127,7 +133,47 @@ async function fileCommand(folder: string, command: string): Promise<string | un
     runner = pkg?.scripts?.[script[2] === 't' ? 'test' : script[2] ?? script[3]!] ?? ''
   }
   if (!/^(?:(?:npx )?(?:vitest(?: run)?|jest)|python3? -m pytest|pytest)(?: [\w:./=@-]+)*$/.test(runner)) return undefined
-  return command + (script && command.startsWith('npm ') ? ' --' : '')
+  return { append: command + (script && command.startsWith('npm ') ? ' --' : ''), runner }
+}
+
+/** Options that already limit how many test files a Vitest or Jest run takes at once. */
+const OWN_LIMIT = /max-?workers|max-?threads|max-?forks|file-?parallelism|pool-?options|single-?fork|single-?thread|run-?in-?band/i
+
+/** Vitest, Vite and Jest config files a run reads from its folder. */
+const TEST_CONFIGS = ['vitest.config', 'vite.config', 'vitest.workspace', 'jest.config']
+  .flatMap(base => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs', 'json'].map(ext => `${base}.${ext}`))
+
+/**
+ * Whether the project limits its test workers itself: in the script, in a Vitest, Vite or Jest config
+ * file (the default ones and one the script names with --config), or in `jest` of its package.json.
+ * The command line wins over config in both runners, so a limit added on top would override it.
+ */
+async function projectLimitsWorkers(folder: string, runner: string): Promise<boolean> {
+  if (OWN_LIMIT.test(runner) || /(?:^| )-[wi](?: |=|$)/.test(runner)) return true
+  const named = /(?:^| )(?:--config|-c)[ =]([\w:./@-]+)/.exec(runner)?.[1]
+  for (const name of [...(named ? [named] : []), ...TEST_CONFIGS]) {
+    const text = await readFile(resolve(folder, name), 'utf8').catch(() => '')
+    if (OWN_LIMIT.test(text)) return true
+  }
+  const pkg = await readJsonFile(join(folder, 'package.json')).catch(() => undefined) as { jest?: unknown } | undefined
+  return pkg?.jest !== undefined && OWN_LIMIT.test(JSON.stringify(pkg.jest))
+}
+
+/**
+ * The worker limit for a Vitest or Jest run, so checks running at once share the CPU; empty for any other
+ * command, or when the project already sets a limit in its script or its test config.
+ */
+export async function workerFlag(folder: string, command: string, workers: number | undefined): Promise<string> {
+  if (workers === undefined) return ''
+  const test = await testRunner(folder, command)
+  if (!test || !/^(?:npx )?(?:vitest|jest)\b/.test(test.runner) || await projectLimitsWorkers(folder, test.runner)) return ''
+  return ` --maxWorkers=${Math.max(1, Math.floor(workers))}`
+}
+
+/** The command a check runs: a known test runner gets the worker limit. */
+export async function limitedCommand(folder: string, command: string, workers: number | undefined): Promise<string> {
+  const flag = await workerFlag(folder, command, workers)
+  return flag === '' ? command : (await testRunner(folder, command))!.append + flag
 }
 
 /** What a test run printed about its failures, heard line by line. */
@@ -225,8 +271,8 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; full: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
-  const { folder, projectRoot, base, full, signal, onCheck } = options
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; retryUntouchedInPlace?: boolean; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+  const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
     const started = performance.now()
@@ -241,7 +287,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const found: FailedNames = { files: new Set(), frames: new Set() }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
-      result = await runShell({ command: check.command, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(tests ? { onLine: (line: string) => hearFailure(found, line) } : {}), ...(signal === undefined ? {} : { signal }) })
+      result = await runShell({ command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(tests ? { onLine: (line: string) => hearFailure(found, line) } : {}), ...(signal === undefined ? {} : { signal }) })
     } catch (error) {
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
       throw error
@@ -258,11 +304,13 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (base !== undefined && !failedFiles?.own.length && (result.timedOut || !complete)) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
-        const command = await fileCommand(folder, check.command)
+        const command = options.retryUntouchedInPlace === false ? undefined : await fileCommand(folder, check.command)
         if (!failedFiles.own.length && !result.timedOut && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
-          result = await runShell({ command: `${command} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
-          prefix += result.code === 0 && !result.timedOut
+          result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+          const passed = result.code === 0 && !result.timedOut
+          options.onRetried?.(failedFiles.untouched, passed)
+          prefix += passed
             ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
             : 'Untouched files still failed when run alone.\n'
         }
@@ -280,6 +328,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
           if (command) {
             const quoted = `'./${file.replace(/'/g, "'\\''")}'`
             const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+            if (failedFiles?.own.includes(file)) options.onRetried?.([file], isolated.code === 0 && !isolated.timedOut)
             output = isolated.output
           }
           results.push(`${file} (${ownFileResult(file, output, command !== undefined)})`)
@@ -289,7 +338,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       prefix = ownLine + '\n' + prefix
     }
     const note = prefix + suiteNote
-    proof.push({ status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
+    proof.push({ ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 && !result.timedOut ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at: Date.now() })
     options.onFinished?.(proof.at(-1)!, Math.round(performance.now() - started), result.output, failedFiles)
   }
   return proof

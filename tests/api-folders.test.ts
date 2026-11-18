@@ -3,7 +3,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -159,6 +159,46 @@ describe('a project\'s terminal', () => {
   })
 })
 
+describe('a task’s terminal', () => {
+  it('starts the shell in the task worktree', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    const worktree = join(dataDir, 'menu-worktree')
+    mkdirSync(worktree)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree })
+    const open = vi.spyOn(ctx.terminals, 'open').mockReturnValue('shell')
+    const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'terminal.openTask', task.id, 80, 24)).toBe('shell')
+    expect(open).toHaveBeenCalledExactlyOnceWith(worktree, 80, 24)
+  })
+
+  it('refuses a task with no worktree or one that is gone', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    const { handlers } = createApi(ctx, windowHost(site))
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('This task has no working folder yet.')
+    ctx.projects.record(task.id, { worktree: join(dataDir, 'gone') })
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('This task no longer has a working folder on this computer.')
+  })
+
+  it('names the owning computer and refuses to open or forward its task terminal', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree: site })
+    ctx.oplog.write(`project:${project.id}`, 'task', task.id, { ownerNode: 'studio', ownerName: 'Old name' })
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+      { id: 'studio', name: 'Studio Mac', url: 'http://studio', state: 'online', linkedAt: 0, queued: [] },
+    ])
+    const forward = vi.spyOn(ctx.nodes, 'call')
+    const open = vi.spyOn(ctx.terminals, 'open')
+    const { handlers } = createApi(ctx, windowHost(site))
+    await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow('Studio Mac')
+    expect(forward).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+  })
+})
+
 describe('what only a computer does', () => {
   const linked: ApiHost = { ...device, peer: 'linked-node' }
   const refused = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -166,12 +206,59 @@ describe('what only a computer does', () => {
   it('refuses a terminal to a paired device and to a linked computer', async () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
     const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu' })
+    ctx.projects.record(task.id, { worktree: site })
     for (const host of [device, linked]) {
       const { handlers } = createApi(ctx, host)
       await expect(call(handlers, 'terminal.openProject', project.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'terminal.openTask', task.id, 80, 24)).rejects.toThrow(refused)
+      await expect(call(handlers, 'nodes.call', 'studio', 'terminal.openTask', [task.id, 80, 24])).rejects.toThrow(refused)
       await expect(call(handlers, 'terminal.open', bot.id, 80, 24)).rejects.toThrow(refused)
       await expect(call(handlers, 'terminal.write', 'any', 'whoami\r')).rejects.toThrow(refused)
     }
+  })
+
+  it("reads a project's files for the computer's own window, and for nobody else", async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
+    ctx.projects.setFolder(project.id, site)
+    writeFileSync(join(site, 'README.md'), '# Cafe\n')
+    // Each one that is not the person at this computer, with what it is told: a device that may only look, one
+    // that may approve, a coordinator, a linked computer whoever is behind its call, and an agent's run there.
+    const others: Array<[string, ApiHost, string]> = [
+      ['a device that may only look', { ...device, scope: 'view' }, VIEW_ONLY],
+      ['a device that may approve', { ...device, scope: 'act' }, refused],
+      ['a device paired before there was a choice', device, refused],
+      ['a coordinator', { ...device, scope: 'coordinate' }, refused],
+      ['a coordinator that manages agents', { ...device, scope: 'coordinate', manageAgents: true }, refused],
+      ['a linked computer', linked, refused],
+      ["a linked computer's window", { ...linked, asking: { for: { kind: 'person' } } }, refused],
+      ['a linked computer by itself', { ...linked, asking: { for: { kind: 'sparky' } } }, refused],
+      ['a phone at a linked computer', { ...linked, asking: { for: { kind: 'person', device: 'Phone' }, scope: 'act' } }, refused],
+      ['a looking phone at a linked computer', { ...linked, asking: { for: { kind: 'person', device: 'Tablet' }, scope: 'view' } }, VIEW_ONLY],
+      ['a coordinator at a linked computer', { ...linked, asking: { for: { kind: 'coordinator', name: 'Planner' }, scope: 'coordinate' } }, refused],
+      ["an agent's run", { ...linked, asking: { for: { kind: 'agent', agentId: 'builder-1' } } }, NOT_FOR_AN_AGENT],
+      ["a reviewer's run", { ...linked, asking: { for: { kind: 'reviewer' } } }, NOT_FOR_AN_AGENT],
+    ]
+    for (const [who, host, told] of others) {
+      const { handlers } = createApi(ctx, host)
+      await expect(call(handlers, 'projects.folder', project.id, ''), who).rejects.toThrow(told)
+      await expect(call(handlers, 'projects.file', project.id, 'README.md'), who).rejects.toThrow(told)
+      // Nor by asking another computer for them from here.
+      await expect(call(handlers, 'nodes.call', 'studio', 'projects.folder', [project.id, '']), who).rejects.toThrow()
+      await expect(call(handlers, 'nodes.call', 'studio', 'projects.file', [project.id, 'README.md']), who).rejects.toThrow()
+    }
+    // A paired device is stopped here, before anything is asked of the other computer.
+    for (const host of [device, { ...device, scope: 'coordinate' as const }]) {
+      await expect(call(createApi(ctx, host).handlers, 'nodes.call', 'studio', 'projects.file', [project.id, 'README.md'])).rejects.toThrow(refused)
+    }
+    for (const name of ['projects.folder', 'projects.file']) {
+      expect(WINDOW_ONLY.has(name), name).toBe(true)
+      expect(VIEW_CALLS.has(name), name).toBe(false)
+    }
+    // The person at the computer reads their own folder.
+    const { handlers } = createApi(ctx, windowHost(site))
+    expect(await call(handlers, 'projects.folder', project.id, '')).toEqual([expect.objectContaining({ name: 'README.md', path: 'README.md', kind: 'file' })])
+    expect(await call(handlers, 'projects.file', project.id, 'README.md')).toEqual({ path: 'README.md', text: '# Cafe\n' })
   })
 
   it('lets a paired device look and work the board, but not widen access or change the agents', async () => {

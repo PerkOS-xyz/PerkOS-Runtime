@@ -1,17 +1,21 @@
 import { beyondAnAgent } from '../../../shared/auto-run-check'
+import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
+import { mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { TaskFiles } from './TaskFiles'
-import { type ReactNode, useEffect, useState } from 'react'
-import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, X } from 'lucide-react'
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
+import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
-import { isShipping, pullNumber } from '../../../shared/proof'
-import { canReviewAgain, taskSummary } from '../../../shared/review'
+import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
+import { reviewAgainAt, taskSummary } from '../../../shared/review'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
+import { TerminalPanel } from '../chat/TerminalPanel'
+import { useOnDevice } from '../remote/device'
 
 function ReviewEvidence({ taskId, reviewId }: { taskId: string; reviewId: string }) {
   const [open, setOpen] = useState(false)
@@ -160,6 +164,19 @@ function EditFields({ folded, children }: { folded: boolean; children: ReactNode
   return folded ? <details className="task-edit"><summary>Edit the task</summary>{children}</details> : <>{children}</>
 }
 
+/** What the approving reviewer left for the person to look at after the merge: a report, never a question. */
+export function LookAfterMerge({ taskId, look, proof }: { taskId: string; look: NonNullable<Task['lookAfterMerge']>; proof?: TaskProof[] | undefined }) {
+  const shots = screenshotsOf(proof)
+  return (
+    <section className="look-after-merge" aria-label="To look at after the merge">
+      <h3>To look at after the merge</h3>
+      <p className="look-after-merge-by">From {look.reviewer}</p>
+      <pre className="work-text">{look.note}</pre>
+      {shots.map(line => <ProofThumbnail key={line.image.id} taskId={taskId} image={line.image} />)}
+    </section>
+  )
+}
+
 /** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
 function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
   const icon = { passed: CircleCheck, failed: CircleX, skipped: CircleMinus }
@@ -257,6 +274,18 @@ export function AsksTooMuch({ text }: { text: string }) {
   </p>
 }
 
+/** Where the app's top bar ends, so the dialog opens below it. */
+function useTopBarBottom(): number {
+  const [bottom, setBottom] = useState(0)
+  useLayoutEffect(() => {
+    const read = (): void => setBottom(Math.max(0, Math.round(document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0)))
+    read()
+    window.addEventListener('resize', read)
+    return () => window.removeEventListener('resize', read)
+  }, [])
+  return bottom
+}
+
 /**
  * Create or edit a task on a project's board, have its agent do it, and review
  * the work: approve it to Done, or send it back with a note. The agent can be
@@ -278,6 +307,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   run?: WorkState
   onClose: () => void
 }) {
+  const top = useTopBarBottom()
+  const onDevice = useOnDevice()
+  const [terminal, setTerminal] = useState(false)
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<string | undefined>()
   const [agentNote, setAgentNote] = useState('')
@@ -305,6 +337,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
   const [shipping, setShipping] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
+  const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const fields = { name, prompt, agentId, ...(ownerNode === '' ? {} : { ownerNode }), priority, status: column }
   const commitParents = (): string[] | undefined => {
     try {
@@ -356,49 +389,32 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
+  const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
+  const startLabel = waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
+  const reviewAt = task === undefined ? undefined : reviewAgainAt(task)
+  const [, setReviewClock] = useState(0)
+  const offerReviewAgain = reviewAt !== undefined && Date.now() >= reviewAt
+  useEffect(() => {
+    if (reviewAt === undefined || offerReviewAgain) return
+    const timer = window.setTimeout(() => setReviewClock(clock => clock + 1), Math.max(0, reviewAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [reviewAt, offerReviewAgain])
+  const hasButton = (inReview || merging !== undefined) && note === undefined
+    || canStart || (!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   return (
-    <div className="scrim" role="presentation"
+    <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
       onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
       onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="task-dialog" role="dialog" aria-modal="true" aria-labelledby="work-dialog-title">
 
-        <div className="task-dialog-header" data-failed={summary?.failed === true ? 'true' : undefined}>
+        <div className="task-dialog-header">
           <div className="task-dialog-title-block">
-            <h2 id="work-dialog-title">
-              {task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'}
-            </h2>
-            {summary !== undefined && <p className="task-summary-line" role="status">{summary.line}</p>}
-          </div>
-          <div className="task-dialog-header-actions">
-            {summary?.checks !== undefined && <span className="task-summary-checks">{summary.checks}</span>}
-            {task !== undefined && canReviewAgain(task) && (
-              <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
-            )}
-            {task?.pr !== undefined && (
-              <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}>
-                <GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}
-              </button>
-            )}
-            {inReview && note === undefined && (
-              <>
-                {shipping && <span className="task-dialog-shipping">Committing, pushing and opening the pull request…</span>}
-                <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>
-                <button type="button" className="primary" disabled={shipping} onClick={() => {
-                  if (task!.worktree !== undefined) setShipping(true)
-                  act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
-                }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
-              </>
-            )}
-            {merging !== undefined && note === undefined && (
-              <>
-                <span className="task-dialog-shipping">PR #{pullNumber(merging)} waits for your merge.</span>
-                <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>
-                <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
-              </>
-            )}
+            <h2 id="work-dialog-title" title={heading}>{heading}</h2>
+            {summary !== undefined && <p className="task-summary-line" role="status" title={summary.line}>{summary.line}</p>}
           </div>
         </div>
 
@@ -406,7 +422,52 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           {error !== undefined && <p className="error-line task-dialog-error" role="alert">{error}</p>}
 
           <div className="task-dialog-body">
+            <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
+              <h3 id="task-actions-label">Actions</h3>
+              {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
+              {merging !== undefined && note === undefined && <p className="task-dialog-shipping">PR #{pullNumber(merging)} waits for your merge.</p>}
+              {inReview && note === undefined && (
+                <button type="button" className="primary" disabled={shipping} onClick={() => {
+                  if (task!.worktree !== undefined) setShipping(true)
+                  act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
+                }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+              )}
+              {merging !== undefined && note === undefined && (
+                <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
+              )}
+              {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
+              {!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined && (
+                <button type="button" className="ghost icon-label" aria-expanded={terminal} onClick={() => setTerminal(!terminal)}>
+                  <SquareTerminal aria-hidden="true" />Terminal
+                </button>
+              )}
+              {task !== undefined && offerReviewAgain && (
+                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
+              )}
+              {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>}
+              {merging !== undefined && note === undefined && <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>}
+              {task?.pr !== undefined && merging === undefined && (
+                <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}>
+                  <GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}
+                </button>
+              )}
+              {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
+              {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>}
+              {!hasButton && note === undefined && (
+                <p className="task-dialog-actions-empty">{agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
+              )}
+            </section>
             <div className="task-dialog-main">
+              {!onDevice && task !== undefined && (
+                terminalAway
+                  ? <p className="task-summary-line">Open this task’s terminal on {awayOn ?? 'its owning computer'}.</p>
+                  : task.worktree === undefined
+                    ? <p className="task-summary-line">{task.branch === undefined ? 'This task has no working folder yet.' : 'This task no longer has a working folder.'}</p>
+                    : terminal && <TerminalPanel key={task.worktree} target={{ taskId: task.id }} place={task.worktree}
+                      note={run?.state === 'working' ? 'The agent is working in this folder too.' : undefined}
+                      onClose={() => setTerminal(false)} />
+              )}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>
@@ -424,7 +485,6 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <div className="work-head">
                     {agent !== undefined && <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={run.state === 'working'} />}
                     <span>{run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task.` : `${agent?.name ?? 'The agent'} is working on it.`}</span>
-                    <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>
                   </div>
                   {run.text !== '' && <pre className="work-text">{run.text}</pre>}
                 </div>
@@ -434,7 +494,6 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <div className="work-head">
                     {agentName !== undefined && <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={26} thinking={away === 'working'} />}
                     <span>{away === 'after_update' ? 'Starts after the update' : away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${awayOn ?? 'its computer'}.` : `${agentName ?? 'The agent'} is working on it on ${awayOn ?? 'its computer'}.`}</span>
-                    <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>
                   </div>
                 </div>
               )}
@@ -480,6 +539,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
                     const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
+                    const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
@@ -491,12 +552,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )
                     return isLatest ? (
                       <div key={review.id} className="review-round">
-                        <p title={identityLabel(review.observedRuntime)}>{headline}</p>
+                        <p title={identityLabel(review.observedRuntime)}>{heading}</p>
                         {body}
                       </div>
                     ) : (
                       <details key={review.id} className="review-round-folded">
-                        <summary title={identityLabel(review.observedRuntime)}>{headline}</summary>
+                        <summary title={identityLabel(review.observedRuntime)}>{heading}</summary>
                         {body}
                       </details>
                     )
@@ -515,6 +576,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </div>
               )}
 
+              {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
@@ -522,6 +584,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     : task.reviewAttempt ? 'This task is being reviewed.'
                       : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
+              {mergeOutput !== undefined && <details>
+                <summary>Failed merge check output</summary>
+                <pre className="proof-output">{mergeOutput}</pre>
+              </details>}
               {task && <ManualMerge task={task} sparky={sparky} />}
             </div>
 
@@ -555,6 +621,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )}
                   </select>
                 </div>
+                {task?.pin !== undefined && <p className="field-hint">
+                  Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
+                  {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
+                </p>}
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}
@@ -620,7 +690,6 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
             <span className="dialog-spacer" />
             <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-            {canStart && <button type="button" className="ghost" disabled={name.trim() === ''} onClick={start}>{waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`}</button>}
             <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
           </div>
         </form>
