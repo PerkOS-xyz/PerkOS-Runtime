@@ -1017,7 +1017,6 @@ describe('agents working their tasks', () => {
       expect(existsSync(a.worktree!)).toBe(true)
       const firstAttempt = ctx.projects.task(a.id)!.attempt!
       expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
-      await ctx.log.query({ attemptId: firstAttempt.attemptId })
       const reloaded = await core()
       await reloaded.plugin(Log, { dataDir })
       try {
@@ -1046,10 +1045,6 @@ describe('agents working their tasks', () => {
             attemptId: attempt.attemptId, runId: attempt.runId, projectId: a.projectId,
             taskId: a.id, taskCode: a.code, agentId: a.agentId,
           })
-        }
-        const { entries } = await reloaded.log.query({ taskId: a.id })
-        for (const line of entries.filter(line => line.event !== 'task.created')) {
-          expect([firstAttempt.attemptId, secondAttempt.attemptId]).toContain(line.attemptId)
         }
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)

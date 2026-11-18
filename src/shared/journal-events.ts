@@ -3,7 +3,6 @@ const repeatFields = ['count', 'firstAt', 'lastAt'] as const
 const reviewFields = ['verdict', 'reason'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
-/** Event data fields. IDs and actors use the log envelope. */
 export const journalEvents = {
   'account.key_lost': [],
   'account.session_ended': [],
@@ -103,6 +102,8 @@ export const journalEvents = {
   'scheduler.held': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'scheduler.released': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'scheduler.slot_wait': ['limit', 'running', 'queued'],
+  'size.declined': [],
+  'size.measured': ['chars', 'lines', 'files', 'maxLines', 'maxChars', 'over'],
   'task.approved': [],
   'task.code_repeated': ['repeated'],
   'task.created': [],
