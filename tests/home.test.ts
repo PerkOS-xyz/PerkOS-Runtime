@@ -43,7 +43,7 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('home', () => {
-  it('refreshes cached runtime health after work and turn events', async () => {
+  it('rebuilds the summary from known runtime health after work and turn events', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)
     await ctx.plugin(Orgs, { dataDir })
@@ -52,17 +52,19 @@ describe('home', () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     await ctx.plugin(Home)
-    const statuses = vi.spyOn(ctx.runtimes, 'statuses').mockResolvedValue([])
+    const known = vi.spyOn(ctx.runtimes, 'known')
+    const statuses = vi.spyOn(ctx.runtimes, 'statuses')
     try {
       const first = ctx.home.summary()
       expect(ctx.home.summary()).toBe(first)
       await first
       ctx.emit('work/changed', [])
       await ctx.home.summary()
-      expect(statuses).toHaveBeenCalledTimes(2)
+      expect(known).toHaveBeenCalledTimes(2)
       ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
       await ctx.home.summary()
-      expect(statuses).toHaveBeenCalledTimes(3)
+      expect(known).toHaveBeenCalledTimes(3)
+      expect(statuses).not.toHaveBeenCalled()
     } finally {
       await ctx.fiber.dispose()
     }
