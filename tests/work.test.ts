@@ -831,7 +831,7 @@ it('does not start a queued run when its update check finishes after disposal', 
   } finally { release(); await ctx.fiber.dispose() }
 })
 
-it('defers an owned queued run while draining and resumes it when the hold ends', async () => {
+it.each([true, false])('resumes a queued run after draining (owned: %s)', async owned => {
   const ctx = await core()
   let finish!: () => void
   const waiting = new Promise<void>(resolve => { finish = resolve })
@@ -844,14 +844,18 @@ it('defers an owned queued run while draining and resumes it when the hold ends'
     await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
     ctx.work.start(second.id)
     await until(() => ctx.projects.task(second.id)?.dispatchState === 'queued')
+    const owns = ctx.projects.owns.bind(ctx.projects)
+    const ownership = vi.spyOn(ctx.projects, 'owns').mockImplementation(item => item.id === second.id ? owned : owns(item))
     const updater = { updating: true, applying: false, beforeWork: async () => true }
     ctx.nodes.updater = updater as never
     ctx.nodes.publishVersion()
-    expect(ctx.projects.task(second.id)?.dispatchState).toBe('after_update')
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
     finish()
     await until(() => ctx.projects.task(first.id)?.status === 'Review')
-    await until(() => !ctx.work.computerBusy())
-    expect(ctx.projects.task(second.id)?.dispatchState).toBe('after_update')
+    await until(() => !ctx.work.states().some(state => state.taskId === first.id))
+    expect(ctx.work.computerBusy()).toBe(!owned)
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
+    ownership.mockRestore()
     updater.updating = false
     updater.beforeWork = async () => false
     ctx.nodes.publishVersion()
@@ -865,5 +869,6 @@ it('defers an owned queued run while draining and resumes it when the hold ends'
     for (const state of ctx.work.states()) ctx.work.stop(state.taskId)
     await until(() => !ctx.work.computerBusy())
     await ctx.fiber.dispose()
+    vi.restoreAllMocks()
   }
 })
