@@ -978,6 +978,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
               setView('node-chat')
             }}
             onEditLocal={bot => setDialog({ bot })}
+            onSignIn={() => openSettings('models')}
+            onTask={(projectId, taskId) => {
+              setOpenRequest({ projectId, taskIds: [taskId], version: ++openRequestVersion.current })
+              openProject(projectId, projects.find(project => project.id === projectId)?.orgId ?? activeOrgId)
+            }}
           />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined

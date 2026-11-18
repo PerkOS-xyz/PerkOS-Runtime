@@ -111,7 +111,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Paused by the emergency stop/, kind: 'retry', reason: 'the emergency stop paused it' },
   { match: /cancelled because the task or project changed/, kind: 'retry', reason: 'the review was cancelled' },
   { match: /runtime is not available|is not available\. Open Settings/i, kind: 'retry', reason: "the reviewer's runtime was not available" },
-  { match: /^Sign in to |is signed out/, kind: 'retry', reason: 'the reviewer read as signed out' },
+  { match: /^Sign in to |is signed out|not authenticated|not signed in/i, kind: 'retry', reason: 'the reviewer read as signed out' },
   { match: /^No reachable reviewer|^Available reviewers cannot guarantee/, kind: 'retry', reason: 'no reviewer was reachable' },
   { match: /Content changed while preparing review|changed after review|changed after you (approved|looked at) it|pull request head changed|during checks|could not read the reviewed diff/i, kind: 'retry', reason: 'the work changed during the review' },
   { match: /did not confirm reading the whole diff/, kind: 'another reviewer', reason: 'the reviewer did not confirm it read the whole diff', waitMs: 0 },
