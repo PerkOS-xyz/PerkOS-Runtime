@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { modelEffort } from '../../shared/model'
 import type { ApprovalView, ToolView } from '../../shared/contract'
 import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
@@ -32,6 +33,7 @@ export interface EngineTurn {
   folder: string
   runtime: BotRuntime
   model: string
+  effort?: string
   /** Who the agent is and how it works, as the start of its system prompt. */
   persona: string
   /** How far it may reach on this computer. */
@@ -40,7 +42,7 @@ export interface EngineTurn {
   /** The conversation before the folder was set, for a session that starts now. */
   earlier: string
   signal: AbortSignal
-  onIdentity?(model: string): void
+  onIdentity?(model: string, effort?: string): void
   onStatus(text: string): void
   onText(delta: string): void
   onTool(tool: ToolView): void
@@ -111,7 +113,11 @@ export class Engine extends Service {
     if (this.ctx.get('nodes')?.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
     const runtime = turn.runtime
     if (runtime.route === undefined || runtime.chatOnly === true) throw new Error('This agent\'s model cannot work in a folder yet.')
-    let route = await runtime.route(turn.model)
+    const withEffort = (route: EngineRoute): EngineRoute => {
+      const effort = modelEffort({ defaultModel: route.model, modelCatalog: [{ slug: route.model, displayName: route.label, contextWindow: route.contextWindow, effortLevels: route.effortLevels }] }, route.model, turn.effort)
+      return { ...route, effort }
+    }
+    let route = withEffort(await runtime.route(turn.model))
     const kernel = await this.start(turn.onStatus)
 
     const stored = this.stored()[turn.chatId]
@@ -135,7 +141,7 @@ export class Engine extends Service {
     for (let attempt = 0; ; attempt++) {
       let produced = false
       const answering = route
-      turn.onIdentity?.(answering.model)
+      turn.onIdentity?.(answering.model, answering.effort)
       outcome = await kernel.turn(agent, {
         route: answering,
         access: turn.access,
@@ -180,7 +186,7 @@ export class Engine extends Service {
       avoid.push(answering.id)
       let next: EngineRoute
       try {
-        next = await runtime.route(turn.model, avoid)
+        next = withEffort(await runtime.route(turn.model, avoid))
       } catch {
         // No other provider is connected: the error stands.
         break

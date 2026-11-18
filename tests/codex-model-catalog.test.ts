@@ -114,3 +114,15 @@ it('refreshes on startup, after six hours and on Check, separately from sign-in 
   await vi.advanceTimersByTimeAsync(6 * 60 * 60_000)
   expect(reads()).toBe(3)
 })
+
+it('reads each model’s own supported reasoning levels from debug models', async () => {
+  cli.mockResolvedValue(success(JSON.stringify({ models: [
+    { slug: 'thinking', display_name: 'Thinking', visibility: 'list', priority: 1, context_window: 1000,
+      supported_reasoning_levels: [{ effort: 'low', description: 'Fast' }, { effort: 'high', description: 'Thorough' }] },
+    { slug: 'plain', display_name: 'Plain', visibility: 'list', priority: 2, context_window: 1000 },
+  ] })))
+  expect(await CODEX.modelCatalog!('/test/codex')).toEqual([
+    { slug: 'thinking', displayName: 'Thinking', contextWindow: 1000, effortLevels: ['low', 'high'] },
+    { slug: 'plain', displayName: 'Plain', contextWindow: 1000 },
+  ])
+})

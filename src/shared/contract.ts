@@ -1,3 +1,4 @@
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
@@ -10,7 +11,7 @@ export type BuilderLimit = 'auto' | number
  */
 
 /** The model used or expected for a turn, with the evidence for that name. */
-export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -35,6 +36,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Preferred reasoning level; applied only when the selected model advertises levels. */
+  effort?: string
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
@@ -760,6 +763,7 @@ export interface RuntimeModel {
   slug: string
   displayName: string
   contextWindow: number
+  effortLevels?: string[]
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */
@@ -783,6 +787,8 @@ export interface RuntimeStatus {
   detail: string
   models: string[]
   cliVersion?: string
+  /** Levels accepted by the installed CLI for explicit and alias model ids. */
+  effortLevels?: string[]
   aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
@@ -1160,7 +1166,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1338,6 +1345,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
