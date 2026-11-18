@@ -2322,7 +2322,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .logs-table time { white-space: nowrap; }
 .logs-table td:last-child { overflow-wrap: anywhere; }
 .logs-event, .logs-level, .logs-detail pre { font-family: var(--font-mono); font-size: 12px; }
-.logs-event { border: 0; background: transparent; padding: 0; text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+.logs-event { border: 0; background: none; padding: 0; text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
 .logs-level { border-radius: 4px; padding: 1px 5px; background: var(--surface); }
 .logs-level[data-level="warn"], .logs-level[data-level="error"] { font-weight: 700; }
 .logs-detail td { background: var(--surface); }
