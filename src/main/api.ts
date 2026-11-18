@@ -735,7 +735,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const health = ctx.get('health')
       if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
       const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
-      const file = health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      const file = await health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
       return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
     },
     'stats.get': range => {
