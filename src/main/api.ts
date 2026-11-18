@@ -501,7 +501,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
     'projects.setAutoRun': (id, on) => ctx.projects.setAutoRun(text(id, 'project'), on === true),
-    'projects.setMergePolicy': (id, paths, maxLines) => ctx.projects.setMergePolicy(text(id, 'project'), Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : [], typeof maxLines === 'number' ? maxLines : 600),
+    'projects.setMergePolicy': (id, paths, maxLines, maxDiff) => {
+      if (maxDiff !== undefined && !host.local) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(id, 'project')
+      const globs = Array.isArray(paths) ? paths.map(p => text(p, 'glob')) : []
+      const lines = typeof maxLines === 'number' ? maxLines : 600
+      return maxDiff === undefined
+        ? ctx.projects.setMergePolicy(projectId, globs, lines)
+        : ctx.projects.setMergePolicy(projectId, globs, lines, typeof maxDiff === 'number' ? maxDiff : Number.NaN)
+    },
     'projects.setReviewLimit': (id, limit) => ctx.projects.setReviewLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN),
     'projects.setSelfRepair': (id, on) => {
       onThisComputer()

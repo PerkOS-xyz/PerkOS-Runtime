@@ -26,7 +26,7 @@ afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAl
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
-const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit']
+const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit', 'diff limit']
 it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
@@ -83,6 +83,7 @@ it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['q
       else if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
       else if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
       else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
+      else if (change === 'diff limit') ctx!.projects.setMergePolicy(project.id, project.mergeSensitivePaths!, project.mergeMaxLines!, 80_000)
       else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
       else if (change === 'send back') {
         // Exercise the send-back writes without starting a builder in this merge fixture.
