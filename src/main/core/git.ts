@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
@@ -894,23 +894,92 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
 
 /**
  * Which of these paths git ignores in a folder: what stays on this computer, such as secrets kept beside the work.
- * A tracked file is never ignored. A folder outside any repository ignores nothing.
+ * A tracked file is never ignored. Each path is asked of every repository it is in: the one the folder is in, if
+ * any, and each one inside the folder on the way to the path, such as the repositories of a workspace that holds
+ * several. A repository whose submodule holds the path is asked about the submodule's folder instead, since git
+ * reads the files of a submodule by the submodule's own rules. A path no repository holds is not ignored.
  * @param folder - the work's folder.
- * @param paths - paths inside it, relative to it, with `/` between names.
- * @returns the ignored ones; every path when git cannot tell, so nothing it would ignore is taken for ordinary.
+ * @param paths - paths inside it, relative to it as it really is on disk, with `/` between names.
+ * @returns the ignored ones; every path a repository cannot answer for, so nothing git would ignore is taken for ordinary.
  */
 export async function gitIgnored(folder: string, paths: readonly string[]): Promise<Set<string>> {
-  if (paths.length === 0 || topOf(folder) === undefined) return new Set()
-  // Git quotes a name with these in it when it prints it back, so it could not be matched: it counts as ignored.
-  const odd = new Set(paths.filter(path => /["\\\x00-\x1f\x7f]/.test(path)))
-  const plain = paths.filter(path => !odd.has(path))
-  if (plain.length === 0) return odd
-  // Each path starts with ./ so that git reads it as a name: a leading ':' would otherwise be pathspec magic and git
-  // would check another name. Git prints each path back as given, so the ./ comes off again.
-  const result = await git(folder, ['-c', 'core.quotePath=false', 'check-ignore', '--', ...plain.map(path => `./${path}`)])
-  if (result.code === 1 && result.stderr.trim() === '') return new Set(odd)
-  if (result.code !== 0) return new Set(paths)
-  return new Set([...odd, ...result.stdout.split('\n').filter(path => path !== '').map(path => path.startsWith('./') ? path.slice(2) : path)])
+  if (paths.length === 0) return new Set()
+  let root: string
+  try { root = realpathSync(folder) } catch { return new Set(paths) }
+  const ignored = new Set<string>()
+  const outer = topOf(root) === undefined ? [] : ['']
+  const inside = new Map<string, string[] | undefined>()
+  const submodules = new Map<string, Promise<boolean | undefined>>()
+  /** Per repository, each name it is asked about and the paths that hang on that answer. */
+  const asks = new Map<string, Map<string, string[]>>()
+  for (const path of paths) {
+    const parent = posix.dirname(path)
+    if (!inside.has(parent)) inside.set(parent, reposInside(root, parent))
+    const found = inside.get(parent)
+    if (found === undefined) { ignored.add(path); continue }
+    const chain = [...outer, ...found]
+    if (chain.length === 0) continue
+    // Git quotes a name with these in it when it prints it back, so it could not be matched: it counts as ignored.
+    if (/["\\\x00-\x1f\x7f]/.test(path)) { ignored.add(path); continue }
+    for (let at = 0; at < chain.length; at++) {
+      const repo = chain[at]!
+      const next = chain[at + 1]
+      let name = within(repo, path)
+      if (next !== undefined) {
+        const key = `${repo}\0${next}`
+        if (!submodules.has(key)) submodules.set(key, isSubmodule(root, repo, next))
+        const submodule = await submodules.get(key)
+        if (submodule === undefined) { ignored.add(path); break }
+        if (submodule) name = within(repo, next)
+      }
+      const names = asks.get(repo) ?? new Map<string, string[]>()
+      asks.set(repo, names)
+      names.set(name, [...(names.get(name) ?? []), path])
+    }
+  }
+  for (const [repo, names] of asks) {
+    // Each name starts with ./ so that git reads it as a name: a leading ':' would otherwise be pathspec magic and
+    // git would check another name. Git prints each name back as given, so the ./ comes off again.
+    const result = await git(join(root, repo), ['-c', 'core.quotePath=false', 'check-ignore', '--', ...[...names.keys()].map(name => `./${name}`)])
+    if (result.code === 1 && result.stderr.trim() === '') continue
+    const hit = result.code === 0 ? result.stdout.split('\n').filter(name => name !== '').map(name => name.startsWith('./') ? name.slice(2) : name) : [...names.keys()]
+    for (const name of hit) for (const path of names.get(name) ?? []) ignored.add(path)
+  }
+  return ignored
+}
+
+/** A path inside the project's folder as a repository inside it names it; '' is the repository the folder is in. */
+const within = (repo: string, path: string): string => repo === '' ? path : path.slice(repo.length + 1)
+
+/**
+ * The repositories inside a folder on the way to one of its subfolders, the outermost first: each folder between
+ * the two, the subfolder included, that has a `.git` entry.
+ * @param root - the folder, as it really is on disk.
+ * @param parent - the subfolder, relative to it; '.' for the folder itself.
+ * @returns their folders relative to the folder, or undefined when one could not be looked at.
+ */
+function reposInside(root: string, parent: string): string[] | undefined {
+  const found: string[] = []
+  try {
+    for (let here = parent; here !== '.' && here !== ''; here = posix.dirname(here)) {
+      if (lstatSync(join(root, here, '.git'), { throwIfNoEntry: false }) !== undefined) found.unshift(here)
+    }
+  } catch { return undefined }
+  return found
+}
+
+/**
+ * Whether a repository inside another one is that one's submodule.
+ * @param root - the project's folder, as it really is on disk.
+ * @param repo - the outer repository, relative to it; '' for the one the folder is in.
+ * @param inner - the inner repository, relative to it.
+ * @returns undefined when the outer repository cannot tell.
+ */
+async function isSubmodule(root: string, repo: string, inner: string): Promise<boolean | undefined> {
+  const name = within(repo, inner)
+  const listed = await git(join(root, repo), ['ls-files', '--stage', '-z', '--', `./${name}`])
+  if (listed.code !== 0) return undefined
+  return listed.stdout.split('\0').some(entry => entry.startsWith('160000 ') && entry.endsWith(`\t${name}`))
 }
 
 /**

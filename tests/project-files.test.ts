@@ -88,6 +88,48 @@ it('never reads out an ignored file whose name starts with a colon', async () =>
   expect(await projectFile(folder, 'notes.txt')).toEqual({ path: 'notes.txt', text: 'shared' })
 })
 
+it('never reads out what a repository inside the project folder ignores, when the folder itself is in none', async () => {
+  // A workspace of several repositories: the folder is no repository, one inside it is.
+  execFileSync('git', ['init', '-q', join(folder, 'app')], { stdio: 'pipe' })
+  write('app/.gitignore', '.secrets/\nlocal-notes.txt\n')
+  mkdirSync(join(folder, 'app', '.secrets'))
+  write('app/.secrets/token', 'token')
+  write('app/local-notes.txt', 'private')
+  write('app/README.md', '# App\n')
+
+  expect((await projectFolder(folder, '')).find(entry => entry.name === 'app')?.reason).toBeUndefined()
+  const listing = await projectFolder(folder, 'app')
+  expect(listing).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: '.secrets', reason: 'Protected' }),
+    expect.objectContaining({ name: 'local-notes.txt', reason: 'Protected' }),
+  ]))
+  expect(listing.find(entry => entry.name === 'README.md')?.reason).toBeUndefined()
+  await expect(projectFolder(folder, 'app/.secrets')).rejects.toThrow('This folder is protected.')
+  for (const path of ['app/.secrets/token', 'app/local-notes.txt']) expect(await projectFile(folder, path)).toEqual({ path, reason: 'protected' })
+  expect(await projectFile(folder, 'app/README.md')).toEqual({ path: 'app/README.md', text: '# App\n' })
+})
+
+it("reads a submodule's files by the submodule's own rules", async () => {
+  const plain = (cwd: string, ...args: string[]): void => {
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=always', ...args], { cwd, stdio: 'pipe' })
+  }
+  const source = join(dir, 'source')
+  execFileSync('git', ['init', '-q', source], { stdio: 'pipe' })
+  writeFileSync(join(source, 'a.txt'), 'shared')
+  writeFileSync(join(source, '.gitignore'), 'private.txt\n')
+  plain(source, 'add', '.')
+  plain(source, 'commit', '-qm', 'first')
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  plain(folder, 'submodule', 'add', '-q', source, 'sub')
+  write('sub/private.txt', 'private')
+
+  const listing = await projectFolder(folder, 'sub')
+  expect(listing.find(entry => entry.name === 'a.txt')?.reason).toBeUndefined()
+  expect(listing.find(entry => entry.name === 'private.txt')?.reason).toBe('Protected')
+  expect(await projectFile(folder, 'sub/a.txt')).toEqual({ path: 'sub/a.txt', text: 'shared' })
+  expect(await projectFile(folder, 'sub/private.txt')).toEqual({ path: 'sub/private.txt', reason: 'protected' })
+})
+
 it('lists at most a bounded number of entries in one folder', async () => {
   for (let index = 0; index < PROJECT_FOLDER_LIMIT + 5; index++) write(`file-${String(index).padStart(4, '0')}.txt`, '')
   expect(await projectFolder(folder, '')).toHaveLength(PROJECT_FOLDER_LIMIT)

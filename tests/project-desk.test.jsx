@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -14,9 +15,9 @@ const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
 let host, root, api
 
-function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened }) {
+function Desk({ shown = project, ask, unread = 0, tasks = [], open, onOpened, maximized = false }) {
   const [knowledge, setKnowledge] = useState(false)
-  return <ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop}
+  return <ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
     knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
     chat={<div className="room">Team chat here</div>}
     desk={{ ask, unread, sparky: collapse => <section className="sparky-panel"><button type="button" onClick={collapse}>Hide Sparky</button>Sparky here</section> }} />
@@ -130,6 +131,32 @@ it('shows the board, not the editor kept for the project, when a clicked notice 
   expect(used).toEqual([1])
   expect(tab('Board').getAttribute('aria-selected')).toBe('true')
   expect(host.querySelectorAll('.board-card[data-needs-you="true"]')).toHaveLength(2)
+})
+
+it('opens with both side panels folded on a narrow window, where they would cover the board', async () => {
+  vi.stubGlobal('matchMedia', vi.fn(query => ({ matches: query === '(max-width: 1279px)', addEventListener: noop, removeEventListener: noop })))
+  await render()
+  expect(host.querySelector('.desk-files')).toBeNull()
+  expect(host.querySelector('.sparky-panel')).toBeNull()
+  expect(host.querySelector('.board-columns')).not.toBeNull()
+  await click(button("Show the project's files"))
+  expect(host.querySelector('.desk-files')).not.toBeNull()
+  // On a phone the desk's board swipes one column at a time, as every board does there.
+  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
+  const swipe = css.indexOf('.desk-workspace .board-columns { grid-template-columns: none; grid-auto-columns: 84%;')
+  expect(swipe).toBeGreaterThan(css.indexOf('.desk-workspace .board-columns { grid-template-columns: repeat(4'))
+  expect(css.slice(css.lastIndexOf('@media', swipe)).startsWith('@media (max-width: 720px) {')).toBe(true)
+})
+
+it('shows the board, not the editor kept for the project, while the board is maximized', async () => {
+  localStorage.setItem('perkos.desk.shop', JSON.stringify({ center: 'editor', picked: 'README.md' }))
+  await render({ maximized: true })
+  expect(host.querySelector('.board-columns')).not.toBeNull()
+  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
+  expect(tab('Editor')).toBeUndefined()
+  // Restored, the editor is where it was.
+  await render({ maximized: false })
+  expect(tab('Editor').getAttribute('aria-selected')).toBe('true')
 })
 
 it('says so when the project has no folder on this computer', async () => {

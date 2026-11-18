@@ -217,7 +217,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
-  const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen
+  // A maximized board is the board: the editor waits until it is restored.
+  const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && !maximized
   const [terminal, setTerminal] = useState(false)
   // A terminal is the computer's own: a paired phone or browser is not offered one.
   const onDevice = useOnDevice()
@@ -392,7 +393,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
           {desk !== undefined && (
             <div className="desk-center-tabs" role="tablist" aria-label="What the middle shows">
               <button type="button" role="tab" aria-selected={!knowledge && !editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'board' }) }}><SquareKanban aria-hidden="true" />Board</button>
-              <button type="button" role="tab" aria-selected={editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'editor' }) }}><FileCode aria-hidden="true" />Editor</button>
+              {!maximized && <button type="button" role="tab" aria-selected={editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'editor' }) }}><FileCode aria-hidden="true" />Editor</button>}
               {onToggleKnowledge !== undefined && <button type="button" role="tab" aria-selected={knowledge} onClick={() => { if (!knowledge) onToggleKnowledge(); setGitOpen(false) }}><BookOpen aria-hidden="true" />Knowledge</button>}
             </div>
           )}

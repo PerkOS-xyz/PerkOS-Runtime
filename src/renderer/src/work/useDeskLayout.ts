@@ -1,7 +1,7 @@
 /**
  * How the person left a project's desk: which side panels are open, what the left one and the middle show, the
  * file picked, and how wide Sparky is. Kept per project in this window's storage, as a convenience: when storage
- * cannot be read the desk opens with everything shown.
+ * cannot be read the desk opens as it does the first time.
  */
 import { useCallback, useEffect, useState } from 'react'
 
@@ -23,28 +23,37 @@ export interface DeskLayout {
 /** How narrow and how wide Sparky's panel may be. */
 export const SPARKY_WIDTH = { least: 320, default: 360, most: 480 } as const
 
-export const DEFAULT_LAYOUT: DeskLayout = { files: true, left: 'files', sparky: true, center: 'board', width: SPARKY_WIDTH.default }
+/**
+ * How a desk first opens: both side panels beside the board on a wide window. On a narrower one, a phone included,
+ * they would open over the board, so they start folded there.
+ */
+export function firstLayout(): DeskLayout {
+  let narrow = false
+  try { narrow = window.matchMedia('(max-width: 1279px)').matches } catch { /* Opens as on a wide window. */ }
+  return { files: !narrow, left: 'files', sparky: !narrow, center: 'board', width: SPARKY_WIDTH.default }
+}
 
 const keyOf = (projectId: string): string => `perkos.desk.${projectId}`
 
 /** @returns the width kept inside the panel's bounds. */
 export const clampWidth = (width: number): number => Math.round(Math.min(SPARKY_WIDTH.most, Math.max(SPARKY_WIDTH.least, Number.isFinite(width) ? width : SPARKY_WIDTH.default)))
 
-/** @returns the layout kept for a project, each field checked, the default for anything missing. */
+/** @returns the layout kept for a project, each field checked, the first layout for anything missing. */
 export function readDeskLayout(projectId: string): DeskLayout {
+  const first = firstLayout()
   try {
     const saved = JSON.parse(window.localStorage.getItem(keyOf(projectId)) ?? 'null') as Partial<Record<keyof DeskLayout, unknown>> | null
-    if (saved === null || typeof saved !== 'object') return DEFAULT_LAYOUT
+    if (saved === null || typeof saved !== 'object') return first
     return {
-      files: typeof saved.files === 'boolean' ? saved.files : DEFAULT_LAYOUT.files,
+      files: typeof saved.files === 'boolean' ? saved.files : first.files,
       left: saved.left === 'chat' ? 'chat' : 'files',
-      sparky: typeof saved.sparky === 'boolean' ? saved.sparky : DEFAULT_LAYOUT.sparky,
+      sparky: typeof saved.sparky === 'boolean' ? saved.sparky : first.sparky,
       center: saved.center === 'editor' ? 'editor' : 'board',
       width: clampWidth(typeof saved.width === 'number' ? saved.width : SPARKY_WIDTH.default),
       ...(typeof saved.picked === 'string' && saved.picked.length < 1_000 ? { picked: saved.picked } : {}),
     }
   } catch {
-    return DEFAULT_LAYOUT
+    return first
   }
 }
 
