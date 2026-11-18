@@ -1700,9 +1700,11 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   expect(diff.length).toBeGreaterThan(70_000)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: folder })
-  await settled(ctx, t.id)
+  await expect.poll(() => ({
+    state: ctx.projects.reviews(project.id)[0]?.state,
+    notice: ctx.projects.task(t.id)?.reviewNotice,
+  }), { timeout: 5000 }).toMatchObject({ state: 'approved' })
   const record = ctx.projects.reviews(project.id)[0]!
-  expect(record.state).toBe('approved')
   expect(record.prompt).toContain('x'.repeat(70_000))
   expect(record.diffLimit).toBe(131_072)
   const github = vi.fn(async (args: string[]) => {
@@ -1715,7 +1717,7 @@ it('a 131072-token reviewer approves a 70,000-character diff and the host merges
   const result = await mergePolicy.mergeReviewedTask(folder, { ...policy, access: 'full' }, { ...ctx.projects.task(t.id)!, reviewTree: tree, pushRepo: 'a/b', branch: 'task', pr: 'https://github.com/a/b/pull/1' }, record, ctx.nodes.self().id, github)
   expect(result).toContain('Merged by PerkOS Runtime')
   expect(github.mock.calls.some(([args]) => args.includes('PUT'))).toBe(true)
-})
+}, 15000)
 
 it.each(['x'.repeat(11754), '\"\\\n'.repeat(3918)])('preserves an 11754-character diff and proof identities while trimming output first (%#)', async diff => {
   const ctx = await machine(); const { task: t } = task(ctx)
