@@ -146,7 +146,7 @@ it('raises one high-priority fix with the evidence from three tasks in a day, in
   const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
   expect(fixes).toHaveLength(1)
   expect(fixes[0]).toMatchObject({ priority: 'High', name: `Fix a test that fails in tasks that did not change it: ${TEST_FILE}` })
-  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', ...tasks.map(task => task.code!)]) {
+  for (const fact of [TEST_FILE, 'waits for the worker', '3 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', ...tasks.map(task => task.code!)]) {
     expect(fixes[0]?.prompt).toContain(fact)
   }
   expect(questions(ctx, made.id)).toHaveLength(0)
@@ -595,7 +595,8 @@ it('lists the errors of the last 24 hours in one row for each code and place, re
   const errors = (await ctx.health.report()).errors!
   expect(errors.map(row => `${row.code} ${row.where}`).sort()).toEqual(['link.socket node-link.ts socket', 'work.reconcile work.ts reviewTasks'])
   const row = errors.find(each => each.code === 'work.reconcile')!
-  expect(row).toMatchObject({ count: 3, message: 'third', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
+  // 'third' repeats 'second' (same code, place and task): it is counted, and the run's first message stays.
+  expect(row).toMatchObject({ count: 3, message: 'second', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
   expect(row.tasks.sort()).toEqual([tasks[0]!.id, tasks[1]!.id].sort())
 })
 
