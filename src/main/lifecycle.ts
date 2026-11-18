@@ -5,6 +5,7 @@ export function keepRunning(window: BrowserWindow, options: {
   icon: string
   count: () => number
   subscribe: (update: () => void) => () => void
+  stopServer: () => Promise<void>
   dispose: () => Promise<void>
   /** More entries for the icon's menu, between Open and Quit. */
   places?: MenuItemConstructorOptions[]
@@ -53,7 +54,11 @@ export function keepRunning(window: BrowserWindow, options: {
     quitting = true
     unsubscribe()
     tray.destroy()
-    void options.dispose().catch(error => console.error('[quit]', error)).finally(() => app.quit())
+    void options.stopServer()
+      .catch(error => console.error('[quit]', error))
+      .then(options.dispose)
+      .catch(error => console.error('[quit]', error))
+      .finally(() => app.quit())
   }
   app.on('before-quit', event => {
     if (quitting) return

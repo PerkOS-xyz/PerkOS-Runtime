@@ -62,6 +62,20 @@ it('gives the next free slot to a merge check before an older build check', asyn
   expect(order).toEqual(['M1', 'M2', 'B', 'C'])
 })
 
+it('admits a deferred merge retry only when all ordinary checks have finished', async () => {
+  const line = lineOf(2), first = latch(), second = latch(), last = latch()
+  const retry = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, () => first.promise)
+  const b = line.run({ code: 'B' }, () => second.promise)
+  const m = line.run({ code: 'retry', kind: 'merge', whenIdle: true }, retry)
+  const c = line.run({ code: 'C', kind: 'build' }, () => last.promise)
+  first.release(); await a
+  second.release(); await b
+  expect(retry).not.toHaveBeenCalled()
+  last.release(); await Promise.all([c, m])
+  expect(retry).toHaveBeenCalledOnce()
+})
+
 it('removes waiters whose notices throw and preserves the running result and queue order', async () => {
   const line = lineOf(1), hold = latch()
   const order: string[] = []

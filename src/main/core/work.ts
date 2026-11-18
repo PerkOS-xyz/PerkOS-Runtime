@@ -785,6 +785,7 @@ export class Work extends Service {
       this.ctx.get('coordinator')?.proposeRule(task)
       return this.ctx.projects.record(taskId, {
         ...comparison,
+        ...(shipped.summary !== undefined || shipped.pr.url !== task.pr ? { changeSummary: shipped.summary ?? null } : {}),
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       }, by)
@@ -990,8 +991,10 @@ export class Work extends Service {
       const current = this.ctx.projects.task(task.id)
       if (current === undefined) return 'MERGED'
       if (current.pr !== url || !this.ctx.projects.owns(current)) return undefined
-      this.ctx.projects.recordPullRequestMerged(current, pr)
-      if (current.status === 'Done') return 'MERGED'
+      if (current.status === 'Done') {
+        this.ctx.projects.recordPullRequestMerged(current, pr)
+        return 'MERGED'
+      }
       this.stop(task.id, LOOKING)
       let kept: TaskProof | undefined
       if (current.worktree !== undefined && statSync(current.worktree, { throwIfNoEntry: false })?.isDirectory()) {
@@ -1014,14 +1017,19 @@ export class Work extends Service {
           this.ctx.get('log')?.write('info', 'task.work_kept', { taskId: task.id, taskCode: task.code, projectId: project.id, by: LOOKING, msg: kept.note, data: { files: files ?? null, folder: current.worktree } })
         }
       }
-      if (project.folder) {
-        const comparison = await gitTaskComparisonPoints(current, project.folder)
-        if (this.gone()) return undefined
-        this.ctx.projects.record(task.id, comparison)
+      const comparison = project.folder ? await gitTaskComparisonPoints(current, project.folder) : undefined
+      if (this.gone()) return undefined
+      const latest = this.ctx.projects.task(task.id)
+      if (latest === undefined) return 'MERGED'
+      if (latest.pr !== url || !this.ctx.projects.owns(latest)) return undefined
+      if (latest.status === 'Done') {
+        this.ctx.projects.recordPullRequestMerged(latest, pr)
+        return 'MERGED'
       }
-      const finished = this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(current.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
-      // What the reviewer said to look at reaches the person now, as a report: it asks nothing.
-      if (finished.lookAfterMerge !== undefined) this.ctx.get('projectChat')?.lookAfterMerge(finished)
+      if (comparison !== undefined) this.ctx.projects.record(task.id, comparison)
+      // Publish the journal decision and the board's merge proof in the same turn.
+      this.ctx.projects.recordPullRequestMerged(latest, pr)
+      this.done(this.ctx.projects.record(task.id, { status: 'Done', dispatchState: null, reviewNotice: null, error: null, proof: [...(latest.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: task.mergeRequest?.head ?? task.approvedHead ?? '', pr: url, summary: '', ...task.mergeRequest, state: 'merged', reason: '' }, LOOKING)
       if (project.folder) this.updatedRepositories.add(project.folder)
       // Remove the working copy only after confirming all its work was merged.
@@ -2142,11 +2150,17 @@ export class Work extends Service {
       ready: () => { this.movement(run, 'Checking work'); this.push(true) },
     }, async ({ workers }) => {
       let proof: TaskProof[]
+      const tree = await reviewedTree(worktree).catch(() => undefined)
+      let suiteFailed = false
       try {
         proof = await runChecks({
           folder: worktree,
           workers,
-          onFinished,
+          onFinished: (check, duration, output, files) => {
+            // A failed suite can still produce passing work proof after an isolated retry.
+            if (files) suiteFailed = true
+            onFinished(check, duration, output, files)
+          },
           ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
           full: (project.access ?? 'ask') === 'full',
           signal: run.controller.signal,
@@ -2159,7 +2173,9 @@ export class Work extends Service {
         if (run.controller.signal.aborted) throw error
         proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
       }
-      return [...proof, ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
+      const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
+        && await reviewedTree(worktree).catch(() => undefined) === tree
+      return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
     })
   }
 

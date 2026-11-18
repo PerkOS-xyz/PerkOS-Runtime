@@ -175,6 +175,8 @@ export interface TaskProof {
   image?: ProofImage
   status: 'passed' | 'failed' | 'skipped'
   label: string
+  /** Git tree verified by this passing project check. */
+  tree?: string
   /** The command that ran, such as `npm test`. */
   command?: string
   note?: string
@@ -292,6 +294,8 @@ export interface Task {
   dispatchState?: DispatchState
   /** The pull request the work went to. */
   pr?: string
+  /** Plain summary written for the pull request, at most 600 characters. */
+  changeSummary?: string
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
@@ -1192,7 +1196,7 @@ export interface NodeLoad {
 }
 
 export type CoreEvent =
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }

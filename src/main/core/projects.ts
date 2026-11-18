@@ -90,6 +90,7 @@ export type WorkRecord = Partial<{
   lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
   result: string | null
+  changeSummary: string | null
   error: string | null
   feedback: string | null
   feedbackBy: FeedbackBy | null
@@ -829,6 +830,7 @@ export class Projects extends Service {
       fields.status = record.status
       fields.statusAt = Date.now()
     }
+    if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
