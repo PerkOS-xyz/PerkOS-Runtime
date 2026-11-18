@@ -57,6 +57,7 @@ function board(ctx: Context) {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', acceptance: 'Screenshots at three widths and tests pass', agentId: author.id, ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { worktree: process.cwd() })
   return { project, task, author }
 }
 
@@ -94,16 +95,16 @@ it.each([
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
-    { name: 'Part two', prompt: 'Second half', acceptance: 'Tests pass' },
-    { name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
+    { files: ['package.json'], name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Part two', prompt: 'Second half', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
   ], note: 'The reviewer says it is only half done.' }))
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
-  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: '/work/1', branch: 'task-1' })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: process.cwd(), branch: 'task-1' })
   expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
   // The task keeps its code, folder and branch, and reads as its first part.
   const first = ctx.projects.task(task.id)!
-  expect(first).toMatchObject({ code: task.code, name: 'Part one', prompt: 'First half', acceptance: 'Tests pass', worktree: '/work/1', branch: 'task-1' })
+  expect(first).toMatchObject({ code: task.code, name: 'Part one', prompt: 'First half', acceptance: 'Tests pass', worktree: process.cwd(), branch: 'task-1' })
   expect(first.splitInto).toBeUndefined()
   expect(first.dispatchState).not.toBe('held')
   // A smaller task gets its three reviewer rounds again.
@@ -126,9 +127,20 @@ it.each([
   }))
 })
 
+it('bounds and filters the proposed file lists', () => {
+  const decision = readRethink(JSON.stringify({ action: 'split', note: 'Two changes.', tasks: [
+    { name: 'A', prompt: 'Change A', acceptance: 'Works', files: [false, ...Array(25).fill('x'.repeat(250))] },
+    { name: 'B', prompt: 'Change B', acceptance: 'Works' },
+  ] }))
+  expect(decision?.action).toBe('split')
+  if (decision?.action !== 'split') return
+  expect(decision.tasks[0]!.files).toEqual(Array(20).fill('x'.repeat(200)))
+  expect(decision.tasks[1]!.files).toEqual([])
+})
+
 it('never splits a part again, and does not offer it to Sparky', async () => {
   const ctx = await machine(); const { project, task } = board(ctx)
-  const split = '{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
+  const split = '{"action":"split","tasks":[{"files":["package.json"],"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"files":["package.json"],"name":"Part two","prompt":"Second half","acceptance":"Tests pass"}],"note":"Too big."}'
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(split)
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result' })
@@ -331,8 +343,8 @@ it('splits at a configured limit and restarts the rounds', async () => {
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
     action: 'split', note: 'Too large for one review.',
-    tasks: [{ name: 'First', prompt: 'Change the parser.', acceptance: 'Parser tests pass.' },
-      { name: 'Second', prompt: 'Change the caller.', acceptance: 'Caller tests pass.' }],
+    tasks: [{ files: ['package.json'], name: 'First', prompt: 'Change the parser.', acceptance: 'Parser tests pass.' },
+      { files: ['package.json'], name: 'Second', prompt: 'Change the caller.', acceptance: 'Caller tests pass.' }],
   }))
   atLimit(ctx, task, 5)
   ctx.projects.record(task.id, { reviewRoundLimit: 5 })

@@ -13,6 +13,9 @@
  * message is an entity `coordination` in the project's scope, so every
  * computer on the project and the person see the same ones.
  */
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { partBuilds } from '../../shared/split-parts'
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
@@ -91,7 +94,7 @@ function readAction(value: unknown): CoordinationAction | undefined {
 /** What Sparky decided about a task the reviewer keeps sending back. */
 export type Rethink =
   | { action: 'rewrite'; prompt: string; acceptance: string; note: string }
-  | { action: 'split'; tasks: Array<{ name: string; prompt: string; acceptance: string; needs?: number[] }>; note: string }
+  | { action: 'split'; tasks: Array<{ name: string; prompt: string; acceptance: string; files: string[]; needs?: number[] }>; note: string }
   | { action: 'reassign'; agent: string; computer: string; note: string }
   | { action: 'ask'; question: string }
   | { action: 'continue' }
@@ -120,9 +123,10 @@ export function readRethink(reply: string): Rethink | undefined {
   if (action === 'split') {
     const parts = field(value, 'tasks')
     if (!Array.isArray(parts) || parts.length < 2 || parts.length > 3) return undefined
-    const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance'), needs: field(part, 'needs') }))
+    const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance'), needs: field(part, 'needs'), files: field(part, 'files') }))
     if (!tasks.every(part => typeof part.name === 'string' && part.name.trim() !== '' && typeof part.prompt === 'string' && typeof part.acceptance === 'string')) return undefined
     return { action, tasks: tasks.map((part, index) => ({
+      files: Array.isArray(part.files) ? part.files.filter((file): file is string => typeof file === 'string').slice(0, 20).map(file => file.slice(0, 200)) : [],
       name: (part.name as string).trim(),
       prompt: (part.prompt as string).trim(),
       acceptance: (part.acceptance as string).trim(),
@@ -449,7 +453,7 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. List the paths each part changes in "files". Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -459,7 +463,7 @@ export class Coordinator extends Service {
       '- "continue": the notes are clear and the builder can fix it in one more round.',
       'Reply with JSON only, in one of these forms:',
       '{"action":"rewrite","prompt":"full new what to do","acceptance":"full new done when","note":"one sentence for the person: what changed and why"}',
-      ...(part ? [] : ['{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","needs":[]}],"note":"one sentence for the person"}']),
+      ...(part ? [] : ['{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}']),
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
@@ -511,13 +515,45 @@ export class Coordinator extends Service {
     reportRefusal?: (answer: string) => void): { answer: string; note: string } | undefined {
     const scope = projectScope(project.id)
     const removals: string[] = []
-    const [first, ...rest] = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
-    if (first === undefined || rest.length === 0) return undefined
+    const proposed = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
     const splitNote = [decision.note, ...removals].join(' ')
-    if ([first, ...rest].some(each => each.prompt === '')) {
+    if (proposed.some(each => each.prompt === '')) {
+      this.ctx.get('log')?.write('info', 'repair.split_refused', { projectId: project.id, taskId: task.id, taskCode: task.code,
+        data: { parts: proposed.filter(each => each.prompt === '').map(each => each.name) }, msg: 'A proposed part had an empty prompt.' })
       reportRefusal?.([`Sparky kept ${task.name} together because a proposed part had an empty prompt.`, ...removals].join(' '))
       return undefined
     }
+    const folder = task.worktree ?? project.folder
+    const exists = (path: string): boolean => !!folder && existsSync(join(folder, path))
+    const kept: typeof proposed = []
+    const folded: string[] = []
+    const positions = new Map<number, number>()
+    let reason = ''
+    for (const [index, each] of proposed.entries()) {
+      if (!partBuilds(each, exists)) {
+        folded.push(each.name)
+        if (index === 0) { reason = 'the first part names no file to build'; break }
+        const previous = kept.at(-1)!
+        previous.acceptance += `\n\nAlso check: ${each.prompt}`
+        positions.set(index + 1, kept.length)
+      } else {
+        each.needs = [...new Set((each.needs ?? []).map(position => positions.get(position)!).filter(Boolean))]
+        kept.push(each)
+        positions.set(index + 1, kept.length)
+      }
+    }
+    if (!reason && kept.length < 2) reason = 'fewer than two parts have files to build'
+    if (folded.length || reason) this.ctx.get('log')?.write('info', 'repair.split_refused', {
+      projectId: project.id, taskId: task.id, taskCode: task.code,
+      msg: reason || 'Folded parts without files to build into the preceding acceptance.',
+      data: { parts: folded },
+    })
+    if (reason) {
+      reportRefusal?.(`Sparky kept ${task.name} together because ${reason}.`)
+      return undefined
+    }
+    const first = kept[0]!
+    const rest = kept.slice(1)
     const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
     const partIds = [task.id]
     const codes: string[] = []
@@ -589,8 +625,8 @@ export class Coordinator extends Service {
       '- reviewer: the notes ask for what the proof already shows, contradict each other or the task, or all come from one reviewer. Name only a listed reviewer by ID.',
       '{"action":"reviewer","reviewer":"nodeId:agentId"}',
       ...(part ? [] : [
-        '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
-        '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","needs":[]}],"note":"one sentence for the person"}',
+        '- split: only if the task is too big or partly done. Give 2 or 3 ordered parts that together cover the whole task. The first part continues in the same folder, keeping completed work. Later parts wait for the first and can run side by side unless a part lists another earlier part in its optional 1-based "needs" array. List the paths each part changes in "files". Each part must change code and stand on its own for review. Do not split for missing proof, failing tests caused by the change, or a mismatch between the result and the app proof.',
+        '{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","files":["src/file.ts"],"needs":[]}],"note":"one sentence for the person"}',
       ]),
       '- focus: give the builder only remaining defects, each with its file and what to change, in at most 4,000 characters. Add one sentence for the person.',
       '{"action":"focus","note":"builder feedback","report":"one sentence for the person"}',
