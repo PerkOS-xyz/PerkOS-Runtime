@@ -1,5 +1,12 @@
 import { readFile } from 'node:fs/promises'
 import { basename } from 'node:path'
+import { monitorEventLoopDelay } from 'node:perf_hooks'
+import { reviewHold } from '../../../shared/review-limit'
+import { waitingFor } from '../../../shared/tasks'
+import { checkLine } from '../../core/check-line'
+import { cliProcessCounts, MINUTE_MS } from '../../core/perf'
+import type {} from '../../core/db'
+import type {} from '../../core/projects'
 import { pressureOf, swapUsedPercent } from './pressure'
 import { execFile } from 'node:child_process'
 import { cpus, freemem, loadavg, totalmem, type CpuInfo } from 'node:os'
@@ -13,6 +20,11 @@ import { nodeLoadEvents } from './events'
 export { pressureOf, swapUsedPercent } from './pressure'
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
+export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
+export interface SamplerOptions {
+  appLoad: (() => AppLoad) | undefined
+  electronMetrics?: (() => ElectronMetrics) | undefined
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -127,7 +139,7 @@ export class NodeLoadSampler extends Service {
     })
   }
 
-  constructor(ctx: Context, options: { appLoad: (() => AppLoad) | undefined }) {
+  constructor(ctx: Context, options: SamplerOptions) {
     super(ctx, 'nodeLoad')
     this.refreshMemory(Date.now())
     this.refreshSwap(Date.now())
@@ -155,6 +167,77 @@ export class NodeLoadSampler extends Service {
       this.updatePressure(at)
     }, NODE_LOAD_INTERVAL_MS).unref()
     ctx.effect(() => () => clearInterval(timer))
+    this.journalLoad(options.electronMetrics)
+  }
+
+  private journalLoad(electronMetrics: SamplerOptions['electronMetrics']): void {
+    const log = this.ctx.get('log')
+    if (log === undefined) return
+    const loop = monitorEventLoopDelay({ resolution: 20 })
+    loop.enable()
+    let cpu = process.cpuUsage()
+    let lastSampleAt = performance.now()
+    let lastDbAt = lastSampleAt
+    const toMb = (bytes: number): number => bytes / (1024 ** 2)
+    const timer = setInterval(() => {
+      const now = performance.now()
+      const { user, system } = process.cpuUsage(cpu)
+      cpu = { user: cpu.user + user, system: cpu.system + system }
+      const cpuPct = now > lastSampleAt ? (user + system) / (10 * (now - lastSampleAt)) : 0
+      lastSampleAt = now
+      const { rss, heapUsed } = process.memoryUsage()
+      const eventLoopLagMs = loop.count === 0 ? null : {
+        p50: loop.percentile(50) / 1e6, p99: loop.percentile(99) / 1e6, max: loop.max / 1e6,
+      }
+      loop.reset()
+      const sample = this.series.at(-1)
+      const work = this.ctx.get('work')?.load()
+      const metrics = electronMetrics?.()
+      let db: ReturnType<Context['db']['loadMetrics']> | undefined
+      if (now - lastDbAt >= 60 * MINUTE_MS) {
+        lastDbAt = now
+        try { db = this.ctx.get('db')?.loadMetrics(Date.now()) }
+        catch { log.write('warn', 'node.load_db_failed') }
+      }
+      log.write('info', 'node.load', { data: {
+        load1: sample?.loadAverage[0] ?? loadavg()[0] ?? 0,
+        cores: sample?.cores ?? cpus().length,
+        cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
+        memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
+        main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
+        window: metrics?.window ?? null, gpu: metrics?.gpu ?? null, eventLoopLagMs,
+        runningAgents: (work?.agents ?? 0) + (work?.reviews ?? 0),
+        cliProcs: cliProcessCounts(), checkLineDepth: checkLine.depth,
+        ...this.queueMetrics(),
+        ...(db === undefined ? {} : { db }),
+      } })
+    }, MINUTE_MS).unref()
+    this.ctx.effect(() => () => { clearInterval(timer); loop.disable() })
+  }
+
+  private queueMetrics() {
+    const projects = this.ctx.get('projects')
+    if (projects === undefined) return { reviewsQueued: 0, readyHeld: 0, awaitingMerge: 0 }
+    const self = this.ctx.nodes.self().id
+    let reviewsQueued = 0
+    let readyHeld = 0
+    let awaitingMerge = 0
+    for (const project of projects.list()) {
+      const board = projects.board(project.id)
+      const held = project.autoRun === true && reviewHold(project, board).held
+      const waiting = waitingFor(board)
+      for (const task of board) {
+        if (task.ownerNode !== self) continue
+        if (task.dispatchState === 'awaiting_merge') awaitingMerge += 1
+        const heldReady = task.dispatchState === 'held'
+          || (task.dispatchState === undefined && (held || task.waitNotice !== undefined))
+        if (task.status === 'Backlog' && heldReady && waiting.get(task.id)?.length === 0) readyHeld += 1
+      }
+      for (const review of projects.reviewSummaries(project.id)) {
+        if (review.nodeId === self && review.state === 'queued') reviewsQueued += 1
+      }
+    }
+    return { reviewsQueued, readyHeld, awaitingMerge }
   }
 
   stream(call: Handler, send: (event: CoreEvent) => void) {

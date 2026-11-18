@@ -58,6 +58,46 @@ export function countNumstat(stats: string): { lines: number; binary: boolean } 
 
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
 
+async function defaultBranch(repo: string, github: typeof hostGithub): Promise<string> {
+  return JSON.parse(await github(['api', `repos/${repo}`])).default_branch
+}
+
+const remoteBranch = (name: string): string => `refs/remotes/origin/${name}`
+
+export async function fetchMergeBase(folder: string, repo: string, github: typeof hostGithub, signal: AbortSignal): Promise<string> {
+  const fetch = await git(folder, ['fetch', 'origin'], undefined, signal)
+  if (fetch.code !== 0) throw new Error('Could not fetch origin for the base checks')
+  const name = await defaultBranch(repo, github)
+  const head = await git(folder, ['rev-parse', remoteBranch(name)], undefined, signal)
+  if (head.code !== 0) throw new Error('Could not read the default branch for the base checks')
+  return head.stdout.trim()
+}
+
+export async function recheckMergeBase(folder: string, base: string, labels: string[], turn: CheckTurn, currentProject: () => Project | undefined): Promise<boolean> {
+  const { signal, log, fields } = turn
+  return checkLine.run({ ...turn, kind: 'merge', whenIdle: true }, async ({ workers }) => {
+    const project = currentProject()
+    if (project?.folder !== folder) return false
+    const full = project.access === 'full'
+    const temporary = await mkdtemp(join(tmpdir(), 'perkos-base-recheck-'))
+    try {
+      const added = await git(folder, ['worktree', 'add', '--detach', temporary, base], undefined, signal)
+      if (added.code !== 0) throw new Error('Could not prepare the base check folder')
+      const checks = (await readChecks(temporary)).filter(check => labels.includes(check.label))
+      if (!labels.length || !labels.every(label => checks.some(check => check.label === label))) return false
+      const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
+      const setup = await runWorktreeSetup({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+      if (setup === 'skipped') return false
+      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, workers, signal, onFinished })
+      signal?.throwIfAborted()
+      return results.every(check => check.status === 'passed')
+    } finally {
+      try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
+      finally { await rm(temporary, { recursive: true, force: true }) }
+    }
+  })
+}
+
 export interface MergeAttempt {
   attempt: number
   head: string | null
@@ -83,7 +123,7 @@ export interface MergeOptions {
   /** The checks that failed on the merged tree, with what they printed. */
   failed?: (checks: { check: TaskProof; output?: string | undefined; files?: Parameters<CheckFinished>[3] }[]) => void
   /** The failed checks were reproduced on the base commit. */
-  failedWithout?: (failure: Omit<NonNullable<Task['checksWithout']>, 'at'>) => void
+  failedWithout?: (failure: Omit<NonNullable<Task['checksWithout']>, 'at' | 'since'>) => void
   /** Failed test files ran without the rest of the suite. */
   filesRetried?: CheckRetried
   /** A try gave way to another: why, and which try it was. */
@@ -232,9 +272,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (acceptedHead && pr.mergeable !== true) wait('GitHub is still checking whether the pull request can merge')
     if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
-    const baseName = JSON.parse(await github(['api', `repos/${repo}`])).default_branch as string
+    const baseName = await defaultBranch(repo, github)
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
-    const base = await command(['rev-parse', `refs/remotes/origin/${baseName}`])
+    const base = await command(['rev-parse', remoteBranch(baseName)])
     const head = await command(['rev-parse', 'HEAD'])
     if (head !== pr.head.sha) wait('pull request head changed')
     const headTree = await command(['rev-parse', head + '^{tree}'])

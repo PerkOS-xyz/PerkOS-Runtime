@@ -6,6 +6,7 @@
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
 import { execFile } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -15,6 +16,7 @@ import { agentEnvironment } from './agent-env'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
+import { timed } from './perf'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -29,8 +31,41 @@ interface Run {
   stderr: string
 }
 
-function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024): Promise<Run> {
-  return new Promise(resolve => {
+type GitFields = { projectId: string; taskCode?: string }
+const gitFields = new AsyncLocalStorage<GitFields>()
+
+export function withGitTiming<T>({ projectId, taskCode }: GitFields, run: () => T): T {
+  return gitFields.run({ projectId, taskCode }, run)
+}
+
+const gitCommands = new Set([
+  'add', 'branch', 'cat-file', 'check-ref-format', 'checkout', 'commit', 'config', 'diff',
+  'fetch', 'init', 'log', 'ls-files', 'ls-remote', 'merge', 'merge-base', 'pull', 'push',
+  'remote', 'reset', 'rev-list', 'rev-parse', 'show', 'status', 'switch', 'symbolic-ref', 'worktree',
+])
+
+function operation(binary: string, args: readonly string[]): string {
+  if (/^gh(?:\.(?:cmd|exe))?$/i.test(basename(binary))) {
+    const [group, command] = args
+    if (group === 'api') return 'gh.api'
+    if (group === 'repo' && command === 'view') return 'gh.repo.view'
+    if (group === 'pr' && ['view', 'list', 'create'].includes(command ?? '')) return `gh.pr.${command}`
+    return 'gh.other'
+  }
+
+  // Skip the fixed Git option forms the host prepends to subprocess commands.
+  let index = 0
+  while (args[index] === '-c' || args[index]?.startsWith('--git-dir=')) index += args[index] === '-c' ? 2 : 1
+  const command = args[index] ?? ''
+  if (command === 'config' && args[index + 1] === '-z' && args[index + 2] === '--get-regexp') return 'git.config.lookup'
+  return gitCommands.has(command) ? `git.${command}` : 'git.other'
+}
+
+function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+  const op = operation(binary, args)
+  const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
+  let timeout = false
+  return timed(op, () => new Promise<Run>(resolve => {
     execFile(binary, args, {
       cwd,
       signal,
@@ -39,9 +74,14 @@ function run(binary: string, args: readonly string[], cwd: string, timeoutMs = L
       // Never stop to ask for a password in a terminal nobody sees. Nothing git or gh starts sees the app's build mode.
       env: { ...projectEnvironment(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
-      const code = error === null ? 0 : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number' ? (error as unknown as { code: number }).code : null
+      const code = typeof error?.code === 'number' ? error.code : error === null ? 0 : null
+      timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (error !== null && code === null ? error.message : '') })
     })
+  }), {
+    ...gitFields.getStore(), thresholdMs: overNetwork ? 15_000 : 2_000,
+    // A config pattern with no matches exits 1.
+    outcome: result => ({ failed: result.code !== 0 && !(op === 'git.config.lookup' && result.code === 1), timeout }),
   })
 }
 
@@ -372,7 +412,7 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     const spec = command === 'fetch' && refs.length === 0 ? ['+refs/heads/*:refs/remotes/origin/*'] : refs
     const bring = (url: string, more: readonly string[]): Promise<Run> => run(gitBinary(), [
       `--git-dir=${clean}`, ...settings, ...more, command ?? '', ...flags, ...(command === 'fetch' ? ['--no-auto-maintenance'] : []), '--end-of-options', url, ...spec,
-    ], clean, timeoutMs, env)
+    ], clean, timeoutMs, env, undefined, undefined, !isAbsolute(url) && !url.startsWith('file://'))
     if (!address.github) return await bring(address.url, [])
 
     // GitHub: no settings of the person's or the computer's either, and gh as the only helper, as for a push.
@@ -1380,7 +1420,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
   const task = safeId(options.taskId)
   const branch = options.branch !== undefined && options.branch !== '' ? options.branch : `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const worktreePath = join(options.dataDir, 'worktrees', safeId(options.projectId), task)
-  return serialized(repoPath, async () => {
+  return serialized(repoPath, () => withGitTiming(options, async () => {
     const existing = (await git(repoPath, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
@@ -1418,7 +1458,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
     }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
     return { worktreePath, branch, baseRef }
-  })
+  }))
 }
 
 /**

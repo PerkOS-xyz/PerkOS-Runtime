@@ -86,6 +86,18 @@ it('keeps a Review card waiting when its parent is unfinished', async () => {
   expect(column.querySelector('.board-compact-task').dataset.needsYou).toBe('false')
 })
 
+it('counts Review cards without a reviewer as waiting and queued reviews as reviewing', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const waiting = { ...task, status: 'Review', reviewNotice: 'No reachable reviewer other than the author.' }
+  const queued = { ...task, id: 'queued', status: 'Review', reviewAttempt: 'r', reviews: [{ id: 'r', state: 'queued' }] }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[waiting, queued]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('[data-status="Review"] .compact-breakdown').textContent).toBe('· 1 waiting · 1 reviewing')
+  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'waits for a reviewer' })
+})
+
 it('switches and remembers each project, counts queues, opens tasks and moves focus', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
@@ -456,7 +468,11 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
   expect(get).toHaveBeenCalledTimes(2)
-  await act(async () => host.querySelector('.board-queue').click())
+  await act(async () => host.querySelector('button.column-progress').click())
+  const panel = host.querySelector('.column-progress-details[role="dialog"]')
+  expect(panel.textContent).toContain(working.name)
+  const oldest = [...panel.querySelectorAll('button')].find(button => button.textContent === 'Open the oldest')
+  await act(async () => oldest.click())
   expect(host.querySelector('[role="dialog"]').textContent).toContain(working.name)
 })
 
@@ -501,7 +517,7 @@ it('shows and clears the pin beside the agent in full and compact cards', async 
   expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
 })
 
-it('updates only the queue line when a linked agent starts or finishes work', async () => {
+it('updates the details when a linked agent starts or finishes work', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const listeners = new Set()
   const run = { agentId: 'peer-agent' }
@@ -521,15 +537,17 @@ it('updates only the queue line when a linked agent starts or finishes work', as
   }]
   const queued = { ...task, status: 'In progress', dispatchState: 'queued' }
   await act(async () => root.render(<ProjectBoard project={project} tasks={[queued]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
-  const line = () => host.querySelector('.board-queue').textContent
+  await act(async () => host.querySelector('button.column-progress').click())
+  const line = () => [...host.querySelectorAll('.column-progress-details h3')]
+    .find(heading => heading.textContent === 'Mac mini').nextElementSibling.textContent
   expect(call).toHaveBeenCalledWith('peer', 'tasks.work')
-  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(line()).toBe('0 free agents')
   const update = async work => act(async () => {
     for (const listener of listeners) listener({ type: 'node/event', nodeId: 'peer', event: { type: 'work', work } })
   })
   await update([])
-  expect(line()).toBe('1 queued: Mac Studio 1 · Mac mini has 1 free agent')
+  expect(line()).toBe('1 free agent')
   await update([run])
-  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(line()).toBe('0 free agents')
   expect(call).toHaveBeenCalledTimes(1)
 })

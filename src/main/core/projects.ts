@@ -31,6 +31,7 @@ import type {} from './nodes'
 import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
+import { timed } from './perf'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -87,6 +88,7 @@ export type WorkRecord = Partial<{
   reviewRoundLimitNote: string | null
   uncountedReviews: string[] | null
   reviewRetry: Task['reviewRetry'] | null
+  catchUp: Task['catchUp'] | null
   repair: Task['repair'] | null
   splitInto: string[] | null
   changeSize: Task['changeSize'] | null
@@ -634,7 +636,7 @@ export class Projects extends Service {
   remove(id: string): void {
     this.items = this.items.filter(project => project.id !== id)
     this.saveProjects()
-    this.ctx.oplog.forget(projectScope(id))
+    timed('board.write', () => this.ctx.oplog.forget(projectScope(id)), { projectId: id, thresholdMs: 100 })
   }
 
   /**
@@ -642,6 +644,10 @@ export class Projects extends Service {
    * @returns its board from every computer that works on it, oldest first.
    */
   board(projectId: string): Task[] {
+    return timed('board.read', () => this.cachedBoard(projectId), { projectId, thresholdMs: 200 })
+  }
+
+  private cachedBoard(projectId: string): Task[] {
     const scope = projectScope(projectId)
     const generation = this.ctx.oplog.scopeGeneration?.(scope)
     const kept = this.boards.get(projectId)
@@ -940,6 +946,16 @@ export class Projects extends Service {
    * @returns the task, or undefined.
    */
   task(id: string, projectId?: string): Task | undefined {
+    const fields = { projectId, taskCode: undefined as string | undefined, thresholdMs: 200 }
+    return timed('task.read', () => {
+      const task = this.readOneTask(id, projectId)
+      fields.projectId ??= task?.projectId
+      fields.taskCode = task?.code
+      return task
+    }, fields)
+  }
+
+  private readOneTask(id: string, projectId?: string): Task | undefined {
     const found = projectId === undefined ? this.ctx.oplog.find(TASK, id) : undefined
     projectId ??= found === undefined ? undefined : scopeProject(found.scope)
     if (projectId === undefined) return undefined
@@ -990,7 +1006,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -1063,7 +1079,7 @@ export class Projects extends Service {
     if (conflict === undefined) throw new Error('That change was already settled.')
     const scope = projectScope(current.projectId)
     this.ctx.db.transaction(() => {
-      this.ctx.oplog.resolve(scope, conflictId, choice)
+      timed('task.write', () => this.ctx.oplog.resolve(scope, conflictId, choice), { projectId: current.projectId, taskCode: current.code, thresholdMs: 100 })
       if (conflict.field === 'status' && conflict[choice] !== current.status) {
         this.ctx.oplog.write(scope, TASK, id, { statusAt: Date.now() })
       }
@@ -1152,7 +1168,7 @@ export class Projects extends Service {
   }
 
   private saveProjects(): void {
-    writeJson(this.projectsFile, this.items)
+    timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
     this.ctx.emit('projects/changed', this.list())
   }
 }
