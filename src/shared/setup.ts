@@ -33,6 +33,12 @@ export function sparkyOf(bots: readonly Bot[]): Bot | undefined {
   return bots.find(bot => bot.avatar === SPARKY_AVATAR) ?? bots.find(bot => bot.name === 'Sparky')
 }
 
+export function buildersFor(bots: readonly Bot[], orgId: string): { sparky: Bot | undefined; candidates: Bot[] } {
+  const eligible = bots.filter(bot => bot.orgId === undefined || bot.orgId === orgId)
+  const sparky = sparkyOf(eligible)
+  return { sparky, candidates: eligible.filter(bot => bot !== sparky && bot.role.trim().toLowerCase() !== 'reviewer') }
+}
+
 /**
  * @param sparky - Sparky.
  * @param runtimes - every runtime's status.

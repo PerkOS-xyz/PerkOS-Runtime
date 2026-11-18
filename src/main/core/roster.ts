@@ -14,6 +14,10 @@ import type {} from './orgs'
 import type {} from './work'
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'roster/reviewCapability'(): void
+  }
+
   interface Context {
     roster: Roster
   }
@@ -61,18 +65,22 @@ export class Roster extends Service {
       }
       const self = this.ctx.nodes.self().id
       let reply = false
-      for (const { entity, entityId, field } of touched) {
-        if (entity !== NODE || field !== COMPUTER || entityId === self) continue
+      let changed = false
+      for (const { entity, entityId, field, node } of touched) {
+        if (entity !== NODE || field !== COMPUTER || entityId === self || node !== entityId) continue
         const value = this.ctx.oplog.authored(scope, NODE, entityId, entityId)[COMPUTER] as Announcement | undefined
+        const previous = this.computers.get(entityId)
+        changed ||= (previous?.largeReviewDiffs === true) !== (typeof value?.session === 'string' && value.largeReviewDiffs === true)
         if (typeof value?.session !== 'string') {
           this.computers.delete(entityId)
           continue
         }
-        reply ||= this.computers.get(entityId)?.session !== value.session
+        reply ||= previous?.session !== value.session
         this.computers.set(entityId, value)
       }
       // A newly started peer may already have our last announcement on disk. Send it a fresh one.
       if (reply) this.publishComputer(true)
+      if (changed) this.ctx.emit('roster/reviewCapability')
     })
     // Only a run starting or ending changes the load; streamed text does not.
     ctx.on('work/changed', () => this.announce())

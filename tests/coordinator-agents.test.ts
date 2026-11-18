@@ -129,16 +129,28 @@ describe('a coordinator creating and editing agents', () => {
   it('refuses other fields and a model not in the computer\'s list, with the list', async () => {
     const host = helper(true)
     const cook = here.bots.create({ name: 'Cook', role: '', runtime: 'codex', model: '', instructions: '' })
-    for (const field of ['avatar', 'id', 'orgId', 'access', 'review']) {
+    for (const field of ['id', 'orgId', 'access', 'review']) {
       await expect(call(here, host, 'bots.update', cook.id, { [field]: 'x' })).rejects.toThrow(`A coordinator cannot set ${field}.`)
       await expect(call(here, host, 'bots.create', { name: 'Builder', role: '', runtime: 'codex', [field]: 'x' })).rejects.toThrow(`A coordinator cannot set ${field}.`)
     }
+    await expect(call(here, host, 'bots.update', cook.id, { avatar: 2 })).rejects.toThrow('A coordinator cannot set avatar.')
+    await expect(call(here, host, 'bots.create', { name: 'B', role: '', runtime: 'codex', avatar: 'https://example.invalid/avatar.jpg' })).rejects.toThrow('Choose an avatar from the PerkOS catalog.')
+    await expect(call(here, host, 'bots.create', { name: 'B', role: '', runtime: 'codex', effort: 'unavailable' })).rejects.toThrow('Choose a reasoning effort supported by this model.')
     await expect(call(here, host, 'bots.update', cook.id, { model: 'gpt-9' })).rejects.toThrow('Codex on this computer has no model gpt-9. Choose one of: gpt-5.4, gpt-5.5')
     await expect(call(here, host, 'nodes.call', 'node-studio', 'bots.create', [{ name: 'B', role: '', runtime: 'codex', model: 'gpt-9' }])).rejects.toThrow('Choose one of: gpt-5.4, gpt-5.5')
     await expect(call(here, host, 'bots.create', { name: 'B', role: '', runtime: 'claude' })).rejects.toThrow('This computer has no runtime claude. Choose one of: codex.')
     expect(names(here)).toEqual(['Cook'])
     expect(names(studio)).toEqual([])
     expect((await journal(here))).toEqual([])
+  })
+
+  it('persists a catalog avatar when a permitted device creates an agent on a linked computer', async () => {
+    const host = helper(true)
+    await expect(call(here, host, 'nodes.call', 'node-studio', 'bots.creationOptions', [])).resolves.toMatchObject({ avatar: true })
+    const draft = { name: 'Builder', role: 'builder', runtime: 'codex', model: 'gpt-5.5', avatar: 22, dailyTokens: 50_000, instructions: 'Review changes.' }
+    await expect(call(here, host, 'nodes.call', 'node-studio', 'bots.create', [draft])).resolves.toMatchObject(draft)
+    expect(studio.bots.list().find(bot => bot.name === draft.name)).toMatchObject(draft)
+    expect(names(here)).toEqual([])
   })
 
   it('keeps every other device out, and removing agents, access, folders and Git for every device', async () => {
