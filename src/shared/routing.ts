@@ -1,4 +1,4 @@
-import type { Task } from './contract'
+import type { Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
 export const ROUTING_VERSION = 1
@@ -59,11 +59,7 @@ export interface RouteInput {
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
-  settings?: {
-    excluded?: readonly string[]
-    builders?: readonly string[]
-    mergerBuilds?: 'always' | 'last' | 'never'
-  }
+  settings?: NonNullable<Project['router']>['settings']
   promised: Readonly<Record<string, Promised | undefined>>
   refused: ReadonlySet<string>
   usedDestinations?: ReadonlySet<string>
@@ -157,20 +153,23 @@ export function placeNew(input: RouteInput): Array<{
   reason: 'parent' | 'count'
 }> {
   const eligible = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined)
-  const share = (id: string) => {
-    const slots = Math.max(1, input.statuses[id]!.limit)
-    return input.board.filter(task => task.ownerNode === id && task.status === 'Backlog' && neverStarted(task)).length / slots
+  if (eligible.length === 0) return []
+  const counts = new Map<string, number>()
+  const add = (id: string) => counts.set(id, (counts.get(id) ?? 0) + 1)
+  for (const task of input.board) {
+    if (task.ownerNode !== undefined && task.status === 'Backlog' && task.placement === undefined && neverStarted(task)) {
+      add(task.ownerNode)
+    }
   }
-  const byCount = eligible.map(id => ({ id, share: share(id) }))
-    .sort((a, b) => a.share - b.share || byId(a.id, b.id))[0]?.id
-  if (byCount === undefined) return []
+  const share = (id: string) => (counts.get(id) ?? 0) / Math.max(1, input.statuses[id]!.limit)
   const owners = new Map(input.board.map(task => [task.id, task.ownerNode]))
   return input.board.flatMap(task => {
     if (task.ownerNode === undefined || task.placement === undefined || task.status !== 'Backlog'
       || task.dispatchState !== undefined || task.pin !== undefined || task.agentId !== undefined || !neverStarted(task)) return []
     const parentOwner = owners.get(task.parents?.[0] ?? '')
     const parent = parentOwner !== undefined && eligible.includes(parentOwner)
-    const nodeId = parent ? parentOwner : byCount
+    const nodeId = parent ? parentOwner : eligible.sort((a, b) => share(a) - share(b) || byId(a, b))[0]!
+    add(nodeId)
     return [{ taskId: task.id, from: task.ownerNode, to: { nodeId, name: input.statuses[nodeId]!.name },
       reason: parent ? 'parent' as const : 'count' as const }]
   })

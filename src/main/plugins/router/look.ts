@@ -179,7 +179,7 @@ export class RouterLook {
     const plans = active.map(({ project, board }) => {
       const moving = project.router?.moves === true
       const plan = routeMoves({
-        project, board, statuses, agents, now,
+        project, board, statuses, agents, now, settings: project.router?.settings,
         ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
           : { promised: {}, refused: new Set<string>() }),
       })
@@ -217,7 +217,7 @@ export class RouterLook {
 
     for (const { project, board } of placing) {
       const byId = new Map(board.map(task => [task.id, task]))
-      for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused })) {
+      for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused, settings: project.router?.settings })) {
         if (this.disposed || this.ctx.brakes.stopped) return
         const router = this.ctx.projects.router(project.id)
         if (router?.nodeId !== self || router.moves !== true) break

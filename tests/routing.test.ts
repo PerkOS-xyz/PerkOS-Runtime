@@ -54,16 +54,28 @@ it('places behind the first parent even when its computer is full and its builde
   expect(placeNew(plan)).toEqual([{ taskId: 'new', from: 'owner', to: { nodeId: 'dest', name: 'dest' }, reason: 'parent' }])
 })
 
-it('balances never-started Backlog tasks per slot, with deterministic ties', () => {
+it('balances never-started Backlog tasks per slot', () => {
   const pending = task('new', { agentId: undefined, placement: { at: now } })
   const plan = input({
     board: [pending, task('other'), task('dest-one', { ownerNode: 'dest' }), task('dest-two', { ownerNode: 'dest' }),
       task('started', { ownerNode: 'dest', firstStartedAt: 2 }), task('done', { ownerNode: 'dest', status: 'Done' })],
-    statuses: { owner: status('owner', { limit: 2 }), dest: status('dest') },
+    statuses: { owner: status('owner', { limit: 2 }), dest: status('dest', { limit: 5 }) },
   })
   const placements = placeNew(plan)
   expect(placements).toMatchObject([{ to: { nodeId: 'dest' }, reason: 'count' }])
   expect(placeNew(plan)).toEqual(placements)
+})
+
+it('breaks equal loads by computer id and counts each assignment in the batch', () => {
+  const plan = input({
+    board: ['first', 'second'].map(id => task(id, { agentId: undefined, placement: { at: now } })),
+    statuses: { owner: status('owner'), dest: status('dest') },
+  })
+  const placements = placeNew(plan)
+  expect(placements).toMatchObject([
+    { taskId: 'first', to: { nodeId: 'dest' }, reason: 'count' },
+    { taskId: 'second', to: { nodeId: 'owner' }, reason: 'count' },
+  ])
   expect(placeNew({ ...plan, statuses: { dest: status('dest'), owner: status('owner') } })).toEqual(placements)
 })
 

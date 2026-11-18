@@ -16,7 +16,7 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
-import type { NodeView } from '../src/shared/contract'
+import type { NodeView, Project } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import type { LogEntry } from '../src/shared/logs'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
@@ -65,9 +65,9 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-function chooseRouter(moves = false) {
+function chooseRouter(moves = false, settings?: NonNullable<Project['router']>['settings']) {
   const { id: nodeId, name } = ctx.nodes.self()
-  ctx.projects.setRouter(projectId, { nodeId, name, moves })
+  ctx.projects.setRouter(projectId, { nodeId, name, moves, ...(settings === undefined ? {} : { settings }) })
 }
 
 function status(): RouterStatus {
@@ -113,6 +113,18 @@ it('gives a router task a local owner, then places it once without using a move'
   await advance(30_000)
   expect(write).toHaveBeenCalledOnce()
   expect(lines('router.placed')).toHaveLength(1)
+})
+
+it.each([false, true])('skips an excluded remote computer (has parent: %s)', async hasParent => {
+  chooseRouter(true, { excluded: [remote] })
+  const parent = hasParent ? task(remote) : undefined
+  const waiting = ctx.projects.createTask({ projectId, name: 'Router decides', parents: parent ? [parent.id] : [] })
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  await advance(300)
+  expect(ctx.projects.task(waiting.id)).toMatchObject({
+    ownerNode: ctx.nodes.self().id, placement: waiting.placement,
+  })
+  expect(lines('router.placed')).toEqual([])
 })
 
 it('places with a waiting parent even while the routing board is held for Review', async () => {
