@@ -8,6 +8,7 @@ import { waitingFor } from '../src/shared/tasks'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator, readRethink, RETHINK_NOTICE } from '../src/main/core/coordinator'
+import * as git from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
@@ -22,13 +23,16 @@ import { sharedData } from './shared-data'
 const machines: Array<{ ctx: Context; dir: string }> = []
 let verdict = 'Add the missing test.\nVERDICT: send back'
 afterEach(async () => {
-  vi.restoreAllMocks()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
+  vi.restoreAllMocks()
   verdict = 'Add the missing test.\nVERDICT: send back'
 })
 
 async function machine(withCoordinator = true): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
+  // The worktree path is task metadata in these tests. Keep review input independent of the checkout.
+  vi.spyOn(git, 'gitTaskComparisonPoints').mockResolvedValue({})
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/src/own.ts b/src/own.ts\n-old\n+new\n')
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
   machines.push({ ctx, dir })
@@ -381,9 +385,8 @@ it('keeps counted senders behind other reviewers when the named reviewer is unav
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: `${ctx.nodes.self().id}:${named.id}` }))
   atLimit(ctx, task)
   await ctx.coordinator.roundLimit(task.id)
-  await expect.poll(() => ctx.projects.task(task.id)?.reviews?.at(-1)?.round).toBe(4)
-  expect(ctx.projects.task(task.id)?.reviews?.at(-1)?.agentId).toBe(other.id)
   await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 4 reviewer rounds/)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)).toMatchObject({ agentId: other.id, round: 4, state: 'sent back' })
 })
 
 it('sends only the focused note back as Sparky and grants one more round', async () => {
