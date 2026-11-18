@@ -16,6 +16,7 @@ import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 import { BuilderLimitSetting } from './BuilderLimitSetting'
+import { RouterTakesSetting } from './RouterTakesSetting'
 
 export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'logs' | 'devices' | 'profile' | 'themes'
 
@@ -134,6 +135,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
             <>
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
               <BuilderLimitSetting />
+              <RouterTakesSetting />
               <RuntimeSection
                 id="subscriptions"
                 cliComparison={cliComparison}

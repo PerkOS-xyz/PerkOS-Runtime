@@ -99,7 +99,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return status.builders.filter(builder => builders?.includes(builder.id)
-    && (allowed === undefined || allowed.includes(builder.id)))
+    && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
 
 function freeSlots(status: RouterStatus, promised?: Promised): number {
@@ -152,7 +152,9 @@ export function placeNew(input: RouteInput): Array<{
   to: Pick<Destination, 'nodeId' | 'name'>
   reason: 'parent' | 'count'
 }> {
-  const eligible = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined)
+  const available = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined)
+  const others = available.filter(id => id !== input.project.merger?.nodeId)
+  const eligible = (input.settings?.mergerBuilds ?? 'last') === 'last' && others.length > 0 ? others : available
   if (eligible.length === 0) return []
   const counts = new Map<string, number>()
   const add = (id: string) => counts.set(id, (counts.get(id) ?? 0) + 1)
@@ -193,11 +195,10 @@ interface Candidate {
   cpuBusy: number | undefined
 }
 
-function compare(left: Candidate, right: Candidate, mergerLast: boolean): [number, Rule] {
+function compare(left: Candidate, right: Candidate): [number, Rule] {
   const mergerOrder = Number(left.merger) - Number(right.merger)
-  if (mergerLast && mergerOrder !== 0) return [mergerOrder, 'not merger']
-  if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
   if (mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
   if (left.updatePending !== right.updatePending) return [Number(left.updatePending) - Number(right.updatePending), 'update pending']
   if (left.freeShare !== right.freeShare) return [right.freeShare - left.freeShare, 'free slots']
   if (left.cpuBusy !== undefined && right.cpuBusy !== undefined && left.cpuBusy !== right.cpuBusy) {
@@ -233,7 +234,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
 
     const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId) && whyNot(nodeId, current) === undefined)
     const full = owner.working + owner.queued >= owner.limit
-    const freeMerger = from === merger && mergerBuilds !== 'always' && eligible.length > 0
+    const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     if (!owner.updating && !owner.stopped && !full && !freeMerger) {
       keep('owner can start it')
       continue
@@ -256,17 +257,16 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       return {
         to: { nodeId, name: status.name, agentId: builder.id, agentName: builder.name },
         runtimeMatch: runtime !== undefined && builder.runtime === runtime,
-        merger: nodeId === merger,
+        merger: mergerBuilds === 'last' && nodeId === merger,
         updatePending: status.updatePending,
         freeShare: freeSlots(status, promised[nodeId]) / status.limit,
         cpuBusy: status.load !== undefined && input.now - status.load.at < 60_000 ? status.load.cpuBusy : undefined,
       }
     })
-    const mergerLast = mergerBuilds === 'last'
-    candidates.sort((left, right) => compare(left, right, mergerLast)[0])
+    candidates.sort((left, right) => compare(left, right)[0])
     const winner = candidates[0]!
     const runnerUp = candidates[1]
-    const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp, mergerLast)[1]
+    const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
     const text = owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
       : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`

@@ -2976,6 +2976,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-setting > label, .project-merge-limits > summary { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .project-setting > label { padding-top: 9px; }
 .project-setting-control { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.routing-choices { display: grid; gap: 6px; }
+.routing-choices label { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
+.project-settings .routing-choices input { width: auto; flex: none; }
+.routing-choices > .routing-choices + .routing-choices { margin-top: 6px; }
 .project-setting-control > small, .project-setting-control > .error-line { grid-column: 1 / -1; }
 .project-setting-control > small { display: block; margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-faint); }
 .project-settings input, .project-settings select, .project-settings textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12px; }
