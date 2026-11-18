@@ -937,6 +937,19 @@ export interface QueuedMessage {
   asking?: Asking
 }
 
+/** "Checks at once on this computer": Auto, or a fixed number of slots. */
+export type CheckSlotSetting = 'auto' | 1 | 2 | 3 | 4
+
+/** The setting and what it means on this computer now. */
+export interface CheckSlots {
+  setting: CheckSlotSetting
+  /** The slots now; Auto follows the cores and the load. */
+  slots: number
+  cores: number
+  /** The test workers each check is given. */
+  workers: number
+}
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   largeReviewDiffs?: boolean
@@ -1328,6 +1341,10 @@ export interface PerkosApi {
   /** The checks the app runs as it starts. */
   checks: {
     list(): Promise<StartupCheck[]>
+    /** How many tasks' checks this computer runs at once. */
+    slots(): Promise<CheckSlots>
+    /** Change it, at the computer itself. */
+    setSlots(setting: CheckSlotSetting): Promise<CheckSlots>
   }
   profile: {
     get(): Promise<Profile>

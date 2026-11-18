@@ -253,7 +253,9 @@ it('keeps many untouched timeouts away from the builder when their headings scro
   expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
   expect(review.state).toBe('approved')
   expect(runShell).toHaveBeenCalledTimes(4)
-  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: `npx vitest run ${slow.map(file => `'./${file}'`).join(' ')}` }))
+  // The retry may carry the check slot's worker limit before the files.
+  const files = slow.map(file => `'./${file}'`).join(' ')
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(new RegExp(`^npx vitest run (?:--maxWorkers=\\d+ )?${files.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}$`)) }))
 })
 
 /** Vitest's output for one failure thrown from a source file, with a stack frame there and in node_modules. */
