@@ -925,6 +925,8 @@ export function App() {
             tasks={tasks}
             agents={agents}
             crews={crews}
+            localId={localId}
+            linkedNodes={nodes}
             work={work.filter(run => run.projectId === project.id)}
             liveWork
             onEdit={() => setProjectDialog({ project })}
