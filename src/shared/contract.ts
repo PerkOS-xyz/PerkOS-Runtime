@@ -918,7 +918,7 @@ export interface HealthDay {
  */
 export interface HealthCrash {
   id: string
-  kind: 'window_gone' | 'child_gone' | 'main_error'
+  kind: 'window_gone' | 'child_gone' | 'main_error' | 'hung' | 'ended' | 'gave_up'
   /** What happened, in one sentence. */
   text: string
   /** The latest time, and the app version and commit it happened in. */
@@ -937,6 +937,7 @@ export interface HealthReport {
   day?: HealthDay
   /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
   crashes?: HealthCrash[]
+  watchdogEnabled?: boolean
   updateRollback?: { text: string; at: number }
 }
 
@@ -1520,6 +1521,7 @@ export interface PerkosApi {
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    setWatchdog(enabled: boolean): Promise<void>
     /**
      * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
      * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
