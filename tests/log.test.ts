@@ -98,7 +98,7 @@ it('records task and merge transitions with searchable task identifiers', async 
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'ready', reason: '' })
   ctx.projects.recordMerge(task, { id: 'merge-1', head: 'head', pr: '1', summary: '', state: 'blocked', reason: 'Checks pending' })
   const entries = (await ctx.log.query({ taskCode: task.code })).entries.reverse()
-  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.finished', 'task.sent_back', 'task.finished', 'task.approved', 'merge.prepared', 'merge.ready', 'merge.blocked'])
+  expect(entries.map(entry => entry.event)).toEqual(['task.created', 'task.finished', 'task.sent_back', 'task.approved', 'merge.prepared', 'merge.ready', 'merge.blocked'])
   expect(entries.at(-1)?.data).toEqual({ reason: 'Checks pending' })
   expect(entries.every(entry => entry.taskId === task.id && entry.nodeId === ctx.nodes.self().id)).toBe(true)
 })

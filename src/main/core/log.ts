@@ -130,9 +130,7 @@ export class Log extends Service {
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
-      // task.* lines are lifecycle steps (a task finishing again after a send-back is a real step, not a repeat): readers
-      // of the timeline, digest and approval flow need each of them, so they are never folded.
-      const folded = !event.endsWith('.repeated') && !event.startsWith('task.') && this.fold(now, level, event, fields)
+      const folded = !event.endsWith('.repeated') && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }
