@@ -16,6 +16,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Log } from '../src/main/core/log'
 import { Work } from '../src/main/core/work'
+import * as git from '../src/main/core/git'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { sharedData } from './shared-data'
 
@@ -30,6 +31,7 @@ afterEach(async () => {
 async function machine(withCoordinator = true): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-rethink-'))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff --git a/src/own.ts b/src/own.ts\n@@ -1 +1 @@\n-old\n+new\n')
   const ctx = new Context()
   machines.push({ ctx, dir })
   await ctx.plugin(Runtimes)

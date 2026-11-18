@@ -823,8 +823,9 @@ export function reviewArgs(vendor: Vendor, input: ChatInput, folderReview = fals
   if (vendor.id === 'claude-code' && !folderReview) return vendor.chat(input)
   if (vendor.id === 'claude-code') {
     const request = vendor.chat(input)
-    request.args[request.args.indexOf('--tools') + 1] = 'Read,Glob,Grep'
-    request.args.push('--allowedTools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk', '--setting-sources', '')
+    request.args[request.args.indexOf('--tools') + 1] = 'Read'
+    request.args.push('--allowedTools', 'Read(/**)', '--permission-mode', 'dontAsk', '--setting-sources', '',
+      '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } }))
     return request
   }
   if (vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)
