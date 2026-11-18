@@ -28,3 +28,8 @@ it.each([[0, true], [1, true], [REPAIR_PER_TASK, true], [0, false], [1, false], 
   expect(manualMergeLine(task, sparky)).toBe(expected)
   expect(manualMergeLine({ ...task, mergeRequest: { state: 'blocked', reason: original } } as Task, sparky)).toBe(manualMergeLine(task, sparky))
 })
+
+it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
+  expect(reviewExit(notice)).toEqual({ kind: 'local reviewer', reason: 'the review was too large to share with another computer' })
+  expect(noticeLine(notice)).toBe('The review was too large to share with another computer. Sparky asks a reviewer on this computer.')
+})
