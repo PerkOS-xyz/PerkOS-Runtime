@@ -455,6 +455,10 @@ export class Work extends Service {
     }
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
+        if (this.ctx.projects.owns(task) && task.status === 'Review' && task.dispatchState === undefined && task.reviewNotice === 'Person decided.') {
+          this.ctx.projects.record(task.id, { reviewNotice: null, reviewRetry: null })
+          this.ctx.get('log')?.write('info', 'review.person_decided_cleared', { taskId: task.id, taskCode: task.code, projectId: project.id })
+        }
         if (this.ctx.projects.owns(task) && task.status === 'Review' && task.reviewAttempt !== undefined && !(task.reviews ?? []).some(record => record.id === task.reviewAttempt) && !this.reviewing.has(task.id)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Review was interrupted. The person needs to review this task.' })
         }
@@ -759,7 +763,10 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
-    if (!reviewer) this.ctx.projects.decide(taskId, {})
+    if (!reviewer) {
+      // Approval already belongs to the person while shipping is still asynchronous.
+      this.ctx.projects.record(taskId, { reviewAttempt: null, reviewNotice: 'Person decided.' })
+    }
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task

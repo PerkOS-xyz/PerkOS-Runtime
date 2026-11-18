@@ -738,6 +738,7 @@ it('approval while shipping cancels review and preserves merge watch', async () 
   const approved = ctx.work.approve(t.id)
   await expect.poll(() => finishShip).toBeDefined()
   expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Person decided.')
   releaseReview('Redo it.\nVERDICT: send back')
   await ctx.work.reviewTasks()
   finishShip({ kind: 'pr', head: 'shipped-head', pr: { url: 'https://github.com/a/b/pull/1', number: 1 } } as Awaited<ReturnType<typeof shipping.shipTask>>)
@@ -2244,4 +2245,44 @@ it('restores reviewer order and drops retry guidance after a counted send-back a
   expect(builders[0]?.messages[0]?.content).not.toContain('Also open a PR.')
   expect(ctx.projects.task(t.id)).toMatchObject({ reviewRounds: 1, feedback: 'Add the missing test.' })
   expect(ctx.projects.task(t.id)?.uncountedReviews).toHaveLength(1)
+})
+
+it('queues another review after a person decision leaves the task unapproved in Review', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.', reviewRetry: { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' } })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  const createReview = vi.spyOn(ctx.projects, 'createReview')
+  const decided = ctx.projects.decide(t.id, {})
+  expect(decided.reviewNotice).toBeUndefined()
+  expect(decided.reviewRetry).toBeUndefined()
+  await ctx.work.reviewTasks()
+  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }))
+  await settled(ctx, t.id)
+})
+
+it('clears stale person decisions at startup only for owned Review tasks without a dispatch state', async () => {
+  const ctx = await machine()
+  const dir = machines.find(machine => machine.ctx === ctx)!.dir
+  await ctx.plugin(Log, { dataDir: dir })
+  const { task: t, project } = task(ctx)
+  const ids = [t.id, ...['remote', 'approved', 'backlog', 'held', 'other notice'].map(name =>
+    ctx.projects.createTask({ projectId: project.id, name }).id)]
+  const retry = { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' }
+  for (const id of ids) ctx.projects.record(id, { status: 'Review', reviewNotice: 'Person decided.', reviewRetry: retry })
+  ctx.oplog.write(`project:${project.id}`, 'task', ids[1]!, { ownerNode: 'remote' })
+  ctx.projects.record(ids[2]!, { dispatchState: 'awaiting_merge' })
+  ctx.projects.record(ids[3]!, { status: 'Backlog' })
+  ctx.projects.record(ids[4]!, { dispatchState: 'held' })
+  ctx.projects.record(ids[5]!, { reviewNotice: 'Review stopped.' })
+  ctx.work.recover()
+  for (const [index, id] of ids.entries()) {
+    const current = ctx.projects.task(id)!
+    expect(current.reviewRetry).toEqual(index === 0 ? undefined : retry)
+    expect(current.reviewNotice).toBe(index === 0 ? undefined : index === 5 ? 'Review stopped.' : 'Person decided.')
+  }
+  ctx.work.recover()
+  const entries = (await ctx.log.query({ eventPrefix: 'review.person_decided_cleared' })).entries
+  expect(entries).toEqual([expect.objectContaining({ taskId: t.id, taskCode: t.code })])
 })

@@ -852,8 +852,10 @@ export class Projects extends Service {
   decide(id: string, decision: { status?: TaskStatus; feedback?: null }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    const reviewAgain = current.status === 'Review' && (decision.status === undefined || decision.status === current.status) && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
-      reviewAttempt: null, reviewNotice: 'Person decided.',
+      reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
+      ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
