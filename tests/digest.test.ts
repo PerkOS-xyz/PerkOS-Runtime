@@ -97,7 +97,8 @@ it('preserves the protected call lists', () => {
     'desks.create', 'desks.pickFolder', 'desks.look',
   ])
   expect([...WINDOW_ONLY]).toEqual([
-    'projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask',
+    'projects.exportAudit', 'health.saveReport', 'projects.folder', 'projects.file',
+    'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
