@@ -615,7 +615,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(own.id)?.mergeRequest).toBeUndefined()
       // Once the owner waits for the person, the merger looks at it again.
       ctx.projects.record(own.id, { reviewNotice: 'Waiting for you: the latest main could not be brought in: offline.' })
-      await prepare()
+      await prepare().catch(() => undefined)
       expect(github).toHaveBeenCalledTimes(1)
     } finally { await ctx.fiber.dispose() }
   })

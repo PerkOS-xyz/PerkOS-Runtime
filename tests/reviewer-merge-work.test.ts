@@ -276,6 +276,6 @@ it('tries the update once more after a failed fetch, and pushes what the folder 
   await work.work.catchUp(task.id)
   expect(update).toHaveBeenCalledTimes(2)
   expect(git(origin, 'rev-parse', 'task')).toBe(git(repo, 'rev-parse', 'HEAD'))
-  // The head is a merge nobody reviewed, so the old approval is not carried over.
-  expect(now().approvedHead).not.toBe(git(repo, 'rev-parse', 'HEAD'))
+  // The head is git's own merge of main into the approved head, so the approval is carried to it.
+  expect(now().approvedHead).toBe(git(repo, 'rev-parse', 'HEAD'))
 }, 60_000)
