@@ -2,11 +2,21 @@ import { identityLabel } from './model'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Project, Task, TaskReview } from './contract'
 
-/** Conservative chars: reserve half the tokens for instructions, evidence and reply.
- * One char per token also allows for dense code and escaped JSON. */
+/** Characters per token, kept low on purpose: dense code and escaped JSON cost more tokens than prose. */
+export const CHARS_PER_TOKEN = 3
+
+const known = (contextWindow?: number): contextWindow is number => contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
+
+/** The diff's budget in characters: half the window (in tokens) at 3 characters per token. */
 export function diffBudget(contextWindow?: number, fallback = 30_000): number {
-  return contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.floor(contextWindow / 2) : fallback
+  return known(contextWindow) ? Math.floor(contextWindow / 2 * CHARS_PER_TOKEN) : fallback
+}
+
+/** Characters the whole review prompt may take: the window in tokens, less room for the reviewer's answer. */
+export function promptBudget(contextWindow?: number, fallback = 56_000): number {
+  if (!known(contextWindow)) return fallback
+  const answer = Math.min(4096, Math.floor(contextWindow / 4))
+  return Math.floor((contextWindow - answer) * CHARS_PER_TOKEN)
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()

@@ -15,7 +15,7 @@ import { waitingFor } from '../../shared/tasks'
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffSize, waitingForReviewer, reviewTimeout, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { changedLineCount, diffBudget, promptBudget, diffSize, waitingForReviewer, reviewTimeout, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -1508,7 +1508,7 @@ export class Work extends Service {
       if (selected === undefined) {
         if (localReviewNotice !== undefined) throw new Error(localReviewNotice)
         if (!task.reviewDiffCut || task.reviewDiffSize !== diffSize(diff)) this.ctx.projects.record(task.id, { reviewDiffCut: true, reviewDiffSize: diffSize(diff) })
-        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; largest window ${largest} tokens). Split the task or review it yourself.`)
+        throw new Error(`Waiting for you: diff too large for every reviewer (${diff.length} characters; the largest reviewer reads ${diffBudget(largest || undefined)} characters, from a window of ${largest} tokens). Split the task or review it yourself.`)
       }
       const queue = ({ candidate, picked, window, prompt }: NonNullable<Awaited<ReturnType<typeof resolve>>>): void => {
         const version = self.version ?? 'unknown'
@@ -2451,7 +2451,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
       'Correct send back answer:\nAdd evidence for the missing test.\nREASON: evidence\nVERDICT: send back',
     ] : []),
   ].join('\n\n')
-  const limit = diffBudget(contextWindow, 56_000)
+  const limit = promptBudget(contextWindow)
   // Measure the final text on every pass, including JSON escaping and instructions.
   if (typeof evidence.proof === 'string') {
     // Older queued reviews contain proof JSON that may already be truncated.
