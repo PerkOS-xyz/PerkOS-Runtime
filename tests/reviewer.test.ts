@@ -272,7 +272,7 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
     expect(prompt).toContain(acceptance)
     expect(prompt).toContain('"status":"passed"')
     expect(prompt).toContain('+export const count = 1')
-    return ++reviews === 1 ? note + '\nREASON: commit-pr\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
+    return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
   }
   ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
@@ -286,14 +286,14 @@ it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The
   expect(retry?.messages[0]?.content).toContain(APP_OWNS_GIT)
   expect(retry?.bot.instructions).toContain(APP_OWNS_GIT)
   expect(ctx.projects.reviews(t.projectId)).toEqual([
-    expect.objectContaining({ round: 1, state: 'sent back' }),
+    expect.objectContaining({ round: 1, state: 'failed' }),
     expect.objectContaining({ round: 1, state: 'approved' }),
   ])
 })
 
 it('stops repeated Git-only verdicts without sending work back to the builder', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
-  answer = async () => 'Open a PR.\nREASON: commit-pr\nVERDICT: send back'
+  answer = async () => 'Open a PR.\nVERDICT: send back'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
   await ctx.work.reviewTasks()
@@ -304,7 +304,7 @@ it('stops repeated Git-only verdicts without sending work back to the builder', 
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
   expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
   expect(ctx.projects.reviews(t.projectId).map(({ round, state }) => ({ round, state }))).toEqual(
-    Array.from({ length: 3 }, () => ({ round: 1, state: 'sent back' })),
+    Array.from({ length: 3 }, () => ({ round: 1, state: 'failed' })),
   )
 })
 
