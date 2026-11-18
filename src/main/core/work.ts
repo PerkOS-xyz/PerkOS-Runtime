@@ -1366,15 +1366,17 @@ export class Work extends Service {
 
   /** Why this computer's copy of the task no longer matches a review record, and whether it may still catch up. */
   private cancelReason(task: Task | undefined, project: Project, record: { id: string; source: string }): { reason: string; wait: boolean; half?: 'work' | 'text' } {
-    if (task === undefined) return { reason: 'attempt mismatch', wait: true }
+    // No copy of the task at all: nothing to catch up to, so the review is cancelled at once.
+    if (task === undefined) return { reason: 'left Review', wait: false }
     if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || project.review !== 'reviewer') return { reason: 'left Review', wait: false }
     if (task.reviewAttempt != null && task.reviewAttempt !== record.id) return { reason: 'attempt mismatch', wait: false }
     if (task.reviewAttempt == null) return { reason: 'attempt mismatch', wait: true }
     const [work, text] = reviewSource(task).split(':')
     const [oldWork, oldText] = record.source.split(':')
     const half = work !== oldWork ? 'work' : text !== oldText ? 'text' : undefined
-    // Same source (the task is settling after an edit): nothing differs to wait for, so the review is cancelled as before.
-    if (half === undefined) return { reason: 'attempt mismatch', wait: false }
+    // The attempt matches and the source is the same, so the record is only invalid because the task is settling after an edit
+    // (REVIEW_AGAIN): the task is no longer waiting on this review, and nothing differs to wait for.
+    if (half === undefined) return { reason: 'left Review', wait: false }
     return { reason: 'source mismatch', wait: true, half }
   }
 
@@ -1400,7 +1402,7 @@ export class Work extends Service {
             why.reason = 'waited 60 seconds'
           }
           this.reviewWaits.delete(record.id)
-          if (why !== undefined && (task === undefined || !this.ctx.projects.owns(task))) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown', node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
+          if (why !== undefined) this.ctx.get('log')?.write('info', 'review.cancelled', { projectId: project.id, taskId: record.taskId, taskCode: task?.code, data: { reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown', node: record.nodeName ?? record.nodeId, reason: why.reason, ...(why.half === undefined ? {} : { half: why.half }) } })
           const run = this.runs.get(record.id)
           run?.controller.abort()
           if (run?.state.state === 'queued') { this.runs.delete(record.id); this.push(true) }
