@@ -5,6 +5,7 @@ import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { buildersFor } from '../../core/work'
+import type { RouterLook } from './look'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -45,8 +46,11 @@ function hasFolder(folder: string | undefined): boolean {
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
 
-  constructor(ctx: Context) {
+  private readonly look: RouterLook
+
+  constructor(ctx: Context, startLook: (status: () => RouterStatus) => RouterLook) {
     super(ctx, 'router')
+    this.look = startLook(() => this.status())
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
       const current = new Map(work.filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
@@ -109,6 +113,10 @@ export class RouterHand extends Service {
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
+  }
+
+  overview() {
+    return this.look.overview()
   }
 
   status(): RouterStatus {
