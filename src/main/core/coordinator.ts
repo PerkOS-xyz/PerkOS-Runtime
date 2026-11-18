@@ -439,7 +439,7 @@ export class Coordinator extends Service {
       // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
       this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
       // A smaller task is a new start for the reviewer.
-      this.ctx.projects.record(task.id, { reviewRounds: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
+      this.ctx.projects.record(task.id, { reviewRounds: null, uncountedReviews: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
       told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${splitNote}`)
       this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
       back(`${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.`)
