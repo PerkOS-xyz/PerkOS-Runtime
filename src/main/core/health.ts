@@ -20,6 +20,10 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { reviewExit } from '../../shared/review-exits'
+import { computerProblems, cpuWindow, type WatchedComputer } from '../../shared/computer-watch'
+import { BY_ITSELF } from '../../shared/initiator'
+import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
+import type {} from '../plugins/node-load/sampler'
 import { projectScope, TASK } from './board'
 import type { LogEntry } from './log'
 import type {} from './coordinator'
@@ -178,10 +182,16 @@ export class Health extends Service {
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
   private restored?: LogEntry
+  private behindSince?: number
+  private readonly answering = new Map<string, number>()
+  private watching = false
   readonly ready: Promise<void>
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
+    ctx.on('nodes/changed', nodes => {
+      for (const id of this.answering.keys()) if (!nodes.some(node => node.id === id && node.state === 'online')) this.answering.delete(id)
+    })
     const pending: LogEntry[] = []
     let replaying = true
     this.ready = this.remember().catch(() => {}).then(() => {
@@ -202,6 +212,50 @@ export class Health extends Service {
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
+    if (config.everyMs !== 0) {
+      const timer = setInterval(() => { void this.watchComputers().catch(() => {}) }, 60_000)
+      timer.unref?.()
+      ctx.effect(() => () => clearInterval(timer))
+    }
+  }
+
+  /** Independent of the journal: a silent computer cannot write its own failure. */
+  async watchComputers(now = Date.now()): Promise<void> {
+    if (this.watching) return
+    this.watching = true
+    try {
+      await this.ready
+      const self = this.ctx.nodes.self()
+      const nodes = this.ctx.nodes.list()
+      const projects = this.ctx.projects.list()
+      const boards = projects.map(project => this.ctx.projects.board(project.id))
+      const newer = nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
+      if (newer) {
+        const saved = projects.flatMap(project => this.ctx.oplog.list(projectScope(project.id), 'computer-watch')).find(record => record.id === self.id)?.fields['behindSince']
+        this.behindSince ??= typeof saved === 'number' ? saved : now
+      } else this.behindSince = undefined
+      for (const project of projects) {
+        const scope = projectScope(project.id)
+        const before = this.ctx.oplog.get(scope, 'computer-watch', self.id)
+        if (before?.['behindSince'] !== (this.behindSince ?? null)) this.ctx.oplog.write(scope, 'computer-watch', self.id, { behindSince: this.behindSince ?? null })
+      }
+      const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
+      await Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
+        const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
+        samples[node.id] = load.series
+      }))
+      const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
+      for (const problem of computerProblems(watched, nodes, boards, samples, now)) {
+        this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, problem.text, problem.action, problem.nodeId)
+      }
+      for (const node of nodes) {
+        if (node.state !== 'online') { this.answering.delete(node.id); continue }
+        if (!this.answering.has(node.id)) this.answering.set(node.id, now)
+        if (now - this.answering.get(node.id)! >= 5 * 60_000) this.over('offline', `${node.id}:offline`, node.id)
+      }
+      if (!newer) for (const cause of ['off', 'failed', 'blocked', 'overdue']) this.over('behind', `${self.id}:${cause}`)
+      for (const node of [self, ...nodes]) if (cpuWindow(samples[node.id] ?? [], now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
+    } finally { this.watching = false }
   }
 
   private window(rule?: { windowMs?: number }): number {
@@ -285,7 +339,8 @@ export class Health extends Service {
       const agents = roster.find(node => node.nodeId === nodeId)?.agents ?? []
       return { agents: agents.length, reviewers: agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer').map(agent => agent.name) }
     }
-    const version = (each: { version?: string; updatingTo?: string; updateError?: string }): Pick<HealthComputer, 'version' | 'updatingTo' | 'updateError'> => ({
+    const version = (each: { version?: string; updatingTo?: string; updateError?: string; updateBlocked?: HealthComputer['updateBlocked'] }): Pick<HealthComputer, 'version' | 'updatingTo' | 'updateError' | 'updateBlocked'> => ({
+      ...(each.updateBlocked === undefined ? {} : { updateBlocked: each.updateBlocked }),
       ...(each.version === undefined ? {} : { version: each.version }), ...(each.updatingTo === undefined ? {} : { updatingTo: each.updatingTo }), ...(each.updateError === undefined ? {} : { updateError: each.updateError }),
     })
     const computers: HealthComputer[] = [
@@ -304,7 +359,8 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const over = fields['quiet'] === true || now - at >= 2 * this.window(rule)
+        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy'
+        const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
         const key = `${found?.nodeId ?? computer}\0${rule.id}\0${fields['cause']}`
@@ -465,7 +521,7 @@ export class Health extends Service {
         const counted = flaky ? recent : recent.slice(-200)
         this.seen.set(key, counted)
         const count = rule.perTask ? new Set(counted.map(each => each.taskId).filter(Boolean)).size : counted.length
-        if (tell && count >= rule.limit) this.raise(rule, cause, count, counted, undefined, projectId)
+        if (tell && count >= rule.limit) this.raise(rule, cause, count, counted, { projectId })
       }
     }
   }
@@ -483,8 +539,9 @@ export class Health extends Service {
     return `\n${checks.length} failed checks in the window.\n${checks.join('\n')}`
   }
 
-  private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], action?: CoordinationAction, projectId?: string): void {
-    const self = this.ctx.nodes.self()
+  private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], options: { action?: CoordinationAction; projectId?: string; nodeId?: string } = {}): void {
+    const { action, projectId, nodeId } = options
+    const self = (nodeId === undefined ? undefined : this.ctx.nodes.list().find(node => node.id === nodeId)) ?? this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
     const stableSignature = createHash('sha256').update(JSON.stringify([rule.id, cause, self.id])).digest('hex').slice(0, 16)
     const flaky = rule.id === 'flaky-test'
@@ -571,16 +628,17 @@ export class Health extends Service {
     } catch { /* The report is also in the project. */ }
   }
 
-  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction): void {
-    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], action)
+  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction, nodeId?: string): void {
+    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], { action, nodeId })
   }
 
-  over(rule: string, cause: string): void {
-    const self = this.ctx.nodes.self().id
+  over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id): void {
+    const self = nodeId
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
       for (const record of this.ctx.oplog.list(scope, RECORD)) {
         if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== self) continue
+        if (record.fields['quiet'] === true) continue
         if (typeof record.fields['messageId'] === 'string') this.ctx.get('coordinator')?.close(project.id, record.fields['messageId'], 'It has not happened again.')
         this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
       }

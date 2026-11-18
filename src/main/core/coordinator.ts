@@ -80,6 +80,7 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (typeof label !== 'string') return undefined
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
+  if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
   return undefined
@@ -306,7 +307,14 @@ export class Coordinator extends Service {
   act(projectId: string, messageId: string, by?: Initiator): void {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
+    if (message.action?.kind === 'keep-latest' && (by?.kind !== 'person' || by.device !== undefined)) throw new Error('Only the person at this computer’s own window can keep it updated.')
     if (message.ok === true) return
+    if (message.action?.kind === 'keep-latest') {
+      const local = message.action.nodeId === this.ctx.nodes.self().id
+      if (local) this.ctx.nodes.keepLatest(true)
+      this.ctx.oplog.write(projectScope(projectId), MESSAGE, messageId, { ok: true, answer: 'Keep it updated requested.', ...(local ? {} : { carry: true }) })
+      return
+    }
     if (message.action?.kind === 'accept-rule') {
       const knowledge = this.ctx.get('knowledge')
       if (!knowledge) throw new Error('Knowledge is unavailable.')

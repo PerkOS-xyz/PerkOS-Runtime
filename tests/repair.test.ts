@@ -75,6 +75,22 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('applies a carried keep-latest request only on its named computer and once', async () => {
+  const ctx = await machine()
+  const { project } = board(ctx)
+  ctx.oplog.write(`project:${project.id}`, 'project', project.id, { selfRepair: false })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', id, { carry: true, ok: true })
+  const other = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'another' })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', other, { carry: true, ok: true })
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(keep).toHaveBeenCalledExactlyOnceWith(true)
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carried: true })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', other)?.['carried']).not.toBe(true)
+})
+
 it('knows a way out of every notice the code writes', () => {
   const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
   const gates = [...sources[1]!.matchAll(/wait\('([^']+)'\)/g)].map(match => `Waiting for you: ${match[1]}`)

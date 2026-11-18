@@ -80,6 +80,7 @@ export class AutoUpdate {
   private retryAt = 0
   private manual = false
   private readonly pendingLogged = new Set<string>()
+  private readonly blockedLogged = new Set<string>()
   private readonly drainingLogged = new Set<string>()
 
   setEnabled(enabled: boolean): void {
@@ -166,7 +167,16 @@ export class AutoUpdate {
     let temporary: string | undefined
     let rollback: (() => Promise<void>) | undefined
     try {
-      if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '') return
+      const blocked = await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      if (blocked) {
+        this.status.updateBlocked = blocked
+        if (!this.blockedLogged.has(blocked)) {
+          this.blockedLogged.add(blocked)
+          this.options.log?.('update.blocked', { reason: blocked })
+        }
+        return
+      }
+      delete this.status.updateBlocked
       if (fetchDue) {
         this.lastFetch = Date.now()
         await git('fetch', 'origin')
@@ -297,6 +307,7 @@ export class AutoUpdate {
         this.drainingAt = undefined
       }
       this.installing = this.running = ready
+      // Publish checkout blocks and their clearance even if the check returns early.
       this.options.changed()
     }
     if (ready) {

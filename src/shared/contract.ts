@@ -566,6 +566,7 @@ export interface TaskRepair {
 
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
+  | { kind: 'keep-latest'; label: string; nodeId: string }
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
@@ -872,6 +873,7 @@ export interface HealthComputer {
   /** The version it is updating to, while it does. */
   updatingTo?: string
   updateError?: string
+  updateBlocked?: 'not on main' | 'uncommitted changes'
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
   /** How many agents it announced, and the names of its reviewer agents. */
@@ -1007,6 +1009,7 @@ export interface CheckSlots {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
   versionDate?: string

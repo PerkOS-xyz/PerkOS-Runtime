@@ -121,12 +121,12 @@ export class Repair extends Service {
       // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
       this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
+      this.carryRequests(project, self)
       if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
       const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
-      this.carryRequests(project, self)
       for (const task of board) {
         if (task.ownerNode !== self) continue
         if (project.review === 'reviewer' && task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
@@ -247,7 +247,15 @@ export class Repair extends Service {
     const scope = projectScope(project.id)
     for (const message of this.ctx.oplog.list(scope, MESSAGE)) {
       const fields = message.fields
-      if (fields['carry'] !== true || fields['carried'] === true || typeof fields['taskId'] !== 'string') continue
+      if (fields['carry'] !== true || fields['carried'] === true) continue
+      const action = fields['action'] as { kind?: string; nodeId?: string } | undefined
+      if (action?.kind === 'keep-latest' && action.nodeId === self) {
+        this.ctx.nodes.keepLatest(true)
+        this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
+        continue
+      }
+      if (typeof fields['taskId'] !== 'string') continue
+      if (project.selfRepair === false) continue
       const task = this.ctx.projects.task(fields['taskId'])
       if (task === undefined || task.ownerNode !== self) continue
       this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })

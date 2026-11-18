@@ -54,6 +54,67 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('watches a silent computer across versions and settles after five minutes answering', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx)
+  const { project: unrelated } = project(ctx)
+  const journal = vi.spyOn(ctx.log, 'write')
+  const now = Date.now()
+  const node = { id: 'other', name: 'Studio', url: '', state: 'offline' as 'offline' | 'online', linkedAt: 0, lastSeenAt: now - 600_000, queued: [], version: 'first' }
+  vi.spyOn(ctx.nodes, 'list').mockImplementation(() => [{ ...node }])
+  for (const task of tasks) {
+    ctx.projects.record(task.id, { status: 'In progress' })
+    ctx.projects.updateTask(task.id, { ownerNode: 'other' })
+  }
+  vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: [], latest: null })
+  await ctx.health.watchComputers(now)
+  const first = questions(ctx, made.id)[0]!.id
+  expect(questions(ctx, made.id)[0]!.text).toContain(tasks[0]!.code)
+  node.version = 'second'
+  await ctx.health.watchComputers(now + 60_000)
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  expect(questions(ctx, unrelated.id)).toHaveLength(0)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.offline')).toHaveLength(1)
+  expect((await ctx.health.report(now + 3 * 60 * 60_000)).problems).toMatchObject([{ nodeId: node.id, over: false }])
+  node.state = 'online'
+  await ctx.health.watchComputers(now + 120_000)
+  await ctx.health.watchComputers(now + 420_000)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  expect((await ctx.health.report(now + 420_000)).problems).toMatchObject([{ nodeId: node.id, over: true }])
+  node.state = 'offline'
+  await ctx.health.watchComputers(now + 480_000)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.offline')).toHaveLength(2)
+})
+
+it('journals behind and busy notices once and routes them to the computer owning the work', async () => {
+  const { ctx } = await machine()
+  const { project: local } = project(ctx)
+  const { project: remote, tasks } = project(ctx)
+  const { project: empty, tasks: completed } = project(ctx)
+  const now = Date.now()
+  ctx.nodes.version = { versionDate: '2026-01-01', keepLatest: true, updateBlocked: 'not on main' }
+  const node = { id: 'other', name: 'Studio', url: '', state: 'online' as const, linkedAt: 0, queued: [], versionDate: '2026-02-01' }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([node])
+  for (const task of tasks) ctx.projects.updateTask(task.id, { ownerNode: node.id })
+  for (const task of completed) ctx.projects.record(task.id, { status: 'Done' })
+  const series = Array.from({ length: 331 }, (_, index) => ({
+    at: now - 600_000 + index * 2000,
+    app: { cpuPercent: 90, memoryBytes: 0 },
+    work: { agents: 0, checks: 1, reviews: 0, merges: 0, queued: 0 },
+  }))
+  const load = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: series.slice(0, 301), latest: null })
+  const journal = vi.spyOn(ctx.log, 'write')
+  await ctx.health.watchComputers(now)
+  load.mockResolvedValue({ series, latest: null })
+  await ctx.health.watchComputers(now + 60_000)
+  expect(questions(ctx, local.id).map(message => message.text)).toEqual([expect.stringContaining('not on main')])
+  expect(questions(ctx, remote.id).map(message => message.text)).toEqual([expect.stringContaining("Studio's app has used 90 percent")])
+  expect(questions(ctx, empty.id)).toHaveLength(0)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.behind' || event === 'health.busy').map(([, event]) => event)).toEqual(['health.behind', 'health.busy'])
+})
+
 const TEST_FILE = 'tests/example-2.test.ts'
 const APP_REPO = 'PerkOS-xyz/PerkOS-Runtime'
 const HOUR = 60 * 60_000
