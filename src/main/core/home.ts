@@ -9,12 +9,14 @@
  * pick up a project or start one.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { doneToday } from '../../shared/board-stats'
+import { needsYou } from '../../shared/needs-you'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
 import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import { personAndComputer } from '../../shared/sparky-knows'
-import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, WorkState } from '../../shared/contract'
+import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, Project, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, Task, WorkState } from '../../shared/contract'
 import { scopeProject } from './board'
 import type {} from './coordinator'
 import type {} from './nodes'
@@ -161,15 +163,18 @@ export class Home extends Service {
       threads.sort((a, b) => rank(b) - rank(a) || b.at - a.at)
       const tasks = this.ctx.projects.board(project.id)
       const working = threads.filter(thread => thread.state === 'working').length + work.filter(run => run.projectId === project.id && run.state === 'working').length
-      // What waits for the person here: approvals on this computer, its own work in Review, and the lead's questions it asked.
-      const self = this.ctx.get('nodes')?.self().id
-      const mine = (owner: string | undefined): boolean => owner === undefined || self === undefined || owner === self
-      const questions = this.ctx.get('coordinator')?.messages(project.id).filter(message => message.to === 'person' && message.ok !== true && mine(message.from)).length ?? 0
-      const waiting = threads.filter(thread => thread.state === 'waiting').length + tasks.filter(task => task.status === 'Review' && mine(task.ownerNode)).length + questions
+      const items = this.waiting(project, tasks)
+      const waitingThreads = threads.filter(thread => thread.state === 'waiting')
+      const waiting = items.length + waitingThreads.length
+      const waitingSince = waiting === 0 ? undefined : Math.min(items[0]?.since ?? Infinity, ...waitingThreads.map(thread => thread.at))
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
-      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, threads, updatedAt }
+      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
     })
     return this.overviewCache = overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
+  }
+
+  private waiting(project: Project, tasks: readonly Task[]) {
+    return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { owner: this.ctx.get('nodes')?.self().id })
   }
 
   /** @returns where to pick up, and the system graph. */
@@ -202,6 +207,7 @@ export class Home extends Service {
         name: project.name,
         total: tasks.length,
         done: tasks.filter(task => task.status === 'Done').length,
+        doneToday: doneToday(tasks),
         review: tasks.filter(task => task.status === 'Review').length,
         working: tasks.filter(task => task.status === 'In progress').length,
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
@@ -223,10 +229,14 @@ export class Home extends Service {
       }
     })
 
-    const review = projects.flatMap(project => (boards.get(project.id) ?? [])
-      .filter(task => task.status === 'Review' && task.result !== undefined)
-      .map(task => ({ taskId: task.id, projectId: project.id, orgId: project.orgId, name: task.name, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), at: task.updatedAt })))
-      .sort((a, b) => b.at - a.at).slice(0, RECENT)
+    const review = projects.flatMap(project => {
+      const tasks = boards.get(project.id) ?? []
+      const byId = new Map(tasks.map(task => [task.id, task]))
+      return this.waiting(project, tasks).map(item => {
+        const agentId = item.taskId === undefined ? undefined : byId.get(item.taskId)?.agentId
+        return { ...item, orgId: project.orgId, ...(agentId === undefined ? {} : { agentId }) }
+      })
+    }).sort((a, b) => a.since - b.since)
 
     // The graph: Sparky in the middle coordinating every business; each business with its agents and projects.
     const nodes: GraphNode[] = []

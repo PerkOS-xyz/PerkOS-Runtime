@@ -1,3 +1,4 @@
+import { waitingNotice } from '../src/main/notices'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -271,4 +272,30 @@ describe('home', () => {
     ]))
     await ctx.fiber.dispose()
   })
+})
+
+it('counts the same board work on Home, compact cards, and in notices', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Home)
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const add = (name: string) => ctx.projects.createTask({ projectId: project.id, name, status: 'Review' })
+    const waiting = add('Review me')
+    ctx.projects.record(add('Checks').id, { reviewNotice: 'Waiting for checks on TASK-88' })
+    ctx.projects.record(add('Failed').id, { status: 'Backlog', dispatchState: 'failed' })
+    const tasks = ctx.projects.board(project.id)
+    const count = 2
+    const overview = ctx.home.projects().find(item => item.projectId === project.id)
+    expect(overview).toMatchObject({ waiting: count, waitingSince: waiting.statusAt })
+    expect((await ctx.home.summary()).review).toHaveLength(count)
+    expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks, messages: [], self: ctx.nodes.self().id, hub: false }).count).toBe(count)
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

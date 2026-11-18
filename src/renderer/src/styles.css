@@ -3198,3 +3198,23 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   inset: auto 0 0;
   z-index: 7;
 }
+
+.project-head-row .needs-you, .project-card-stats .needs-you, .rail-needs-you { color: var(--warn); }
+.needs-you .needs-you-age { color: var(--text-muted); }
+.board-progress .done-today, .project-card-stats .done-today { color: var(--ok); }
+.project-head-row .needs-you { font-size: 11px; }
+.rail-needs-you { font-variant-numeric: tabular-nums; font-size: 10px; }
+
+@media (min-width: 721px) {
+  .project-head .project-control-title { min-width: 0; }
+  .project-head .project-head-primary, .project-head .project-head-secondary { flex-wrap: nowrap; }
+  .project-head .project-head-primary { overflow-x: auto; scrollbar-width: none; gap: 5px; }
+  .project-head .board-progress { gap: 4px; }
+  .project-head .board-progress select { max-width: 12ch; }
+}
+@media (721px <= width < 850px) {
+  .project-head-primary .auto-run-label { display: none; }
+}
+@media (max-width: 600px) {
+  .project-head .project-control-needsYou { order: 2; }
+}
