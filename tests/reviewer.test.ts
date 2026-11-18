@@ -10,9 +10,10 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Log } from '../src/main/core/log'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -1624,42 +1625,147 @@ it('tells builders where proof goes and how to bring in main, and treats a revie
   expect(reviewExit('diff is larger than 64 KB.')).toMatchObject({ kind: 'another reviewer' })
 })
 
-it('hands a look at the running app to the person without running the builder again', async () => {
+it('stops the task for a decision only a person makes, without running the builder again', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx); reviewer(ctx)
   await ctx.plugin(Coordinator)
-  answer = async () => 'The code and tests are right. Check that the header keeps one line at 800 px.\nVERDICT: ask the person'
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-review-log-'))
+  await ctx.plugin(Log, { dataDir: dir })
+  answer = async () => 'The change is right, but it lets a linked phone read the API key. Should it?\nDECISION: security\nVERDICT: ask the person'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const now = ctx.projects.task(t.id)!
   expect(now.status).toBe('Review')
-  expect(now.reviewNotice).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px.')
+  expect(now.reviewNotice).toBe('The reviewer asks you to decide (security): The change is right, but it lets a linked phone read the API key. Should it?')
   // Not a send back: no round is used and the builder does not run.
   expect(now.reviewRounds).toBeUndefined()
-  expect(now.reviews?.[0]?.state).toBe('asked the person')
+  expect(now.reviews?.[0]).toMatchObject({ state: 'asked the person', decision: 'security', note: 'The change is right, but it lets a linked phone read the API key. Should it?' })
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
   // It waits for the person: another pass does not review it again.
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(1)
-  // The person hears about it at once, with what to look at, and the card says what to do.
+  // The person hears about it at once, with the question, and the card says what to do.
   const [question] = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.ok !== true)
-  expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to look at it', detail: 'The code and tests are right. Check that the header keeps one line at 800 px.' })
-  expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to look' })
-  expect(noticeLine(now.reviewNotice!)).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px. Look at it in the running app, then approve it or send it back with your note.')
+  expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to decide', detail: 'The change is right, but it lets a linked phone read the API key. Should it?' })
+  expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to decide' })
+  expect(noticeLine(now.reviewNotice!)).toBe("The reviewer asks you to decide (security): The change is right, but it lets a linked phone read the API key. Should it? Read the reviewer's question, then approve it or send it back with your note.")
+  expect(ctx.log.query({ eventPrefix: 'review.asked_person' }).map(line => line.data)).toEqual([{ decision: 'security' }])
+  rmSync(dir, { recursive: true, force: true })
 })
 
-it('reads the third verdict, and offers it only to a reviewer with room for it', () => {
-  expect(readVerdict('Look at the header at 800 px.\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Look at the header at 800 px.' })
-  expect(readVerdict('Look at the header.\n**VERDICT: ask the person**')).toEqual({ kind: 'ask the person', note: 'Look at the header.' })
-  expect(readVerdict(`${'x'.repeat(900)}\nVERDICT: ask the person`)?.note).toHaveLength(600)
+it('approves a change that only needs a look, keeps the look for after the merge, and asks the person nothing', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); const r = reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-review-log-'))
+  await ctx.plugin(Log, { dataDir: dir })
+  answer = async () => 'Checked the diff and the new test.\n**LOOK:** Open the board at 800 px.\nThe header keeps one line.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  const now = ctx.projects.task(t.id)!
+  expect(now.reviewNotice).toBeUndefined()
+  expect(now.reviews?.[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and the new test.', look: 'Open the board at 800 px.\nThe header keeps one line.' })
+  expect(now.lookAfterMerge).toEqual({ note: 'Open the board at 800 px.\nThe header keeps one line.', reviewer: r.name, at: now.reviewedAt })
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+  expect(ctx.log.query({ eventPrefix: 'review.asked_person' })).toEqual([])
+  expect(ctx.log.query({ eventPrefix: 'review.look_approved' }).map(line => line.data)).toEqual([{ reviewId: now.reviews![0]!.id, look: 'Open the board at 800 px.\nThe header keeps one line.' }])
+  // Writing the look is no change to the work: a review or a merge under way is not cancelled by it.
+  expect(reviewSource({ ...now, lookAfterMerge: undefined })).toBe(reviewSource(now))
+  rmSync(dir, { recursive: true, force: true })
+})
+
+it('reviews again, and never stops for the person, when a computer not updated yet asks for a look', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); const r = reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  let reviews = 0
+  answer = async () => ++reviews === 1 ? 'Looks right. Check the header at 800 px.\nVERDICT: ask the person' : 'Checked the diff and tests.\nVERDICT: approve'
+  // The first answer comes from a computer that wrote no decision: its record has none.
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 10_000 }).toBe(r.name)
+  // The restate turn asked once more, and the reply without a decision is not a verdict.
+  const records = ctx.projects.task(t.id)!.reviews!
+  expect(records.some(record => record.state === 'asked the person')).toBe(false)
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+  expect(reviewExit(OLD_LOOK_VERDICT)).toMatchObject({ kind: 'another reviewer' })
+})
+
+it('reviews a task stopped under the old rules again instead of approving it from its look', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const r = reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: 'The reviewer asks you to look: The code is right. Check the header after a resta…' })
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  expect(ctx.projects.task(t.id)!.lookAfterMerge).toBeUndefined()
+  // The person's own decision still ends it.
+  const { task: other } = task(ctx)
+  ctx.projects.record(other.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(other.id)!.reviewAttempt).toBeUndefined()
+})
+
+it('treats an ask the person record without a decision as no verdict for the person', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  // The first verdict is written as an older computer writes it: ask the person, with no decision.
+  const write = ctx.projects.recordReview.bind(ctx.projects)
+  let first = true
+  vi.spyOn(ctx.projects, 'recordReview').mockImplementation((record, patch, by) => {
+    if (first && patch.state === 'approved') { first = false; return write(record, { state: 'asked the person', note: 'Check the header at 800 px.', finishedAt: patch.finishedAt }, by) }
+    return write(record, patch, by)
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(async () => { await ctx.work.reviewTasks(); return ctx.projects.task(t.id)?.reviewedBy }, { timeout: 10_000 }).not.toBeUndefined()
+  // Another review ran after the record without a decision, and no one asked the person.
+  expect(ctx.projects.task(t.id)!.reviews!.map(each => each.state)).toEqual(['asked the person', 'approved'])
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+})
+
+it('reads the third verdict only with a decision, and offers it only to a reviewer with room for it', () => {
+  expect(readVerdict('Should it charge the card?\nDECISION: money\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Should it charge the card?', decision: 'money' })
+  expect(readVerdict('Which order?\n**DECISION:** Direction \n**VERDICT: ask the person**')).toEqual({ kind: 'ask the person', note: 'Which order?', decision: 'direction' })
+  expect(readVerdict('Delete the old rows?\n`DECISION: data`\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Delete the old rows?', decision: 'data' })
+  expect(readVerdict(`${'x'.repeat(900)}\nDECISION: security\nVERDICT: ask the person`)?.note).toHaveLength(600)
+  // A look is not a decision, and neither is an unknown kind or a missing question: the restate turn asks again.
+  expect(readVerdict('Look at the header at 800 px.\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('Look at the header.\nDECISION: look\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('DECISION: money\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('DECISION: money\nShould it?\nVERDICT: ask the person')).toBeUndefined()
   expect(readVerdict('VERDICT: ask the person')).toBeUndefined()
+  // A DECISION line counts as no extra verdict, and stays in an approval's or a send back's note.
+  expect(readVerdict('Checked it.\nDECISION: money\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.\nDECISION: money' })
+  expect(readVerdict('Fix it.\nDECISION: data\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.\nDECISION: data' })
   const t = { id: 't', projectId: 'p', name: 'Change', prompt: 'Do the change', status: 'Review' as const, priority: 'Medium' as const, result: 'Result', createdAt: 1, updatedAt: 1 }
   const roomy = reviewPrompt(t, 'diff')
-  expect(roomy).toContain(A_LOOK_IS_THE_PERSONS)
+  expect(roomy).toContain(DECISIONS_ARE_THE_PERSONS)
   expect(roomy).toContain('VERDICT: approve, VERDICT: send back or VERDICT: ask the person')
+  expect(roomy).toContain('DECISION: money, DECISION: security, DECISION: direction or DECISION: data')
+  expect(roomy).toContain('a LOOK: block')
+  expect(roomy).not.toContain('only a look at the running app is missing')
   // A very small window keeps its words for the diff.
   const small = reviewPrompt(t, 'diff', 2048)
   expect(small).not.toContain('ask the person')
+  expect(small).not.toContain('LOOK:')
+  expect(small).not.toContain('DECISION:')
   expect(small).toContain('VERDICT: approve or VERDICT: send back')
+})
+
+it('reads the look apart from the approval note, so a long note never cuts it', () => {
+  expect(readVerdict('Checked it.\nLOOK: Open the board.\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.', look: 'Open the board.' })
+  expect(readVerdict('Checked it.\n**LOOK: Open the board.**\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.', look: 'Open the board.' })
+  const long = readVerdict(`${'n'.repeat(900)}\nLOOK: Open the board at 800 px.\nVERDICT: approve`)
+  expect(long).toMatchObject({ kind: 'approve', look: 'Open the board at 800 px.' })
+  expect(long?.note).toHaveLength(600)
+  const longLook = readVerdict(`Checked it.\nLOOK: ${'l'.repeat(900)}\nVERDICT: approve`)
+  expect(longLook).toMatchObject({ kind: 'approve', note: 'Checked it.' })
+  expect(longLook?.kind === 'approve' && longLook.look).toHaveLength(600)
+  expect(longLook?.kind === 'approve' && longLook.look?.endsWith('…')).toBe(true)
+  // The note above the look must still say what was checked.
+  expect(readVerdict('LOOK: Open the board.\nVERDICT: approve')).toBeUndefined()
+  // An approval without a look has none.
+  expect(readVerdict('Checked it.\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.' })
+  // A LOOK block on another verdict stays part of its note.
+  expect(readVerdict('Fix the header.\nLOOK: Open the board.\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix the header.\nLOOK: Open the board.' })
+  expect(readVerdict('Pay for it?\nLOOK: Open the board.\nDECISION: money\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Pay for it?\nLOOK: Open the board.', decision: 'money' })
+  // A LOOK line is never an extra verdict; another verdict line still is.
+  expect(readVerdict('Checked it.\nLOOK: VERDICT: approve is shown.\nVERDICT: approve')).toMatchObject({ kind: 'approve' })
+  expect(readVerdict('Checked it.\nVERDICT: send back\nVERDICT: approve')).toBeUndefined()
 })
 
 

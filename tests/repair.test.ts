@@ -13,9 +13,9 @@ import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
-import { Work } from '../src/main/core/work'
+import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
-import { reviewExit } from '../src/shared/review-exits'
+import { decideNotice, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -85,6 +85,7 @@ it('knows a way out of every notice the code writes', () => {
     'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
+    OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
   ]
   expect(gates.length).toBeGreaterThan(20)
   for (const notice of [...gates, ...notices, ...failures]) expect(reviewExit(notice).reason, notice).not.toBe('unknown')
