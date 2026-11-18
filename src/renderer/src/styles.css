@@ -1226,6 +1226,9 @@ button { cursor: pointer; }
 .board-col-hold { margin: 0 12px 8px; padding: 6px 9px; border-radius: 9px; border: 1px solid var(--warn-35); background: var(--warn-07); color: var(--warn); font-family: var(--font-mono); font-size: 11px; line-height: 1.4; }
 .board-col-hold::before { content: '◷ '; }
 .column-progress {
+  --progress-cell: 6px;
+  --progress-gap: 2px;
+  --progress-divider: 1px;
   position: relative;
   container: column-progress / inline-size;
   flex: 0 0 25px;
