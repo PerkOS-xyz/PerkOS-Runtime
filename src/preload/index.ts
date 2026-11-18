@@ -54,3 +54,7 @@ contextBridge.exposeInMainWorld('runtimeSpeech', {
   remove: () => call('speech.remove'),
   note: (step: string, detail?: Record<string, string | number | boolean>) => call('speech.note', step, detail),
 })
+
+contextBridge.exposeInMainWorld('runtimeAppearance', {
+  setSource: (source: 'light' | 'dark' | 'system') => ipcRenderer.send('perkos:appearance', source),
+})

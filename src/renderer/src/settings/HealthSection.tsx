@@ -37,6 +37,14 @@ export function HealthView({ report, onSave }: { report: HealthReport; onSave?: 
   const crashes = report.crashes ?? []
   return (
     <>
+      {report.updateRollback !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-update-rollback">
+          <div className="conn-section-head">
+            <h3 id="health-update-rollback">Update rollback · {when(report.updateRollback.at)}</h3>
+            <p>{report.updateRollback.text} The database from the failed update is saved in the data folder under backups.</p>
+          </div>
+        </section>
+      )}
       <section className="settings-section health" aria-labelledby="health-computers">
         <div className="conn-section-head">
           <h3 id="health-computers">Computers</h3>

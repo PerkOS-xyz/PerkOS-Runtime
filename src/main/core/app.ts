@@ -17,6 +17,7 @@ import { setHostFolder } from './git'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
+import { loadCheckSlots } from './check-line'
 import { Connections } from './connections'
 import { Engine } from './engine'
 import { Home } from './home'
@@ -40,11 +41,13 @@ import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
+import { Stats } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
+import { recoverUpdate } from './update-restore'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
@@ -87,7 +90,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
+  loadCheckSlots(options.dataDir)
   await ctx.plugin(Oplog)
+  await recoverUpdate(ctx, options.dataDir)
   await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
@@ -104,6 +109,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   watchMilestones(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
+  await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
