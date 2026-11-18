@@ -2560,14 +2560,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .board-card-activity-tail { white-space: nowrap; }
 /* One small opacity layer. Activity's existing 60 s clock removes the effect
    and its layer promotion when quiet; queued and offline cards stay still. */
-.board-card:has(.board-card-current[data-moving="true"])::after {
+.board-card:has(.board-card-current[data-moving="true"]):not(:has(.board-card-current[data-quiet='true']))::after {
   content: ''; position: absolute; top: 7px; right: 7px; width: 6px; height: 6px;
   border-radius: 50%; background: var(--info-soft); pointer-events: none;
   will-change: opacity; animation: card-working 2.4s ease-in-out infinite;
 }
 @keyframes card-working { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .board-card:has(.board-card-current[data-moving="true"])::after { animation: none; will-change: auto; }
+  .board-card:has(.board-card-current[data-moving="true"]):not(:has(.board-card-current[data-quiet='true']))::after { animation: none; will-change: auto; }
 }
 .board-card[data-reviewing="true"] { border-color: var(--ember-soft); background: var(--surface-hover); }
 .board-card[data-reviewing="true"] .board-card-review { color: var(--ember-soft); border-color: var(--ember-soft); background: var(--surface); }
