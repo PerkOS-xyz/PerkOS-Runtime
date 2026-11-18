@@ -3,6 +3,7 @@ import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, CheckSlots, NodeView, PerkosApi, Project, RuntimeStatus } from '../../shared/contract'
 import { SPARKY_AVATAR } from '../../shared/avatars'
+import type { StatFacts } from '../../shared/stats'
 
 const noop = () => {}
 const org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
@@ -24,14 +25,28 @@ const activity = (working: string[], review: string[]): AgentActivity => ({
 })
 const projects = [{ id: 'runtime', orgId: 'demo', name: 'Runtime', goal: '', merger: { nodeId: 'studio', agentId: 's1', name: 'Codex 1' } }] as Project[]
 
+const stats = (nodeId: string, range: { from: number; to: number }): StatFacts => ({
+  nodeId, nodeName: nodes.find(node => node.id === nodeId)?.name ?? 'MacBook Pro', ...range,
+  projects, agents: [],
+  tasks: [{ taskId: 'task-done', status: 'Done', ownerNode: 'laptop' }],
+  steps: nodeId === 'laptop' ? [{ step: 'task.done', at: range.to, projectId: 'runtime', taskId: 'task-done' }] :
+    nodeId === 'studio' ? [{ step: 'merge.merged', at: range.to, projectId: 'runtime', taskId: 'task-done', app: true }] : [],
+  reviews: nodeId === 'studio' ? [{
+    id: 'review-done', projectId: 'runtime', taskId: 'task-done', round: 1, agentId: 's4', nodeId, state: 'approved',
+    timedOut: false, createdAt: range.to, finishedAt: range.to,
+  }] : [],
+})
+
 if (new URLSearchParams(location.search).get('shot') === 'nodes-map') {
   try { window.localStorage.setItem(MODE_KEY, 'map') } catch { /* The map is the default with linked computers. */ }
   window.perkos = {
     nodes: {
       self: async () => ({ name: 'MacBook Pro', version: '0.0.1', versionCommit: '1007917abc' }),
-      call: async (id: string) => (id === 'studio' ? slots(24, 4) : slots(16, 3)),
+      call: async (id: string, method: string, [range]: [{ from: number; to: number }] = [{ from: 0, to: 0 }]) =>
+        method === 'stats.get' ? stats(id, range) : id === 'studio' ? slots(24, 4) : slots(16, 3),
     },
     checks: { slots: async () => slots(12, 2) },
+    stats: { get: async (range: { from: number; to: number }) => stats('laptop', range) },
     onEvent: () => noop,
   } as unknown as PerkosApi
 }
