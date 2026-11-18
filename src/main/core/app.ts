@@ -177,7 +177,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad, electronMetrics: options.electronMetrics })
-  if (options.router !== false) await ctx.plugin(router)
+  if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

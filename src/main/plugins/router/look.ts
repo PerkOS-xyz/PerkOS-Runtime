@@ -4,7 +4,7 @@ import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { placeNew, routeMoves, type RouterStatus } from '../../../shared/routing'
+import { placeNew, readyToRoute, routeMoves, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -17,12 +17,8 @@ const BETWEEN_MS = 3_000
 const SLOW_MS = 5_000
 const HOUR_MS = 3_600_000
 
-interface LookSnapshot {
-  at: number
-  durationMs: number
-  ready: number
+interface LookSnapshot extends NonNullable<RouterOverview['lastLook']> {
   statuses: Record<string, RouterStatus>
-  unanswered: string[]
 }
 
 function readySince(task: Task, byId: ReadonlyMap<string, Task>): number {
@@ -39,8 +35,8 @@ export class RouterLook {
   private disposed = false
   private lastStart = -Infinity
   private runs = ''
-  private projects: string[] = []
   private lastLook: LookSnapshot | undefined
+  private readonly lastStatuses = new Map<string, RouterStatus>()
   private readonly missed = new Map<string, number>()
   private holding = new Set<string>()
   private ready = new Map<string, number>()
@@ -74,12 +70,56 @@ export class RouterLook {
     })
   }
 
-  overview() {
+  overview(): RouterOverview {
+    const { id, name } = this.ctx.nodes.self()
+    const now = Date.now()
+    const projects = this.ctx.projects.list().filter(project => project.router?.nodeId === id)
+    const snapshot = projects.length === 0 ? undefined : this.lastLook
+    const ids = [id, ...this.ctx.nodes.list().filter(node => node.id !== id).map(node => node.id)]
+    const statuses = Object.fromEntries(ids.flatMap(nodeId => {
+      const status = nodeId === id ? this.localStatus() : snapshot?.statuses[nodeId]
+      return status === undefined ? [] : [[nodeId, status]]
+    }))
+    const lastStatuses = Object.fromEntries(ids.flatMap(nodeId => {
+      const status = statuses[nodeId] ?? (snapshot === undefined ? undefined : this.lastStatuses.get(nodeId))
+      return status === undefined ? [] : [[nodeId, status]]
+    }))
+    const promised = this.promisedAt(now)
     return {
-      projects: this.projects.slice(),
-      lastLook: this.lastLook,
-      decisionsLastHour: this.decisions.filter(at => at > Date.now() - HOUR_MS).length,
+      computer: { id, name },
+      projects: projects.map(project => {
+        const input = { project, board: this.ctx.projects.board(project.id), statuses, agents: {}, now,
+          settings: project.router?.settings, promised: project.router?.moves === true ? promised : {}, refused: new Set<string>() }
+        const reviewHold: RouterOverview['projects'][number]['reviewHold'] = { held: [], open: [] }
+        for (const [nodeId, status] of Object.entries(statuses)) {
+          const held = status.projects[project.id]?.held
+          if (held !== undefined && status.version === ROUTING_VERSION && now - status.at <= ROUTER_STATUS_MAX_AGE_MS) {
+            reviewHold[held ? 'held' : 'open'].push(nodeId)
+          }
+        }
+        return {
+          id: project.id, name: project.name, moves: project.router?.moves === true,
+          whyNot: Object.fromEntries(ids.map(nodeId => [nodeId, whyNot(nodeId, input) ?? null])),
+          reviewHold,
+        }
+      }),
+      ...(snapshot === undefined ? {} : {
+        lastLook: { at: snapshot.at, durationMs: snapshot.durationMs, ready: snapshot.ready, unanswered: snapshot.unanswered },
+      }),
+      statuses: lastStatuses,
+      decisionsLastHour: this.decisions.filter(at => at > now - HOUR_MS).length,
     }
+  }
+
+  private promisedAt(now: number): Record<string, { slots: number; agents: string[] }> {
+    const promised: Record<string, { slots: number; agents: string[] }> = Object.create(null)
+    for (const { nodeId, agentId, until } of this.promises) {
+      if (until <= now) continue
+      const destination = promised[nodeId] ??= { slots: 0, agents: [] }
+      destination.slots++
+      destination.agents.push(agentId)
+    }
+    return promised
   }
 
   private soon(): void {
@@ -135,7 +175,10 @@ export class RouterLook {
     const at = Date.now()
     const self = this.ctx.nodes.self().id
     const projects = this.ctx.projects.list().filter(project => project.router?.nodeId === self && (project.autoRun === true || project.router.moves === true))
-    this.projects = projects.map(project => project.id)
+    if (projects.length === 0) {
+      this.lastLook = undefined
+      this.lastStatuses.clear()
+    }
     if (this.ctx.brakes.stopped || projects.length === 0) return
     this.lastStart = at
 
@@ -146,7 +189,7 @@ export class RouterLook {
     const eligible = boards.filter(({ project }) => project.autoRun === true && project.rebalanceWaiting !== false)
       .map(({ project, board }) => ({ project, board, hold: reviewHold(project, board) }))
     const active = eligible.filter(({ hold }) => !hold.held)
-    const needsStatus = active.length > 0 || placing.length > 0
+    const needsStatus = eligible.length > 0 || placing.length > 0
     const ids = needsStatus ? this.ctx.nodes.list().filter(node => node.state === 'online' && node.id !== self).map(node => node.id) : []
     const statuses: Record<string, RouterStatus> = Object.create(null)
     const unanswered: string[] = []
@@ -165,12 +208,7 @@ export class RouterLook {
     const now = Date.now()
     const agents = Object.fromEntries((this.ctx.get('roster')?.list() ?? []).map(node => [node.nodeId, node.agents]))
     this.promises = this.promises.filter(promise => promise.until > now)
-    const promised: Record<string, { slots: number; agents: string[] }> = Object.create(null)
-    for (const { nodeId, agentId } of this.promises) {
-      const destination = promised[nodeId] ??= { slots: 0, agents: [] }
-      destination.slots++
-      destination.agents.push(agentId)
-    }
+    const promised = this.promisedAt(now)
     for (const [taskId, until] of this.refused) {
       if (until <= now) this.refused.delete(taskId)
     }
@@ -192,7 +230,15 @@ export class RouterLook {
       return
     }
 
-    this.lastLook = { at, durationMs, ready: plans.reduce((count, plan) => count + plan.moves.length + plan.kept.length, 0), statuses, unanswered }
+    const readyCount = plans.reduce((count, plan) => count + plan.moves.length + plan.kept.length, 0)
+      + eligible.reduce((count, { board, hold }) => count + (hold.held ? readyToRoute(board).length : 0), 0)
+    this.lastLook = { at, durationMs, ready: readyCount, statuses, unanswered }
+    const linked = new Set(this.ctx.nodes.list().map(node => node.id))
+    for (const id of this.lastStatuses.keys()) if (!linked.has(id)) this.lastStatuses.delete(id)
+    for (const id of ids) {
+      const status = statuses[id]
+      if (status !== undefined) this.lastStatuses.set(id, status)
+    }
     const holding = new Set<string>()
     for (const { project, hold } of eligible) {
       if (!hold.held) continue
@@ -220,7 +266,9 @@ export class RouterLook {
       for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused, settings: project.router?.settings })) {
         if (this.disposed || this.ctx.brakes.stopped) return
         const router = this.ctx.projects.router(project.id)
-        if (router?.nodeId !== self || router.moves !== true) break
+        if (router?.nodeId !== self || router.moves !== true
+          || JSON.stringify(router.settings) !== JSON.stringify(project.router?.settings)) break
+        if (placement.to.nodeId === self && placement.from !== self && !this.ctx.router.takes) continue
         const task = this.ctx.projects.task(placement.taskId)
         const asked = task?.placement?.at
         if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
@@ -240,7 +288,9 @@ export class RouterLook {
         if (this.disposed || this.ctx.brakes.stopped) return
         const currentProject = this.ctx.projects.project(project.id)
         if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
-          || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false) break
+          || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false
+          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)) break
+        if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
         const task = this.ctx.projects.task(move.taskId)
         if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId

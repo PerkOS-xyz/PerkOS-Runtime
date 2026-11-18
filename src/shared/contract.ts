@@ -6,6 +6,7 @@ import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
 import type { Digest } from './reports'
 import type { StatFacts } from './stats'
+import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 
@@ -62,6 +63,13 @@ export interface Org {
 /** A project inside a business. Its tasks live on the project's board. */
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
+export interface RouterSettings {
+  excluded?: readonly string[]
+  /** Computer and agent IDs joined by a colon. Omit to allow every builder. */
+  builders?: readonly string[]
+  mergerBuilds?: 'last' | 'never' | 'any'
+}
+
 export interface Project {
   /** Business name retained in the shared project log. */
   sharedBusiness?: string
@@ -98,11 +106,7 @@ export interface Project {
     nodeId: string
     name: string
     moves?: boolean
-    settings?: {
-      excluded?: readonly string[]
-      builders?: readonly string[]
-      mergerBuilds?: 'always' | 'last' | 'never'
-    }
+    settings?: RouterSettings
   }
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
@@ -1469,7 +1473,7 @@ export interface PerkosApi {
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
-    setRouter(id: string, router: true | { moves: boolean } | null): Promise<Project>
+    setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**
@@ -1717,6 +1721,11 @@ export interface PerkosApi {
     send(nodeId: string, botId: string, text: string): Promise<QueuedMessage>
     /** Drop a message that has not gone yet, or one the computer refused. */
     cancel(nodeId: string, messageId: string): Promise<void>
+  }
+  router: {
+    overview(): Promise<RouterOverview>
+    takes(): Promise<boolean>
+    setTakes(takes: boolean): Promise<boolean>
   }
   /**
    * What the system knows, as Markdown notes in this node's knowledge folder: a
