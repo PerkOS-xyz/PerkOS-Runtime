@@ -1409,7 +1409,7 @@ it('records the owner captured tree in the review request', async () => {
 it('reviewer shipping without an origin keeps the branch in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
-  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local' })
+  vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })

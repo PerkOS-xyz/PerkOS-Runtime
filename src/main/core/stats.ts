@@ -57,6 +57,7 @@ export function stepOf(line: string): StatStep | undefined {
     const data = typeof entry['data'] === 'object' && entry['data'] !== null ? entry['data'] as Record<string, unknown> : {}
     const mergedAt = typeof data['mergedAt'] === 'number' ? data['mergedAt'] : typeof data['mergedAt'] === 'string' ? Date.parse(data['mergedAt']) : NaN
     const step = matched[1] as StatStepName
+    if (step === 'merge.merged' && data['via'] === 'local') return undefined
     const reviewId = entry['reviewId']
     if (step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
     return {

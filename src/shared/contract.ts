@@ -333,6 +333,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** Builder run and time captured when this head was approved. */
+  mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
   diffBase?: string
   /** What the checks that failed before the merge printed, for the builder who has to fix them. */
@@ -340,7 +342,7 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }

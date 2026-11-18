@@ -58,7 +58,18 @@ export function countNumstat(stats: string): { lines: number; binary: boolean } 
 
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
 
+export interface MergeAttempt {
+  attempt: number
+  head: string | null
+  durationMs: number
+  outcome: 'merged' | 'blocked' | 'stopped' | 'already_merged'
+  reason: string | null
+  permanent: boolean
+  retryAt: number | null
+}
+
 export interface MergeOptions {
+  attemptFinished?: (result: MergeAttempt) => void
   checkTurn?: CheckTurn
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
   runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
@@ -121,17 +132,40 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
   for (let attempt = 1; ; attempt++) {
+    let startedAt = performance.now()
+    let head = acceptedHead ?? task.approvedHead ?? null
+    const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
+      options.attemptFinished?.({
+        attempt, head, durationMs: Math.round(performance.now() - startedAt), outcome, reason,
+        permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE,
+        retryAt: retryMs === undefined ? null : Date.now() + retryMs,
+      })
+    }
+    let notice: string
     try {
-      const run = () => mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, untouchedRetried, compared)
-      return await (options.runAttempt ? options.runAttempt(run) : run())
+      const run = () => {
+        startedAt = performance.now()
+        return mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options, untouchedRetried, compared, observed => { head = observed })
+      }
+      notice = await (options.runAttempt ? options.runAttempt(run) : run())
     } catch (error) {
-      if (signal?.aborted) return 'Merge stopped by the person.'
+      if (signal?.aborted) {
+        finished('stopped', 'Merge stopped by the person.')
+        return 'Merge stopped by the person.'
+      }
       const reason = error instanceof Error ? error.message : String(error)
       if (error instanceof UntouchedMergeFailures) {
-        if (!stillApproved()) return 'Waiting for you: task or project changed during checks'
-        if (untouchedRetried || attempt >= limit) return reason
+        if (!stillApproved()) {
+          finished('blocked', 'task or project changed during checks')
+          return 'Waiting for you: task or project changed during checks'
+        }
+        if (untouchedRetried || attempt >= limit) {
+          finished('blocked', reason)
+          return reason
+        }
         untouchedRetried = true
         checksTried = true
+        finished('blocked', reason, 10 * 60_000)
         options.waitingToRetry?.(`${reason}. Retrying in 10 minutes.`)
         options.retried?.(reason, attempt)
         await pause(10 * 60_000)
@@ -141,17 +175,23 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       }
       const passing = PASSING.find(each => each.match.test(reason))
       if (passing === undefined || attempt >= limit || (passing.once === true && checksTried)) {
+        finished('blocked', reason)
         return reason.startsWith('Needs a manual merge on GitHub:') || reason === CATCH_UP_NOTICE ? reason : `Waiting for you: ${reason}`
       }
       if (passing.once === true) checksTried = true
+      finished('blocked', reason, passing.pauseMs)
       options.retried?.(reason, attempt)
       if (passing.pauseMs > 0) await pause(passing.pauseMs)
+      if (signal?.aborted) return 'Merge stopped by the person.'
+      continue
     }
+    finished(notice === 'Already merged' ? 'already_merged' : 'merged', null)
+    return notice
   }
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>): Promise<string> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, observedHead: (head: string) => void): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -181,6 +221,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const repo = task.pushRepo!
     const pr = JSON.parse(await github(['api', `repos/${repo}/pulls/${task.pr!.split('/').pop()}`]))
     if (pr.number !== Number(task.pr!.split('/').pop()) || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    observedHead(pr.head.sha)
     if (pr.state === 'closed' && pr.merged === true) return 'Already merged'
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')

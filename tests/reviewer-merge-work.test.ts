@@ -66,7 +66,8 @@ it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['q
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
   ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
-  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree, reviewAttempt: 'review' })
+  const attempt = { attemptId: `${task.id}:2`, runId: 'approved-run', runNumber: 2, agentId: author.id }
+  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch: 'task', pushRepo: 'a/b', pr: pr.url, reviewTree: tree, reviewAttempt: 'review', attempt })
   const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
   ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
   let release!: () => void
@@ -112,7 +113,16 @@ it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['q
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Merge stopped by the person.')
       expect(merged).toBe(false)
     }
-    if (change === 'none') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    if (change === 'none') {
+      expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+      const identity = { taskId: task.id, attemptId: attempt.attemptId, runId: attempt.runId, agentId: author.id, reviewId: record.id, pr: pr.url }
+      expect(journal).toHaveBeenCalledWith('info', 'merge.attempt_finished', expect.objectContaining({
+        ...identity, data: expect.objectContaining({ attempt: 1, outcome: 'merged', durationMs: expect.any(Number) }),
+      }))
+      expect(journal).toHaveBeenCalledWith('info', 'merge.merged', expect.objectContaining({
+        ...identity, data: { via: 'reviewer', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) },
+      }))
+    }
   } finally { release(); await busy; checkLine.setting = 'auto' }
 }, 90_000)
 
@@ -191,6 +201,11 @@ it('catches up a conflicting reviewer-approved pull request by itself and merges
   expect(puts[0]).toContain(`sha=${pushed}`)
   expect(caught(journal, 'merge.caught_up')).toHaveLength(1)
   expect(caught(journal, 'merge.caught_up')[0]![2]).toMatchObject({ taskId: task.id, data: { from: head, to: pushed, main: fixture.mainSha() } })
+  expect(caught(journal, 'merge.attempt_finished').map(call => call[2])).toEqual([
+    expect.objectContaining({ data: expect.objectContaining({ attempt: 1, head, outcome: 'blocked', permanent: false }) }),
+    expect.objectContaining({ data: expect.objectContaining({ attempt: 2, head: pushed, outcome: 'merged' }) }),
+  ])
+  expect(caught(journal, 'merge.merged')[0]?.[2]).toMatchObject({ data: { via: 'reviewer', attempts: 2 } })
   // The merge checks ran once, on the new tree, and no second review was asked for.
   expect(fixture.runs()).toBe(1)
   expect(work.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id)).toHaveLength(1)
