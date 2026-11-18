@@ -164,6 +164,8 @@ const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
   'send back': 'Sparky sends it back to its builder.',
 }
 
+const PERSON_FALLBACK = 'Needs you: review it yourself or send it back.'
+
 /** What the person does for each cause only they can settle. A test fails when a cause in the table has none. */
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'both reviewers ran out of time': 'Review it yourself or split the change.',
@@ -202,9 +204,10 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   sparky = canRepairTask(sparky, repair)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
+  const personAction = PERSON_ACTIONS[exit.reason] ?? PERSON_FALLBACK
   const locations = commitSecretDetails(notice)
   if (locations !== undefined) {
-    const next = exit.kind === 'person' ? PERSON_ACTIONS[exit.reason] : sparky ? NEXT['send back'] : 'Needs you: review it yourself or send it back.'
+    const next = exit.kind === 'person' ? personAction : sparky ? NEXT['send back'] : PERSON_FALLBACK
     return `The commit secret check refused changes at ${locations.split('\n').join(', ')}. ${next}`
   }
   if (exit.kind === 'person') {
@@ -213,16 +216,16 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
     if (exit.reason === 'the reviewer asks you to decide' || exit.reason === 'the reviewer asks you to look' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') {
       // A reviewer's question keeps its own question mark.
       const words = sentenceCase(notice)
-      return `${words}${/[?!…]$/.test(words) ? '' : '.'} ${PERSON_ACTIONS[exit.reason]}`
+      return `${words}${/[?!…]$/.test(words) ? '' : '.'} ${personAction}`
     }
     const cause = exit.reason === 'unknown' ? sentenceCase(notice.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '')) : sentenceCase(exit.reason)
-    return `${cause}. ${PERSON_ACTIONS[exit.reason] ?? 'Needs you: review it yourself or send it back.'}`
+    return `${cause}. ${personAction}`
   }
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
   if (exit.reason === 'the pull request has conflicts') return sparky
     ? 'Its pull request conflicts with main. Sparky brings the latest main next.'
     : notice.startsWith('Needs a manual merge on GitHub:') ? notice : `Needs a manual merge on GitHub: ${exit.reason}`
   const cause = checks === undefined ? sentenceCase(exit.reason) : `Checks failed before the merge: ${checks}`
-  return `${cause}. ${sparky ? NEXT[exit.kind] : 'Needs you: review it yourself or send it back.'}`
+  return `${cause}. ${sparky ? NEXT[exit.kind] : PERSON_FALLBACK}`
 }
 
