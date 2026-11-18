@@ -97,7 +97,7 @@ it('finishes an interrupted run without accessing disposed services or starting 
   }
 })
 
-it.each(['fits', 'shrinks', 'splits early', 'splits after retry', 'hands off a part'] as const)('checks change size before review when the builder %s', async outcome => {
+it.each(['finished', 'empty', 'second empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)
   const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -114,53 +114,52 @@ it.each(['fits', 'shrinks', 'splits early', 'splits after retry', 'hands off a p
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
-    const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(proposal)
+    vi.spyOn(ctx.work, 'consult').mockResolvedValue(proposal)
+    const split = vi.spyOn(ctx.coordinator, 'splitOversized').mockResolvedValue(undefined)
     const { task } = setup(ctx)
     const item = task('Whole change')
     ctx.projects.setFolder(item.projectId, repo)
     ctx.projects.setReview(item.projectId, 'person')
-    ctx.projects.setMergePolicy(item.projectId, [], 600, 1_000)
+    ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
     const prompts: string[] = []
-    let cleanBeforeSplit = false
-    const early = outcome === 'splits early' || outcome === 'hands off a part'
+    const check = vi.spyOn(ctx.work as any, 'check').mockResolvedValue([])
+    if (outcome === 'measurement fails') vi.spyOn(ctx.work as any, 'measureChange').mockRejectedValue(new Error('git failed'))
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      const folder = request.workspace!.folder
-      if (early && prompts.length === 1) {
+      if (((outcome === 'empty' || outcome === 'second empty') && prompts.length === 1) || outcome === 'second empty') {
         yield proposal
         return
       }
-      if (early && prompts.length === 2) {
-        cleanBeforeSplit = git(folder, 'status', '--porcelain') === ''
-      }
-      const small = outcome === 'fits' || outcome === 'splits early' || (outcome === 'shrinks' && prompts.length === 2) || (outcome === 'splits after retry' && prompts.length === 3)
-      writeFileSync(join(folder, 'first.ts'), small ? 'export const first = 1\n' : `export const first = '${'a'.repeat(1_300)}'\n`)
-      yield 'Finished'
+      writeFileSync(join(request.workspace!.folder, 'first.ts'), Array.from({ length: 1_200 }, (_, i) => `export const line${i} = 1\n`).join(''))
+      yield outcome === 'changed proposal' ? proposal : 'Finished'
     }
     ctx.work.start(item.id)
     await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().every(run => run.taskId !== item.id))
     const ready = ctx.projects.task(item.id)!
-    const split = early || outcome === 'splits after retry'
-    expect(ctx.projects.board(item.projectId)).toHaveLength(split ? 2 : 1)
     expect(ready.failures).toBeUndefined()
-    expect(prompts).toHaveLength(outcome === 'fits' ? 1 : outcome === 'splits after retry' || outcome === 'hands off a part' ? 3 : 2)
-    if (outcome === 'shrinks' || outcome === 'splits after retry') {
-      expect(prompts[1]).toMatch(/The diff has \d+ characters and 1 changed line\. Automatic merge character limit: 1000/)
-      expect(prompts[1]).toContain('Make the change smaller or propose parts.')
-    }
-    if (outcome === 'splits after retry') expect(consult).toHaveBeenCalledOnce()
-    else expect(consult).not.toHaveBeenCalled()
-    const events = (await ctx.log.query({ eventPrefix: 'repair.' })).entries.filter(entry => entry.taskId === item.id)
-    if (early) expect(cleanBeforeSplit).toBe(true)
-    if (outcome === 'hands off a part') {
-      expect(ready.reviewNotice).toMatch(/change size before review.*\d+ characters.*Automatic merge character limit: 1000/)
-      expect(events.map(entry => entry.event)).toEqual(expect.arrayContaining(['repair.size_split', 'repair.asked']))
-      expect(events.some(entry => entry.event === 'repair.size_fitted')).toBe(false)
-      expect((await ctx.work.approve(item.id, false, { kind: 'person', device: 'window' })).status).toBe('Done')
+    const events = (await ctx.log.query({ eventPrefix: 'size.' })).entries.filter(entry => entry.taskId === item.id)
+    if (outcome === 'second empty') {
+      expect(ready.reviewNotice).toContain('Waiting for you: change size before review')
+      expect(ready.sizeRepair).toBe('handed')
+      expect(check).toHaveBeenCalledTimes(1)
+      expect((await ctx.log.query({ eventPrefix: 'repair.asked' })).entries.filter(entry => entry.taskId === item.id)).toHaveLength(1)
     } else {
       expect(ready.reviewNotice).toBeUndefined()
-      expect(events.some(entry => entry.event === 'repair.size_fitted')).toBe(outcome !== 'fits')
+      expect(check).toHaveBeenCalledOnce()
+      if (outcome === 'measurement fails') expect(ready.changeSize).toBeUndefined()
+      else {
+        expect(ready.changeSize).toMatchObject({ lines: 1_200, files: 1 })
+        expect(events.filter(entry => entry.event === 'size.measured')).toHaveLength(1)
+        expect(events.find(entry => entry.event === 'size.measured')?.data).toMatchObject({ over: true, maxLines: 1_000 })
+      }
     }
+    if (outcome === 'empty' || outcome === 'second empty') {
+      expect(events.filter(entry => entry.event === 'size.declined')).toHaveLength(1)
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain('Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.')
+      if (outcome === 'empty') expect(ready.sizeRepair).toBe('retried')
+    }
+    expect(split).toHaveBeenCalledTimes(outcome === 'finished' || outcome === 'measurement fails' ? 0 : 1)
   } finally {
     await ctx.fiber.dispose()
   }
@@ -349,7 +348,7 @@ it('gives a builder the largest reachable reviewer budget', async () => {
       yield 'Finished'
     }
     ctx.work.start(item.id)
-    await until(() => prompt?.includes('Largest reachable reviewer budget: 65536 characters.') === true)
+    await until(() => prompt?.includes('The largest reviewer reads 65,536 characters.') === true)
   } finally {
     await ctx.fiber.dispose()
   }
@@ -371,11 +370,23 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     const original = workContext(folder)
     const size = (parts: ReturnType<typeof workContext>) => parts.find(part => part.name === 'Change size limits')
     expect(size(original)).toMatchObject({ required: true, text: expect.stringContaining(
-      'Automatic merge character limit: 60000. Automatic merge changed-line limit: 600.',
+      'This project merges a change by itself only up to 600 changed lines (lines added plus removed, tests included) and 60,000 characters of diff.',
     ) })
     const configured = workContext({ ...folder, project: { ...folder.project, mergeMaxDiff: 9_000, mergeMaxLines: 222 }, reviewBudget: 8_000 })
-    expect(size(configured)?.text).toContain('Automatic merge character limit: 9000. Automatic merge changed-line limit: 222. Largest reachable reviewer budget: 8000 characters.')
+    expect(size(configured)?.text).toContain('This project merges a change by itself only up to 222 changed lines (lines added plus removed, tests included) and 9,000 characters of diff. The largest reviewer reads 8,000 characters.')
     expect(size(configured)?.text).toContain('Before you change any file')
+    for (const task of [{ ...folder.task, sizeRepair: 'retried' as const }, { ...folder.task, splitFrom: { id: 'parent', name: 'Whole', prompt: 'Whole task' } }]) {
+      const text = size(workContext({ ...folder, task, canSplit: false }))!.text
+      expect(text).toContain('Plan the change to stay inside these limits.')
+      expect(text).toContain('If the finished change still comes out larger, hand it in as it is')
+      expect(text).not.toContain('Before you change any file')
+      expect(text).not.toContain('If you find that out while working')
+      expect(text).not.toContain('To propose a split')
+    }
+    expect(size(workContext({ ...folder, project: { ...folder.project, mergeMaxLines: 0 } }))).toBeUndefined()
+    expect(size(configured)?.text).toContain('If you find that out while working')
+    expect(size(configured)?.text).toContain('Never leave out tests or required work to fit')
+
     const focused = workContext({ ...folder, checkLabels: ['Typecheck', 'Tests'] })
     const instructions = focused.at(-1)!.text
     expect(instructions).toContain('run the typecheck and only the test files for what you changed (tests for the files you edited and for the files that use them)')

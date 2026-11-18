@@ -129,6 +129,10 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
   const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
   if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
+  const size = fields['changeSize'] as Record<string, unknown> | undefined
+  if (size && typeof size.chars === 'number' && typeof size.lines === 'number' && typeof size.files === 'number') {
+    optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
+  }
   const sizeRepair = fields['sizeRepair']
   if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
