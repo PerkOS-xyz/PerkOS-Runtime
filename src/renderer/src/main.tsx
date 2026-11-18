@@ -14,6 +14,7 @@ import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
+import { reportLongTasks } from './long-tasks'
 import { listenToWindowErrors, reportWindowError, viewNow } from './ViewBoundary'
 import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
@@ -23,6 +24,7 @@ if (root !== null) {
   const start = windowStart()
   // Errors no view caught, and errors a boundary caught (reported once, whichever sees it first).
   listenToWindowErrors()
+  if ('perkos' in window) reportLongTasks(viewNow, report => window.perkos.diagnostics.report(report))
   createRoot(root, {
     onUncaughtError: (error, info) => reportWindowError('window.uncaught', viewNow(), error, info.componentStack),
     onCaughtError: (error, info) => reportWindowError('window.render', viewNow(), error, info.componentStack),

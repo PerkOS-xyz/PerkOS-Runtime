@@ -2,12 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { connectBridge } from '../../bridge'
 import { startCore } from '../../core/app'
 import { Checks } from '../../core/checks'
 import { fileBox } from '../../core/file-box'
 import { setHostFolder } from '../../core/git'
+import { journalPerformance, MINUTE_MS } from '../../core/perf'
 
 const handlers = vi.hoisted(() => new Map<string, (event: unknown, ...args: unknown[]) => unknown>())
 vi.mock('electron', () => ({
@@ -45,5 +47,44 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
     checks.mockRestore()
     setHostFolder(undefined)
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+it('times window calls and counts only forwarded events, per type and minute', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  const ctx = new Context()
+  const send = vi.fn()
+  const isDestroyed = vi.fn().mockReturnValue(false)
+  const window = { isDestroyed, webContents: { send } } as unknown as BrowserWindow
+  const disconnect = connectBridge(ctx, window)
+  try {
+    await expect(handlers.get('perkos:nodes.watchLoad')!(null, true)).resolves.toBe(false)
+    ctx.emit('nodes/renamed', 'é')
+    ctx.emit('nodes/renamed', '✦')
+    ctx.emit('account/waiting', false)
+    isDestroyed.mockReturnValue(true)
+    ctx.emit('nodes/renamed', 'closed')
+    expect(send).toHaveBeenCalledTimes(3)
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write).toHaveBeenCalledExactlyOnceWith('info', 'perf.counters', { data: {
+      'window.call.nodes.watchLoad': { count: 1, failures: 0, timeouts: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 },
+      'window.event.computer-name': { count: 2, bytes: 73 },
+      'window.event.account/waiting': { count: 1, bytes: 44 },
+    } })
+    isDestroyed.mockReturnValue(false)
+    ctx.emit('nodes/renamed', 'é')
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write).toHaveBeenLastCalledWith('info', 'perf.counters', { data: {
+      'window.event.computer-name': { count: 1, bytes: 36 },
+    } })
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write).toHaveBeenCalledTimes(2)
+  } finally {
+    disconnect()
+    stop()
+    vi.useRealTimers()
+    await ctx.fiber.dispose()
   }
 })
