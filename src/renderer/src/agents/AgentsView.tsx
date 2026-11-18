@@ -1,4 +1,4 @@
-import { agentModel } from '../../../shared/model'
+import { agentModel, modelEffort } from '../../../shared/model'
 import { useState } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
 import type { AgentLoad, Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
@@ -81,7 +81,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
               {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
               <ul className="overview-grid">
                 {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
-                  const model = agentModel(agent)
+                  const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
                     <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
                       <article className="agent-card" data-busy={busy} data-offline={offline} data-sparky={agent.avatar === SPARKY_AVATAR}>

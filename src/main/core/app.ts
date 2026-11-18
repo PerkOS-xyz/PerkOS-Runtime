@@ -17,6 +17,7 @@ import { setHostFolder } from './git'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
+import { loadCheckSlots } from './check-line'
 import { Connections } from './connections'
 import { Engine } from './engine'
 import { Home } from './home'
@@ -25,6 +26,7 @@ import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
 import { Projects } from './projects'
 import { Work } from './work'
+import { NodeLoadSampler, type AppLoad } from './node-load'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
 import { Terminals } from './terminals'
@@ -40,15 +42,18 @@ import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
+import { Stats } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
+import { recoverUpdate } from './update-restore'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
+  appLoad?: () => AppLoad
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -87,7 +92,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
+  loadCheckSlots(options.dataDir)
   await ctx.plugin(Oplog)
+  await recoverUpdate(ctx, options.dataDir)
   await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
@@ -99,11 +106,13 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  await ctx.plugin(NodeLoadSampler, { appLoad: options.appLoad })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   watchMilestones(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
+  await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })

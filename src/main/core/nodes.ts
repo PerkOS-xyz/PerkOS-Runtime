@@ -12,6 +12,7 @@
  * was last read from a linked computer is saved (`cache.json`), so its
  * agents and chats still show while it is unreachable.
  */
+import type { BoardSnapshot } from '../../shared/board-events'
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
@@ -36,7 +37,7 @@ declare module '@deepseek-ai/cordis' {
     'nodes/version'(computer: ComputerVersion): void
     'nodes/changed'(nodes: NodeView[]): void
     /** An event from a linked computer. */
-    'nodes/event'(nodeId: string, event: CoreEvent): void
+    'nodes/event'(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void
     /** A linked computer came back after more happened than it keeps. */
     'nodes/reset'(nodeId: string): void
     /** A link made by the PerkOS Cloud account was closed: that computer was taken out of the account, or this one signed out. */
@@ -327,6 +328,10 @@ export class Nodes extends Service {
     writeJson(join(this.folder(nodeId), 'cache.json'), cache)
   }
 
+  onlineIds(): string[] {
+    return Array.from(this.links).filter(([, link]) => link.open).map(([id]) => id)
+  }
+
   /** @returns every linked computer, with its state and its queue. */
   list(): NodeView[] {
     return this.linked().map(node => {
@@ -469,10 +474,15 @@ export class Nodes extends Service {
    * @returns what it returned.
    */
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
+    const link = this.links.get(nodeId)
+    // Load is live and never stored in the linked-computer cache.
+    if (method === 'nodes.load') {
+      if (!link?.open) throw new Error('That linked computer is offline.')
+      return link.call(method, args, asking)
+    }
     const node = this.find(nodeId)
     // No chains: a linked computer's own links and devices stay its own.
     if (method.startsWith('nodes.') || method.startsWith('remote.')) throw new Error('That cannot be done through another computer.')
-    const link = this.links.get(nodeId)
     if (link === undefined || !link.open) return this.saved(node, method, args)
     const result = await link.call(method, args, asking)
     if (method === 'bots.list' && Array.isArray(result)) this.remember(nodeId, cache => { cache.bots = result as Bot[] })
@@ -682,7 +692,7 @@ export class Nodes extends Service {
         }
         this.changed()
       },
-      event: event => this.receive(nodeId, event),
+      event: (event, snapshot) => this.receive(nodeId, event, snapshot),
       reset: () => this.ctx.emit('nodes/reset', nodeId),
       unpaired: () => {
         this.links.delete(nodeId)
@@ -745,7 +755,7 @@ export class Nodes extends Service {
     this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId: e['taskId'], at: Date.now() - Math.max(0, e['ageMs']), ...(typeof e['text'] === 'string' ? { text: e['text'].slice(0, 120) } : {}) })
   }
 
-  private receive(nodeId: string, event: CoreEvent): void {
+  private receive(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void {
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }
     if (NOT_FORWARDED.has(event.type)) return
     if (event.type === 'computer-name') {
@@ -760,10 +770,11 @@ export class Nodes extends Service {
       this.save(this.linked().map(node => node.id === nodeId ? { ...node, computer: event.computer } : node))
       this.changed()
     }
-    if (event.type === 'tasks') {
-      const merged = event.tasks.filter(task => task.status === 'Done' && task.proof?.some(proof => proof.label === 'Merged') && !this.mergedUpdates.has(task.id))
+    const board = event.type === 'tasks' ? event : snapshot
+    if (board !== undefined) {
+      const merged = board.tasks.filter(task => task.status === 'Done' && task.proof?.some(proof => proof.label === 'Merged') && !this.mergedUpdates.has(task.id))
       for (const task of merged) this.mergedUpdates.add(task.id)
-      const folder = this.ctx.get('projects')?.project(event.projectId)?.folder
+      const folder = this.ctx.get('projects')?.project(board.projectId)?.folder
       if (merged.length > 0 && folder) void this.checkUpdateFor(folder)
     }
     if (event.type === 'bots') this.remember(nodeId, cache => { cache.bots = event.bots })
@@ -774,7 +785,7 @@ export class Nodes extends Service {
         if (known !== undefined) cache.histories[event.chatId] = [...known, event.message].slice(-CACHED_MESSAGES)
       })
     }
-    this.ctx.emit('nodes/event', nodeId, event)
+    this.ctx.emit('nodes/event', nodeId, event, snapshot)
     // An agent there finished an answer: a message waiting for it can go now, once that turn has wound down there.
     if (event.type === 'turn/done' || event.type === 'turn/error') {
       if (this.outbox(nodeId).some(item => item.state === 'waiting')) setTimeout(() => void this.flush(nodeId), AFTER_TURN_MS).unref()
@@ -795,6 +806,13 @@ export class Nodes extends Service {
       // An id that is not a folder name: the generic name stands.
     }
     return { node, agent }
+  }
+
+  /** Full boards for a new client, even if their events aged out of replay. */
+  *boardSnapshots(): Iterable<{ nodeId: string; event: BoardSnapshot }> {
+    for (const [nodeId, link] of this.links) {
+      for (const event of link.boardSnapshots()) yield { nodeId, event }
+    }
   }
 
   /** Try every link again now, such as after the computer wakes from sleep. */

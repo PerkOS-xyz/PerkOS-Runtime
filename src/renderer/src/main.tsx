@@ -3,23 +3,39 @@ import '@fontsource/bricolage-grotesque/600.css'
 import '@fontsource/bricolage-grotesque/700.css'
 import '@fontsource/ibm-plex-mono/400.css'
 import '@fontsource/ibm-plex-mono/500.css'
-import './styles.css'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShotBoard } from './ShotBoard'
+import { ShotNodes } from './ShotNodes'
 import { ShotAgents } from './ShotAgents'
+import { ThemesSection } from './settings/ThemesSection'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
 import { RemoteGate } from './remote/RemoteGate'
+import { CrashBoundary, ReloadedNotice, ReloadPage, windowStart } from './CrashBoundary'
 
 const root = document.getElementById('root')
 if (root !== null) {
   const shot = new URLSearchParams(location.search).get('shot')
+  const start = windowStart()
   createRoot(root).render(
     <StrictMode>
       <QuitConfirm />
-      {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-      {shot === 'board' ? <ShotBoard /> : shot === 'agents' ? <ShotAgents /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+      {start === 'crashed'
+        // The window went more than three times in a minute: it waits for the person instead of going round again.
+        ? <ReloadPage text="The window stopped several times in a minute, so it was not reloaded again by itself." />
+        : (
+          <CrashBoundary>
+            {start === 'reloaded' && <ReloadedNotice />}
+            {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
+            {shot === 'board' ? <ShotBoard /> : shot === 'nodes' ? <ShotNodes /> : shot === 'agents' ? <ShotAgents /> : shot === 'themes' ? (
+              <main className="stage settings" data-shot-ready>
+                <header className="stage-head"><h1>Settings</h1></header>
+                <div className="settings-body"><ThemesSection /></div>
+              </main>
+            ) : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+          </CrashBoundary>
+        )}
     </StrictMode>,
   )
 }

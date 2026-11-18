@@ -27,6 +27,7 @@ export interface ChatInput {
   system: string
   prompt: string
   model: string
+  effort?: string
   cwd: string
 }
 
@@ -510,18 +511,19 @@ export const CLAUDE_CODE: Vendor = {
       defaultModel: 'sonnet',
     }
   },
-  chat: ({ system, prompt, model }) => ({
+  chat: ({ system, prompt, model, effort }) => ({
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       // A chat partner, not a coding agent: no tools, no MCP servers, no saved session.
       '--tools', '', '--strict-mcp-config', '--no-session-persistence',
       `--system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
+      ...(effort ? ['--effort', effort] : []),
     ],
     stdin: prompt,
   }),
   // Claude Code as the coding agent it is, in the folder: its own system prompt with the agent's added.
-  agent: ({ system, prompt, model, access, approvals, allow }) => ({
+  agent: ({ system, prompt, model, access, approvals, allow, effort }) => ({
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--strict-mcp-config', '--no-session-persistence',
@@ -529,6 +531,7 @@ export const CLAUDE_CODE: Vendor = {
       '--setting-sources', '',
       `--append-system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
+      ...(effort ? ['--effort', effort] : []),
       ...claudePermissionArgs(access, approvals, allow),
     ],
     stdin: prompt,
@@ -572,9 +575,11 @@ async function codexModelCatalog(binary: string, env?: NodeJS.ProcessEnv): Promi
       if (visibility !== 'list' || slug === undefined || displayName === undefined
         || typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0
         || typeof priority !== 'number' || !Number.isSafeInteger(priority)) return []
-      listed.push({ slug, displayName, contextWindow, priority })
+      const supported = field(model, 'supported_reasoning_levels')
+      const effortLevels = Array.isArray(supported) ? supported.map(each => typeof each === 'string' ? each : field(each, 'effort')).filter((each): each is string => typeof each === 'string') : []
+      listed.push({ slug, displayName, contextWindow, priority, ...(effortLevels.length ? { effortLevels } : {}) })
     }
-    return listed.sort((a, b) => a.priority - b.priority).map(({ slug, displayName, contextWindow }) => ({ slug, displayName, contextWindow }))
+    return listed.sort((a, b) => a.priority - b.priority).map(({ priority: _, ...model }) => model)
   } catch {
     return []
   }
@@ -620,13 +625,14 @@ export const CODEX: Vendor = {
       ...(modelCatalog.length === 0 ? {} : { modelCatalog }),
     }
   },
-  chat: ({ system, prompt, model, cwd }) => ({
+  chat: ({ system, prompt, model, cwd, effort }) => ({
     args: [
       'exec', '--json', '--skip-git-repo-check', '--ephemeral',
       '--ignore-user-config', '--ignore-rules',
       ...CODEX_FEATURE_FLAGS,
       '--sandbox', 'read-only', '-C', cwd,
       ...(model === '' ? [] : ['-m', model]),
+      ...(effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
       '-',
     ],
     // Codex has no system prompt flag, so the agent's instructions lead the prompt.
@@ -635,7 +641,7 @@ export const CODEX: Vendor = {
   // Non-Full runs use workspace-write with network access and no escalation.
   // Exclude the default system temp grants; the host supplies a per-turn temp folder inside cwd.
   // This governs agent tools; the CLI still keeps its own state in CODEX_HOME.
-  agent: ({ system, prompt, model, cwd, access }) => ({
+  agent: ({ system, prompt, model, cwd, access, effort }) => ({
     args: [
       'exec', '--json', '--skip-git-repo-check', '--ephemeral',
       '--ignore-user-config', '--ignore-rules',
@@ -648,6 +654,7 @@ export const CODEX: Vendor = {
           '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
           '-c', 'approval_policy="never"']),
       ...(model === '' ? [] : ['-m', model]),
+      ...(effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
       '-',
     ],
     stdin: `${system}\n\n${prompt}`,
@@ -775,7 +782,7 @@ function withIdentity(read: Vendor['read']): Vendor['read'] {
   return (line, state) => {
     const model = reportedModel(line)
     const identity: RuntimeChunk[] = model !== undefined && model !== state.model
-      ? [{ type: 'identity', identity: { model } }] : []
+      ? [{ type: 'identity', identity: { model, modelSource: 'reported' } }] : []
     if (model !== undefined) state.model = model
     return [...identity, ...read(line, state)]
   }

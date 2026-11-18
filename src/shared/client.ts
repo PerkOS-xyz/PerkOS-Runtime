@@ -20,6 +20,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         console.info('[notice] Sending test notice')
         return call('notices.test')
       },
+      prefs: () => call('notices.prefs'),
+      setPrefs: patch => call('notices.setPrefs', patch),
     },
     bots: {
       list: () => call('bots.list'),
@@ -104,6 +106,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       list: projectId => call('tasks.list', projectId),
+      snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: id => call('tasks.remove', id),
@@ -123,6 +126,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     checks: {
       list: () => call('checks.list'),
+      slots: () => call('checks.slots'),
+      setSlots: setting => call('checks.setSlots', setting),
     },
     home: {
       summary: () => call('home.summary'),
@@ -160,8 +165,12 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     usage: {
       report: () => call('usage.report'),
     },
+    stats: {
+      get: range => call('stats.get', range),
+    },
     health: {
       report: () => call('health.report'),
+      saveReport: () => call('health.saveReport'),
     },
     remote: {
       status: () => call('remote.status'),
@@ -192,7 +201,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderLimit: () => call('nodes.builderLimit'),
+      setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
+      load: () => call('nodes.load'),
+      watchLoad: open => call('nodes.watchLoad', open),
       link: (address, code) => call('nodes.link', address, code),
       unlink: nodeId => call('nodes.unlink', nodeId),
       call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
@@ -202,6 +215,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),
+      openTask: (taskId, cols, rows) => call('terminal.openTask', taskId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),
       resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
       close: terminalId => call('terminal.close', terminalId),

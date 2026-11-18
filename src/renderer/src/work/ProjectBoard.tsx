@@ -1,6 +1,8 @@
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
 import type { RunAssignment } from '../../../shared/work-assignments'
+import { doneToday, took } from '../../../shared/board-stats'
+import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState } from './CompactTask'
 import { identityLabel } from '../../../shared/model'
@@ -19,7 +21,7 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState } from '../../../shared/merges'
+import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useRef, useState } from 'react'
@@ -69,8 +71,12 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
+  /** A clicked system notice: one task opens its dialog, several are marked on the board. */
+  open?: { taskIds: string[]; version: number }
+  /** Told once the board acted on the request, so it is not acted on again. */
+  onOpened?: (version: number) => void
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
@@ -183,9 +189,11 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
       if (event.type === 'coordination' && event.projectId === project.id) setCoordination({ ...(event.lead === undefined ? {} : { lead: event.lead }), messages: event.messages })
     })
   }, [project.id])
+  const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   const askedTasks = new Set(questions.map(question => question.taskId))
-  const cardProject = { review: project.review, selfRepair: project.selfRepair, merger: project.merger }
+  const cardProject = { id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
+  const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
   // What the lead decided lately, said once on the board for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
   const sparky = sparkyOf(agents)
@@ -215,6 +223,20 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
   }, [work.length, readGit])
   const [selected, setSelected] = useState<string>()
   useEffect(() => { setSelected(undefined); setDialog(undefined) }, [project.id])
+  // A clicked notice, once, when its tasks are on the board.
+  const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
+  const opened = useRef(0)
+  useEffect(() => {
+    if (open === undefined || opened.current === open.version) return
+    const own = tasks.filter(task => task.projectId === project.id)
+    const found = open.taskIds.flatMap(id => own.find(task => task.id === id) ?? [])
+    if (open.taskIds.length === 1 ? found.length === 0 : own.length === 0) return
+    opened.current = open.version
+    onOpened?.(open.version)
+    setSelected(undefined)
+    if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
+    else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
+  }, [open, tasks, project.id, onOpened])
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
@@ -230,6 +252,22 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
     && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
+  const attention = needsYou(project, tasks, questions)
+  const attentionTasks = new Set(attention.map(item => item.taskId))
+  const oldest = attention[0]
+  const holding = holdNotice === undefined ? 0 : tasks.filter(task => task.status === 'Backlog').length
+  const finishedToday = doneToday(visible)
+  const openOldest = (): void => {
+    if (oldest === undefined) return
+    const task = tasks.find(item => item.id === oldest.taskId)
+    if (task !== undefined) {
+      setSelected(undefined)
+      setDialog({ task })
+    } else if (oldest.questionId !== undefined) {
+      setDialog(undefined)
+      setOpenQuestion({ projectId: project.id, id: oldest.questionId })
+    }
+  }
   const setAutoRun = (value: boolean): void => {
     setError(undefined)
     window.perkos.projects.setAutoRun(project.id, value).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
@@ -261,13 +299,14 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
   const shortcut = mac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M'
   const controls: Record<ProjectHeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
-    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}</span>,
+    progress: <span className="board-progress"><select aria-label="Cycle" value={shown} onChange={event => { setSelected(event.target.value === current ? undefined : event.target.value); setDialog(undefined) }}>{(project.cycles ?? [{ id: current, number: 1, startedAt: 0 }]).map(c => <option key={c.id} value={c.id}>Cycle {c.number}{c.closedAt === undefined ? '' : ` · closed ${new Date(c.closedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} · ${cycleTasks(project, tasks, c.id).filter(t => t.status === 'Done').length} done`}</option>)}</select> {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}{finishedToday > 0 && <span className="done-today">+{finishedToday} today</span>}</span>,
+    needsYou: oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })
       try { localStorage.setItem(`perkos.projectBoard.compact.${project.id}`, String(!compact)) } catch { /* Optional persistence. */ }
     }}>{compact ? 'Full' : 'Compact'}</button></>,
     plan: <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => setPlanning(true)}><Sparkles aria-hidden="true" />Plan with Sparky</button>,
-    autoRun: <button type="button" className="ghost icon-label auto-run" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" />Runs on its own<span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
+    autoRun: <button type="button" className="ghost icon-label auto-run" aria-label="Runs on its own" aria-pressed={autoRun} disabled={readOnly} onClick={toggleAutoRun} title={autoRun ? 'On. Each computer starts its ready tasks on its own: in Backlog, with what they wait for Done, one at a time per agent. Click to start them yourself instead.' : 'Off. Click to let each computer start its ready tasks on its own, one at a time per agent, once what they wait for is Done.'}><Zap aria-hidden="true" /><span className="auto-run-label">Runs on its own</span><span className="auto-run-state">{autoRun ? 'On' : 'Off'}</span></button>,
     description: <div className="source board-goal" title={project.goal}>{project.goal === '' ? 'No goal yet' : project.goal}</div>,
     chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={showChat} onClick={onToggleChat}><MessageSquare aria-hidden="true" />{showChat ? 'Hide chat' : 'Chat'}</button>,
     maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
@@ -281,12 +320,12 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
     lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
   }
   // These wrappers supply project-control-plan/settings for the responsive More menu.
-  const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
+  const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
   return (
     <main className="stage board" data-maximized={maximized || undefined}>
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
-        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'task', 'plan'] : layout.row1)}</div>
+        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : layout.row1)}</div>
         <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : layout.row2)}
           {(!maximized || panelControls.length > 0) && <div className="project-control project-control-more"><button type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>}
         </div>
@@ -319,7 +358,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
               const column = visible.filter(task => task.status === status)
               const counts = new Map<string, number>()
               if (compact) for (const task of column) {
-                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), askedTasks.has(task.id))
+                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))
                 counts.set(kind, (counts.get(kind) ?? 0) + 1)
               }
               const breakdown = ['working', 'queued', 'waiting', 'reviewing', 'merging', 'attention'].flatMap(kind => {
@@ -346,15 +385,17 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
-                  <BoardRows key={doneKey} rows={rows} initial={status === 'Done' ? 10 : 20} render={(task, index) => (
-                    <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
-                      compact={compact} readOnly={readOnly} liveWork={liveWork}
-                      run={suppliedRun(task.id)}
-                      blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)}
-                      approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
-                      approve={approve} openTask={openTask}
-                    />
-                  )} />
+                  <ul className="board-cards">
+                    {rows.map((task, index) => (
+                      <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
+                        compact={compact} readOnly={readOnly} liveWork={liveWork}
+                        run={suppliedRun(task.id)}
+                        blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)}
+                        approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
+                        approve={approve} openTask={openTask}
+                      />
+                    ))}
+                  </ul>
                   {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
@@ -370,6 +411,12 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
           {terminal && <TerminalPanel key={project.folder ?? ''} target={{ projectId: project.id }} place={project.folder ?? 'Home folder'} onClose={() => setTerminal(false)} />}
         </div>
       </div>
+      {question !== undefined && <dialog open className="modal" aria-label="Coordinator question" onKeyDown={event => {
+        if (event.key === 'Escape') setOpenQuestion(undefined)
+      }}>
+        <SparkyNotes key={question.id} projectId={project.id} sparky={sparky} questions={[question]} handled={[]} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} initiallyExpanded />
+        <button type="button" className="ghost" autoFocus onClick={() => setOpenQuestion(undefined)}>Close</button>
+      </dialog>}
       {archivedTask !== undefined && <dialog open aria-label="Past cycle task" className="modal">
         <h2>{archivedTask.code} {archivedTask.name}</h2>
         <p>Read only · {archivedTask.status}</p><p>{archivedTask.prompt}</p>
@@ -402,36 +449,6 @@ export function ProjectBoard({ project, tasks, agents, crews, work, liveWork = f
   )
 }
 
-/** Mount another batch as the end of the rendered list approaches the viewport. */
-function BoardRows({ rows, initial, render }: {
-  rows: Task[]
-  initial: number
-  render: (task: Task, index: number) => ReactNode
-}) {
-  const [limit, setLimit] = useState(initial)
-  const list = useRef<HTMLUListElement>(null)
-  const end = useRef<HTMLLIElement>(null)
-  const canObserve = typeof IntersectionObserver !== 'undefined'
-  useEffect(() => {
-    const marker = end.current
-    if (!canObserve || marker === null) return
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        observer.disconnect()
-        setLimit(current => current + initial)
-      }
-    }, { root: list.current, rootMargin: '0px 0px 180px 0px' })
-    observer.observe(marker)
-    return () => observer.disconnect()
-  }, [canObserve, initial, limit, rows.length])
-  return (
-    <ul ref={list} className="board-cards">
-      {(canObserve ? rows.slice(0, limit) : rows).map(render)}
-      {canObserve && rows.length > limit && <li ref={end} aria-hidden="true" style={{ minHeight: 1 }} />}
-    </ul>
-  )
-}
-
 function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskDialog> & { liveWork: boolean }) {
   const current = useEntry(workStore, liveWork ? props.task?.id : undefined)
   return <TaskDialog {...props} run={liveWork ? current : run} />
@@ -441,16 +458,16 @@ const CARD_TASK_FIELDS = [
   'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
   'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
-  'pushRepo', 'worktree', 'notes',
+  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge',
 ] as const satisfies readonly (keyof Task)[]
 
 const TaskCard = memo(function TaskCard({
-  task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked,
+  task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention,
   approvalBusy, approvalError, approve, openTask,
 }: {
   task: Task
   index: number
-  project: Pick<Project, 'review' | 'selfRepair' | 'merger'>
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>
   crews: Crew[]
   compact: boolean
   readOnly: boolean
@@ -458,12 +475,14 @@ const TaskCard = memo(function TaskCard({
   run?: WorkState
   blockers?: Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>
   asked: boolean
+  attention: boolean
   approvalBusy: boolean
   approvalError?: string
   approve: (task: Task) => Promise<void>
   openTask: (task: Task) => void
 }) {
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
+  const ownerMerge = ownerMergeLine(project, task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
   const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
   // A finished card says one thing: that it was merged, where and by whom.
@@ -500,7 +519,7 @@ const TaskCard = memo(function TaskCard({
     </span>
   )
   if (compact) {
-    const state = compactTaskState(project, task, crews, run, waiting, asked)
+    const state = compactTaskState(project, task, crews, run, waiting, attention)
     const quiet = run === undefined && away === undefined
     // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
     const request = task.mergeRequest
@@ -520,6 +539,7 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
       : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
@@ -538,7 +558,7 @@ const TaskCard = memo(function TaskCard({
         onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
       >
         <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
-        {task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
+        {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
         {afterUpdate && <span className="board-card-live" role="status">Starts after the update</span>}
@@ -554,7 +574,8 @@ const TaskCard = memo(function TaskCard({
             {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
           </span>
         )}
-        {!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
@@ -562,7 +583,7 @@ const TaskCard = memo(function TaskCard({
         })}
         {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
         {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
-        <ManualMerge task={task} sparky={project.selfRepair !== false} />
+        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>

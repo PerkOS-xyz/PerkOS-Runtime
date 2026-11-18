@@ -35,7 +35,7 @@ function Chip({ chip }: { chip: NodeChip }) {
         ? <span className="rail-chip-here" aria-hidden="true" />
         : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
       <span className="rail-chip-name">{chip.short}</span>
-      <Dot state={chip.state} />
+      {chip.state !== 'waiting' && <Dot state={chip.state} />}
     </span>
   )
 }
@@ -143,17 +143,18 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
   const canAdoptFrom = localChip === undefined ? [] : adoptableNodes(project, nodes.map(node => ({ nodeId: node.id, nodeName: node.name, offline: node.state !== 'online' })))
 
   return (
-    <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
+    <li className="rail-project" data-open={open} data-waiting={project.waiting > 0} data-working={project.working}>
       <div className="rail-project-row">
         <button
           type="button"
           className="rail-project-head"
           title={`${label} · ${computerCounts(totals)}`}
           aria-label={label}
+          aria-description={project.waiting > 0 ? project.waiting + ' need you' : undefined}
           aria-current={focused ? 'page' : undefined}
           onClick={() => onBoard(project)}
         >
-          <span aria-hidden="true" />
+          <span className="rail-needs-you" aria-hidden="true">{project.waiting > 0 ? project.waiting : null}</span>
           <span className="project-mark" aria-hidden="true" />
           <FolderOpen className="rail-project-icon" aria-hidden="true" />
           <span className="rail-team-badge" aria-label={`${totals.working} working`}>{totals.working}</span>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CLAUDE_CODE, CODEX, GROK, reportedModel } from '../src/main/plugins/runtime-subscriptions/vendors'
-import { agentModel, identityLabel } from '../src/shared/model'
+import { agentModel, identityLabel, modelFamily } from '../src/shared/model'
 
 describe('runtime-reported identity', () => {
   it.each([
@@ -10,14 +10,14 @@ describe('runtime-reported identity', () => {
     [CODEX, { type: 'session_meta', payload: { model: 'gpt-5.1-codex' } }, 'gpt-5.1-codex'],
     [GROK, { type: 'assistant', message: { model: 'grok-4.7', content: [] } }, 'grok-4.7'],
   ])('reads %s output', (vendor, sample, model) => {
-    expect(vendor.read(sample, { streamed: false })).toContainEqual({ type: 'identity', identity: { model } })
+    expect(vendor.read(sample, { streamed: false })).toContainEqual({ type: 'identity', identity: { model, modelSource: 'reported' } })
   })
 
   it('does not infer a model from a thread id or ambiguous model usage', () => {
     expect(reportedModel({ type: 'thread.started', thread_id: 'abc' })).toBeUndefined()
     expect(reportedModel({ modelUsage: { sonnet: {}, haiku: {} } })).toBeUndefined()
-    expect(agentModel()).toBe('default model')
-    expect(identityLabel({ model: '', cliVersion: 'Codex 1.2.3' })).toBe('default model · Codex 1.2.3')
+    expect(agentModel()).toBe('Unknown model')
+    expect(identityLabel({ model: '', cliVersion: 'Codex 1.2.3' })).toBe('Unknown model · Codex 1.2.3')
   })
 
   it('keeps versioned model ids and CLI versions verbatim', () => {
@@ -30,4 +30,29 @@ it('retains the runtime identity on a task read from the shared log', async () =
   const { readTask } = await import('../src/main/core/board')
   expect(readTask('p', 't', { name: 'Build', observedRuntime: { model: 'gpt-5.1-codex', cliVersion: 'codex-cli 1.2.3' } })?.observedRuntime)
     .toEqual({ model: 'gpt-5.1-codex', cliVersion: 'codex-cli 1.2.3' })
+  expect(readTask('p', 't', { name: 'Build', observedRuntime: { model: 'default model', cliVersion: 'codex-cli 1.2.3' } })?.observedRuntime)
+    .toEqual({ model: '', cliVersion: 'codex-cli 1.2.3' })
+})
+
+it('groups listed model variants without changing other names', () => {
+  expect(modelFamily('grok-4.7-build')).toBe('grok-4.7')
+  expect(modelFamily('grok-4.7')).toBe('grok-4.7')
+  expect(modelFamily('grok-4.7-something-else')).toBe('grok-4.7-something-else')
+  expect(modelFamily('gpt-6.1-sol')).toBe('gpt-6.1-sol')
+})
+
+it('keeps the applied effort beside the reported model on task records', async () => {
+  const { resolveRuntimeIdentity } = await import('../src/main/core/runtime')
+  const { modelEffort } = await import('../src/shared/model')
+  const { readTask } = await import('../src/main/core/board')
+  const status = { defaultModel: 'thinking', modelCatalog: [{ slug: 'thinking', effortLevels: ['low', 'high'] }] } as import('../src/shared/contract').RuntimeStatus
+  expect(modelEffort(status, '', 'medium')).toBe('low')
+  expect(modelEffort(status, '', 'ultra')).toBe('high')
+  expect(modelEffort(status, 'plain', 'high')).toBeUndefined()
+  const selection = { model: 'thinking', status, effort: 'high' }
+  const identity = resolveRuntimeIdentity(selection, resolveRuntimeIdentity(selection), { model: 'reported-model' })
+  expect(identity).toMatchObject({ model: 'reported-model', effort: 'high' })
+  expect(readTask('p', 't', { name: 'Build', observedRuntime: identity })?.observedRuntime).toEqual(identity)
+  expect(resolveRuntimeIdentity({ model: 'plain', status, effort: 'high' })).toMatchObject({ effortUnavailable: true })
+  expect(identityLabel({ model: 'plain', effortUnavailable: true })).toContain('Effort unavailable')
 })

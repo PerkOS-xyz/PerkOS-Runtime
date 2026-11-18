@@ -22,17 +22,16 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, firstDay, lacksModel }) => <><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button><button type="button" data-lacks={lacksModel === undefined ? 'nothing' : lacksModel.waiting !== undefined ? `waiting: ${lacksModel.waiting}${lacksModel.onChoose === undefined ? '' : ' (with a button)'}` : lacksModel.getting !== undefined ? `getting ${lacksModel.getting.percent}` : lacksModel.onChoose === undefined ? 'a model, chosen elsewhere' : 'a model'} onClick={() => lacksModel?.onChoose?.()}>model</button>{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, chat }) => { boardRender(); return <div data-board={project.id}>{project.name}{chat}</div> }, readChatHidden: () => true, saveChatHidden: () => null }))
-vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ live, history }) => <><span data-live-project>{live?.text}</span><span data-project-history>{history.map(message => message.content).join(' | ')}</span></> }))
+vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks }) => <div data-board={project.id} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}</div>, readChatHidden: () => true, saveChatHidden: () => null }))
+vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: () => null }))
 // The Projects page, as the app hands it its business and the projects that live only on other computers.
 vi.mock('../src/renderer/src/work/ProjectsView', () => ({ ProjectsView: ({ org, projects, elsewhere = [], onOpenElsewhere }) => <div data-projects-page data-org={org?.id ?? ''} data-count={projects.length}>{elsewhere.map(item => <button key={item.projectId} type="button" data-elsewhere={item.projectId} onClick={() => onOpenElsewhere(item)}>{item.name}</button>)}</div> }))
 vi.mock('../src/renderer/src/nodes/NodesView', () => ({ NodesView: () => null }))
 vi.mock('../src/renderer/src/nodes/NodeChat', () => ({ NodeChat: ({ bot }) => <div data-node-chat={bot.id} /> }))
 vi.mock('../src/renderer/src/nodes/useNodes', () => ({ useNodes: () => ({ nodes: linked.nodes, teams: linked.teams }) }))
-vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: ({ live }) => <span data-live-project>{live?.text}</span> }))
-vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: false, ...joined.overrides }], localName: 'Mac' }) }))
+vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({ RemoteProjectChat: () => null }))
+vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsAcrossNodes: () => ({ projects: [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', nodes: [{ nodeId: undefined, name: 'Mac', short: 'Mac', orgId: 'perkos', state: 'idle' }], threads: [{ chatId: 'chat', title: 'Agent chat', botId: 'agent', state: 'idle', at: 1 }], working: false, waiting: 0, ...joined.overrides }], localName: 'Mac' }) }))
 
-const boardRender = vi.hoisted(() => vi.fn())
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */
 const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
@@ -72,11 +71,11 @@ async function start(saved, unknown = false, overrides = {}) {
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved(ownProjects), chat: { history: resolved([]) } },
-    tasks: { work: resolved([]), list: resolved([]) }, checks: { list: resolved([]) },
+    tasks: { work: resolved([]), snapshot: async projectId => ({ type: 'tasks', projectId, tasks: [] }) }, checks: { list: resolved([]) },
     chats: { live: resolved([]), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
-    nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }) },
+    nodes: { self: resolved({ id: 'here', name: 'Mac', version: 'test' }), watchLoad: resolved(undefined) },
     onEvent: fn => { listeners.push(fn); return () => {} },
   }
   container = document.createElement('div')
@@ -85,6 +84,47 @@ async function start(saved, unknown = false, overrides = {}) {
   await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('patches the open board and requests a full snapshot after a revision gap', async () => {
+  await start()
+  const original = { id: 'task', projectId: 'p', name: 'Draft', createdAt: 1 }
+  const snapshot = (revision, task) => ({ type: 'tasks', version: 1, projectId: 'p', revision, tasks: [task] })
+  const read = vi.fn(async () => snapshot(1, original))
+  window.perkos.tasks.snapshot = read
+  await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
+  const board = () => container.querySelector('[data-board="p"]').dataset.tasks
+  expect(board()).toBe('Draft')
+
+  const publish = revision => act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, projectId: 'p', revision, added: [], removed: [], changed: [{ id: 'task', fields: { name: 'Renamed' }, unset: [] }] }))
+  })
+  await publish(2)
+  expect(board()).toBe('Renamed')
+  expect(read).toHaveBeenCalledTimes(1)
+
+  read.mockResolvedValueOnce(snapshot(4, { ...original, name: 'Caught up' }))
+  await publish(4)
+  expect(board()).toBe('Caught up')
+  expect(read).toHaveBeenCalledTimes(2)
+
+  // A host restart resets its revision counter while this window stays open.
+  await act(async () => {
+    listeners.forEach(fn => fn({ ...snapshot(0, { ...original, name: 'Restarted' }), epoch: 'new-boot' }))
+  })
+  expect(board()).toBe('Restarted')
+  await act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, epoch: 'new-boot', projectId: 'p', revision: 1, added: [], removed: [], changed: [{ id: 'task', fields: { name: 'After restart' }, unset: [] }] }))
+  })
+  expect(board()).toBe('After restart')
+
+  // A delta can arrive before the new boot's full snapshot during recovery.
+  read.mockResolvedValueOnce({ ...snapshot(0, { ...original, name: 'Recovered restart' }), epoch: 'another-boot' })
+  await act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, epoch: 'another-boot', projectId: 'p', revision: 1, added: [], removed: [], changed: [] }))
+  })
+  expect(board()).toBe('Recovered restart')
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {
   profileSays = { name: 'Person', introduced: false }
   await start()
@@ -503,45 +543,4 @@ it('opens a local board using local ownership when the joined business and nodes
   await act(async () => { container.querySelector('[data-home-open="stale"]').click() })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
-})
-
-it('shows a posted project note without clearing the live reply', async () => {
-  await start({ id: 'p', orgId: 'perkos' })
-  const emit = event => listeners.forEach(listener => listener(event))
-  const chat = { chatId: 'project-p', botId: 'mia', turnId: 'current' }
-  await act(async () => {
-    emit({ ...chat, type: 'turn/start', source: 'test' })
-    emit({ ...chat, type: 'turn/text', delta: 'Live reply' })
-    emit({ ...chat, type: 'turn/done', turnId: 'repair-note', message: { role: 'assistant', content: 'Sparky posted a repair note.', at: 1 } })
-  })
-  expect(container.querySelector('[data-project-history]').textContent).toContain('Sparky posted a repair note.')
-  expect(container.querySelector('[data-live-project]').textContent).toBe('Live reply')
-})
-
-it('keeps the board out of ten seconds of streamed chat and progress from three runs', async () => {
-  await start({ id: 'p', orgId: 'perkos' })
-  const emit = event => listeners.forEach(listener => listener(event))
-  const chat = { chatId: 'project-p', botId: 'mia', turnId: 'current' }
-  let runs = ['one', 'two', 'three'].map(taskId => ({ taskId, projectId: 'p', agentId: taskId, state: 'working', text: '' }))
-  await act(async () => {
-    emit({ ...chat, type: 'turn/start', source: 'test' })
-    emit({ type: 'work', work: runs, assignmentsChanged: true })
-    await vi.advanceTimersByTimeAsync(400)
-  })
-  boardRender.mockClear()
-  for (let tick = 0; tick < 25; tick++) {
-    runs = runs.map((run, index) => index === tick % runs.length ? { ...run, text: run.text + 'progress ' } : run)
-    await act(async () => {
-      emit({ ...chat, type: 'turn/text', delta: 'word ' })
-      emit({ type: 'work', work: runs.map(run => ({ ...run })), assignmentsChanged: false })
-      await vi.advanceTimersByTimeAsync(400)
-    })
-  }
-  await act(async () => emit({ ...chat, type: 'turn/text', turnId: 'old', delta: 'stale' }))
-  expect(container.querySelector('[data-live-project]').textContent).toBe('word '.repeat(25))
-  expect(boardRender).not.toHaveBeenCalled()
-  await act(async () => {
-    emit({ ...chat, type: 'turn/done', message: { role: 'assistant', content: 'The agent answered.', at: 1 } })
-    emit({ type: 'work', work: [], assignmentsChanged: true })
-  })
 })

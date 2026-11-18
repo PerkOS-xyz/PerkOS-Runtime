@@ -1,5 +1,3 @@
-import { sameSnapshot } from '../snapshots'
-import { type RunAssignment, runAssignments, sameAssignments } from '../../../shared/work-assignments'
 import { computerLabel, useComputer } from '../nodes/useComputer'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contract'
@@ -13,6 +11,9 @@ const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
   'turn/approval',
   'projects',
   'tasks',
+  'tasks/delta',
+  'coordination',
+  'work',
 ])
 
 /** How long to hold refreshes, so a burst of events reads once, not every tick. */
@@ -41,15 +42,11 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
 
   const nodeIds = JSON.stringify(nodes.map(node => node.id).sort())
   const linked = useRef(new Set<string>())
-  const lastLocal = useRef<ProjectOverview[]>(local)
-  const lastRemote = useRef(remote)
   const remoteRefresh = useRef<(nodeId: string) => void>(() => {})
 
   useEffect(() => {
     const timers = new Map<string | undefined, ReturnType<typeof setTimeout>>()
     const requests = new Map<string | undefined, number>()
-    // Older linked computers send full work snapshots without the assignment flag.
-    const assignments = new Map<string | undefined, RunAssignment[]>()
     let active = true
     let requestNumber = 0
 
@@ -63,12 +60,9 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
       void response.then(list => {
         if (!active || requests.get(nodeId) !== request) return
         if (nodeId === undefined) {
-          if (sameSnapshot(lastLocal.current, list)) return
-          lastLocal.current = list
           setLocal(list)
-        } else if (linked.current.has(nodeId) && !sameSnapshot(lastRemote.current[nodeId], list)) {
-          lastRemote.current = { ...lastRemote.current, [nodeId]: list }
-          setRemote(lastRemote.current)
+        } else if (linked.current.has(nodeId)) {
+          setRemote(current => ({ ...current, [nodeId]: list }))
         }
       }, () => undefined)
     }
@@ -79,25 +73,14 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
         read(nodeId)
       }, SETTLE_MS))
     }
-    const eventChangesOverview = (event: CoreEvent, nodeId?: string): boolean => {
-      if (event.type !== 'work') return AFFECTS_OVERVIEW.has(event.type)
-      if (nodeId !== undefined && !linked.current.has(nodeId)) return false
-      if (event.assignmentsChanged !== undefined) return event.assignmentsChanged
-      const before = assignments.get(nodeId)
-      const next = runAssignments(event.work)
-      assignments.set(nodeId, next)
-      return before !== undefined && !sameAssignments(before, next)
-    }
-
     read()
     remoteRefresh.current = refresh
     const off = window.perkos.onEvent(event => {
       if (event.type === 'node/reset') {
-        assignments.delete(event.nodeId)
         refresh(event.nodeId)
       } else if (event.type === 'node/event') {
-        if (eventChangesOverview(event.event, event.nodeId) || (event.event.type === 'activity/link' && event.event.online)) refresh(event.nodeId)
-      } else if (eventChangesOverview(event)) refresh()
+        if (AFFECTS_OVERVIEW.has(event.event.type) || (event.event.type === 'activity/link' && event.event.online)) refresh(event.nodeId)
+      } else if (AFFECTS_OVERVIEW.has(event.type)) refresh()
     })
     return () => {
       active = false
@@ -113,12 +96,11 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     const previous = linked.current
     linked.current = ids
     for (const id of ids) if (!previous.has(id)) remoteRefresh.current(id)
-    const current = Object.entries(lastRemote.current)
-    const kept = current.filter(([id]) => ids.has(id))
-    if (kept.length !== current.length) {
-      lastRemote.current = Object.fromEntries(kept)
-      setRemote(lastRemote.current)
-    }
+    setRemote(current => {
+      const entries = Object.entries(current)
+      const kept = entries.filter(([id]) => ids.has(id))
+      return kept.length === entries.length ? current : Object.fromEntries(kept)
+    })
   }, [nodeIds])
 
   const projects = useMemo(() => joinProjectOverviews({
