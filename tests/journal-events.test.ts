@@ -2,7 +2,7 @@ import { resolve, sep } from 'node:path'
 import ts from 'typescript'
 import { expect, it } from 'vitest'
 
-it('uses catalogued event names throughout the main-process journal writers', () => {
+it('catalogues every main-process journal writer', () => {
   const config = ts.readConfigFile('tsconfig.node.json', ts.sys.readFile)
   const { fileNames, options } = ts.parseJsonConfigFileContent(config.config, ts.sys, '.')
   const main = resolve('src/main') + sep

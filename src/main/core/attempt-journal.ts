@@ -33,7 +33,6 @@ export function reviewJournal(record: Pick<ReviewRecord, 'id' | 'projectId' | 't
   }
 }
 
-/** Use the board when the writer has no attempt snapshot. */
 export function logTaskFields(ctx: Context, fields: LogFields): LogFields {
   if (!fields.taskId || fields.attemptId !== undefined) return fields
   const projects = ctx.get('projects')

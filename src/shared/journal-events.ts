@@ -3,7 +3,7 @@ const repeatFields = ['count', 'firstAt', 'lastAt'] as const
 const reviewFields = ['verdict', 'reason'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
-/** Optional data fields by event. The envelope in logs.ts supplies IDs, actor and message. */
+/** Event data fields. IDs and actors use the log envelope. */
 export const journalEvents = {
   'account.key_lost': [],
   'account.session_ended': [],
@@ -42,8 +42,11 @@ export const journalEvents = {
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
   'merge.blocked': ['reason'],
   'merge.blocked.repeated': repeatFields,
+  'merge.caught_up': ['from', 'to', 'main'],
   'merge.checks_failed': ['ownFailedFiles', 'untouchedFailedFiles', 'output'],
   'merge.checks_without': ['key', 'base', 'checks'],
+  'merge.conflicts_to_builder': ['files', 'round'],
+  'merge.conflicts_to_builder_failed': [],
   'merge.dismissed': ['reason'],
   'merge.merged': ['reason'],
   'merge.merging': ['reason'],
@@ -133,7 +136,7 @@ export const journalEvents = {
   'update.start': ['target'],
   'update.step_failed': ['step', 'reason'],
   'update.turn': ['target', 'pendingMs', 'pausedCodes'],
-  'voice.step': ['step'], // Also accepts the details sanitized by voiceNote.
+  'voice.step': ['step'],
   'watchdog.failed': ['message', 'version', 'commit'],
   'watchdog.gave_up': ['kind', 'at', 'silentMs', 'version', 'commit'],
   'watchdog.restarted': ['kind', 'at', 'silentMs', 'version', 'commit'],
