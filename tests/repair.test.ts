@@ -14,6 +14,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
 import { Work } from '../src/main/core/work'
+import * as git from '../src/main/core/git'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
@@ -154,6 +155,16 @@ it('asks another reviewer after an invalid verdict, putting the last one last', 
   await ctx.repair.pass()
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe(other.name)
   expect(ctx.projects.task(task.id)?.repair?.avoid).toBe(`${ctx.nodes.self().id}:${first.id}`)
+})
+
+it('asks for a local reviewer after a review storage notice', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const notice = 'diff is larger than 64 KB.'
+  const review = vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(review).toHaveBeenCalledWith(task.id, expect.objectContaining({ localReviewNotice: notice }))
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
 })
 
 it('sends a task with conflicts back to its builder with the rebase note', async () => {
@@ -365,6 +376,8 @@ it.each([
     return { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Change', state }
   })
   const ctx = await machine(view); const { project, task } = board(ctx)
+  // The temporary worktree in this fixture is a plain folder.
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
   ctx.projects.record(task.id, { pr: 'https://github.com/a/b/pull/1', worktree: machines.at(-1)!.dir, dispatchState: 'awaiting_merge' })
   const review = vi.spyOn(ctx.work, 'repairReview')
   const sendBack = vi.spyOn(ctx.work, 'sendBack')

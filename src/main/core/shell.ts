@@ -26,15 +26,28 @@ const KEEP_LINES = 50
  * goes without the variables that hold a secret (see `agentEnvironment`).
  * @param options.signal - stops the command; the promise rejects with its reason.
  * @param options.timeoutMs - stops the command after this long; it resolves with `timedOut`.
+ * @param options.onLine - hears every line it prints, stdout and stderr each in order, also the ones `output` no
+ * longer keeps. A line longer than `output` keeps is heard by its start.
  * @returns how it ended and what it printed last.
  */
-export async function runShell(options: { command: string; cwd: string; env?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number }): Promise<ShellResult> {
-  const { command, cwd, env = {}, signal, timeoutMs } = options
+export async function runShell(options: { command: string; cwd: string; env?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; onLine?: (line: string) => void }): Promise<ShellResult> {
+  const { command, cwd, env = {}, signal, timeoutMs, onLine } = options
   signal?.throwIfAborted()
   let output = ''
   const append = (chunk: string): void => {
     // Bound memory even when a command prints a very long line.
     output = (output + chunk).slice(-KEEP_CHARS).split('\n').slice(-KEEP_LINES).join('\n')
+  }
+  const pending = { stdout: '', stderr: '' }
+  const hear = (stream: keyof typeof pending) => (chunk: string): void => {
+    append(chunk)
+    if (onLine === undefined) return
+    const lines = (pending[stream] + chunk).split('\n')
+    pending[stream] = lines.pop()!.slice(0, KEEP_CHARS)
+    for (const line of lines) onLine(line)
+  }
+  const flush = (): void => {
+    for (const stream of ['stdout', 'stderr'] as const) if (pending[stream] !== '') onLine?.(pending[stream])
   }
   // What the caller adds is its own to give; the app's environment goes without its secrets.
   const isolated = agentEnvironment()
@@ -49,8 +62,8 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
         stdio: ['ignore', 'pipe', 'pipe'],
       })
       let timedOut = false
-      child.stdout.setEncoding('utf8').on('data', append)
-      child.stderr.setEncoding('utf8').on('data', append)
+      child.stdout.setEncoding('utf8').on('data', hear('stdout'))
+      child.stderr.setEncoding('utf8').on('data', hear('stderr'))
       const kill = (): void => {
         if (child.pid === undefined) return
         try {
@@ -73,8 +86,9 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
       child.once('close', (code, exitSignal) => {
         if (timer !== undefined) clearTimeout(timer)
         signal?.removeEventListener('abort', kill)
-        if (signal?.aborted === true) reject(signal.reason)
-        else resolve({ code, signal: exitSignal, output, timedOut })
+        if (signal?.aborted === true) return reject(signal.reason)
+        flush()
+        resolve({ code, signal: exitSignal, output, timedOut })
       })
       if (signal?.aborted === true) kill()
     })

@@ -23,6 +23,7 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './roster'
+import { UPDATE_RESTORED } from './update-restore'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -119,10 +120,12 @@ export class Health extends Service {
   private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
+  private readonly restored?: LogEntry
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
     try { this.remember() } catch { /* Watching must never interrupt work. */ }
+    this.restored = ctx.get('log')?.query({ eventPrefix: UPDATE_RESTORED, level: 'warn' }).at(-1)
     ctx.on('log/entry', entry => { try { this.note(entry) } catch { /* Watching must never interrupt work. */ } })
     const every = config.everyMs ?? 5 * 60_000
     if (every > 0) {
@@ -232,7 +235,12 @@ export class Health extends Service {
       }
     }
     // What still happens first, then the latest: the view shows what needs the person at the top.
-    return { computers, problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30), day: this.day(now) }
+    return {
+      computers,
+      problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
+      day: this.day(now),
+      ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
+    }
   }
 
   /**
