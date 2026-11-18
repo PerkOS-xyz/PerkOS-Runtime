@@ -1,4 +1,5 @@
 import { watchMilestones } from '../milestones'
+import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
  * Builds the core: one Cordis context with the core services, then the
  * built-in plugins in a fixed order. Person-installed plugins and settings
@@ -57,15 +58,18 @@ export interface CoreOptions {
   openUrl?: (url: string) => void
   /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */
   knowledgeDir?: string
+  remote: Omit<RemoteOptions, 'dataDir'>
 }
 
 /**
  * Start the core.
  * @param options - where data lives and how keys are encrypted.
- * @returns the root context. Dispose `ctx.fiber` to shut down.
+ * @returns the root context and its remote server.
  */
-export async function startCore(options: CoreOptions): Promise<Context> {
+export async function startCore(options: CoreOptions): Promise<{ ctx: Context; remote: RemoteAccess }> {
   const ctx = new Context()
+  // Capture link replay and milestone changes even while the services are starting.
+  const remote = new RemoteAccess(ctx, { ...options.remote, dataDir: options.dataDir })
   await ctx.plugin(Log, { dataDir: options.dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
@@ -118,5 +122,5 @@ export async function startCore(options: CoreOptions): Promise<Context> {
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
-  return ctx
+  return { ctx, remote }
 }

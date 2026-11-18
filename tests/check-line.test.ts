@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -150,6 +150,35 @@ it('journals one wait and one admission with milliseconds waited, naming the tas
   expect(waiting).toHaveBeenCalledWith('A')
 })
 
+it('tells a waiting turn the task now holding the slot when a check ends and the computer is still busy', async () => {
+  let load = 0
+  const line = new CheckLine({ cores: () => 12, load: () => load })
+  const first = latch(), second = latch(), waiting = vi.fn(), order: string[] = []
+  const a = line.run({ code: 'A' }, () => first.promise)
+  const b = line.run({ code: 'B' }, () => second.promise)
+  load = 12
+  const c = line.run({ code: 'C', waiting }, async () => { order.push('C') })
+  expect(waiting).toHaveBeenLastCalledWith('A')
+  first.release(); await a
+  expect(order).toEqual([])
+  expect(waiting).toHaveBeenLastCalledWith('B')
+  expect(waiting).toHaveBeenCalledTimes(2)
+  second.release(); await Promise.all([b, c])
+  expect(order).toEqual(['C'])
+})
+
+it('starts a waiting check at once when more slots are chosen', async () => {
+  const line = lineOf(1), hold = latch(), next = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const b = line.run({ code: 'B' }, next)
+  await Promise.resolve()
+  expect(next).not.toHaveBeenCalled()
+  line.choose(2)
+  await b
+  expect(next).toHaveBeenCalledOnce()
+  hold.release(); await a
+})
+
 it('does not journal a wait when a slot is free', async () => {
   const line = lineOf(2), hold = latch(), write = vi.fn()
   const a = line.run({ code: 'A' }, () => hold.promise)
@@ -168,5 +197,10 @@ it('keeps the setting on this computer, Auto when missing or unreadable', () => 
     line.setting = 'auto'
     loadCheckSlots(dir, line)
     expect(line.setting).toBe(2)
+    for (const stored of ['{"setting":7}', 'not json']) {
+      writeFileSync(join(dir, 'check-slots.json'), stored)
+      loadCheckSlots(dir, line)
+      expect(line.setting).toBe('auto')
+    }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

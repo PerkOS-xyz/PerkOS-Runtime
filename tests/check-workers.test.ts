@@ -19,10 +19,33 @@ it('passes Vitest and Jest the worker limit of the slot', async () => {
 })
 
 it('leaves other commands, and a limit the project sets itself, unchanged', async () => {
-  scripts({ test: 'vitest run --maxWorkers=2', typecheck: 'tsc --noEmit', lint: 'eslint .' })
+  scripts({ test: 'vitest run --maxWorkers=2', serial: 'jest --runInBand', one: 'vitest run --no-file-parallelism', typecheck: 'tsc --noEmit', lint: 'eslint .' })
   expect(await limitedCommand(dir, 'npm test', 6)).toBe('npm test')
+  expect(await limitedCommand(dir, 'npm run serial', 6)).toBe('npm run serial')
+  expect(await limitedCommand(dir, 'npm run one', 6)).toBe('npm run one')
   expect(await limitedCommand(dir, 'npm run typecheck', 6)).toBe('npm run typecheck')
   expect(await limitedCommand(dir, 'pytest', 6)).toBe('pytest')
   expect(await limitedCommand(dir, 'npm test && echo done', 6)).toBe('npm test && echo done')
   expect(await limitedCommand(dir, 'npm test', undefined)).toBe('npm test')
+})
+
+it('leaves a limit the project sets in its test config unchanged', async () => {
+  scripts({ test: 'vitest run', unit: 'vitest run --config vitest.unit.config.ts' })
+  expect(await limitedCommand(dir, 'npm test', 12)).toBe('npm test -- --maxWorkers=12')
+  writeFileSync(join(dir, 'vitest.unit.config.ts'), "export default { test: { pool: 'forks', poolOptions: { forks: { singleFork: true } } } }")
+  expect(await limitedCommand(dir, 'npm run unit', 12)).toBe('npm run unit')
+  writeFileSync(join(dir, 'vitest.config.ts'), 'export default { test: { maxWorkers: 1 } }')
+  expect(await limitedCommand(dir, 'npm test', 12)).toBe('npm test')
+  rmSync(join(dir, 'vitest.config.ts'))
+  writeFileSync(join(dir, 'vite.config.mjs'), 'export default { test: { fileParallelism: false } }')
+  expect(await limitedCommand(dir, 'npm test', 12)).toBe('npm test')
+})
+
+it('leaves a Jest limit in jest.config or in package.json unchanged', async () => {
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'jest' }, jest: { maxWorkers: 2 } }))
+  expect(await limitedCommand(dir, 'npm test', 8)).toBe('npm test')
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'jest' }, jest: { testEnvironment: 'node' } }))
+  expect(await limitedCommand(dir, 'npm test', 8)).toBe('npm test -- --maxWorkers=8')
+  writeFileSync(join(dir, 'jest.config.js'), "module.exports = { maxWorkers: '50%' }")
+  expect(await limitedCommand(dir, 'npm test', 8)).toBe('npm test')
 })

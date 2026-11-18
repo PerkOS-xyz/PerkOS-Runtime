@@ -135,14 +135,37 @@ async function testRunner(folder: string, command: string): Promise<{ append: st
   return { append: command + (script && command.startsWith('npm ') ? ' --' : ''), runner }
 }
 
+/** Options that already limit how many test files a Vitest or Jest run takes at once. */
+const OWN_LIMIT = /max-?workers|max-?threads|max-?forks|file-?parallelism|pool-?options|single-?fork|single-?thread|run-?in-?band/i
+
+/** Vitest, Vite and Jest config files a run reads from its folder. */
+const TEST_CONFIGS = ['vitest.config', 'vite.config', 'vitest.workspace', 'jest.config']
+  .flatMap(base => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs', 'json'].map(ext => `${base}.${ext}`))
+
+/**
+ * Whether the project limits its test workers itself: in the script, in a Vitest, Vite or Jest config
+ * file (the default ones and one the script names with --config), or in `jest` of its package.json.
+ * The command line wins over config in both runners, so a limit added on top would override it.
+ */
+async function projectLimitsWorkers(folder: string, runner: string): Promise<boolean> {
+  if (OWN_LIMIT.test(runner) || /(?:^| )-[wi](?: |=|$)/.test(runner)) return true
+  const named = /(?:^| )(?:--config|-c)[ =]([\w:./@-]+)/.exec(runner)?.[1]
+  for (const name of [...(named ? [named] : []), ...TEST_CONFIGS]) {
+    const text = await readFile(resolve(folder, name), 'utf8').catch(() => '')
+    if (OWN_LIMIT.test(text)) return true
+  }
+  const pkg = await readJsonFile(join(folder, 'package.json')).catch(() => undefined) as { jest?: unknown } | undefined
+  return pkg?.jest !== undefined && OWN_LIMIT.test(JSON.stringify(pkg.jest))
+}
+
 /**
  * The worker limit for a Vitest or Jest run, so checks running at once share the CPU; empty for any other
- * command, or when the project already sets one.
+ * command, or when the project already sets a limit in its script or its test config.
  */
 export async function workerFlag(folder: string, command: string, workers: number | undefined): Promise<string> {
   if (workers === undefined) return ''
   const test = await testRunner(folder, command)
-  if (!test || !/^(?:npx )?(?:vitest|jest)\b/.test(test.runner) || /--max-?workers|(?:^| )-w(?: |=|$)/i.test(test.runner)) return ''
+  if (!test || !/^(?:npx )?(?:vitest|jest)\b/.test(test.runner) || await projectLimitsWorkers(folder, test.runner)) return ''
   return ` --maxWorkers=${Math.max(1, Math.floor(workers))}`
 }
 
@@ -152,25 +175,59 @@ export async function limitedCommand(folder: string, command: string, workers: n
   return flag === '' ? command : (await testRunner(folder, command))!.append + flag
 }
 
-async function failedTestFiles(folder: string, output: string): Promise<FailedFiles | undefined> {
-  // Unlike the journal preview, classification must include every failed file.
-  const files = [...new Set(output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').split('\n').flatMap(line => {
-    const match = /^\s*(?:FAIL(?:ED)?|[×✕❯])\s+((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))(?=\s|:|$)/.exec(line)
-    return match ? [match[1]!.replace(/^\.\//, '')] : []
-  }))]
-  if (!files.length) return undefined
-  const changed = await changedFiles(folder)
-  if (!changed) return undefined
-  return { own: files.filter(file => changed.has(file)), untouched: files.filter(file => !changed.has(file)) }
+/** What a test run printed about its failures, heard line by line. */
+interface FailedNames {
+  /** Failed test files, from failure headings and per-file lines. */
+  files: Set<string>
+  /** Files named by stack frames: they never count as failed test files. */
+  frames: Set<string>
+  /** The runner's own count of failed test files. */
+  count?: number
 }
 
-async function changedFiles(folder: string): Promise<Set<string> | undefined> {
-  const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
-  const base = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
-  if (!base) return undefined
-  const ancestor = await git(folder, ['merge-base', 'HEAD', base])
-  if (ancestor.code !== 0) return undefined
-  const diff = await git(folder, ['diff', '--no-renames', '--name-only', '-z', ancestor.stdout.trim()])
+const TEST_PATH = String.raw`((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))`
+/** `FAIL <file> > test`, `FAIL <file> [ ... ]`, Jest's `FAIL <file> (2 s)` and pytest's `FAILED <file>::test`. */
+const FAIL_HEADING = new RegExp(String.raw`^\s*FAIL(?:ED)?\s+${TEST_PATH}(?=\s+[>[(]|::|\s*$)`)
+/** Vitest's per-file line, `❯ <file> (N tests | M failed)`. */
+const FILE_SUMMARY = new RegExp(String.raw`^\s*[×✕❯]\s+${TEST_PATH}\s+\(\d+ tests?\s*\|[^)]*\b\d+ failed`)
+/** A stack frame, `❯ fn src/lib.ts:2:67` or `❯ tests/a.test.ts:5:10`. */
+const FRAME = /^\s*❯\s(?:.*\s)?((?:[\w@.-]+\/)*[\w@.-]+\.(?:[cm]?[jt]sx?|py)):\d+:\d+\s*$/
+
+/** Note what one line of test output names as failed. */
+function hearFailure(found: FailedNames, line: string): void {
+  const clean = line.slice(0, 1_000).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  const file = FAIL_HEADING.exec(clean) ?? FILE_SUMMARY.exec(clean)
+  if (file) found.files.add(file[1]!.replace(/^\.\//, ''))
+  const frame = FRAME.exec(clean)
+  if (frame) found.frames.add(frame[1]!.replace(/^\.\//, ''))
+  const count = /Test Files\s+(\d+) failed/.exec(clean)
+  if (count) found.count = Number(count[1])
+}
+
+/**
+ * Sort the failed test files into the task's own and the untouched ones. A stack frame in a file the task
+ * changed also makes the failure the task's own; frames never add to the untouched list.
+ */
+async function failedTestFiles(folder: string, found: FailedNames, base?: string): Promise<FailedFiles | undefined> {
+  const files = [...found.files]
+  if (!files.length) return undefined
+  const changed = await changedFiles(folder, base)
+  if (!changed) return undefined
+  const own = files.filter(file => changed.has(file))
+  for (const frame of found.frames) if (changed.has(frame) && !own.includes(frame)) own.push(frame)
+  return { own, untouched: files.filter(file => !changed.has(file)) }
+}
+
+async function changedFiles(folder: string, base?: string): Promise<Set<string> | undefined> {
+  if (base === undefined) {
+    const branch = (await git(folder, ['branch', '--show-current'])).stdout.trim()
+    const configured = (await git(folder, ['config', '--get', `branch.${branch}.perkos-base`])).stdout.trim()
+    if (!configured) return undefined
+    const ancestor = await git(folder, ['merge-base', 'HEAD', configured])
+    if (ancestor.code !== 0) return undefined
+    base = ancestor.stdout.trim()
+  }
+  const diff = await git(folder, ['diff', '--no-renames', '--name-only', '-z', base])
   const added = await git(folder, ['ls-files', '--others', '--exclude-standard', '-z'])
   if (diff.code !== 0 || added.code !== 0) return undefined
   const changed = new Set((diff.stdout + added.stdout).split('\0'))
@@ -209,11 +266,12 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.projectRoot - the project's folder.
  * @param options.full - the project has Full access: any check runs; otherwise only build and test commands do.
  * @param options.signal - stops the check running and the ones after it.
+ * @param options.base - compares a prepared merge against this commit when supplied.
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; checks?: Check[]; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
-  const { folder, projectRoot, full, signal, onCheck, workers } = options
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
+  const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
     const started = performance.now()
@@ -223,9 +281,12 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       continue
     }
     onCheck?.(check)
+    const tests = check.label.toLowerCase() === 'tests'
+    // The output kept is only its end, so the failures are heard from every line while the tests run.
+    const found: FailedNames = { files: new Set(), frames: new Set() }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
-      result = await runShell({ command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+      result = await runShell({ command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(tests ? { onLine: (line: string) => hearFailure(found, line) } : {}), ...(signal === undefined ? {} : { signal }) })
     } catch (error) {
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
       throw error
@@ -233,14 +294,17 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     let failedFiles: FailedFiles | undefined
     let prefix = ''
     const suiteNote = result.timedOut ? `Stopped after ${CHECK_MS / 60_000} minutes.\n${noteOf(result.output)}` : noteOf(result.output)
-    if (check.label.toLowerCase() === 'tests' && (result.code !== 0 || result.timedOut)) {
-      failedFiles = await failedTestFiles(folder, result.output)
+    if (tests && (result.code !== 0 || result.timedOut)) {
+      for (const line of result.output.split('\n')) hearFailure(found, line)
+      failedFiles = await failedTestFiles(folder, found, base)
+      // A truncated failure summary must never turn a partial retry into a pass.
+      const complete = found.count === undefined || found.count === failedFiles?.untouched.length
+      // Merge routing can defer failures only when every failed file is accounted for.
+      if (base !== undefined && !failedFiles?.own.length && (result.timedOut || !complete)) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
         const command = await fileCommand(folder, check.command)
-        // A truncated failure summary must never turn a partial retry into a pass.
-        const count = /Test Files\s+(\d+) failed/.exec(result.output)
-        if (!failedFiles.own.length && !result.timedOut && command && (!count || Number(count[1]) === failedFiles.untouched.length)) {
+        if (!failedFiles.own.length && !result.timedOut && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
           prefix += result.code === 0 && !result.timedOut
@@ -249,8 +313,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         }
       }
     }
-    if (check.label.toLowerCase() === 'tests') {
-      const changed = await changedFiles(folder)
+    if (tests) {
+      const changed = await changedFiles(folder, base)
       const own = [...changed ?? []].filter(file => /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py)$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && existsSync(join(folder, file)))
       let ownLine = "Task's own test files: none changed"
       if (own.length) {

@@ -46,7 +46,8 @@ export function isCheckSlotSetting(value: unknown): value is CheckSlotSetting {
   return CHECK_SLOT_SETTINGS.includes(value as CheckSlotSetting)
 }
 
-interface Entry { turn: CheckTurn; start: (slot: CheckSlot) => void }
+/** A waiting turn, and the task it was last told holds the slot. */
+interface Entry { turn: CheckTurn; start: (slot: CheckSlot) => void; told?: string }
 
 /**
  * The checks of this computer: a small pool shared by work and merge checks. Merge checks go
@@ -72,6 +73,13 @@ export class CheckLine {
     return { setting: this.setting, slots, cores, workers: testWorkers(cores, slots) }
   }
 
+  /** Change how many checks run at once: waiting checks take a slot this opens at once. */
+  choose(setting: CheckSlotSetting): void {
+    this.setting = setting
+    this.pump()
+    this.tell()
+  }
+
   async run<T>(turn: CheckTurn, checks: (slot: CheckSlot) => Promise<T>): Promise<T> {
     turn.signal?.throwIfAborted()
     const since = performance.now()
@@ -90,7 +98,7 @@ export class CheckLine {
       if (this.pending.includes(entry)) {
         waited = true
         turn.signal?.addEventListener('abort', abort, { once: true })
-        const holder = this.holder()
+        const holder = entry.told = this.holder()
         turn.log?.write('info', 'check.waiting', { ...turn.fields, data: { runningTaskCode: holder, durationMs: 0 } })
         turn.waiting?.(holder)
       }
@@ -102,10 +110,8 @@ export class CheckLine {
       return await checks(slot)
     } finally {
       this.running = this.running.filter(item => item !== turn)
-      if (this.pump() && this.pending.length > 0) {
-        const holder = this.holder()
-        for (const entry of this.pending) entry.turn.waiting?.(holder)
-      }
+      this.pump()
+      this.tell()
     }
   }
 
@@ -114,9 +120,21 @@ export class CheckLine {
     return this.running[0]?.code ?? ''
   }
 
-  /** Hand out free slots, merge checks first. Returns whether any turn started. */
-  private pump(): boolean {
-    let started = false
+  /**
+   * Tell each waiting turn when the task it waits for changed: a check that ends without freeing a slot for it
+   * (the computer got busy) leaves another task holding the slot.
+   */
+  private tell(): void {
+    const holder = this.holder()
+    for (const entry of this.pending) {
+      if (entry.told === holder) continue
+      entry.told = holder
+      entry.turn.waiting?.(holder)
+    }
+  }
+
+  /** Hand out free slots, merge checks first. */
+  private pump(): void {
     while (this.pending.length > 0) {
       const slots = this.slots()
       if (this.running.length >= slots) break
@@ -124,9 +142,7 @@ export class CheckLine {
       const [entry] = this.pending.splice(index, 1)
       this.running.push(entry!.turn)
       entry!.start({ workers: testWorkers(Math.max(1, this.machine.cores()), slots) })
-      started = true
     }
-    return started
   }
 }
 
@@ -146,6 +162,6 @@ export function loadCheckSlots(dataDir: string, line: CheckLine = checkLine): vo
 
 export function saveCheckSlots(dataDir: string, setting: CheckSlotSetting, line: CheckLine = checkLine): CheckSlots {
   writeJson(settingFile(dataDir), { setting })
-  line.setting = setting
+  line.choose(setting)
   return line.status()
 }
