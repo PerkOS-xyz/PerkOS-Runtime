@@ -1,3 +1,5 @@
+import type { ContextTrim } from '../../shared/contract'
+export type { ContextTrim } from '../../shared/contract'
 import type { BotRuntime } from './runtime'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
@@ -12,7 +14,6 @@ export interface ContextPart {
   required?: boolean
   count?: number
 }
-export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
 
 export async function modelWindow(runtime: BotRuntime, model: string): Promise<number | undefined> {
   return runtime.contextWindow?.(model) ?? (await runtime.route?.(model))?.contextWindow

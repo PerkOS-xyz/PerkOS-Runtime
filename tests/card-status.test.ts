@@ -1,6 +1,12 @@
 import { expect, it } from 'vitest'
 import { canReviewAgain, doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS, reviewExit } from '../src/shared/review-exits'
+
+it('offers a repair only while the project has tries left today', () => {
+  const notice = 'Reviewer timed out.'
+  expect(noticeLine(notice, true, undefined, undefined, 3)).toBe('The reviewer timed out. Sparky tries again by itself.')
+  expect(noticeLine(notice, true, undefined, undefined, 20)).toBe('The reviewer timed out. Needs you: review it yourself or send it back.')
+})
 import type { Task } from '../src/shared/contract'
 
 it('says the cause in plain words and what the app does next', () => {

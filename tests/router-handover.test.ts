@@ -1,0 +1,231 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApi, NOT_FOR_AN_AGENT, VIEW_ONLY, type ApiHost } from '../src/main/api'
+import { projectScope } from '../src/main/core/board'
+import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
+import { Chats } from '../src/main/core/chats'
+import { Log } from '../src/main/core/log'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler } from '../src/main/core/scheduler'
+import { Work } from '../src/main/core/work'
+import * as router from '../src/main/plugins/router'
+import type { Task } from '../src/shared/contract'
+import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
+import { sharedData } from './shared-data'
+
+const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => {} }
+const peer: ApiHost = { ...device, peer: 'routing-computer', asking: BY_ITSELF }
+const target = { ownerNode: 'destination', ownerName: 'Destination', agentId: 'destination-builder', agentName: 'Destination builder' }
+const why = { rule: 'free slots', text: 'The destination had a free slot.' }
+
+let dataDir: string
+let ctx: Context
+let projectId: string
+let builderId: string
+let task: Task
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-handover-'))
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir })
+  await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Chats, { dataDir })
+  await sharedData(ctx, dataDir)
+  await ctx.plugin(Log, { dataDir })
+  await ctx.plugin(Brakes)
+  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+  await ctx.plugin(router)
+  ctx.work.setBuilderLimit(1)
+  const orgId = ctx.orgs.active()
+  builderId = ctx.bots.create({ name: 'Local builder', role: 'developer', runtime: 'fake', model: '', instructions: '', orgId }).id
+  projectId = ctx.projects.create({ orgId, name: 'Routed project' }).id
+  ctx.projects.setAutoRun(projectId, true)
+  ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router' })
+  task = ctx.projects.createTask({ projectId, name: 'Waiting task', agentId: builderId })
+})
+
+afterEach(async () => {
+  await ctx.fiber.dispose()
+  rmSync(dataDir, { recursive: true, force: true })
+})
+
+function patch(fields: Record<string, unknown>) {
+  ctx.oplog.write(projectScope(projectId), 'task', task.id, fields)
+}
+
+function request(host: ApiHost = peer) {
+  return createApi(ctx, host).handlers['router.handover']!(task.id, target, why)
+}
+
+it('moves a ready task in one write and journals where it went and why', async () => {
+  const self = ctx.nodes.self()
+  const parent = ctx.projects.createTask({ projectId, name: 'Parent' })
+  ctx.projects.record(parent.id, { status: 'Done' })
+  patch({ waitNotice: 'Waiting for a slot', parents: [parent.id] })
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const journal = vi.spyOn(ctx.log, 'write')
+  const notice = `Moved from ${self.name} to Destination, Destination builder: ${why.text}`
+
+  expect(request()).toEqual({ moved: true })
+  expect(write).toHaveBeenCalledTimes(1)
+  expect(write).toHaveBeenCalledWith(projectScope(projectId), 'task', task.id, expect.objectContaining({
+    ...target, waitNotice: null, rebalanceNotice: notice, route: {
+      moves: 1, at: expect.any(Number), runtime: 'fake', last: [
+        { at: expect.any(Number), from: self.id, fromName: self.name, to: target.ownerNode, toName: target.ownerName, agentName: target.agentName, ...why },
+      ],
+    },
+  }))
+  expect(write.mock.calls[0]![3]).not.toHaveProperty('pin')
+  expect(ctx.projects.task(task.id)).toMatchObject({ ...target, rebalanceNotice: notice, route: { moves: 1, runtime: 'fake' } })
+  expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+  expect(journal).toHaveBeenCalledWith('info', 'router.handed_over', expect.objectContaining({
+    taskId: task.id, data: { task: task.id, from: self.id, to: target.ownerNode, rule: why.rule, reason: why.text },
+  }))
+
+  await ctx.plugin(Scheduler)
+  expect(await ctx.scheduler.look()).toEqual([])
+  expect(() => ctx.work.start(task.id)).toThrow('Destination does this task')
+  expect(ctx.work.states()).toEqual([])
+})
+
+it.each([
+  [{ deadline: 0 }, 'handover expired'],
+  [{ expectedAgentId: 'old-agent' }, 'agent changed'],
+] as const)('refuses an automated request with stale details %j', (details, reason) => {
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const api = createApi(ctx, peer)
+  expect(api.handlers['router.handover']!(task.id, target, { ...why, ...details })).toEqual({ moved: false, reason })
+  expect(write).not.toHaveBeenCalled()
+})
+
+it('clears the old agent, retains the original runtime and keeps the latest three moves', () => {
+  const at = Date.now() - 301_000
+  const last = [3, 2, 1].map(offset => ({
+    at: at - offset, from: 'first', fromName: 'First', to: 'second', toName: 'Second', ...why,
+  }))
+  patch({ route: { moves: 1, at, runtime: 'original', last } })
+  const { ownerNode, ownerName } = target
+  const write = vi.spyOn(ctx.oplog, 'write')
+  expect(ctx.router.handover(task.id, { ownerNode, ownerName }, why)).toEqual({ moved: true })
+  expect(write.mock.calls[0]![3]).toMatchObject({ agentId: null, agentName: null })
+  const moved = ctx.projects.task(task.id)!
+  expect(moved.agentId).toBeUndefined()
+  expect(moved.agentName).toBeUndefined()
+  expect(moved.route).toMatchObject({ moves: 2, runtime: 'original', last: [
+    last[1], last[2], expect.objectContaining({ to: ownerNode, ...why }),
+  ] })
+})
+
+it.each([
+  ['not the owner', () => patch({ ownerNode: 'elsewhere' })],
+  ['not waiting in Backlog', () => patch({ status: 'In progress' })],
+  ['not waiting in Backlog', () => patch({ dispatchState: 'queued' })],
+  ['waiting for a parent', () => patch({ parents: [ctx.projects.createTask({ projectId, name: 'Parent' }).id] })],
+  ['pinned', () => patch({ pin: { nodeId: ctx.nodes.self().id } })],
+  ['started before', () => patch({ branch: 'existing-branch' })],
+  ['moved twice', () => patch({ route: { moves: 2, at: Date.now() - 301_000, last: [] } })],
+  ['moved lately', () => patch({ route: { moves: 1, at: Date.now() - 120_000, last: [] } })],
+  ['emergency stop', () => ctx.brakes.stop()],
+  ['board does not run on its own', () => ctx.projects.setAutoRun(projectId, false)],
+  ['moving waiting tasks is off', () => ctx.projects.setRebalanceWaiting(projectId, false)],
+] as const)('refuses without writing when the reason is %s', (reason, arrange) => {
+  arrange()
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const journal = vi.spyOn(ctx.log, 'write')
+  expect(request()).toEqual({ moved: false, reason })
+  expect(write).not.toHaveBeenCalled()
+  expect(journal).toHaveBeenCalledWith('info', 'router.handover_refused', expect.objectContaining({
+    taskId: task.id, data: { task: task.id, from: ctx.projects.task(task.id)?.ownerNode, to: target.ownerNode, rule: why.rule, reason },
+  }))
+})
+
+it.each([
+  ['another peer', { ...peer, peer: 'another-computer' }],
+  ['a peer without attribution', { ...peer, asking: undefined }],
+  ['a local window', { ...device, local: true }],
+  ['a remote window', { ...peer, asking: AT_THE_WINDOW }],
+  ['a forwarded coordinator', { ...peer, asking: { for: { kind: 'coordinator', name: 'Program' }, scope: 'coordinate' } }],
+] satisfies Array<[string, ApiHost]>)('refuses a call from %s', (_caller, host) => {
+  const write = vi.spyOn(ctx.oplog, 'write')
+  expect(request(host)).toEqual({ moved: false, reason: 'only the project router may ask by itself' })
+  expect(write).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['a paired device', { ...device, scope: 'view' }, VIEW_ONLY],
+  ['a paired coordinator', { ...device, scope: 'coordinate' }, 'only the project router may ask by itself'],
+  ['an agent run', { ...peer, asking: { for: { kind: 'agent', agentId: 'builder' } } }, NOT_FOR_AN_AGENT],
+] satisfies Array<[string, ApiHost, string]>)('rejects a call from %s', (_caller, host, reason) => {
+  const write = vi.spyOn(ctx.oplog, 'write')
+  expect(() => request(host)).toThrow(reason)
+  expect(write).not.toHaveBeenCalled()
+})
+
+it('drops an old queue entry if ownership changes while dispatch is waiting', async () => {
+  let resume!: () => void
+  const waiting = new Promise<void>(resolve => { resume = resolve })
+  const beforeWork = vi.fn(async () => { await waiting; return false })
+  ctx.nodes.updater = { beforeWork } as never
+  ctx.work.start(task.id)
+  try {
+    await expect.poll(() => beforeWork.mock.calls.length).toBeGreaterThan(0)
+    expect(ctx.work.states()).toMatchObject([{ taskId: task.id, state: 'queued' }])
+    expect(request()).toEqual({ moved: false, reason: 'not waiting in Backlog' })
+    // Simulate a stale local queue entry surviving an ownership write.
+    ctx.projects.reassign(task.id, target)
+  } finally {
+    resume()
+  }
+  await expect.poll(() => ctx.work.states()).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({ ...target, status: 'Backlog' })
+})
+
+it('refuses an old-owner start that was waiting for agent selection', async () => {
+  patch({ agentId: null, agentName: null })
+  const pickAgent = ctx.work.pickAgent.bind(ctx.work)
+  let resume!: () => void
+  const waiting = new Promise<void>(resolve => { resume = resolve })
+  const pick = vi.spyOn(ctx.work, 'pickAgent').mockImplementation(async id => {
+    const chosen = await pickAgent(id)
+    await waiting
+    return chosen
+  })
+  const starting = ctx.work.assignAndStart(task.id)
+  try {
+    expect(pick).toHaveBeenCalledWith(task.id)
+    expect(request()).toEqual({ moved: true })
+  } finally {
+    resume()
+  }
+  await expect(starting).rejects.toThrow('Destination does this task')
+  expect(ctx.work.states()).toEqual([])
+})
+
+it('starts an arriving task with a local builder when its agent ID belongs elsewhere', async () => {
+  const journal = vi.spyOn(ctx.log, 'write')
+  const entered = vi.fn()
+  ctx.effect(() => ctx.runtimes.add({
+    id: 'fake',
+    status: async () => ({ id: 'fake', label: 'Fake', where: 'Test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) {
+      entered()
+      await new Promise<void>(resolve => request.signal?.addEventListener('abort', () => resolve(), { once: true }))
+    },
+  }))
+  patch({ agentId: target.agentId, agentName: target.agentName })
+  await ctx.plugin(Scheduler)
+  expect(await ctx.scheduler.look()).toEqual([task.id])
+  await expect.poll(() => entered.mock.calls.length).toBeGreaterThan(0)
+  expect(ctx.projects.task(task.id)).toMatchObject({ agentId: builderId, agentName: 'Local builder', status: 'In progress', dispatchState: 'working' })
+  expect(journal).toHaveBeenCalledWith('info', 'router.picked', expect.objectContaining({ taskId: task.id, agentId: builderId, data: { rule: 'id' } }))
+  ctx.work.stop(task.id)
+  await expect.poll(() => ctx.work.states()).toEqual([])
+})

@@ -15,6 +15,25 @@ function record(id: string, state: StatReview['state'], extra: Partial<StatRevie
 const step = (name: StatStep['step'], at: number, extra: Partial<StatStep> = {}): StatStep => ({ at: from + at, step: name, taskId: 't1', projectId: 'p1', ...extra })
 const row = (table: ReturnType<typeof statsTable>, metric: string) => table.rows.find(item => item.metric === metric)!
 
+it('counts abandoned wait time and separates cancelled and unstarted reviews from failures', () => {
+  const denied = step('review.not_started', 100)
+  const abandoned = stepOf(JSON.stringify({
+    ts: new Date(from + 150).toISOString(), event: 'check.abandoned', taskId: 't1', projectId: 'p1', data: { waitMs: 50 },
+  }))!
+  expect(abandoned.ms).toBe(50)
+  const table = statsTable([facts('a', {
+    reviews: [record('cancelled', 'cancelled'), record('refused', 'not started')],
+    steps: [denied, { ...denied, reviewId: 'refused' }, step('check.started', 100, { ms: 0, waited: false }),
+      step('check.started', 120, { ms: 20 }), abandoned],
+  })], { by: 'computer' })
+  expect(row(table, 'cancelled').combined).toBe(1)
+  expect(row(table, 'notStarted').combined).toBe(2)
+  expect(row(table, 'failed').combined).toBe(0)
+  expect(row(table, 'checkWaitsAbandoned').combined).toBe(1)
+  expect(row(table, 'checkWaitMs').combined).toBe(70)
+  expect(row(table, 'checkWait').combined).toEqual({ median: 20, p90: 50, n: 2 })
+})
+
 it('takes the lower middle and the nearest rank', () => {
   expect(median([4, 1, 3, 2])).toBe(2)
   expect(p90([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).toBe(9)

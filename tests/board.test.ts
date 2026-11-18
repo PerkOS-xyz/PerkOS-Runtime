@@ -58,7 +58,7 @@ describe('the board in the shared change log', () => {
       const scope = `project:${project.id}`
       other.projects.adopt(project)
       const { id: nodeId, name } = ctx.nodes.self()
-      const router = { nodeId, name }
+      const router = { nodeId, name, moves: false }
       expect(other.nodes.self().id).not.toBe(nodeId)
 
       const changes: unknown[] = []

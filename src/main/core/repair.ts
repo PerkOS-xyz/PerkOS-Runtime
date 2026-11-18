@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_DAY, REPAIR_PER_TASK, repairsToday, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
@@ -58,7 +58,7 @@ export const PARENT_STUCK_MS = 2 * 60 * 60_000
 /** Repairs per task in one app version. */
 export const PER_TASK = REPAIR_PER_TASK
 /** Repairs per project in a day. */
-export const PER_DAY = 20
+export { REPAIR_PER_DAY as PER_DAY }
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
 
@@ -101,7 +101,12 @@ export class Repair extends Service {
     super(ctx, 'repair')
     const every = config.everyMs ?? 60_000
     if (every > 0) {
-      const timer = setInterval(() => void this.pass().catch(error => this.ctx.get('log')?.write('error', 'repair.failed', { data: error })), every)
+      const timer = setInterval(() => {
+        const started = performance.now()
+        void this.pass().catch(error => this.ctx.get('log')?.write('error', 'repair.failed', {
+          data: { error, durationMs: Math.round(performance.now() - started) },
+        }))
+      }, every)
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
@@ -139,7 +144,7 @@ export class Repair extends Service {
       await this.ctx.work.recheckBase(project.id)
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
-      const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
+      const budget = { today: repairsToday(board, now) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
@@ -265,8 +270,8 @@ export class Repair extends Service {
     if (prState === 'MERGED' || prState === 'CLOSED') return
     // Sending work back already waits until GitHub confirms the PR is open.
     if (exit.kind === 'send back' && prState !== 'OPEN') return
-    if (!canRepairTask(true, repair) || budget.today >= PER_DAY) {
-      const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${PER_DAY} repairs in this project today`
+    if (!canRepairTask(true, repair, budget.today)) {
+      const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${REPAIR_PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`, stood)
     }
     if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now, since)) budget.today += 1
@@ -298,6 +303,8 @@ export class Repair extends Service {
 
   /** @returns whether Sparky did something. */
   private act(project: Project, task: Task, exit: ReviewExit & { kind: RepairKind }, repair: TaskRepair, signature: string, now: number, since: number): boolean {
+    const started = performance.now()
+    const duration = () => Math.round(performance.now() - started)
     const note = `${CARD[exit.kind]}: ${exit.reason}.`
     const next: TaskRepair = {
       ...repair, count: repair.count + 1, done: [...repair.done, signature].slice(-20), times: [...repair.times, now].filter(at => now - at < DAY).slice(-20), note,
@@ -324,37 +331,54 @@ export class Repair extends Service {
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
-        this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
+        this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
         return false
       }
       if (secretLocations !== undefined) this.ctx.projects.record(task.id, { repair: next })
     } else if (!this.ctx.work.repairReview(task.id, next)) return false
     this.tell(project, task, note)
-    this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count } })
+    this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count, durationMs: duration() } })
     return true
   }
 
   /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */
   private async mergeMain(project: Project, task: Task, repair: TaskRepair): Promise<void> {
+    const started = performance.now()
+    const duration = () => Math.round(performance.now() - started)
+    let outcome: 'reviewed again' | 'sent back' | 'skipped' | 'failed' = 'skipped'
     const sendBack = async (files: readonly string[], kept = false): Promise<void> => {
       if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN') return
       const note = `Sparky sent it back: the latest main conflicts with it${files.length === 0 ? '' : ` in ${files.join(', ')}`}.`
       this.ctx.projects.record(task.id, { repair: { ...repair, note } })
       // With the merge left open in the folder, the builder only resolves the files: it often cannot run git.
-      try { this.ctx.work.sendBack(task.id, kept ? resolveConflictsNote(files) : mergeMainNote(files)) } catch (error) { this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error }) }
+      try {
+        this.ctx.work.sendBack(task.id, kept ? resolveConflictsNote(files) : mergeMainNote(files))
+        outcome = 'sent back'
+      } catch (error) {
+        outcome = 'failed'
+        this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
+      }
       this.tell(project, task, note)
     }
     try {
       const result = await this.ctx.work.bringUpToDate(task.id, true)
       if (result.kind === 'merged' || result.kind === 'current') {
         const note = 'Sparky merged the latest main into it, so it is reviewed again.'
-        if (this.ctx.work.repairReview(task.id, { ...repair, note })) this.tell(project, task, note)
+        if (this.ctx.work.repairReview(task.id, { ...repair, note })) {
+          outcome = 'reviewed again'
+          this.tell(project, task, note)
+        }
         return
       }
       await sendBack(result.kind === 'conflicts' ? result.files : [], result.kind === 'conflicts' && result.kept === true)
     } catch (error) {
-      this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
-      await sendBack([])
+      outcome = 'failed'
+      this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
+      try { await sendBack([]) } catch (fallbackError) {
+        this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error: fallbackError, durationMs: duration() } })
+      }
+    } finally {
+      this.ctx.get('log')?.write('info', 'repair.merge_finished', { ...taskJournal(task), data: { outcome, durationMs: duration() } })
     }
   }
 
@@ -396,6 +420,7 @@ export class Repair extends Service {
 
   /** @param stood - why and since when the work stood stuck, for the journal. */
   private askPerson(task: Task, repair: TaskRepair, signature: string, text: string, action: CoordinationAction | undefined, detail: string | undefined, stood: { reason: string; since: number }): void {
+    const started = performance.now()
     const coordinator = this.ctx.get('coordinator')
     if (coordinator === undefined) return
     const open = coordinator.messages(task.projectId).find(message => message.kind === 'question' && message.to === 'person' && message.ok !== true && message.taskId === task.id)
@@ -412,7 +437,7 @@ export class Repair extends Service {
     }
     this.ctx.projects.record(task.id, { repair: { ...repair, done: [...repair.done, signature].slice(-20), note: ASKED } })
     // A question that already stood is only a reminder: it hands the person nothing new.
-    this.journal('repair.asked', task, stood.reason, stood.since, { msg: `${label(task)}: ${text}`, data: { asked } })
+    this.journal('repair.asked', task, stood.reason, stood.since, { msg: `${label(task)}: ${text}`, data: { asked, durationMs: Math.round(performance.now() - started) } })
   }
 
   /** One line from Sparky in the project chat. */
