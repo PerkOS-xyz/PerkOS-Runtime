@@ -3,11 +3,12 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
-  | { type: 'identity'; identity: import('../../shared/contract').RuntimeIdentity }
+  | { type: 'identity'; identity: RuntimeIdentity }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */
@@ -27,6 +28,8 @@ export interface RuntimeChatRequest {
   reviewOnly?: boolean
   /** The model to use, already resolved from the bot or the runtime default. */
   model: string
+  /** CLI version already known for this turn. */
+  cliVersion?: string
   /** Earlier turns plus the new user message, oldest first. */
   messages: ChatMessage[]
   signal: AbortSignal
@@ -62,14 +65,18 @@ export interface EngineRoute {
   model: string
   contextWindow: number
   maxTokens: number
+  /** Applied effort; omitted when the provider does not accept it. */
+  effort?: string
+  /** Explicit provider-supported levels, from least to greatest. */
+  effortLevels?: string[]
   headers?: Record<string, string>
 }
 
 export interface BotRuntime {
   /** Stable id stored on bots, such as `ollama`. */
   readonly id: string
-  /** What this runtime reports now. Cheap enough to call every few seconds. */
-  status(): Promise<RuntimeStatus>
+  /** What this runtime reports now. Force rechecks cached sign-ins when a person opens models. */
+  status(force?: boolean): Promise<RuntimeStatus>
   /** Run one action from `status().actions`. */
   act?(actionId: string): Promise<void>
   /** Answer one turn. Throws with a sentence the person can act on. */
@@ -97,4 +104,30 @@ export interface BotRuntime {
    * @param seconds - how long; the runtime's default when absent.
    */
   cool?(routeId: string, reason: string, seconds?: number): void
+}
+
+const sourcePriority = { default: 0, flag: 1, reported: 2 }
+
+/** Resolve identity from the explicit model argument, runtime default, and stream updates. */
+export function resolveRuntimeIdentity(
+  selection: { model: string; status?: RuntimeStatus; effort?: string },
+  current?: RuntimeIdentity,
+  update?: RuntimeIdentity,
+): RuntimeIdentity {
+  const { model: flag, status } = selection
+  const advertised = status?.defaultModel ?? ''
+  const aliases = status?.aliasModels
+  const fallback = aliases && Object.hasOwn(aliases, advertised) ? aliases[advertised] || advertised : advertised
+  const initial = readRuntimeIdentity(flag
+    ? { model: flag, modelSource: 'flag' }
+    : fallback ? { model: fallback, modelSource: 'default' } : { model: '' })!
+  const observed = readRuntimeIdentity(update)
+  const prior = current ?? initial
+  const source = observed?.modelSource ?? 'reported'
+  const resolved = observed?.model && (!prior.modelSource || sourcePriority[source] >= sourcePriority[prior.modelSource])
+    ? { model: observed.model, modelSource: source }
+    : { model: prior.model, ...(prior.modelSource ? { modelSource: prior.modelSource } : {}) }
+  const cliVersion = observed?.cliVersion ?? current?.cliVersion ?? status?.cliVersion
+  const effort = observed?.effortUnavailable ? undefined : observed?.effort ?? (prior.effortUnavailable ? undefined : prior.effort ?? modelEffort(status, flag, selection.effort))
+  return { ...resolved, ...(effort ? { effort } : selection.effort ? { effortUnavailable: true } : {}), ...(cliVersion ? { cliVersion } : {}) }
 }

@@ -10,6 +10,7 @@ import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
+import { SelfRepair } from './SelfRepair'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -130,11 +131,11 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           {review.map(item => {
             const agent = bots.find(bot => bot.id === item.agentId)
             return (
-              <button key={item.taskId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
+              <button key={item.taskId ?? item.questionId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
                 {agent !== undefined ? <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} /> : <span className="resume-dot" />}
                 <span className="resume-text">
                   <span className="resume-name">{item.name}</span>
-                  <span className="resume-meta">{[agent?.name, businessOf(item.orgId), ago(item.at)].filter(Boolean).join(' · ')}</span>
+                  <span className="resume-meta">{[item.reason, agent?.name, businessOf(item.orgId), ago(item.since)].filter(Boolean).join(' · ')}</span>
                 </span>
                 <ArrowRight className="resume-go" aria-hidden="true" />
               </button>
@@ -177,6 +178,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           })}
         </div>
       )}
+      {summary !== undefined && <SelfRepair />}
     </section>
   )
 

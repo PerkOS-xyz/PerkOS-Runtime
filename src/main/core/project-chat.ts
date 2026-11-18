@@ -11,10 +11,12 @@ import { cycleTasks, pastCycleLine } from '../../shared/cycles'
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { createHash, randomUUID } from 'node:crypto'
-import { groupRepeats, projectChatId } from '../../shared/chats'
+import { groupRepeats, projectChatId, sparkyChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
+import { taskReport } from '../../shared/reports'
 import { manualMergeLine } from '../../shared/review'
+import { screenshotsOf } from '../../shared/proof'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type {} from './knowledge'
@@ -32,6 +34,15 @@ const NOTE = 'chat-note'
 /** The most of those lines a chat shows. */
 const NOTES_SHOWN = 200
 
+const REPORT = 'report-'
+const reportId = (taskId: string, pr?: string): string =>
+  `${REPORT}${createHash('sha256').update(`${taskId}:${pr ?? ''}`).digest('hex').slice(0, 24)}`
+
+/** Whether a line of Sparky's is a finished task's report, by its id: one per task and pull request. */
+export function isReportNote(id: string): boolean {
+  return id.startsWith(REPORT)
+}
+
 /** The most tasks a brief lists, newest last. */
 const BRIEF_TASKS = 40
 /** How much of a task's latest work a brief quotes. */
@@ -40,6 +51,11 @@ const WORK_EXCERPT = 280
 const FOLLOWERS = 3
 
 const PLAIN = 'Keep it short, in plain text: the chat shows no Markdown, so no asterisks or headings.'
+
+/** The id of Sparky's line that a task's pull request needs a manual merge: one per task and pull request. */
+export function manualMergeNoteId(taskId: string, pr: string): string {
+  return `manual-merge-${createHash('sha256').update(`${taskId}:${pr}`).digest('hex').slice(0, 24)}`
+}
 
 const excerpt = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -171,14 +187,15 @@ export class ProjectChat extends Service {
    * @param projectId - the project.
    * @param text - the line; it should name its task.
    * @param id - a stable id for a line that must be written only once.
+   * @param at - when the work happened, defaulting to now.
    */
-  note(projectId: string, text: string, id: string = randomUUID()): void {
+  note(projectId: string, text: string, id: string = randomUUID(), at = Date.now()): void {
     const scope = projectScope(projectId)
     if (this.ctx.oplog.get(scope, NOTE, id) !== undefined) return
     const self = this.ctx.nodes.self()
     // What was there before this computer wrote its first line is not news.
     if (!this.announced.has(projectId)) this.announced.set(projectId, new Set(this.notes(projectId).map(each => each.id!)))
-    this.ctx.oplog.write(scope, NOTE, id, { text: text.slice(0, 2_000), at: Date.now(), from: self.id, fromName: self.name })
+    this.ctx.oplog.write(scope, NOTE, id, { text: text.slice(0, 2_000), at, from: self.id, fromName: self.name })
   }
 
   /** @returns Sparky's shared lines for the project, oldest first. */
@@ -215,20 +232,33 @@ export class ProjectChat extends Service {
     if (botId !== undefined) this.memberOf(project, botId)
     const messages = this.ctx.chats.history(projectChatId(projectId, botId))
     if (botId !== undefined) return messages
+    const scope = projectScope(projectId)
     const merges: ChatMessage[] = this.ctx.projects.board(projectId).flatMap(task => {
       const request = task.mergeRequest
+      if (!request?.mergedBy || !request.mergedAt) return []
+      if (this.ctx.oplog.get(scope, NOTE, reportId(task.id, task.pr || request.pr)) !== undefined) return []
       // Every line names its task and pull request: the same sentence about another task is otherwise the same line.
-      const pull = pullLabel(request?.pr)
-      return request?.mergedBy && request.mergedAt ? [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }] : []
+      const pull = pullLabel(request.pr)
+      return [{ role: 'assistant' as const, content: `${taskLabel(task)}: ${request.mergedBy}${pull === '' ? '' : ` (${pull})`}`, at: request.mergedAt, source: 'PerkOS Runtime' }]
     })
     // Sparky's lines come from the shared log, so they read the same on every computer; repeats show once.
     return groupRepeats([...messages, ...merges, ...this.notes(projectId)].sort((a, b) => a.at - b.at))
   }
 
+  report(task: Task): void {
+    const { taskId, code, name, summary, pr, at } = taskReport(task)
+    const label = code || name
+    const line = pr === undefined ? `${label} is done: ${summary}` : `${label} merged: ${summary} ${pr}`
+    const look = pr === undefined ? undefined : task.lookAfterMerge?.note.trim()
+    const shots = look ? screenshotsOf(task.proof).length : 0
+    const followUp = look ? ` Look at: ${look}${/[.!?…]$/.test(look) ? '' : '.'} Screenshots: ${shots}.` : ''
+    this.note(task.projectId, line + followUp, reportId(taskId, pr), at)
+  }
+
   manualMerge(task: Task, line: string): void {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
     // Once per task and pull request, whichever computer says it first.
-    const id = `manual-merge-${createHash('sha256').update(`${task.id}:${task.pr}`).digest('hex').slice(0, 24)}`
+    const id = manualMergeNoteId(task.id, task.pr)
     const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId)) ?? line
     this.note(task.projectId, `${taskLabel(task)}: ${text}${text.endsWith('.') ? '' : '.'} ${task.pr}`, id)
   }
@@ -279,6 +309,8 @@ export class ProjectChat extends Service {
   /** @param projectId - project whose chats all go, as the project does. */
   remove(projectId: string): void {
     this.clear(projectId)
+    // The person's own chat with Sparky about the project goes with it.
+    this.ctx.chats.clear(sparkyChatId(projectId))
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 

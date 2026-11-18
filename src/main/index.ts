@@ -4,10 +4,12 @@
  * through the preload bridge.
  */
 import { AutoUpdate, runUpdateCommand } from './core/auto-update'
+import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, Menu, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, crashReporter, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { CrashKeeper, guardProcess, guardWindow, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { connectSpeech } from './speech'
@@ -17,6 +19,8 @@ import { keepRunning } from './lifecycle'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
+import { startWatchdog } from './watchdog'
+import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { accountName } from './core/account-name'
@@ -38,15 +42,20 @@ async function main(): Promise<void> {
   const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
   mkdirSync(join(dataDir, 'electron'), { recursive: true })
   app.setPath('userData', join(dataDir, 'electron'))
+  // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
+  const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
+  try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
+  guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
   process.once('exit', release)
   let primaryWindow: BrowserWindow | undefined
   let openRequested = false
+  let windowPainted = false
   const showPrimary = (): void => {
     openRequested = true
-    if (!primaryWindow) return
+    if (!primaryWindow || !windowPainted) return
     if (primaryWindow.isMinimized()) primaryWindow.restore()
     primaryWindow.show()
     primaryWindow.focus()
@@ -58,9 +67,43 @@ async function main(): Promise<void> {
   // Other devices get the same window, built next to this file.
   const { ctx, remote } = await startCore({
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
+    appLoad: () => {
+      let cpuPercent = 0
+      let memoryBytes = 0
+      for (const metric of app.getAppMetrics()) {
+        cpuPercent += metric.cpu.percentCPUUsage
+        memoryBytes += metric.memory.workingSetSize * 1024
+      }
+      return { cpuPercent, memoryBytes }
+    },
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
   })
+  crashes.attach(ctx.log)
   void remote.start()
+  const root = resolve(import.meta.dirname, '../..')
+  const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
+  const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
+  const restartFile = join(dataDir, 'update-window.json')
+  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
+  const startHidden = restart.hidden ?? recovered.hidden ?? false
+  if (recovered.hidden !== undefined) writeJson(watchdogWindow, {})
+  const watchdog = startWatchdog({
+    dataDir, root: app.isPackaged ? dataDir : root, port: remote.port,
+    hidden: () => primaryWindow && !primaryWindow.isDestroyed() && windowPainted ? !primaryWindow.isVisible() : startHidden,
+    quit: () => app.quit(),
+    failed: error => crashes.record('warn', 'watchdog.failed', 'The app watchdog failed', { message: String(error) }),
+    ...(app.isPackaged ? { executable: process.execPath } : {}),
+  })
+  try {
+    const self = ctx.nodes.self()
+    reportWatchdogEvents(dataDir, crashes, self.name, message => {
+      for (const project of ctx.projects.list()) {
+        if (ctx.health.worksOn(project, self.id)) ctx.coordinator.notify(project.id, message)
+      }
+    })
+  } catch (error) {
+    crashes.record('warn', 'watchdog.failed', 'Could not report watchdog events', { message: String(error) })
+  }
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
 
@@ -83,10 +126,14 @@ async function main(): Promise<void> {
     },
   })
   primaryWindow = window
-  const restartFile = join(dataDir, 'update-window.json')
-  const restart = readJson(restartFile, {}) as { hidden?: boolean; relaunched?: boolean }
+  window.on('show', watchdog.refresh)
+  window.on('hide', watchdog.refresh)
   writeJson(restartFile, {})
-  window.once('ready-to-show', () => { if (openRequested || !restart.hidden) window.show() })
+  window.once('ready-to-show', () => {
+    windowPainted = true
+    if (openRequested) showPrimary()
+    else if (!startHidden) window.show()
+  })
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
     return { action: 'deny' }
@@ -95,6 +142,16 @@ async function main(): Promise<void> {
 
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
   const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
+  // A window whose process went comes back by itself, three times a minute at most.
+  guardWindow(crashes, window, appUrl)
+  // In system mode Electron follows macOS and updates the renderer's media query.
+  const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => {
+    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
+      || !ownUrl(event.senderFrame.url)) return
+    if (source === 'system' || source === 'dark' || source === 'light') nativeTheme.themeSource = source
+  }
+  ipcMain.on('perkos:appearance', setAppearance)
+  window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
     callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
   })
@@ -121,7 +178,6 @@ async function main(): Promise<void> {
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
   if (!app.isPackaged) {
-    const root = resolve(import.meta.dirname, '../..')
     try {
       const top = await runUpdateCommand(root, 'git', ['rev-parse', '--show-toplevel'])
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
@@ -131,6 +187,7 @@ async function main(): Promise<void> {
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
+          backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
@@ -140,7 +197,7 @@ async function main(): Promise<void> {
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir)
+            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines, process.env, watchdog.stop)
           },
         })
         ctx.nodes.updater = updater
@@ -151,7 +208,7 @@ async function main(): Promise<void> {
         const timer = setInterval(check, 5 * 60_000)
         const initial = setTimeout(check, 120_000)
         const waiting = setInterval(() => {
-          if (updater.updating && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
+          if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }
@@ -173,6 +230,8 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    stopping: watchdog.stop,
+    stopServer: shutdownBuiltinEngines,
     dispose: async () => {
       stopNotices()
       stopSpeech()
@@ -183,4 +242,11 @@ async function main(): Promise<void> {
   })
 }
 
-void main()
+void main().catch(async error => {
+  console.error('PerkOS Runtime could not start:', error)
+  try {
+    await shutdownBuiltinEngines()
+  } finally {
+    app.exit(1)
+  }
+})

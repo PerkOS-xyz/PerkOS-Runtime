@@ -45,3 +45,23 @@ it('tells the last day of this computer in sentences, with why things stopped', 
   expect(renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [] }} />)).not.toContain('The last day on this computer')
 })
 
+it('lists each crash with its time, version and commit, and saves a report only from this computer', () => {
+  const crash = { id: 'c', kind: 'window_gone', text: 'The window stopped (killed) and was reloaded.', at: Date.UTC(2026, 10, 17, 3, 0), version: '0.0.1-bbb2222', commit: 'bbb2222ffff', times: 2, versions: 2 }
+  const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [], crashes: [crash] }} onSave={async () => true} />)
+  expect(markup).toContain('Crashes on this computer')
+  expect(markup).toMatch(/<li data-kind="window_gone"><b>The window stopped \(killed\) and was reloaded\.<\/b><small>.* · version 0\.0\.1-bbb2222 · commit bbb2222 · 2 times in 2 versions<\/small>/)
+  expect(markup).toContain('>Save a report</button>')
+  // A phone or browser sees the list but cannot save the file.
+  const remote = renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [], crashes: [] }} />)
+  expect(remote).toContain('Nothing crashed in the last 30 days.')
+  expect(remote).not.toContain('Save a report')
+})
+
+it('shows the restart switch only in this computer’s window', () => {
+  const report = { computers: [laptop], problems: [], crashes: [], watchdogEnabled: true }
+  const local = renderToStaticMarkup(<HealthView report={report} onWatchdog={async () => {}} />)
+  expect(local).toMatch(/<input[^>]*role="switch"[^>]*checked/)
+  expect(local).toContain('Restart the app when it stops answering or ends by itself')
+  expect(renderToStaticMarkup(<HealthView report={report} />)).not.toContain('role="switch"')
+})
+

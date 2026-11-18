@@ -1,3 +1,4 @@
+import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
@@ -12,17 +13,20 @@ import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Desks } from '../plugins/desks'
+import * as nodeLoad from '../plugins/node-load'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
+import { loadCheckSlots } from './check-line'
 import { Connections } from './connections'
 import { Engine } from './engine'
 import { Home } from './home'
 import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
+import { SparkyDesk } from './sparky-desk'
 import { Projects } from './projects'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -40,15 +44,20 @@ import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
+import { Stats } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
+import { recoverUpdate } from './update-restore'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
   dataDir: string
+  appLoad?: () => nodeLoad.AppLoad
+  /** Enable the built-in computer load monitor. Defaults to true. */
+  nodeLoad?: boolean
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -87,7 +96,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   ctx.effect(() => () => { ctx.log.write('info', 'node.offline'); ctx.log.flush() })
   // Shared data, before the projects whose boards live in it.
   await ctx.plugin(Db, { dataDir: options.dataDir })
+  loadCheckSlots(options.dataDir)
   await ctx.plugin(Oplog)
+  await recoverUpdate(ctx, options.dataDir)
   await ctx.plugin(Brakes)
   await ctx.plugin(Connections, { dataDir: options.dataDir })
   await ctx.plugin(Orgs, { dataDir: options.dataDir })
@@ -101,11 +112,16 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
+  await ctx.plugin(ProjectChat)
+  // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
+  await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
   watchMilestones(ctx, options.dataDir)
+  watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
+  await ctx.health.ready
+  await ctx.plugin(Stats, { dataDir: options.dataDir })
   await ctx.plugin(Plans)
-  await ctx.plugin(ProjectChat)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(OplogSync)
@@ -116,6 +132,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

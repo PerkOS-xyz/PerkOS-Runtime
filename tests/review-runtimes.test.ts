@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { supportsReview as inTheWorkService } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { reviewArgs, CLAUDE_CODE, CODEX, supportsReview as inTheWorkService } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { supportsReview } from '../src/shared/review'
 
 it('keeps one list of what can review, for the work service and for the check before the board runs on its own', () => {
@@ -8,4 +8,9 @@ it('keeps one list of what can review, for the work service and for the check be
   expect(['builtin', 'free', 'ollama', 'claude-code', 'grok'].every(supportsReview)).toBe(true)
   // Unknown runtimes cannot guarantee read-only review.
   expect(['codex', 'hermes', 'openclaw', '', 'Claude-Code'].some(supportsReview)).toBe(false)
+})
+
+it('forwards review effort to Claude and keeps Codex review-only runs blocked', () => {
+  expect(reviewArgs(CLAUDE_CODE, { cwd: process.cwd(), system: 'Review', prompt: 'Diff', model: 'sonnet', effort: 'high' }).args).toEqual(expect.arrayContaining(['--effort', 'high']))
+  expect(() => reviewArgs(CODEX, { cwd: process.cwd(), system: 'Review', prompt: 'Diff', model: 'codex', effort: 'high' })).toThrow('cannot guarantee a review')
 })

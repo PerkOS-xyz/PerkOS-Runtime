@@ -13,7 +13,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -115,4 +115,13 @@ it('shows brief Saved feedback and errors under the affected control', async () 
 it('preserves disabled self repair from existing projects', async () => {
   await render({ project: { ...project, selfRepair: false } })
   expect(field('Stuck work').value).toBe('ask')
+})
+
+it('enables moving waiting tasks by default and saves the switch', async () => {
+  await render()
+  expect(field('Move waiting tasks to free agents').checked).toBe(true)
+  await act(async () => field('Move waiting tasks to free agents').click())
+  expect(api.setRebalanceWaiting).toHaveBeenCalledWith('p', false)
+  await render({ project: { ...project, rebalanceWaiting: false } })
+  expect(field('Move waiting tasks to free agents').checked).toBe(false)
 })

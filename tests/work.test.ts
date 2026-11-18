@@ -14,7 +14,9 @@ import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readPlan } from '../src/main/core/work'
+import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
+import { AutoUpdate } from '../src/main/core/auto-update'
+import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 
 let dataDir: string
@@ -41,7 +43,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs'>): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -49,7 +51,8 @@ async function core(pullRequests?: PullRequests): Promise<Context> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, pullRequests, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
+  if (options === undefined) ctx.work.setBuilderLimit(8)
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }
@@ -65,6 +68,207 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+describe('builder slots', () => {
+  it.each([[4, 1], [8, 2], [12, 2], [14, 3]])('uses %i cores to allow %i builders in Auto', (cores, limit) => {
+    expect(builderCapacity('auto', cores, 0)).toEqual({ limit, loadPerCore: 0 })
+  })
+
+  it('reduces Auto only above 2.5 load per core and keeps at least one slot', () => {
+    expect(builderCapacity('auto', 14, 35)).toEqual({ limit: 3, loadPerCore: 2.5 })
+    expect(builderCapacity('auto', 14, 42)).toEqual({ limit: 2, loadPerCore: 3 })
+    expect(builderCapacity('auto', 4, 12)).toEqual({ limit: 1, loadPerCore: 3 })
+    expect(builderCapacity(8, 4, 12)).toEqual({ limit: 8, loadPerCore: 3 })
+  })
+
+  function holdBuilders(): Map<string, () => void> {
+    const release = new Map<string, () => void>()
+    reply = async function* ({ bot, signal }) {
+      await new Promise<void>(resolve => {
+        release.set(bot.id, resolve)
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      yield 'Done'
+    }
+    return release
+  }
+
+  it('spaces starts by 30 seconds, then waits across projects until either slot frees and journals each wait once', async () => {
+    const ctx = await core(undefined, undefined, {})
+    vi.useFakeTimers()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.setBuilderLimit(2)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const second = setup(ctx).task('Second')
+      const third = setup(ctx).task('Third')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(second.id)
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(ctx.projects.task(second.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(ctx.projects.task(second.id)?.dispatchState).toBe('working')
+      ctx.work.start(third.id)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(ctx.work.states().find(run => run.taskId === third.id)).toMatchObject({ state: 'queued', activity: 'Waits for a free slot on this computer (2 of 2 working)' })
+      const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
+      expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
+      release.get(second.agentId!)!()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.projects.task(third.id)?.dispatchState).toBe('working')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets reviews start during a builder wait and prefers a manual start, then priority and age', async () => {
+    const ctx = await core(undefined, undefined, {})
+    vi.useFakeTimers()
+    try {
+      ctx.work.setBuilderLimit(1)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const low = setup(ctx).task('Low priority')
+      const older = setup(ctx).task('Older high priority')
+      await vi.advanceTimersByTimeAsync(1)
+      const newer = setup(ctx).task('Newer high priority')
+      const manual = setup(ctx).task('Manual')
+      for (const task of [older, newer]) ctx.projects.updateTask(task.id, { priority: 'High' })
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const task of [low, newer, older, manual]) ctx.work.start(task.id, { kind: 'sparky' })
+      ctx.work.start(manual.id, { kind: 'person' })
+
+      const reviewed = setup(ctx).task('Ready for review')
+      const started = ctx.nodes.self()
+      ctx.projects.setReview(reviewed.projectId, 'reviewer')
+      ctx.projects.record(reviewed.id, { status: 'Review', reviewAttempt: 'slot-review' })
+      vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('Looks good.\nVERDICT: approve')
+      ctx.projects.createReview({ id: 'slot-review', taskId: reviewed.id, projectId: reviewed.projectId, round: 1, agentId: low.agentId!, agentName: 'Scout', nodeId: started.id, nodeName: started.name, source: reviewSource(ctx.projects.task(reviewed.id)!), prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.projects.reviewRecord(reviewed.projectId, 'slot-review')?.state).toBe('approved')
+      expect(ctx.projects.task(first.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(low.id)?.dispatchState).toBe('queued')
+
+      release.get(first.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(manual.id)?.dispatchState).toBe('working')
+      release.get(manual.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(older.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(newer.id)?.dispatchState).toBe('queued')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('drops stopped tasks and removed agents while waiting for a slot', async () => {
+    const ctx = await core(undefined, undefined, {})
+    vi.useFakeTimers()
+    try {
+      ctx.work.setBuilderLimit(1)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const stopped = setup(ctx).task('Stop this')
+      const removed = setup(ctx).task('Remove this agent')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(stopped.id)
+      ctx.work.start(removed.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.stop(stopped.id)
+      ctx.bots.remove(removed.agentId!)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.work.states().map(run => run.taskId)).toEqual([first.id])
+      for (const task of [stopped, removed]) expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+      release.get(first.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.work.states()).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the setting, queued starts and remaining spacing through a relaunch', async () => {
+    let ctx = await core(undefined, undefined, {})
+    vi.useFakeTimers()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.setBuilderLimit(2)
+      holdBuilders()
+      const first = setup(ctx).task('First')
+      const queued = setup(ctx).task('Queued')
+      const deferred = setup(ctx).task('Deferred')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(queued.id)
+      await vi.advanceTimersByTimeAsync(10_000)
+      ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+      ctx.work.start(deferred.id, { kind: 'person' })
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('after_update')
+
+      await ctx.fiber.dispose()
+      ctx = await core(undefined, undefined, {})
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.recover()
+      expect(ctx.work.getBuilderLimit()).toBe(2)
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
+      expect((await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === queued.id)).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+})
+
+it('asks for focused builder tests when the app runs Tests', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Fix the release')
+    const input = {
+      project: ctx.projects.project(item.projectId)!,
+      business: 'Test',
+      task: { ...item, acceptance: 'Release checks pass.', feedback: 'Fix tests/release.test.ts.', feedbackBy: 'sparky' as const },
+      agent: ctx.bots.list().find(bot => bot.id === scout)!,
+      knowledge: 'Release procedure',
+    }
+    const folder = { ...input, folder: dataDir }
+    const original = workContext(folder)
+    const focused = workContext({ ...folder, checkLabels: ['Typecheck', 'Tests'] })
+    const instructions = focused.at(-1)!.text
+    expect(instructions).toContain('run the typecheck and only the test files for what you changed (tests for the files you edited and for the files that use them)')
+    expect(instructions).toContain('Do not run the whole test suite or the production build, and do not leave a test, build or watcher running when you reply.')
+    expect(instructions).toContain('You may still run the build when your change touches the build setup (package.json scripts, the bundler config or a tsconfig file).')
+    expect(instructions).toContain('After you finish, the app runs Typecheck and Tests on this folder, attaches their output as the proof and sends you any failure')
+    expect(instructions).not.toContain('build and run the tests')
+    expect(focused.slice(0, -1)).toEqual(original.slice(0, -1))
+    expect(focused.map(part => part.text)).toEqual(expect.arrayContaining([
+      'Done when: Release checks pass.',
+      'Sparky, who coordinates the project, sent your last attempt back with this note: Fix tests/release.test.ts.',
+      'Release procedure',
+    ]))
+    expect(original.at(-1)!.text).toContain('build and run the tests the project has to check your work')
+    expect(workContext({ ...folder, checkLabels: [] })).toEqual(original)
+    expect(workContext({ ...folder, checkLabels: ['Typecheck'] })).toEqual(original)
+    expect(workContext({ ...input, checkLabels: ['Tests'] })).toEqual(workContext(input))
+    expect(workContext({ ...folder, checkLabels: ['Lint', 'Tests'] }).at(-1)!.text).toContain('the app runs Lint and Tests on this folder')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
   let ctx = await core()
   try {
@@ -74,12 +278,12 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     ctx.nodes.updater = updater as never
     await ctx.work.assignAndStart(item.id, { kind: 'person' })
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
-    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).toContain(item.id)
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
     expect(ctx.work.computerBusy()).toBe(false)
-    expect(ctx.log.query({ eventPrefix: 'task.start_deferred' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     updater.applying = true
     expect(() => ctx.work.start(item.id)).toThrow('This computer is updating')
-    expect(ctx.log.query({ eventPrefix: 'task.start_refused' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries.reverse()).toEqual([expect.objectContaining({ taskId: item.id })])
     if (outcome === 'restart') {
       await ctx.fiber.dispose()
       ctx = await core()
@@ -91,8 +295,34 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     }
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
     expect(ctx.projects.task(item.id)?.startedBy).toBe('person:window')
-    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).not.toContain(item.id)
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).not.toContain(item.id)
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['answer', 'error'])('handles a pending agent %s after the runtime is disposed', async outcome => {
+  const ctx = await core()
+  let release!: () => void
+  let started!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const asking = new Promise<void>(resolve => { started = resolve })
+  reply = async function* () {
+    started()
+    await pending
+    if (outcome === 'error') throw new Error('Runtime stopped')
+    yield 'Finished'
+  }
+  try {
+    const item = setup(ctx).task('Finish after shutdown')
+    ctx.work.start(item.id)
+    await asking
+    await ctx.fiber.dispose()
+    release()
+    // Flush the reply and completion callbacks after their services are gone.
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
 })
 
 it('allows approval while an update waits for the computer', async () => {
@@ -222,7 +452,7 @@ describe('agents working their tasks', () => {
       expect(existsSync(folder)).toBe(keep)
       expect(saved.worktree).toBe(keep ? folder : undefined)
       const line = saved.proof?.find(line => line.label === 'Work kept')
-      const journal = ctx.log.query({ eventPrefix: 'task.work_kept' })
+      const journal = (await ctx.log.query({ eventPrefix: 'task.work_kept' })).entries.reverse()
       if (keep) {
         expect(line?.note).toContain(folder)
         expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
@@ -262,12 +492,111 @@ describe('agents working their tasks', () => {
       }
       await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
       await ctx.work.reconcilePullRequest({ ...item, pr: pr.url })
-      const lines = ctx.log.query({ eventPrefix: 'task.' }).filter(line => line.taskId === item.id)
+      const lines = (await ctx.log.query({ eventPrefix: 'task.' })).entries.reverse().filter(line => line.taskId === item.id)
       expect(lines.filter(line => line.event === 'task.approved')).toHaveLength(status === 'Review' ? 1 : 0)
       expect(lines.find(line => line.event === 'task.approved')?.by).toBe(status === 'Review' ? 'person:window' : undefined)
       expect(lines.filter(line => line.event === 'task.done')).toHaveLength(1)
       expect(lines.find(line => line.event === 'task.done')?.by).toBe(status === 'Done' ? 'person:window' : 'sparky')
       expect(lines.filter(line => line.event === 'task.pr_merged')).toEqual([expect.objectContaining({ data: { pr: pr.url, mergedAt: pr.mergedAt, mergedBy: pr.mergedBy } })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Merged by the owner', 'Already merged'])('reconciles the owner notice %s', async notice => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const pr = { number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Feature', state: 'MERGED' }
+    const view = vi.fn(async () => pr)
+    if (notice === 'Already merged') view.mockResolvedValueOnce({ ...pr, state: 'OPEN' })
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      const item = setup(ctx).task('Feature')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      ctx.projects.setReview(item.projectId, 'reviewer')
+      const current = ctx.projects.record(item.id, { status: 'Review', worktree: join(dataDir, 'absent-worktree'), pushRepo: 'test/repo', reviewAttempt: 'review' })
+      // Isolate reconciliation from Git transport and the merge checks.
+      vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.record(item.id, { pr: pr.url, dispatchState: 'awaiting_merge', approvalBy: 'reviewer' }))
+      vi.spyOn(ctx.work as unknown as { inMergeLine(): Promise<string> }, 'inMergeLine').mockResolvedValue(notice)
+      const record = { id: 'review', projectId: item.projectId, taskId: item.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(current), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+      ctx.projects.createReview(record)
+      ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+      await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(view).toHaveBeenCalledTimes(1)
+      if (notice === 'Already merged') {
+        await vi.advanceTimersByTimeAsync(4_999)
+        expect(ctx.projects.task(item.id)?.status).toBe('Review')
+        expect(view).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(view).toHaveBeenCalledTimes(2)
+      }
+      expect(ctx.projects.task(item.id)?.status).toBe('Done')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles on startup and unblocks a dependent task', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
+    const view = vi.fn(async () => pr)
+    const ctx = await core({ view } as unknown as PullRequests)
+    try {
+      await ctx.plugin(Scheduler)
+      const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+      const { task } = setup(ctx)
+      const parent = task('Merged before restart')
+      const child = task('After the merge')
+      ctx.projects.setFolder(parent.projectId, dataDir)
+      ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      ctx.projects.updateTask(child.id, { parents: [parent.id] })
+      ctx.projects.setAutoRun(parent.projectId, true)
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(view).not.toHaveBeenCalled()
+      expect(start).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(view).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(300)
+      vi.useRealTimers()
+      await expect.poll(() => ctx.projects.task(parent.id)?.status).toBe('Done')
+      expect(start).toHaveBeenCalledWith(child.id, { kind: 'sparky' })
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles merged work while an update waits', async () => {
+    const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    try {
+      const parent = setup(ctx).task('Merged during an update')
+      ctx.projects.setFolder(parent.projectId, dataDir)
+      ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      ctx.nodes.updater = { updating: true, beforeWork: async () => true } as AutoUpdate
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(ctx.projects.task(parent.id)?.status).toBe('Done')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
+    const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const remote = task('Owned elsewhere')
+      ctx.projects.setMerger(remote.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.reassign(remote.id, { ownerNode: 'another-computer', ownerName: 'Laptop', agentId: 'other-agent', agentName: 'Other agent' })
+      const recordFromOwner = (record: Parameters<Projects['record']>[1]): void => {
+        const owns = vi.spyOn(ctx.projects, 'owns').mockReturnValue(true)
+        try { ctx.projects.record(remote.id, record) } finally { owns.mockRestore() }
+      }
+      recordFromOwner({ status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/test/repo/pull/1' })
+      await ctx.work.checkMerges()
+      expect(github).not.toHaveBeenCalled()
+      // Apply the owner's notice as it would arrive from the other computer.
+      recordFromOwner({ reviewNotice: 'Waiting for you: GitHub is unavailable' })
+      await ctx.work.checkMerges()
+      expect(github).toHaveBeenCalledTimes(1)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -431,11 +760,11 @@ describe('agents working their tasks', () => {
       } else {
         expect(content).toBe('original\n')
         expect(head).not.toBe(main)
-        if (scenario === 'offline') expect(ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).toEqual([
+        if (scenario === 'offline') expect((await ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).entries.reverse()).toEqual([
           expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
         ])
       }
-      expect(ctx.log.query({ eventPrefix: 'task.merged_main' })).toEqual([
+      expect((await ctx.log.query({ eventPrefix: 'task.merged_main' })).entries.reverse()).toEqual([
         expect.objectContaining({ msg: scenario === 'offline' ? expect.stringContaining('Left as it was:') : scenario === 'current' ? 'Already had the latest main.' : scenario === 'cannot-record' ? expect.stringContaining('Left as it was:') : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
       ])
     } finally {
@@ -450,6 +779,8 @@ describe('agents working their tasks', () => {
     git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
     git(dataDir, 'clone', '-q', origin, repo)
     writeFileSync(join(repo, 'shared.txt'), 'original')
+    const command = 'node -e "process.exit(0)"'
+    writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [command] }))
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
@@ -504,6 +835,9 @@ describe('agents working their tasks', () => {
         await until(() => reloaded.work.states().length === 0)
         const approved = await reloaded.work.approve(a.id)
         expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved.proof).toContainEqual(expect.objectContaining({
+          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+        }))
         expect(existsSync(a.worktree!)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
@@ -638,19 +972,26 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     const { task } = setup(ctx)
     const menu = task('Write the menu')
-    const seen: WorkState[][] = []
-    ctx.on('work/changed', work => {
-      seen.push(work)
-    })
+    const seen: { work: WorkState[]; assignmentsChanged: boolean }[] = []
+    ctx.on('work/changed', (work, assignmentsChanged) => { seen.push({ work, assignmentsChanged }) })
+    const answer = reply
+    reply = async function* (request) {
+      await new Promise(resolve => setTimeout(resolve, 410))
+      yield* answer(request)
+    }
 
     ctx.work.start(menu.id)
     expect(ctx.projects.task(menu.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(menu.id)?.status === 'Review')
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
-    expect(seen.some(work => work[0]?.state === 'working')).toBe(true)
+    expect(seen.find(({ work }) => work[0]?.state === 'working')?.assignmentsChanged).toBe(true)
+    expect(seen.find(({ work }) => work[0]?.text.startsWith('Done:'))?.assignmentsChanged).toBe(false)
+    expect(seen.at(-1)).toEqual({ work: [], assignmentsChanged: true })
     expect(ctx.work.states()).toEqual([])
 
-    expect((await ctx.work.approve(menu.id)).status).toBe('Done')
+    const approved = await ctx.work.approve(menu.id)
+    expect(approved.status).toBe('Done')
+    expect(approved.changeSummary).toBeUndefined()
     expect(ctx.projects.task(menu.id)?.result).toBe('Done: Your task: Write the menu')
     await ctx.fiber.dispose()
   })
@@ -679,7 +1020,7 @@ describe('agents working their tasks', () => {
 
     expect(() => ctx.work.sendBack(first.id, '  ')).toThrow('Say what to change')
     ctx.work.sendBack(first.id, 'Add prices.')
-    expect(ctx.log.query({ eventPrefix: 'task.sent_back' }).at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
+    expect((await ctx.log.query({ eventPrefix: 'task.sent_back' })).entries.reverse().at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
     await until(() => prompts.length === 3)
     expect(prompts[2]).toContain('this note: Add prices.')
     expect(prompts[2]).toContain('Your last attempt:\nattempt 1')
@@ -806,4 +1147,75 @@ it('stops a run and restarts it with the queued note', async () => {
   } finally {
     await ctx.fiber.dispose()
   }
+})
+
+
+it('does not start a queued run when its update check finishes after disposal', async () => {
+  const ctx = await core()
+  let release!: () => void
+  let checking = false
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  const called = vi.fn()
+  reply = async function* () { called(); yield 'Done' }
+  ctx.nodes.updater = {
+    updating: false,
+    applying: false,
+    beforeWork: async () => { checking = true; await waiting; return false },
+  } as never
+  try {
+    ctx.work.start(setup(ctx).task('Queued at shutdown').id)
+    await until(() => checking)
+    await ctx.fiber.dispose()
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(called).not.toHaveBeenCalled()
+  } finally { release(); await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('resumes a queued run after draining (owned: %s)', async owned => {
+  const ctx = await core()
+  let finish!: () => void
+  const waiting = new Promise<void>(resolve => { finish = resolve })
+  reply = async function* () { await waiting; yield 'Done' }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Working')
+    const second = task('Queued')
+    ctx.work.start(first.id)
+    await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
+    ctx.work.start(second.id)
+    await until(() => ctx.projects.task(second.id)?.dispatchState === 'queued')
+    const owns = ctx.projects.owns.bind(ctx.projects)
+    const ownership = vi.spyOn(ctx.projects, 'owns').mockImplementation(item => item.id === second.id ? owned : owns(item))
+    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    ctx.nodes.updater = updater as never
+    ctx.nodes.publishVersion()
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
+    finish()
+    await until(() => ctx.projects.task(first.id)?.status === 'Review')
+    await until(() => !ctx.work.states().some(state => state.taskId === first.id))
+    expect(ctx.work.computerBusy()).toBe(!owned)
+    expect(ctx.projects.task(second.id)?.dispatchState).toBe(owned ? 'after_update' : 'queued')
+    ownership.mockRestore()
+    updater.updating = false
+    updater.beforeWork = async () => false
+    ctx.nodes.publishVersion()
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+    await until(() => !ctx.work.computerBusy())
+  } finally {
+    finish()
+    // Review is recorded before the run's finally handler releases its reservation.
+    // Keep the context alive until both resumed runs have finished their cleanup.
+    ctx.nodes.updater = undefined
+    for (const state of ctx.work.states()) ctx.work.stop(state.taskId)
+    await until(() => !ctx.work.computerBusy())
+    await ctx.fiber.dispose()
+    vi.restoreAllMocks()
+  }
+})
+
+it('offers no builder place under memory pressure for automatic or fixed limits', () => {
+  expect(builderCapacity('auto', 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, true).limit).toBe(0)
+  expect(builderCapacity(8, 16, 0, false).limit).toBe(8)
 })

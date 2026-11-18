@@ -60,6 +60,8 @@ type AuthoredFields = 'all' | 'summary' | 'evidence'
 /** The last sequence number seen from each node. */
 export type Vector = Record<string, number>
 
+const ROLLBACK_GAP = 'update-rollback-gap'
+
 /** What `apply` did with the changes it got. */
 export interface ApplyReport {
   applied: number
@@ -262,6 +264,13 @@ export class OpLog {
     return fields === undefined ? undefined : { scope: row.scope, fields }
   }
 
+  /** The computer that wrote the creation time of each entity. */
+  creators(scope: string, entity: string): Map<string, string> {
+    const rows = this.database.prepare(`SELECT s.entity_id AS id, o.node FROM state s JOIN ops o ON o.id = s.op
+      WHERE s.scope = ? AND s.entity = ? AND s.field = 'createdAt'`).all(scope, entity) as Array<{ id: string; node: string }>
+    return new Map(rows.map(row => [row.id, row.node]))
+  }
+
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
   changedAt(scope: string, entity: string, field?: string, entityId?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
@@ -340,7 +349,7 @@ export class OpLog {
    * @param incoming - changes as another node's `since` returned them.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[]): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const parsed: Array<{ op: Op; json: string }> = []
@@ -357,8 +366,8 @@ export class OpLog {
           report.known += 1
           continue
         }
-        // This node's changes only ever start here.
-        if (op.node === this.node) {
+        // Only startup recovery can take back this node's own changes.
+        if (op.node === this.node && recovering?.get(op.id) !== op.seq) {
           report.refused += 1
           continue
         }
@@ -375,6 +384,7 @@ export class OpLog {
         }
         this.record(op, json)
         report.applied += 1
+        if (op.entity === ROLLBACK_GAP) continue
         touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field })
         const now = this.current(scope, op.entity, op.entityId, op.field)
         if (now === undefined || op.base === now.op) {
@@ -384,8 +394,8 @@ export class OpLog {
         }
         // Made without seeing the value shown here: keep both, and show the same one every node shows.
         const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
-        // The same value written in two places is no choice to make: only which change every node shows.
-        if (json === now.value) {
+        // A matching value or a status timestamp needs no separate conflict decision.
+        if (json === now.value || (op.entity === 'task' && op.field === 'statusAt')) {
           if (wins) this.show(op, json)
           continue
         }
@@ -399,6 +409,27 @@ export class OpLog {
       }
     })
     return report
+  }
+
+  /** Keep sequence continuity for changes no peer returned during rollback recovery. */
+  reserveLost(ops: readonly Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>[], recovery: string): number {
+    return this.transaction(() => {
+      const previous = this.database.prepare('SELECT COUNT(*) AS count FROM ops WHERE node = ? AND entity = ? AND entity_id = ?')
+        .get(this.node, ROLLBACK_GAP, recovery) as { count: number }
+      let lost = previous.count
+      const stored = this.database.prepare('SELECT entity, entity_id FROM ops WHERE id = ?')
+      for (const op of ops) {
+        if (stored.get(op.id) !== undefined) continue
+        // Peers still need contiguous sequences. The original id also satisfies
+        // references from changes that were based on the missing record.
+        this.record({
+          ...op, node: this.node, entity: ROLLBACK_GAP, entityId: recovery,
+          field: 'lost', value: null, base: null,
+        }, 'null')
+        lost += 1
+      }
+      return lost
+    })
   }
 
   /** @returns the open conflicts in a scope, the newest first. */
@@ -532,12 +563,25 @@ export class Oplog extends Service {
     return report
   }
 
+  /** Called before services that write to the log are started. */
+  recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>): ApplyReport {
+    return this.log.apply(scope, incoming, undefined, own)
+  }
+
+  reserveLost(ops: Parameters<OpLog['reserveLost']>[0], recovery: string): number {
+    return this.log.reserveLost(ops, recovery)
+  }
+
   conflicts(scope: string, entity?: string): ConflictView[] {
     return [...this.keep(scope, `conflicts\0${entity ?? ''}`, () => this.log.conflicts(scope, entity))]
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
     return this.log.find(entity, entityId)
+  }
+
+  creators(scope: string, entity: string): Map<string, string> {
+    return new Map(this.keep(scope, `creators\0${scope}\0${entity}`, () => this.log.creators(scope, entity)))
   }
 
   changedAt(scope: string, entity: string, field?: string): Map<string, string> {

@@ -56,31 +56,116 @@ function board(ctx: Context) {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   ctx.projects.setReview(project.id, 'reviewer')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', acceptance: 'Screenshots at three widths and tests pass', agentId: author.id, ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { worktree: process.cwd() })
   return { project, task, author }
 }
 
+it.each([{ files: ['tests/check.ts'] }, { files: [] }])('folds a third part without code files (%j)', async ({ files }) => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First', prompt: 'First change', acceptance: 'Works', files: ['package.json'] },
+    { name: 'Second', prompt: 'Second change', acceptance: 'Works', files: ['package.json'] },
+    { name: 'Check', prompt: 'Run tests and check the layout', acceptance: 'Checked', files },
+  ], note: 'Smaller changes.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
+  expect(ctx.projects.board(project.id)).toHaveLength(2)
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Second')?.acceptance)
+    .toBe('Works\n\nAlso check: Run tests and check the layout')
+})
 
-it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('drops a PR part (%s) and continues with the note when only one part remains', async prompt => {
+it.each([true, false])('keeps the task together when first cannot build or only one remains (%s)', async firstMissing => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First', prompt: 'First change', acceptance: 'Works', files: firstMissing ? [] : ['package.json'] },
+    { name: 'Check', prompt: 'Run tests', acceptance: 'Checked', files: [] },
+  ], note: 'Smaller changes.' }))
+  ctx.projects.record(task.id, { status: 'Review' })
+  // Returning false leaves the caller to deliver the original reviewer note.
+  expect(await ctx.coordinator.rethink(task.id, 'Fix the change.')).toBe(false)
+  expect(ctx.projects.board(project.id)).toHaveLength(1)
+  expect(ctx.projects.task(task.id)?.prompt).toBe(task.prompt)
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({
+    ok: true, answer: expect.stringContaining(firstMissing ? 'first part names no file' : 'fewer than two parts'),
+  })])
+})
+
+
+it.each(['Run git commit and gh pr create', 'Run gh pr edit', 'Open a pull request', 'Update the PR', 'Create a pull request'])('keeps a split part while removing its Git instruction (%s)', async prompt => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
-    { name: 'Publish work', prompt, acceptance: 'PR opened' },
+    { files: ['package.json'], name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Passes' },
+    { files: ['package.json'], name: 'Handle PR #312', prompt: 'Fix the regression introduced in PR #312. ' + prompt, acceptance: 'Tests pass. PR opened.' },
   ], note: 'Fix the test first.' }))
   const back = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
   expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(true)
-  expect(ctx.projects.board(project.id)).toHaveLength(1)
-  expect(ctx.projects.task(task.id)).toMatchObject({ name: task.name, prompt: task.prompt })
+  expect(ctx.projects.board(project.id)).toHaveLength(2)
+  expect(ctx.projects.task(task.id)).toMatchObject({ name: 'Fix test', prompt: 'Edit the failing test' })
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Handle PR #312')).toMatchObject({
+    prompt: 'Fix the regression introduced in PR #312.', acceptance: 'Tests pass.', parents: [task.id],
+  })
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringContaining('removed the app-managed Git instruction “' + prompt + '”'),
+  }))
   expect(back.mock.calls[0]![1]).toContain('Fix the test.')
-  expect(consult.mock.calls[0]![0]).toContain('A failing test caused by the change itself, missing proof, or a request to open a pull request is never a reason to split; choose "continue".')
+  expect(consult.mock.calls[0]![0]).toContain('If the task requires any of those Git steps, choose "rewrite" and remove that requirement.')
+})
+
+it.each([
+  ["Fix the login bug and open a pull request.", "Fix the login bug.", "open a pull request."],
+  ["Update the parser and commit the change.", "Update the parser.", "commit the change."],
+  ["Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed", "Done means: npm run typecheck and the whole test suite pass, and the result says what changed", "the change is committed on the task's branch"],
+])('keeps the other work in a split clause (%s)', async (prompt, kept, removed) => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { files: ['package.json'], name: 'First part', prompt: 'Add a regression test', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Second part', prompt, acceptance: 'Tests pass' },
+  ], note: 'Two parts.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Too big.')).toBe(true)
+  expect(ctx.projects.board(project.id).find(each => each.name === 'Second part')?.prompt).toBe(kept)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringContaining('“' + removed + '”'),
+  }))
+})
+
+it('reports and declines a split that would leave a builder with an empty prompt', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { files: ['package.json'], name: 'Fix test', prompt: 'Edit the failing test', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'Publish', prompt: 'Open a PR.', acceptance: 'PR opened.' },
+  ], note: 'Two parts.' }))
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Fix the test.')).toBe(false)
+  expect(ctx.projects.board(project.id)).toHaveLength(1)
+  expect(ctx.projects.task(task.id)?.prompt).toBe(task.prompt)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: expect.stringMatching(/empty prompt.*Open a PR\./),
+  }))
+})
+
+it('lets rethink rewrite away an app-managed Git requirement while keeping checks', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
+    action: 'rewrite', prompt: 'Do the change', acceptance: 'Tests pass', note: 'The app opens the pull request.',
+  }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  ctx.projects.updateTask(task.id, { acceptance: 'Tests pass and the change is in a pull request' })
+  ctx.projects.record(task.id, { status: 'Review' })
+  expect(await ctx.coordinator.rethink(task.id, 'Add the missing test.')).toBe(true)
+  expect(consult.mock.calls[0]![0]).toContain('choose "rewrite" and remove that requirement')
+  expect(ctx.projects.task(task.id)?.acceptance).toBe('Tests pass')
 })
 
 it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 'Explain git diff'])('preserves the whole task and keeps valid second part %s with waiter dependencies', async secondName => {
   const ctx = await machine(); const { project, task, author } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', parents: [task.id] })
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
-    { name: 'First part', prompt: 'First change', acceptance: 'Tests pass' },
-    { name: secondName, prompt: 'Second change', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: 'First part', prompt: 'First change', acceptance: 'Tests pass' },
+    { files: ['package.json'], name: secondName, prompt: 'Second change', acceptance: 'Tests pass' },
   ], note: 'Two changes.' }))
   vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review' })
@@ -100,10 +185,10 @@ it.each(['Second part', 'Add push notifications', 'Add a commit-message field', 
   expect(reviewPrompt(evidence, evidence.diff)).toContain(`Part of: ${task.name}. The whole task was: ${task.prompt}`)
 })
 
-it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git commit', 'gh pr create', 'gh pr edit'])('recognizes git work in %s', text => {
+it.each(['git merge', 'git rebase', 'git push', 'git pull', 'git fetch', 'git commit', 'gh pr create', 'gh pr edit', 'Open a PR.', 'Done means: the change is in a pull request', 'commit the change', 'Create a branch.'])('recognizes git work in %s', text => {
   expect(beyondAnAgent(text).some(problem => problem.what === 'git commands')).toBe(true)
 })
 
-it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences'])('allows ordinary work in %s', text => {
+it.each(['git status', 'git diff', 'Add push notifications', 'Add a commit-message field', 'Handle pushing notifications', 'Handle committing preferences', 'Fix the regression introduced in PR #312.', 'Commit the changes to the settings store', 'Create the pull request with the task title', 'Explain the commit that added X', 'Show the pull request title'])('allows ordinary work in %s', text => {
   expect(beyondAnAgent(text)).toEqual([])
 })

@@ -191,12 +191,6 @@ class OllamaRuntime implements BotRuntime {
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     if (request.model === '') throw new Error('Ollama has no model yet. Download one in Settings, under Models.')
-    // /api/show confirms the selected tag exists; the chat response reports the served model.
-    const shown = await fetch(`${this.baseUrl}/api/show`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: request.model }), signal: request.signal,
-    }).catch(() => undefined)
-    yield { type: 'identity', identity: { model: shown?.ok ? request.model : 'default model' } }
     let reported: string | undefined
     const messages = [
       ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
@@ -245,12 +239,12 @@ class OllamaRuntime implements BotRuntime {
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const runtime = new OllamaRuntime((config.baseUrl ?? 'http://127.0.0.1:11434').replace(/\/+$/, ''), () => {
-    void ctx.runtimes.refresh()
+    void ctx.runtimes.refresh('ollama')
   }, message => ctx.logger.info(message))
   ctx.effect(() => ctx.runtimes.add(runtime))
   ctx.effect(() => {
     const timer = setInterval(() => {
-      void ctx.runtimes.refresh()
+      void ctx.runtimes.refresh('ollama')
     }, POLL_MS)
     return () => clearInterval(timer)
   })

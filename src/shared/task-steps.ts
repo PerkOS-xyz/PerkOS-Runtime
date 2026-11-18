@@ -19,7 +19,7 @@ export interface TaskStep {
   note: string
 }
 
-type StepTask = Pick<Task, 'status'> & Partial<Pick<Task, 'proof' | 'dispatchState' | 'error' | 'result' | 'reviewNotice' | 'reviewedBy' | 'mergeRequest' | 'pr' | 'pushRepo' | 'worktree'>>
+type StepTask = Pick<Task, 'status'> & Partial<Pick<Task, 'proof' | 'dispatchState' | 'error' | 'result' | 'reviewNotice' | 'reviewedBy' | 'lookAfterMerge' | 'mergeRequest' | 'pr' | 'pushRepo' | 'worktree'>>
 
 const WORDS: Record<StepState, string> = { done: 'done', now: 'going on now', stopped: 'stopped', todo: 'to come' }
 
@@ -55,8 +55,8 @@ export function taskSteps(mode: Project['review'], task: StepTask, pending?: Pic
   const review: TaskStep = working ? { id: 'review', label: 'Review', state: 'todo', note: mode === 'person' ? 'You review it when the work is finished.' : 'A reviewer agent reads it when the work is finished.' }
     : mode === 'reviewer' && notice === REVIEW_AGAIN ? { id: 'review', label: 'Review', state: 'now', note: REVIEW_AGAIN }
     : pending !== undefined ? { id: 'review', label: 'Review', state: 'now', note: `${pending.agentName} ${pending.state === 'queued' ? 'is queued to review it' : 'is reviewing it'}.` }
-    : approved || mergeNotice ? { id: 'review', label: 'Review', state: 'done', note: task.reviewedBy === undefined ? 'Approved.' : `Approved by ${task.reviewedBy}.` }
-    : notice !== undefined && !waitingForReviewer(notice) ? { id: 'review', label: 'Review', state: 'stopped', note: notice.startsWith('The reviewer asks you to look:') ? 'The reviewer asks you to look at it.' : 'The review stopped.' }
+    : approved || mergeNotice ? { id: 'review', label: 'Review', state: 'done', note: task.reviewedBy === undefined ? 'Approved.' : `Approved by ${task.reviewedBy}${task.lookAfterMerge === undefined ? '' : ', with a look for after the merge'}.` }
+    : notice !== undefined && !waitingForReviewer(notice) ? { id: 'review', label: 'Review', state: 'stopped', note: notice.startsWith('The reviewer asks you to decide') ? 'The reviewer asks you to decide.' : notice.startsWith('The reviewer asks you to look:') ? 'The reviewer asks you to look at it.' : 'The review stopped.' }
     : { id: 'review', label: 'Review', state: 'now', note: mode === 'person' ? 'Waiting for your review.' : notice === undefined ? 'Waiting for its review.' : 'Waiting for a reviewer.' }
   steps.push(review)
 

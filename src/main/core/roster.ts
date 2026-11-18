@@ -35,10 +35,12 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
 export class Roster extends Service {
   static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
   private lastPublished = ''
+  private disposed = false
 
 
   constructor(ctx: Context) {
     super(ctx, 'roster')
+    ctx.effect(() => () => { this.disposed = true })
     ctx.on('runtimes/changed', () => this.announce())
     ctx.on('bots/changed', () => this.announce())
     ctx.on('orgs/changed', () => this.announce())
@@ -51,6 +53,7 @@ export class Roster extends Service {
 
   /** Write this computer's agents and load; a value that did not change is not written again. */
   async announce(): Promise<void> {
+    if (this.disposed) return
     const self = this.ctx.nodes.self()
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const bots = this.ctx.bots.list()
@@ -77,7 +80,7 @@ export class Roster extends Service {
       const contextWindow = picked && !('error' in picked) ? picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model).catch(() => undefined))?.contextWindow : undefined
       return agent(bot, contextWindow)
     }))
-    if (JSON.stringify(bots) !== JSON.stringify(this.ctx.bots.list())) return
+    if (this.disposed || JSON.stringify(bots) !== JSON.stringify(this.ctx.bots.list())) return
     publish(agents)
   }
 

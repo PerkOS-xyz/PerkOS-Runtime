@@ -1,15 +1,19 @@
 import type { ReactNode } from 'react'
 import type { Project, Task, WorkState } from '../../../shared/contract'
-import { canRepairTask, REVIEW_AGAIN, reviewExit } from '../../../shared/review-exits'
+import { needsYou } from '../../../shared/needs-you'
+import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
+import { ownerMergeLine } from '../../../shared/merges'
 import { agentOf, crewOf, type Crew } from './crews'
 
 /** Shared state vocabulary for compact rows and column counts. */
-export function compactTaskState(project: Project, task: Task, crews: Crew[], run?: WorkState, blockers: Pick<Task, 'code' | 'name'>[] = [], asked = false): { kind: string; label: string } {
+export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention = needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []) }).length > 0): { kind: string; label: string } {
+  if (attention) return { kind: 'attention', label: 'needs you' }
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done' || task.mergeRequest?.state === 'merged' || /^(Merged|Already merged)/.test(task.reviewNotice ?? '')) return { kind: 'done', label: pr ? `merged PR #${pullNumber(pr)}` : task.status === 'Done' ? 'done' : 'merged' }
+  const ownerMerge = ownerMergeLine(project, task)
+  if (ownerMerge !== undefined) return { kind: 'merging', label: ownerMerge }
   const merge = task.mergeRequest?.state
-  if (asked || task.conflicts || task.dispatchState === 'failed' || merge === 'ready' || merge === 'blocked' || merge === 'dismissed') return { kind: 'attention', label: 'needs you' }
   if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
     const queued = (run?.state ?? task.dispatchState) === 'queued'
     const agent = (agentOf(crews, task)?.name ?? task.agentName ?? 'Agent').match(/^\S+(?:\s+\d+)?/)?.[0] ?? 'Agent'
@@ -21,9 +25,8 @@ export function compactTaskState(project: Project, task: Task, crews: Crew[], ru
     if (project.review === 'reviewer' && task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
     if (pending) return { kind: 'reviewing', label: pending.state === 'queued' ? 'review queued' : 'reviewing' }
-    if (merge === 'merging' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }
-    if (task.reviewNotice && reviewExit(task.reviewNotice).kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair)) return { kind: 'reviewing', label: 'reviewing' }
-    return { kind: 'attention', label: 'needs you' }
+    if (merge === 'merging' || merge === 'retry' || task.dispatchState === 'awaiting_merge') return { kind: 'merging', label: 'merging' }
+    return { kind: 'reviewing', label: 'reviewing' }
   }
   return { kind: task.status === 'In progress' ? 'queued' : 'ready', label: task.status === 'In progress' ? 'queued' : 'ready' }
 }

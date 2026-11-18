@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
+
+const css = readFileSync('src/renderer/src/styles.css', 'utf8')
 
 let root, node
 beforeEach(() => {
@@ -44,13 +47,20 @@ it('header holds the title and stays outside the scrollable main area', async ()
   expect(header.querySelector('h2').textContent).toContain('Fix login')
 })
 
-it('header holds the approve and send back actions when in review', async () => {
+it('the Actions section holds the approve and send back actions when in review, not the header', async () => {
   const task = { id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1' }
   await mount(task)
-  const header = node.querySelector('.task-dialog-header')
-  const buttons = [...header.querySelectorAll('button')].map(b => b.textContent)
+  const actions = node.querySelector('.task-dialog-actions')
+  const buttons = [...actions.querySelectorAll('button')].map(b => b.textContent)
   expect(buttons.some(t => t.includes('Approve'))).toBe(true)
   expect(buttons.some(t => t === 'Send back')).toBe(true)
+  expect(node.querySelector('.task-dialog-header').querySelector('button')).toBeNull()
+  expect(actions.nextElementSibling.className).toBe('task-dialog-main')
+})
+
+it('the Actions section says what to do when no button shows', async () => {
+  await mount(undefined)
+  expect(node.querySelector('.task-dialog-actions').textContent).toContain('Choose an agent below to start this task.')
 })
 
 it('side column holds agent, blocked-by, priority and column', async () => {
@@ -159,7 +169,7 @@ it('task name and prompt inputs are in the main column', async () => {
   expect(main.querySelector('#task-prompt')).not.toBeNull()
 })
 
-it('header has data-failed="true" when a check failed', async () => {
+it('Actions section has data-failed="true" when a check failed', async () => {
   const task = {
     id: 't1', code: 'TASK-1', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1',
     proof: [
@@ -168,8 +178,7 @@ it('header has data-failed="true" when a check failed', async () => {
     ],
   }
   await mount(task)
-  const header = node.querySelector('.task-dialog-header')
-  expect(header.getAttribute('data-failed')).toBe('true')
+  expect(node.querySelector('.task-dialog-actions').getAttribute('data-failed')).toBe('true')
 })
 
 it('Done task opens with Task and What to do folded under Edit the task', async () => {
@@ -193,6 +202,37 @@ it('header and footer are outside the scrolling body regardless of viewport', as
   expect(body.contains(footer)).toBe(false)
 })
 
+it('a long reviewer notice is two lines high with its full text in the title, and the dialog has nothing before its Actions', async () => {
+  const { WorkNotice } = await import('../src/renderer/src/work/WorkNotice')
+  const long = 'The reviewer asks you to look: ' + Array.from({ length: 10 }, (_, i) => `line ${i} of the note`).join('\n')
+  await mount({ id: 't1', code: 'TASK-86', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: long })
+  expect(node.querySelector('.task-dialog-body').firstElementChild.className).toBe('task-dialog-actions')
+  expect(node.querySelector('.task-dialog-header').nextElementSibling.querySelector('.notice')).toBeNull()
+  expect(node.querySelector('.task-dialog').firstElementChild.className).toBe('task-dialog-header')
+  const holder = document.createElement('div')
+  document.body.appendChild(holder)
+  const other = createRoot(holder)
+  await act(async () => other.render(<WorkNotice text={long} />))
+  expect(holder.querySelector('.notice').getAttribute('title')).toBe(long)
+  expect(holder.querySelector('.notice').classList.contains('work-notice')).toBe(true)
+  await act(async () => other.render(<WorkNotice text={long} reason="own tests" />))
+  expect(holder.querySelector('.option-tag').textContent).toBe('own tests')
+  act(() => other.unmount())
+  holder.remove()
+  expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
+  expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
+})
+
+it('tags categorized review rounds with only their primary reason', async () => {
+  const review = { state: 'sent back', note: 'Fix it.', agentName: 'Reviewer', nodeName: 'Laptop', createdAt: 1 }
+  await mount({ id: 't1', name: 'Work', projectId: 'p1', status: 'Review', reviews: [
+    { ...review, id: 'old', round: 1 },
+    { ...review, id: 'new', round: 2, reasons: ['own-tests', 'defect'] },
+  ] })
+  expect(node.querySelector('.review-round-folded .option-tag')).toBeNull()
+  expect(node.querySelector('.review-round .option-tag').textContent).toBe('own tests')
+})
+
 it.each(['In progress', 'Review'])('shows the agent note controls and queued history in %s', async status => {
   await mount({ id: 't1', name: 'Work', projectId: 'p1', status, notes: [{ id: 'n1', text: 'Keep the title', author: 'The person', at: 1, state: 'queued' }] })
   expect(node.textContent).toContain('Note to the agent')
@@ -207,4 +247,27 @@ it.each(['In progress', 'Review'])('shows the agent note controls and queued his
   const send = [...node.querySelectorAll('button')].find(button => button.textContent === 'Send note')
   await act(async () => send.click())
   expect(window.perkos.tasks.note).toHaveBeenCalledWith('t1', 'Use blue', false)
+})
+
+it('scrolls the wide Actions column independently and reserves 120px for the side column', () => {
+  const wide = css.split('@media (max-width: 900px) {')[0]
+  expect(wide).toMatch(/\.task-dialog-actions \{[^}]*overflow-y: auto/)
+  expect(wide).toMatch(/\.task-dialog-body \{[^}]*grid-template-rows: [^;]*minmax\(120px, 1fr\)/)
+})
+
+it('pins the wrapping Actions first in the narrow body and keeps its buttons in tab order', async () => {
+  await mount({ id: 't1', name: 'Fix', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: 'Reviewer stopped.' })
+  const narrow = css.split('@media (max-width: 900px) {')[1].split('@media')[0]
+  expect(narrow).toMatch(/\.task-dialog-actions \{[^}]*position: sticky; top: 0;[^}]*flex-flow: row wrap/)
+  const actions = node.querySelector('.task-dialog-body').firstElementChild
+  expect(actions.className).toBe('task-dialog-actions')
+  expect(actions.querySelector('#' + actions.getAttribute('aria-labelledby')).textContent).toBe('Actions')
+  const buttons = [...actions.querySelectorAll('button')]
+  expect(buttons.map(button => button.textContent)).toEqual(['Approve', 'Review again', 'Send back'])
+  for (const button of buttons) {
+    expect(button.tabIndex).toBe(0)
+    expect(button.disabled).toBe(false)
+    button.focus()
+    expect(document.activeElement).toBe(button)
+  }
 })
