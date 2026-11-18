@@ -203,6 +203,14 @@ describe('waiting counts by task id', () => {
   const board = (...tasks: Array<Partial<Task>>): Task[] => tasks.map(fields => task({ status: 'Backlog', result: undefined, ...fields }))
   const escalation = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ...fields } as CoordinationMessage)
 
+  it('explains a hold when the person queue reaches its own cap', () => {
+    const tasks = board(...Array.from({ length: 4 }, (_, index) => ({ id: `person-${index}`, status: 'Review' as const, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })))
+    expect(waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks: tasks.slice(1) }).held).toBe(false)
+    const waiting = waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks })
+    expect(waiting.held).toBe(true)
+    expect(waiting.notice?.body).toContain('4 waiting for person (limit 4)')
+  })
+
   it('counts a task changed on two computers and names its code and reason', () => {
     const tasks = board({ id: 't1', code: 'TASK-4', name: 'Menu', conflicts: [{ id: 'c', field: 'name', kept: 'a', other: 'b' }] })
     const waiting = waitingNotice({ ...input, tasks })
