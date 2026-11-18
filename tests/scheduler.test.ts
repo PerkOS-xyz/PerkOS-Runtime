@@ -226,6 +226,27 @@ describe('a board that runs on its own', () => {
     }
   })
 
+  it('closes an open review hold at dispose', async () => {
+    const ctx = await core()
+    await ctx.plugin(Log, { dataDir })
+    const log = vi.spyOn(ctx.log, 'write')
+    const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Held work' })
+    ctx.projects.setReviewLimit(project.id, 1)
+    const review = ctx.projects.createTask({ projectId: project.id, name: 'Review', agentId: bot.id })
+    const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', agentId: bot.id })
+    ctx.projects.record(review.id, { status: 'Review' })
+    ctx.projects.setAutoRun(project.id, true)
+    await ctx.scheduler.look()
+    expect(log).toHaveBeenCalledWith('info', 'scheduler.held', expect.objectContaining({
+      data: expect.objectContaining({ readyHeld: [waiting.code], limit: 1 }),
+    }))
+    await ctx.fiber.dispose()
+    expect(log.mock.calls.filter(([, event]) => event === 'scheduler.released')).toEqual([
+      ['info', 'scheduler.released', expect.objectContaining({ data: { heldMs: expect.any(Number), startedNow: [] } })],
+    ])
+  })
+
   it('refuses to send a task back while the computer updates, without leaving it half sent back', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

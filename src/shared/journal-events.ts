@@ -1,6 +1,6 @@
 const healthFields = ['cause', 'count', 'version'] as const
 const repeatFields = ['count', 'firstAt', 'lastAt'] as const
-const reviewFields = ['verdict', 'reason', 'durationMs'] as const
+const reviewFields = ['verdict', 'reason', 'durationMs', 'queuedMs', 'deadlineMs', 'changedLines', 'round', 'firstOutputMs', 'reasonKind', 'maxRounds', 'failedChecks', 'summary'] as const
 const checkWaitFields = ['phase', 'kind', 'tasksAhead'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
@@ -104,7 +104,7 @@ export const journalEvents = {
   'review.resolution_full': ['outside'],
   'review.resumed': reviewFields,
   'review.round_not_counted': ['reviewId', 'reasons', 'untouchedFiles'],
-  'review.started': reviewFields,
+  'review.started': [...reviewFields, ...runtimeFields],
   'review.stopped': [],
   'review.verdict': reviewFields,
   'reviewer.added': ['nodeId', 'agentId', 'runtime', 'name', 'updated'],
@@ -121,21 +121,24 @@ export const journalEvents = {
   'router.started': ['waitedMs', 'wouldMove'],
   'router.unreachable': ['nodeId'],
   'router.would_move': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],
+  'run.finished': [...runtimeFields, 'kind', 'attemptId', 'agentId', 'chatId', 'durationMs', 'firstOutputMs', 'outcome', 'turns', 'toolCalls', 'tokens'],
   'scheduler.failed': ['phase', 'error'],
-  'scheduler.held': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
-  'scheduler.released': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
+  'scheduler.held': ['readyHeld', 'held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
+  'scheduler.released': ['heldMs', 'startedNow', 'held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'scheduler.slot_wait': ['limit', 'running', 'queued'],
   'size.declined': [],
   'size.measured': ['chars', 'lines', 'files', 'maxLines', 'maxChars', 'over'],
   'task.approved': [],
   'task.code_repeated': ['repeated'],
   'task.created': [],
-  'task.done': [],
+  'task.done': ['mergedVia', 'createdAt', 'firstStartedAt', 'approvedAt', 'mergedAt', 'leadMs', 'workMs', 'reviewMs', 'waitedForPersonMs', 'runs', 'rounds'],
   'task.edited': ['files'],
   'task.finished': [],
   'task.merge_finished': ['kind', 'files'],
   'task.merge_main_unavailable': [],
   'task.merged_main': ['kind', 'reason', 'files', 'kept'],
+  'task.needs_person': ['reasonKind', 'notice'],
+  'task.person_decided': ['decision', 'waitedMs', 'by'],
   'task.note': ['noteId', 'text'],
   'task.note_delivered': ['noteId', 'via'],
   'task.pr_merged': ['pr', 'mergedAt', 'mergedBy'],
@@ -145,7 +148,7 @@ export const journalEvents = {
   'task.sent_back': ['note'],
   'task.start_deferred': [],
   'task.start_refused': [],
-  'task.started': runtimeFields,
+  'task.started': [...runtimeFields, 'queuedMs', 'readySince', 'heldBy'],
   'task.stopped': [],
   'task.tidied': [],
   'task.tidy_failed': [],
@@ -156,7 +159,8 @@ export const journalEvents = {
   'update.deferred': ['target', 'drainedMs'],
   'update.draining': ['target', 'waitedMs'],
   'update.pending': ['target', 'waitedMs', 'restarted'],
-  'update.relaunched': ['target'],
+  'update.relaunched': ['target', 'waitedMs', 'heldStarts', 'heldReviews'],
+  'update.waiting': ['target', 'blockingRuns', 'since'],
   'update.start': ['target'],
   'update.step_failed': ['step', 'reason'],
   'update.turn': ['target', 'pendingMs', 'pausedCodes'],

@@ -52,8 +52,11 @@ async function call(host: ApiHost, name: string, ...args: unknown[]): Promise<un
   return await handler(...args)
 }
 
-/** The journal's lines for the steps of one task, as `event by`. */
-const steps = async (task: Task): Promise<string[]> => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' })).entries.reverse().map(entry => `${entry.event} ${String(entry.by)}`)
+/** Task lifecycle steps as `event by`, optionally including person-wait events. */
+const steps = async (task: Task, includePersonWait = false): Promise<string[]> =>
+  (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.' })).entries.reverse()
+    .filter(entry => includePersonWait || (entry.event !== 'task.needs_person' && entry.event !== 'task.person_decided'))
+    .map(entry => `${entry.event} ${String(entry.by)}`)
 
 const inReview = async (task: Task): Promise<void> => {
   await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
@@ -134,8 +137,9 @@ it.each([
     durationMs: expect.any(Number), reason,
   })
   expect((await data('task.started'))).toEqual({
-    runtime, model: sent || catalog, ...(cliVersion ? { cliVersion } : {}),
+    runtime, model: sent || (runtime === 'codex' ? 'unknown' : catalog || 'unknown'), ...(cliVersion ? { cliVersion } : {}),
     ...(sent ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
+    queuedMs: expect.any(Number), readySince: expect.any(Number), heldBy: null,
   })
 })
 
@@ -275,7 +279,9 @@ it.each(['person', 'sparky'] as const)('counts a no-folder approval by %s, but n
   else await ctx.work.approve(approved.id, false, { kind })
   const actor = kind === 'person' ? 'person:window' : kind
   expect(ctx.projects.task(approved.id)?.status).toBe('Done')
-  expect((await steps(approved)).slice(-2)).toEqual([`task.approved ${actor}`, `task.done ${actor}`])
+  expect((await steps(approved, true)).slice(-3)).toEqual([
+    `task.approved ${actor}`, `task.person_decided ${actor}`, `task.done ${actor}`,
+  ])
   expect((await steps(approved)).filter(line => line.startsWith('task.approved'))).toHaveLength(1)
   expect((await ctx.health.report()).day?.approved).toBe(1)
 })

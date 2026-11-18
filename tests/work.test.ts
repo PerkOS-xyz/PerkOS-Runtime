@@ -748,6 +748,28 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it.each(['app-merger', 'by-hand'] as const)('journals Done once for a merge via %s', async mergedVia => {
+    const pr = { state: 'MERGED', number: 1, title: 'Change', url: 'https://github.com/test/repo/pull/1' }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { scout, task } = setup(ctx)
+      const t = task('Approved change')
+      ctx.projects.setFolder(t.projectId, dataDir)
+      const approved = ctx.projects.record(t.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
+      if (mergedVia === 'app-merger') {
+        ctx.projects.setMerger(t.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+        ctx.projects.recordMerge(approved, { id: 'merge', head: 'head', pr: pr.url, summary: '', reason: '', state: 'merged', mergedAt: Date.now(), mergedBy: 'Merged by Scout' })
+      }
+      await ctx.work.reconcilePullRequest(approved)
+      await ctx.work.reconcilePullRequest(approved)
+      const { entries } = await ctx.log.query({ eventPrefix: 'task.done', taskId: t.id })
+      expect(entries).toEqual([expect.objectContaining({ data: expect.objectContaining({
+        mergedVia, createdAt: t.createdAt, leadMs: expect.any(Number), mergedAt: expect.any(Number),
+      }) })])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('prepares a remote reviewer merge only after its owner reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
