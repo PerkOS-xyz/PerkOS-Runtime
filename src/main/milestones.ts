@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
 import { taskReport } from '../shared/reports'
 import { reviewNotices, Told } from './notices'
+import { reviewExit } from '../shared/review-exits'
 import { readJson, writeJson } from './core/store'
 import type {} from './core/log'
 import type {} from './core/project-chat'
@@ -13,6 +14,9 @@ export type TaskMilestone = Extract<CoreEvent, { type: 'task/milestone' }>
 declare module '@deepseek-ai/cordis' {
   interface Events { 'task/milestone'(event: TaskMilestone): void }
 }
+
+/** The causes that count as a review cancelled: it stopped before its verdict, and runs again. */
+const CANCELLED = ['the review was cancelled', 'the review was interrupted']
 
 /** Persist only hashes; no results, notice bodies or question text. */
 export class Milestones {
@@ -28,8 +32,8 @@ export class Milestones {
     writeJson(this.file, this.state)
     return !seed
   }
-  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string): TaskMilestone {
-    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) }
+  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, messageId?: string): TaskMilestone {
+    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }), ...(messageId === undefined ? {} : { messageId }) }
     if (task !== undefined && (milestone === 'merged' || milestone === 'done')) {
       const report = taskReport(task)
       if (milestone === 'merged' || report.pr === undefined) {
@@ -54,6 +58,7 @@ export class Milestones {
         'needs-you': person,
         'sent-back': task.status === 'Backlog' && task.feedback !== undefined,
         failed: task.error !== undefined || task.dispatchState === 'failed',
+        'review-cancelled': task.reviewNotice !== undefined && CANCELLED.includes(reviewExit(task.reviewNotice).reason),
       }
       for (const [milestone, active] of Object.entries(flags)) {
         const value = active && milestone === 'needs-you' ? task.reviewNotice ?? true : active
@@ -70,7 +75,7 @@ export class Milestones {
       if (message.to !== 'person' || message.ok === true || message.from !== this.self) continue
       const task = tasks.find(t => t.id === message.taskId)
       if (task !== undefined && task.ownerNode !== this.self) continue
-      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky')
+      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky', message.id)
     }
   }
   decision(task: Task, milestone: 'approved' | 'merged', at: number, by?: string, seed = false): void {

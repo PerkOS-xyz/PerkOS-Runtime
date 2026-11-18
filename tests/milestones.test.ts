@@ -185,6 +185,8 @@ it('sends questions once, including project questions, and preserves them on res
   await Promise.resolve()
   expect(events.map(e => e.milestone)).toEqual(['question', 'question'])
   expect(events[1]?.taskId).toBeUndefined()
+  // Each names its message, so two questions that are not a task's stay apart.
+  expect(events.map(e => e.messageId)).toEqual(['q', 'project'])
   expect(JSON.stringify(events)).not.toContain('PRIVATE')
 })
 
@@ -211,4 +213,18 @@ it('forwards local milestones and passes linked milestones in their existing env
   expect(sent).toEqual([event, { type: 'node/event', nodeId: 'other', event }])
   off()
   await ctx.fiber.dispose()
+})
+
+it('says once when a review was cancelled, and again after the notice clears', async () => {
+  const { detector, events } = setup()
+  detector.board(project, [task], true)
+  const cancelled = { ...task, status: 'Review' as const, result: 'result', reviewNotice: 'Review was cancelled because the task or project changed.' }
+  detector.board(project, [cancelled])
+  detector.board(project, [cancelled])
+  detector.board(project, [{ ...cancelled, reviewNotice: undefined }])
+  detector.board(project, [{ ...cancelled, reviewNotice: 'Review was interrupted when PerkOS Runtime closed.' }])
+  // A review that stopped for another reason is not a cancelled one.
+  detector.board(project, [{ ...cancelled, reviewNotice: 'Stopped after 3 reviewer rounds.' }])
+  await Promise.resolve()
+  expect(events.filter(e => e.milestone === 'review-cancelled')).toHaveLength(2)
 })

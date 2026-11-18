@@ -228,6 +228,21 @@ it('lists this computer\'s crashes, the same crash after an update as one cause'
   expect((await ctx.health.report()).crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
 })
 
+it('lists watchdog recovery with crashes and keeps the switch on this computer', async () => {
+  const { ctx, dir } = await machine()
+  expect((await ctx.health.report()).watchdogEnabled).toBe(true)
+  ctx.health.setWatchdog(false)
+  expect(JSON.parse(readFileSync(join(dir, 'watchdog.json'), 'utf8'))).toEqual({ enabled: false })
+  ctx.log.write('warn', 'watchdog.restarted', { msg: 'The app ended by itself and was started again.', data: { kind: 'ended' } })
+  ctx.log.write('warn', 'watchdog.gave_up', { msg: 'The app stopped trying to restart.', data: { kind: 'gave_up' } })
+  const report = await ctx.health.report()
+  expect(report.watchdogEnabled).toBe(false)
+  expect(report.crashes).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'ended', text: 'The app ended by itself and was started again.' }),
+    expect.objectContaining({ kind: 'gave_up', text: 'The app stopped trying to restart.' }),
+  ]))
+})
+
 it('saves one report with the redacted journal, the crash list and the versions, and no dumps', async () => {
   const { ctx } = await machine()
   ctx.log.write('error', 'crash.child_gone', { msg: 'A helper process (GPU) stopped: crashed', data: { kind: 'child_gone', process: 'GPU', reason: 'crashed', exitCode: 5, version: '0.0.1-ccc3333', commit: 'ccc3333' } })
@@ -243,6 +258,8 @@ it('saves one report with the redacted journal, the crash list and the versions,
 it('saves the newest 20,000 lines from the last seven days in time order', async () => {
   const { ctx, dir } = await machine()
   const now = Date.now()
+  // Start the report fixture after the startup daily summary.
+  writeFileSync(join(dir, 'logs', new Date(now).toISOString().slice(0, 10) + '.jsonl'), '')
   const line = (at: number, msg: string) => JSON.stringify({ ts: new Date(at).toISOString(), event: 'sample', level: 'info', msg })
   const old = now - 8 * 86_400_000
   writeFileSync(join(dir, 'logs', new Date(old).toISOString().slice(0, 10) + '.jsonl'), line(old, 'outside the window') + '\n')
