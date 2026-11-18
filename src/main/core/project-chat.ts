@@ -16,6 +16,7 @@ import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { taskReport } from '../../shared/reports'
 import { manualMergeLine } from '../../shared/review'
+import { repairsToday } from '../../shared/review-exits'
 import { screenshotsOf } from '../../shared/proof'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
@@ -259,7 +260,8 @@ export class ProjectChat extends Service {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
     // Once per task and pull request, whichever computer says it first.
     const id = manualMergeNoteId(task.id, task.pr)
-    const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId)) ?? line
+    const today = repairsToday(this.ctx.projects.board(task.projectId), Date.now())
+    const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId), today) ?? line
     this.note(task.projectId, `${taskLabel(task)}: ${text}${text.endsWith('.') ? '' : '.'} ${task.pr}`, id)
   }
 

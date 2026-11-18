@@ -12,6 +12,21 @@ const question = (id: string, patch: Partial<CoordinationMessage> = {}): Coordin
 const merge = (state: string, reason?: string) => ({ state, reason }) as NonNullable<Task['mergeRequest']>
 const review = (patch: Partial<TaskReview>): TaskReview => ({ id: 'r', round: 1, ...patch }) as TaskReview
 
+it('lists a retryable task once the project spends its daily repairs', () => {
+  const stopped = task('stopped', { reviewNotice: 'Reviewer timed out.' })
+  const now = Date.now()
+  const recent = Array<number>(10).fill(now)
+  const earlier = now - 25 * 60 * 60_000
+  const repaired = (id: string, times: number[]) => task(id, {
+    status: 'Done', repair: { version: 'v', count: 1, done: [], times, note: '' },
+  })
+  const board = [stopped, repaired('first', recent), repaired('second', [earlier, ...recent.slice(1)])]
+  expect(needsYou(project, board)).toEqual([])
+  expect(needsYou(project, [...board, repaired('third', [now])])).toEqual([
+    expect.objectContaining({ taskId: stopped.id, reason: 'Reviewer timed out', action: 'open' }),
+  ])
+})
+
 it('lists person review, failed dispatch, conflicts, and manual merge decisions', () => {
   const board = [
     task('rounds', { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }),
