@@ -292,6 +292,8 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
+  catchUps?: number
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */

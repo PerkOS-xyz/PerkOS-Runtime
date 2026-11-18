@@ -55,6 +55,9 @@ export interface MergeOptions {
   retried?: (reason: string, attempt: number) => void
 }
 
+/** What a reviewer-approved task says while its owner brings the latest main into it. */
+export const CATCH_UP_NOTICE = 'Bringing the latest main into it: it conflicts with main.'
+
 class UntouchedMergeFailures extends Error {}
 
 /**
@@ -110,7 +113,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       }
       const passing = PASSING.find(each => each.match.test(reason))
       if (passing === undefined || attempt >= limit || (passing.once === true && checksTried)) {
-        return reason.startsWith('Needs a manual merge on GitHub:') ? reason : `Waiting for you: ${reason}`
+        return reason.startsWith('Needs a manual merge on GitHub:') || reason === CATCH_UP_NOTICE ? reason : `Waiting for you: ${reason}`
       }
       if (passing.once === true) checksTried = true
       options.retried?.(reason, attempt)
@@ -123,6 +126,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
+  // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
+  const conflict = (reason: string): never => acceptedHead ? manual(reason) : wait(CATCH_UP_NOTICE)
   const signal = options.checkTurn?.signal
   const runGit = async (cwd: string, args: string[]) => {
     signal?.throwIfAborted()
@@ -151,7 +156,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
-    if (pr.mergeable === false) manual('the pull request has conflicts with the default branch')
+    if (pr.mergeable === false) conflict('the pull request has conflicts with the default branch')
     if (acceptedHead && pr.mergeable !== true) wait('GitHub is still checking whether the pull request can merge')
     if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
@@ -190,7 +195,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-'))
     await command(['worktree', 'add', '--detach', temporary, base])
     const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
-    if (merged.code !== 0) manual('conflicts with the default branch')
+    if (merged.code !== 0) conflict('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
     const failures = new Map<TaskProof, Parameters<CheckFinished>[3]>()
     const checks = await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, kind: 'merge' }, async ({ workers }) => {

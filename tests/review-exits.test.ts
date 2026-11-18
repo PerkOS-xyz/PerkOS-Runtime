@@ -29,6 +29,18 @@ it.each([[0, true], [1, true], [REPAIR_PER_TASK, true], [0, false], [1, false], 
   expect(manualMergeLine({ ...task, mergeRequest: { state: 'blocked', reason: original } } as Task, sparky)).toBe(manualMergeLine(task, sparky))
 })
 
+it('treats the catch-up notices as the owner at work or as the person’s to settle', () => {
+  expect(reviewExit('Bringing the latest main into it: it conflicts with main.').kind).toBe('none')
+  const failed = 'Waiting for you: the latest main could not be brought in: Git could not fetch the latest main.'
+  expect(reviewExit(failed).kind).toBe('person')
+  expect(noticeLine(failed)).toBe('The latest main could not be brought in. Bring the latest main into it yourself, or send it back with your note.')
+  const again = 'Main conflicted with it again after 3 resolutions. The person needs to look.'
+  expect(reviewExit(again).kind).toBe('person')
+  expect(noticeLine(again)).toBe('Main conflicted with it again after 3 resolutions. Split the change, or hold other merges in these files until it merges.')
+  // The old line keeps its rule for older tasks.
+  expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
+})
+
 it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('routes a storage notice to a reviewer on this computer: %s', notice => {
   expect(reviewExit(notice)).toEqual({ kind: 'local reviewer', reason: 'the review was too large to share with another computer' })
   expect(noticeLine(notice)).toBe('The review was too large to share with another computer. Sparky asks a reviewer on this computer.')
