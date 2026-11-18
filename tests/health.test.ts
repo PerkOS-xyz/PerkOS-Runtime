@@ -325,6 +325,24 @@ it('raises looping on the twentieth failure on one task and names it', async () 
   expect(ctx.oplog.list(`project:${made.id}`, 'health')[0]!.fields['rule']).toBe('looping')
 })
 
+it('throttles health record writes while a review loop continues', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const fail = () => ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  for (let n = 0; n < 20; n++) fail()
+  expect(questions(ctx, made.id)).toHaveLength(1)
+
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const healthWrites = () => write.mock.calls.filter(([scope, table]) => scope === `project:${made.id}` && table === 'health')
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(0)
+  vi.setSystemTime(start + 10 * 60_000)
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(1)
+  expect(healthWrites()[0]?.[3]).toEqual({ seenAt: Date.now() })
+})
+
 it('tells a non-journal cause once across updates, closes it, and tells its return', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
   ctx.health.tellOnce('connection', 'offline', 'Please connect.')

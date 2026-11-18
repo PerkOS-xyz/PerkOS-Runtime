@@ -494,19 +494,28 @@ it('resets the two tries in a new version and keeps the repair times', async () 
 })
 
 it('counts the daily budget across app versions', async () => {
-  const ctx = await machine(); const { task, project } = board(ctx)
-  const other = ctx.projects.createTask({ projectId: project.id, name: 'Earlier work', prompt: '' })
-  ctx.projects.record(other.id, { repair: { version: 'version-A', count: 2, done: [], times: Array.from({ length: 19 }, () => Date.now()), note: '' } })
-  vi.spyOn(ctx.work, 'repairReview')
+  const ctx = await machine(); const { task, project, author } = board(ctx)
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  let version = 'version-A'
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version }))
+  // Seed repairs from earlier updates, then perform one repair in each version.
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 0, done: [], times: Array.from({ length: 18 }, () => Date.now()), note: '' } })
+  const repairReview = vi.spyOn(ctx.work, 'repairReview')
   stuck(ctx, task.id, 'Review cancelled because the task or project changed.', STUCK_MS + 1)
   await ctx.repair.pass()
-  expect(ctx.projects.task(task.id)?.repair?.count).toBe(1)
-  const self = ctx.nodes.self.bind(ctx.nodes)
-  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'version-B' }))
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-A', count: 1 })
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  version = 'version-B'
   ctx.projects.record(task.id, { reviewedBy: null })
   stuck(ctx, task.id, 'Paused by the emergency stop.', STUCK_MS + 1)
   await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-B', count: 1 })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+
+  const next = ctx.projects.createTask({ projectId: project.id, name: 'Next repair', prompt: 'x', agentId: author.id })
+  stuck(ctx, next.id, 'Reviewer timed out.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(repairReview).toHaveBeenCalledTimes(2)
   expect(questions(ctx, project.id)[0]?.detail).toContain('20 repairs')
 })
 
