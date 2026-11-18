@@ -96,3 +96,9 @@ it('offers Review again after five minutes idle in Review, except when awaiting 
   expect(canReviewAgain({ ...task, dispatchState: 'awaiting_merge' }, 301_000)).toBe(false)
   expect(canReviewAgain({ ...task, mergeRequest: { id: 'm1', state: 'merged', head: 'head', pr: 'pr', reason: '', summary: '' } }, 301_000)).toBe(false)
 })
+
+it('shows the person what to do after a fourth reviewer round', () => {
+  const reviewNotice = 'Stopped after 4 reviewer rounds. The person needs to review this task.'
+  expect(noticeLine(reviewNotice)).toBe('The reviewer round limit was reached. Read the reviewer notes, then approve it, send it back with your note, or split it.')
+  expect(canReviewAgain({ status: 'Review', reviewNotice })).toBe(true)
+})

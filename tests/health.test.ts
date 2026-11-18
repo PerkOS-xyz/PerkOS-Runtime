@@ -537,17 +537,17 @@ it('throttles health record writes while a review loop continues', async () => {
   expect(healthWrites()[0]?.[3]).toEqual({ seenAt: Date.now() })
 })
 
-it('tells a non-journal cause once across updates, closes it, and tells its return', async () => {
+it.each(['connection', 'pressure'])('tells %s once across updates, closes it, and tells its return', async rule => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
-  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
   const first = questions(ctx, made.id)[0]!.id
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
-  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
   expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
-  ctx.health.over('connection', 'offline')
+  ctx.health.over(rule, 'offline')
   expect(questions(ctx, made.id)).toHaveLength(0)
-  ctx.health.tellOnce('connection', 'offline', 'Please connect.')
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
   expect(questions(ctx, made.id)).toHaveLength(1)
   expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
   expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)

@@ -20,6 +20,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
@@ -122,7 +123,6 @@ export class Repair extends Service {
       this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
       this.carryRequests(project, self)
-      if (project.selfRepair === false) continue
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
       const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
@@ -130,7 +130,7 @@ export class Repair extends Service {
       for (const task of board) {
         if (task.ownerNode !== self) continue
         if (project.review === 'reviewer' && task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
-        if (task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
+        if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
     }
   }
@@ -141,6 +141,14 @@ export class Repair extends Service {
     if (notice === undefined || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const since = Date.parse(noticeAt.get(task.id) ?? '')
     if (!Number.isFinite(since)) return
+    const rounds = task.reviewRounds ?? 0
+    if (notice === roundTwoRethinking || notice === roundLimitRethinking(rounds)) {
+      if (now - since >= 10 * 60_000 && !this.ctx.get('coordinator')?.isRethinking(task.id)) this.ctx.work.fallBackFromRethink(task)
+      return
+    }
+    if (project.selfRepair === false) return
+    if (/^Stopped after \d+ reviewer rounds/.test(notice) && this.ctx.get('coordinator')?.messages(project.id)
+      .some(message => message.taskId === task.id && message.kind === 'question' && message.to === 'person' && message.review && message.ts >= since)) return
     const exit = reviewExit(notice)
     if (exit.kind === 'none') return
     const version = this.version()
@@ -160,7 +168,7 @@ export class Repair extends Service {
     }
     if (now - since < (exit.waitMs ?? STUCK_MS)) return
     if (exit.kind === 'person' || (exit.kind === 'send back' && task.agentId === undefined)) {
-      return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
+      return this.askPerson(task, repair, signature, exit.reason === 'unknown' ? 'Needs you' : capitalize(exit.reason), exit.kind === 'person' && /reviewer sent it back|reviewer round limit|unknown/.test(exit.reason) ? { kind: 'review-again', label: 'Review it again' } : undefined, notice)
     }
     const prState = await this.ctx.work.reconcilePullRequest(task)
     if (prState === 'MERGED' || prState === 'CLOSED') return

@@ -3,6 +3,7 @@ import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
+import type { Digest } from './reports'
 import type { StatFacts } from './stats'
 
 export type BuilderLimit = 'auto' | number
@@ -310,10 +311,15 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  reviewRoundLimit?: number
+  /** What Sparky did when it granted one more round. */
+  reviewRoundLimitNote?: string
+  /** Last review before the rounds restarted. */
+  reviewRoundsResetAfter?: string
   /** Stable failure reason covered by this health task. */
   healthCause?: string
   uncountedReviews?: string[]
@@ -565,6 +571,8 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** The reviewer to ask first, as `nodeId:agentId`. */
+  prefer?: string
   /** This repair must run on the task owner’s computer. */
   localReviewNotice?: string
 }
@@ -1014,6 +1022,7 @@ export interface CheckSlots {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  pressure?: boolean
   updateBlocked?: 'not on main' | 'uncommitted changes'
   largeReviewDiffs?: boolean
   versionCommit?: string
@@ -1200,6 +1209,7 @@ export interface NodeLoadSample {
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
+  swapUsedPercent?: number
   memoryFreePercent: number
   app?: { cpuPercent: number; memoryBytes: number }
   work: NodeWorkLoad
@@ -1212,7 +1222,7 @@ export interface NodeLoad {
 
 export type CoreEvent =
   // A question names its coordination message, so one that is not a task's can be told from another.
-  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'review-cancelled'; at: number; by?: string; messageId?: string }
+  | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
   | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   /** A system notice was clicked: open the project, and the task when it is one (several are marked on the board). */
   | { type: 'work/open'; projectId: string; taskIds: string[] }
@@ -1275,6 +1285,7 @@ export interface FolderInfo {
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   /** System notice diagnostics on this computer. */
+  reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>

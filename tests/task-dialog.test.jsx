@@ -169,3 +169,14 @@ it('hides Review again when the task is awaiting its merge', async () => {
   const { node } = await mount({ ...reviewTask, statusAt: Date.now() - 300_000, dispatchState: 'awaiting_merge', pr: 'https://github.com/acme/demo/pull/1' })
   expect(reviewAgainButton(node)).toBeUndefined()
 })
+
+it.each([undefined, '', 'Owner assertion'])('shows failed merge output with task output %s', async mergeCheckOutput => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'other-computer', dispatchState: 'awaiting_merge',
+    mergeCheckOutput, mergeRequest: { state: 'blocked', reason: 'checks: Tests', mergeCheckOutput: 'Merger assertion' } }
+  const { node } = await mount(task)
+  const summary = [...node.querySelectorAll('summary')].find(item => item.textContent === 'Failed merge check output')
+  expect(summary).toBeDefined()
+  await act(async () => summary.click())
+  expect(summary.parentElement.open).toBe(true)
+  expect(summary.parentElement.querySelector('pre').textContent).toBe(mergeCheckOutput || 'Merger assertion')
+})

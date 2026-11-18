@@ -2,9 +2,13 @@ import { expect, it } from 'vitest'
 import { Work } from '../src/main/core/work'
 
 it('reports builder capacity using executing builds while queued work waits', () => {
-  const work = { builderLimit: 3, load: () => ({ agents: 1, queued: 9 }) } as unknown as Work
+  const load = { pressure: false }
+  const work = { builderLimit: 3, ctx: { get: () => load }, load: () => ({ agents: 1, queued: 9 }) } as unknown as Work
   expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 3, running: 1 })
   expect(Work.prototype.builderStatus.call(work).cores).toBeGreaterThan(0)
+  // Memory pressure leaves no builder slot for a task another computer would send.
+  load.pressure = true
+  expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 0, running: 1 })
 })
 
 it('counts executing reviews once even while their dispatch is finishing', () => {

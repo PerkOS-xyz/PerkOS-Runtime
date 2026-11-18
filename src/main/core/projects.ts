@@ -75,6 +75,8 @@ export type WorkRecord = Partial<{
   observedRuntime: Task['observedRuntime'] | null
   healthCause: string | null
   reviewRounds: number | null
+  reviewRoundLimit: number | null
+  reviewRoundLimitNote: string | null
   uncountedReviews: string[] | null
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
@@ -860,8 +862,15 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
+    }
+    if (record.reviewRounds === null) {
+      fields.reviewRoundsResetAfter = current.reviews?.at(-1)?.id ?? null
+      fields.reviewRoundLimit = null
+      fields.reviewRoundLimitNote = null
+      const repair = record.repair ?? current.repair
+      if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     this.transition(current, this.task(id)!, by)
