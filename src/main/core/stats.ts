@@ -27,7 +27,7 @@ declare module '@deepseek-ai/cordis' {
 /** The file names the journal writes (see `Log`). */
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
-const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started))"/
+const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|review\.(?:started|verdict|failed|resumed|not_started|cancelled)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started|abandoned))"/
 /** The events the self-repair score reads (see `src/shared/self-repair.ts`); tested on the raw line before it is parsed. */
 const REPAIR_EVENT = /"event":"(?:repair\.[a-z_]+|review\.asked_(?:person|again)|health\.[a-z_-]+|coordination\.settled|task\.(?:sent_back|approved|stopped))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
@@ -59,14 +59,15 @@ export function stepOf(line: string): StatStep | undefined {
     const step = matched[1] as StatStepName
     if (step === 'merge.merged' && data['via'] === 'local') return undefined
     const reviewId = entry['reviewId']
-    if (step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
+    if (step !== 'review.not_started' && step.startsWith('review.') && (typeof reviewId !== 'string' || (step === 'review.failed' && data['verdict'] !== 'failed'))) return undefined
     return {
       at, step, taskId,
-      // check.* lines carry none; the service fills it from the task.
+      // Older check lines omit the project; the service fills it from the task.
       projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
       ...(typeof entry['agentId'] === 'string' && entry['agentId'] !== '' ? { agentId: entry['agentId'] } : {}),
       ...(typeof reviewId === 'string' ? { reviewId } : {}),
-      ...(typeof data['durationMs'] === 'number' ? { ms: data['durationMs'] } : {}),
+      ...(data['waited'] === false ? { waited: false } : {}),
+      ...(typeof data['durationMs'] === 'number' ? { ms: data['durationMs'] } : typeof data['waitMs'] === 'number' ? { ms: data['waitMs'] } : {}),
       ...(typeof entry['by'] === 'string' ? { by: entry['by'] } : {}),
       ...(step === 'merge.merged' && typeof entry['msg'] === 'string' && entry['msg'].startsWith('Merged by') ? { app: true } : {}),
       ...(Number.isFinite(mergedAt) ? { mergedAt } : {}),
@@ -104,7 +105,7 @@ export class Stats extends Service {
       for (const step of kept.repairs) if (step.at >= from && step.at <= to && (projectId === undefined || step.projectId === projectId)) repairs.push(step)
     }
 
-    // A check line carries no project: take it from the task's other lines, or from the board.
+    // Fill project IDs missing from older journal lines.
     const projectOf = new Map<string, string>()
     for (const step of steps) if (step.projectId !== '') projectOf.set(step.taskId, step.projectId)
     const onBoard = new Map<string, string | undefined>()

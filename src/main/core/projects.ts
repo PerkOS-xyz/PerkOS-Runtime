@@ -1,6 +1,6 @@
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
-import { mergeJournal, mergeSummary, type MergeSummary } from './attempt-journal'
+import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './attempt-journal'
 /**
  * The `projects` service: each business's projects, kept in
  * `<dataDir>/projects.json`, and every project's task board, kept in the
@@ -882,7 +882,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator, cancellation?: { reason: string; half?: 'work' | 'text' }): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
@@ -890,8 +890,24 @@ export class Projects extends Service {
       patch.startedAt,
     ]
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...patch, ...(starts === undefined ? {} : { starts }) })
+    if (patch.state === undefined) return
     const task = this.task(record.taskId)
-    if (task && patch.state) this.event(task, patch.state === 'reviewing' ? 'review.started' : patch.state === 'failed' ? 'review.failed' : patch.state === 'queued' ? 'review.resumed' : 'review.verdict', { verdict: patch.state, reason: patch.note }, record.id, record.agentId, by)
+    const event = patch.state === 'reviewing' ? 'review.started' : patch.state === 'queued' ? 'review.resumed'
+      : patch.state === 'failed' ? 'review.failed' : patch.state === 'cancelled' ? 'review.cancelled'
+      : patch.state === 'not started' ? 'review.not_started' : 'review.verdict'
+    const startedAt = patch.startedAt ?? (typeof progress.startedAt === 'number' ? progress.startedAt : record.createdAt)
+    const durationMs = patch.finishedAt === undefined ? undefined : Math.max(0, patch.finishedAt - startedAt)
+    const subject = record.attempt === undefined ? this.reviewIndex(record.projectId).get(record.id)?.summary ?? record : record
+    this.ctx.get('log')?.write(event === 'review.failed' ? 'warn' : 'info', event, {
+      ...reviewJournal(subject, task), pr: task?.pr, by,
+      data: {
+        verdict: patch.state, reason: patch.note, ...(durationMs === undefined ? {} : { durationMs }),
+        ...(cancellation && {
+          reviewId: record.id, taskId: record.taskId, taskCode: task?.code ?? 'unknown',
+          node: record.nodeName ?? record.nodeId, reason: cancellation.reason, half: cancellation.half,
+        }),
+      },
+    })
   }
 
   /**

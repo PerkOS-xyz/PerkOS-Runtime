@@ -40,6 +40,7 @@ it('tells the last day of this computer in sentences, with why things stopped', 
   expect(dayLines({ ...day, finished: 0, approved: 0, sentBack: 0, reviewsFailed: 0, mergesStopped: 0, moved: 0, asked: 0 })).toEqual(['Nothing ran on this computer in the last day.'])
   const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [], day }} />)
   expect(markup).toContain('The last day on this computer')
+  expect(dayLines({ ...day, reviewsNotStarted: 2, reviewsCancelled: 1 })).toContain('2 reviews did not start and 1 was cancelled.')
   expect(markup).toContain('<td>diff too large for grok (# characters)</td><td>3</td><td>2</td>')
   // A report from a computer that does not send its day shows no such section.
   expect(renderToStaticMarkup(<HealthView report={{ computers: [laptop], problems: [] }} />)).not.toContain('The last day on this computer')
