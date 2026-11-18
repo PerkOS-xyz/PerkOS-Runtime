@@ -5,6 +5,10 @@
   "tier": "public",
   "name": "Development",
   "description": "Build software in a repository on this computer: a builder does each task, a reviewer checks it, and you decide what merges.",
+  "sparky": {
+    "greeting": "I watch the builds, reviews and merges for you. Ask me what needs you, or press Status.",
+    "groups": ["look", "decide", "conflicts", "too-large", "rounds", "checks", "cancelled", "waiting", "running"]
+  },
   "seats": [
     { "id": "builder", "role": "builder", "name": "Builder" },
     { "id": "reviewer", "role": "reviewer", "name": "Reviewer", "optional": true },
