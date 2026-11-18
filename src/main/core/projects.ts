@@ -763,7 +763,7 @@ export class Projects extends Service {
     const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
       ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
       : []
-    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 
@@ -780,7 +780,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
