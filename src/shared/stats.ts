@@ -8,6 +8,9 @@
  * Every function here is pure: the main process reads the files and the board, and this module only counts.
  */
 
+import { REVIEW_REASON_LABELS } from './review-reasons'
+import type { RepairStep } from './self-repair'
+
 /** The journal events a step can come from. */
 export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
@@ -41,6 +44,7 @@ export interface StatReview {
   agentId: string
   nodeId: string
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
+  reasons?: string[]
   /** A failed record whose note says the reviewer ran out of time; decided where the note is read. */
   timedOut: boolean
   createdAt: number
@@ -63,11 +67,14 @@ export interface StatFacts {
   nodeName: string
   from: number
   to: number
-  projects: Array<{ id: string; name: string }>
+  /** `review` says who reviews the project's work, for the self-repair score. */
+  projects: Array<{ id: string; name: string; review?: string }>
   agents: Array<{ id: string; name: string }>
   steps: StatStep[]
   reviews: StatReview[]
   tasks: StatTaskState[]
+  /** The lines the self-repair score reads (`src/shared/self-repair.ts`), in the range. Missing from an older computer. */
+  repairs?: RepairStep[]
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
@@ -114,12 +121,15 @@ interface Line { step: StatStep; node: string }
 const when = (record: StatReview): number => record.finishedAt ?? record.createdAt
 const verdictOrder = (a: StatReview, b: StatReview): number => when(a) - when(b) || a.round - b.round
 
-/** @returns every record once by id, preferring a copy that has finishedAt. */
+/** @returns every record once by id, preferring a finished copy and its categories when available. */
 function mergedRecords(facts: readonly StatFacts[]): StatReview[] {
   const byId = new Map<string, StatReview>()
   for (const fact of facts) for (const record of fact.reviews) {
     const kept = byId.get(record.id)
-    if (kept === undefined || (kept.finishedAt === undefined && record.finishedAt !== undefined)) byId.set(record.id, record)
+    if (kept === undefined || (kept.finishedAt === undefined && record.finishedAt !== undefined)
+      || (kept.finishedAt === record.finishedAt && kept.state === record.state && !kept.reasons?.length && record.reasons?.length)) {
+      byId.set(record.id, record)
+    }
   }
   return [...byId.values()]
 }
@@ -170,6 +180,11 @@ export function statsTable(facts: readonly StatFacts[], options: StatsOptions): 
   const states = (...wanted: StatReview['state'][]): Sample[] => recordsInRange.filter(record => wanted.includes(record.state)).map(record => ofRecord(record))
   countRow('reviews', 'Reviews done', states('approved', 'sent back', 'asked the person'))
   countRow('sentBack', 'Sent back', states('sent back'))
+  const sentBack = recordsInRange.filter(record => record.state === 'sent back')
+  for (const [reason, label] of Object.entries(REVIEW_REASON_LABELS)) {
+    countRow(`sentBack:${reason}`, `Sent back for: ${label}`, sentBack.filter(record => record.reasons?.includes(reason)).map(record => ofRecord(record)))
+  }
+  countRow('sentBack:unknown', 'Sent back for: unknown', sentBack.filter(record => !record.reasons?.length).map(record => ofRecord(record)))
   countRow('approved', 'Approved', states('approved'))
   countRow('askedPerson', 'Asked the person', states('asked the person'))
   countRow('failed', 'Failed', states('failed'))

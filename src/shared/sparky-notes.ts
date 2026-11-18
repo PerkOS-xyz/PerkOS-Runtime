@@ -107,6 +107,9 @@ export function settledBy(message: Asked, find: (taskId: string) => Known | unde
 /** What a card says once Sparky asked the person about its task. */
 export const ASKED = 'Sparky asked you about it.'
 
+/** What a card says once the person asked for another review of its task. */
+export const ASKED_AGAIN = 'The person asked Sparky to review it again.'
+
 /**
  * Sparky's line on a card. "Asked you" shows only while that question is open:
  * answered or settled, the card stops pointing at a question that is gone.

@@ -8,6 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import * as git from '../src/main/core/git'
 import { Home } from '../src/main/core/home'
 import { LiveTurns } from '../src/main/core/live'
 import { OpLog } from '../src/main/core/oplog'
@@ -18,7 +19,7 @@ import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { questionNotices, reviewNotices, Told } from '../src/main/notices'
+import { questionNotices, reviewNotices, Told, waitingNotice } from '../src/main/notices'
 import { allowList, claudePermissionArgs, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { sharedData } from './shared-data'
 
@@ -30,6 +31,16 @@ afterEach(() => {
 const task = (fields: Partial<Task>): Task => ({ id: 't1', projectId: 'p', name: 'Price the menu', prompt: '', status: 'Review', priority: 'Medium', result: 'Prices.', agentName: 'Chef', createdAt: 1, updatedAt: 1, ...fields })
 
 describe('what the person is told', () => {
+  it('shows the latest primary reason on a send-back notice when it is recorded', () => {
+    const stopped = task({ reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+    const review = { id: 'r', projectId: 'p', taskId: 't1', round: 3, agentId: 'r', agentName: 'Reviewer',
+      nodeId: 'laptop', nodeName: 'Laptop', state: 'sent back' as const, note: 'Add evidence.', createdAt: 1, source: 'source' }
+    const look = (t: Task) => waitingNotice({ projectId: 'p', projectName: 'Launch day', tasks: [t], self: 'laptop', hub: true, messages: [], review: 'reviewer' }).notice
+    expect(look({ ...stopped, reviews: [review] })).toBeDefined()
+    expect(look({ ...stopped, reviews: [review] })).not.toHaveProperty('reason')
+    expect(look({ ...stopped, reviews: [{ ...review, reasons: ['evidence', 'defect'] }] })).toMatchObject({ reason: 'evidence' })
+  })
+
   it('tells once about work ready for review, nothing that waited at start, and again after it comes back', () => {
     const told = new Told()
     const look = (tasks: Task[], seeding = false, hub = true) => reviewNotices({ projectId: 'p', projectName: 'Launch day', tasks, self: 'laptop', hub, told, seeding })
@@ -126,9 +137,15 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     await ctx.plugin(ProjectChat)
     await ctx.plugin(Home)
     ctx.effect(() => ctx.runtimes.add(fake))
+    // The fixture represents a plain folder even when TMPDIR is inside a Git worktree.
+    const gitStatus = git.gitStatus
+    const folderStatus = vi.spyOn(git, 'gitStatus').mockImplementation(path =>
+      path === folder ? Promise.resolve({ repo: false, ahead: 0, behind: 0, files: [] }) : gitStatus(path),
+    )
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      ctx.projects.setReview(project.id, 'person')
       ctx.projects.setFolder(project.id, folder)
       expect(() => ctx.projects.setAllowed(project.id, ['npm test && rm -rf ~'])).toThrow(/not one plain command/)
       // The window hears of the new list, as of any change to the board's settings.
@@ -151,6 +168,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       expect(ctx.projects.board(project.id).filter(each => each.status === 'Review')).toHaveLength(2)
       expect(ctx.home.projects().find(each => each.projectId === project.id)?.waiting).toBe(1)
     } finally {
+      folderStatus.mockRestore()
       await ctx.fiber.dispose()
     }
   })
@@ -186,6 +204,54 @@ describe('test notice API', () => {
   })
 })
 
+
+describe('waiting counts by task id', () => {
+  const input = { projectId: 'p', projectName: 'Runtime', self: 'laptop', hub: true, messages: [] as CoordinationMessage[] }
+  const board = (...tasks: Array<Partial<Task>>): Task[] => tasks.map(fields => task({ status: 'Backlog', result: undefined, ...fields }))
+  const escalation = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ...fields } as CoordinationMessage)
+
+  it('explains a hold when the person queue reaches its own cap', () => {
+    const tasks = board(...Array.from({ length: 4 }, (_, index) => ({ id: `person-${index}`, status: 'Review' as const, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })))
+    expect(waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks: tasks.slice(1) }).held).toBe(false)
+    const waiting = waitingNotice({ ...input, autoRun: true, reviewLimit: 2, tasks })
+    expect(waiting.held).toBe(true)
+    expect(waiting.notice?.body).toContain('4 waiting for person (limit 4)')
+  })
+
+  it('counts a task changed on two computers and names its code and reason', () => {
+    const tasks = board({ id: 't1', code: 'TASK-4', name: 'Menu', conflicts: [{ id: 'c', field: 'name', kept: 'a', other: 'b' }] })
+    const waiting = waitingNotice({ ...input, tasks })
+    expect(waiting).toMatchObject({ count: 1, taskIds: ['t1'], items: [{ id: 't1', kind: 'conflicts' }], notice: { title: 'TASK-4 Menu needs you in Runtime', body: 'Changed on two computers' } })
+  })
+
+  it('counts a task that stopped trying only while the lead is not still deciding it', () => {
+    const tasks = board({ id: 't1', code: 'TASK-9', name: 'Fix', dispatchState: 'failed', error: 'No model answered' })
+    expect(waitingNotice({ ...input, tasks })).toMatchObject({ count: 1, notice: { title: 'TASK-9 Fix needs you in Runtime', body: 'Stopped trying: No model answered' } })
+    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1' })] }).count).toBe(0)
+    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1', ok: true })] }).count).toBe(1)
+  })
+
+  it('counts a stopped task once when Sparky then asks the person about it', () => {
+    const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' })
+    const asked = escalation({ id: 'm2', kind: 'question', to: 'person', taskId: 't1' })
+    expect(waitingNotice({ ...input, tasks, messages: [asked] }).count).toBe(1)
+  })
+
+  it('counts a task by id once however many things make it wait, and several in one notice', () => {
+    const tasks = board({ id: 't1', status: 'Review', result: 'Done', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] }, { id: 't2', dispatchState: 'failed', error: 'x' })
+    const waiting = waitingNotice({ ...input, tasks })
+    expect(waiting.count).toBe(2)
+    expect(waiting.taskIds.sort()).toEqual(['t1', 't2'])
+    expect(waiting.notice?.title).toBe('2 tasks wait for you in Runtime')
+  })
+
+  it('leaves out the kinds the person turned off', () => {
+    const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' }, { id: 't2', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] })
+    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true }
+    expect(waitingNotice({ ...input, tasks, prefs }).taskIds).toEqual(['t2'])
+    expect(waitingNotice({ ...input, tasks, prefs: { ...prefs, conflicts: false } }).notice).toBeUndefined()
+  })
+})
 
 describe('system notice delivery', () => {
   it('logs each submitted notice and restores the window when clicked', async () => {

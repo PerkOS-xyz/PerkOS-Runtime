@@ -6,17 +6,20 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Log, type LogEntry } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, STUCK_MS } from '../src/main/core/repair'
+import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUCK_MS } from '../src/main/core/repair'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
-import { Work } from '../src/main/core/work'
+import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
-import { reviewExit } from '../src/shared/review-exits'
+import { projectScope, TASK } from '../src/main/core/board'
+import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
+import { decideNotice, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -75,6 +78,22 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('applies a carried keep-latest request only on its named computer and once', async () => {
+  const ctx = await machine()
+  const { project } = board(ctx)
+  ctx.oplog.write(`project:${project.id}`, 'project', project.id, { selfRepair: false })
+  const keep = vi.spyOn(ctx.nodes, 'keepLatest').mockImplementation(() => {})
+  const id = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: ctx.nodes.self().id })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', id, { carry: true, ok: true })
+  const other = ctx.coordinator.notify(project.id, 'Keep it updated?', { kind: 'keep-latest', label: 'Keep it updated', nodeId: 'another' })
+  ctx.oplog.write(`project:${project.id}`, 'coordination', other, { carry: true, ok: true })
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(keep).toHaveBeenCalledExactlyOnceWith(true)
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', id)).toMatchObject({ carried: true })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', other)?.['carried']).not.toBe(true)
+})
+
 it('knows a way out of every notice the code writes', () => {
   const sources = ['src/main/core/work.ts', 'src/main/core/reviewer-merge.ts'].map(file => readFileSync(join(__dirname, '..', file), 'utf8'))
   const gates = [...sources[1]!.matchAll(/wait\('([^']+)'\)/g)].map(match => `Waiting for you: ${match[1]}`)
@@ -86,6 +105,7 @@ it('knows a way out of every notice the code writes', () => {
     'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
+    OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
   ]
   expect(gates.length).toBeGreaterThan(20)
   for (const notice of [...gates, ...notices, ...failures]) expect(reviewExit(notice).reason, notice).not.toBe('unknown')
@@ -144,6 +164,33 @@ it('asks the person when the same cause comes back a third time', async () => {
   // The question stands: looking again asks nothing new.
   await ctx.repair.pass()
   expect(questions(ctx, project.id)).toHaveLength(1)
+})
+
+it('journals each repair and each question with its reason and how long the work stood stuck', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const lines: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event.startsWith('repair.')) lines.push(entry) })
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  // Sent back alone.
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.at(-1)).toMatchObject({ event: 'repair.sent_back', data: { reason: 'the pull request has conflicts', stuckMs: expect.any(Number) } })
+  expect((lines.at(-1)!.data as { stuckMs: number }).stuckMs).toBeGreaterThanOrEqual(STUCK_MS)
+  // Reviewed again alone.
+  const other = ctx.projects.createTask({ projectId: project.id, name: 'Other', prompt: 'x', agentId: task.agentId! })
+  stuck(ctx, other.id, 'Review cancelled because the task or project changed. The person needs to review.', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number) } })
+  // Handed to the person: a new question, then a reminder about the same one.
+  const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', prompt: 'x', agentId: task.agentId! })
+  stuck(ctx, third.id, 'Something new', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.filter(line => line.taskId === third.id)).toEqual([expect.objectContaining({ event: 'repair.asked', data: expect.objectContaining({ reason: 'unknown', stuckMs: expect.any(Number), asked: true }) })])
+  ctx.projects.record(third.id, { reviewNotice: 'Something else new' })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * STUCK_MS)
+  await ctx.repair.pass()
+  expect(lines.filter(line => line.taskId === third.id).at(-1)).toMatchObject({ event: 'repair.asked', data: { asked: false } })
 })
 
 it('asks another reviewer after an invalid verdict, putting the last one last', async () => {
@@ -233,8 +280,8 @@ it('settles its own questions once the wait or the review they were about is ove
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + PARENT_STUCK_MS + 60_000)
   await ctx.repair.pass()
   ctx.coordinator.reviewEscalation(ctx.projects.task(parent.id)!, 'The reviewer note.')
-  // Sparky asked about the stuck parent too.
-  expect(new Set(questions(ctx, project.id).map(message => message.taskId))).toEqual(new Set([child.id, parent.id]))
+  // Escalating the parent leaves its existing question open without duplicating it.
+  expect(questions(ctx, project.id).map(message => message.taskId).sort()).toEqual([child.id, parent.id].sort())
   // Nothing changed yet: both still need the person.
   expect(ctx.coordinator.settle(project.id)).toBe(0)
 
@@ -244,7 +291,7 @@ it('settles its own questions once the wait or the review they were about is ove
   ctx.projects.record(parent.id, { status: 'Backlog', reviewNotice: null })
   expect(questions(ctx, project.id)).toHaveLength(0)
   // Each one once, although settling a question changes the project again.
-  expect(open).toBe(3)
+  expect(open).toBe(2)
   expect(close).toHaveBeenCalledTimes(open)
   const answers = ctx.coordinator.messages(project.id).filter(message => message.ok === true).map(message => message.answer)
   expect(answers).toContain(`${parent.code} left Review.`)
@@ -294,11 +341,13 @@ it('sends a task back for a failed merge check with what the check printed', asy
 
 it('reviews a task again when the person asks, with three fresh rounds', async () => {
   const ctx = await machine(); const { task } = board(ctx)
-  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 3, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 4, reviewRoundLimit: 4, reviewRoundLimitNote: 'Sparky focused the builder.', reviewNotice: 'Stopped after 4 reviewer rounds. The person needs to review this task.' })
   expect(ctx.repair.reviewAgain(ctx.projects.task(task.id)!)).toBe(true)
   const again = ctx.projects.task(task.id)!
   // Without the fresh rounds the next review would stop at once, unread.
   expect(again.reviewRounds).toBeUndefined()
+  expect(again.reviewRoundLimit).toBeUndefined()
+  expect(again.reviewRoundLimitNote).toBeUndefined()
   expect(again.repair?.note).toBe('The person asked Sparky to review it again.')
   await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
 })
@@ -461,4 +510,119 @@ it('asks the person immediately when a conflict has exhausted the repair tries',
   expect(sendBack).not.toHaveBeenCalled()
   expect(bring).not.toHaveBeenCalled()
   expect(questions(ctx, project.id)[0]?.detail).toContain('Sparky already moved it 2 times')
+})
+
+
+it.each([2, 3])('recovers an abandoned rethink at round %i after ten minutes', async rounds => {
+  const ctx = await machine()
+  const { project, task, reviewer } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  const notice = rounds === 2 ? roundTwoRethinking : roundLimitRethinking(rounds)
+  ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: notice, reviewRounds: rounds })
+  // A round-two rethink cut by a restart goes back on the next review pass. This one ended and left the task waiting.
+  if (rounds === 2) ctx.oplog.write(projectScope(project.id), 'rethink', task.id, { at: 1, endedAt: 2 })
+  const node = ctx.nodes.self()
+  ctx.projects.createReview({
+    id: 'send-back', projectId: project.id, taskId: task.id, round: rounds, agentId: reviewer.id, agentName: reviewer.name,
+    nodeId: node.id, nodeName: node.name, source: '', prompt: '', createdAt: 1, state: 'queued', note: '',
+  })
+  ctx.projects.recordReview(ctx.projects.reviewSummaries(project.id)[0]!, { state: 'sent back', note: 'Fix src/own.ts.', finishedAt: 2 })
+  const since = Date.parse(ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice').get(task.id)!)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(since + 10 * 60_000 - 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(notice)
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+
+  const running = vi.spyOn(ctx.coordinator, 'isRethinking').mockReturnValue(true)
+  now.mockReturnValue(since + 10 * 60_000)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.reviewNotice).toBe(notice)
+  expect(sendBack).not.toHaveBeenCalled()
+  running.mockRestore()
+
+  await ctx.repair.pass()
+  if (rounds === 2) {
+    expect(sendBack).toHaveBeenCalledExactlyOnceWith(task.id, 'Fix src/own.ts.', 'reviewer')
+    expect(questions(ctx, project.id)).toHaveLength(0)
+  } else {
+    expect(sendBack).not.toHaveBeenCalled()
+    expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+    await ctx.repair.pass()
+    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: 'Fix src/own.ts.' })])
+  }
+})
+
+it('keeps a standing question across an app update', async () => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  const first = ctx.projects.task(task.id)!.repair!
+  for (const message of questions(ctx, project.id)) ctx.coordinator.close(project.id, message.id, 'Read it')
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'version-B' }))
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  expect(ctx.projects.task(task.id)!.repair!.done).toEqual(first.done)
+})
+
+it('resets the two tries in a new version and keeps the repair times', async () => {
+  const ctx = await machine(); const { task } = board(ctx)
+  const times = [Date.now(), Date.now()]
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done: ['earlier'], times, note: '' } })
+  vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, 'Review cancelled because the task or project changed.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ count: 1, done: expect.arrayContaining(['earlier']), times: expect.arrayContaining(times) })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  ctx.projects.record(task.id, { reviewedBy: null })
+  stuck(ctx, task.id, 'Paused by the emergency stop.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(2)
+})
+
+it('counts the daily budget across app versions', async () => {
+  const ctx = await machine(); const { task, project, author } = board(ctx)
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  let version = 'version-A'
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version }))
+  // Seed repairs from earlier updates, then perform one repair in each version.
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 0, done: [], times: Array.from({ length: 18 }, () => Date.now()), note: '' } })
+  const repairReview = vi.spyOn(ctx.work, 'repairReview')
+  stuck(ctx, task.id, 'Review cancelled because the task or project changed.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-A', count: 1 })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+  version = 'version-B'
+  ctx.projects.record(task.id, { reviewedBy: null })
+  stuck(ctx, task.id, 'Paused by the emergency stop.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(ctx.projects.task(task.id)?.repair).toMatchObject({ version: 'version-B', count: 1 })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewedBy).toBe('Reviewer')
+
+  const next = ctx.projects.createTask({ projectId: project.id, name: 'Next repair', prompt: 'x', agentId: author.id })
+  stuck(ctx, next.id, 'Reviewer timed out.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(repairReview).toHaveBeenCalledTimes(2)
+  expect(questions(ctx, project.id)[0]?.detail).toContain('20 repairs')
+})
+
+it.each([true, false])('only skips Person decided when approved and awaiting merge: %s', async approved => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  if (approved) ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'person' })
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(approved ? 0 : 1)
+})
+
+
+it('recognizes a standing question saved with the old versioned signature', async () => {
+  const ctx = await machine(); const { task, project } = board(ctx)
+  stuck(ctx, task.id, 'Person decided.', STUCK_MS + 1)
+  const since = ctx.oplog.changedAt(`project:${project.id}`, 'task', 'reviewNotice').get(task.id)!
+  const done = [repairSignature(task.id, 'person', 'the person stopped it', 'version-A', since)]
+  ctx.projects.record(task.id, { repair: { version: 'version-A', count: 2, done, times: [], note: '' } })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
 })

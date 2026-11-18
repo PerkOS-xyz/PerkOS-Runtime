@@ -1,3 +1,4 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
@@ -5,7 +6,7 @@ import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortN
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
-import type { Task, WorkState } from '../../../shared/contract'
+import type { Task } from '../../../shared/contract'
 import type { Crew } from './crews'
 import { projectComputers } from '../../../shared/project-computers'
 import { ProjectComputers, computerCounts, teamTotals } from './ProjectComputers'
@@ -34,7 +35,7 @@ function Chip({ chip }: { chip: NodeChip }) {
         ? <span className="rail-chip-here" aria-hidden="true" />
         : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
       <span className="rail-chip-name">{chip.short}</span>
-      <Dot state={chip.state} />
+      {chip.state !== 'waiting' && <Dot state={chip.state} />}
     </span>
   )
 }
@@ -44,9 +45,9 @@ function Chip({ chip }: { chip: NodeChip }) {
  * every computer it lives on, newest first, and where its agents work on each.
  * With no project open the sidebar lists none: they are on the Projects page.
  */
-export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard }: {
+export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs = [], nodes, onOpenLocal, onOpenRemote, onAdopt, openProjectId, onAllProjects, onBoard, sparkyUnread = {}, onSparky }: {
   tasks?: readonly Task[]
-  work?: readonly WorkState[]
+  work?: readonly RunAssignment[]
   crews?: readonly Crew[]
   openProjectId?: string
   onAllProjects: () => void
@@ -61,6 +62,10 @@ export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   /** Ask a linked node to take on this project under the same id. */
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
+  /** Sparky's messages each project's own chat with him has that the person did not read. */
+  sparkyUnread?: Record<string, number>
+  /** Open the project with Sparky beside its board. */
+  onSparky?: (project: JoinedProject) => void
 }) {
   // This computer's home and picker: a folder chosen here suggests the same place, from ~, on another computer.
   const [here, setHere] = useState<FolderInfo | undefined>()
@@ -86,6 +91,8 @@ export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs
             onOpenLocal={onOpenLocal}
             onOpenRemote={onOpenRemote}
             onAdopt={onAdopt}
+            unread={sparkyUnread[project.projectId] ?? 0}
+            {...(onSparky === undefined ? {} : { onSparky })}
           />
         ))}
       </ul>
@@ -94,9 +101,9 @@ export function RailProjects({ tasks = [], work = [], crews = [], projects, orgs
 }
 
 /** One project, with its chips and (when open) its threads. */
-function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt }: {
+function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, here, onOpenLocal, onOpenRemote, onAdopt, unread, onSparky }: {
   tasks: readonly Task[]
-  work: readonly WorkState[]
+  work: readonly RunAssignment[]
   crews: readonly Crew[]
   /** The project's business, named when the person has more than one. */
   business?: string
@@ -108,6 +115,8 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
   onOpenLocal: (projectId: string, orgId: string, speaker: string | undefined) => void
   onOpenRemote: (nodeId: string, projectId: string, botId: string | undefined) => void
   onAdopt: (nodeId: string, project: JoinedProject) => Promise<void>
+  unread: number
+  onSparky?: (project: JoinedProject) => void
 }) {
   // Only the open project is listed, and it always shows what is in it.
   const open = focused
@@ -142,17 +151,18 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
   const canAdoptFrom = localChip === undefined ? [] : adoptableNodes(project, nodes.map(node => ({ nodeId: node.id, nodeName: node.name, offline: node.state !== 'online' })))
 
   return (
-    <li className="rail-project" data-open={open} data-waiting={project.waiting} data-working={project.working}>
+    <li className="rail-project" data-open={open} data-waiting={project.waiting > 0} data-working={project.working}>
       <div className="rail-project-row">
         <button
           type="button"
           className="rail-project-head"
           title={`${label} · ${computerCounts(totals)}`}
           aria-label={label}
+          aria-description={project.waiting > 0 ? project.waiting + ' need you' : undefined}
           aria-current={focused ? 'page' : undefined}
           onClick={() => onBoard(project)}
         >
-          <span aria-hidden="true" />
+          <span className="rail-needs-you" aria-hidden="true">{project.waiting > 0 ? project.waiting : null}</span>
           <span className="project-mark" aria-hidden="true" />
           <FolderOpen className="rail-project-icon" aria-hidden="true" />
           <span className="rail-team-badge" aria-label={`${totals.working} working`}>{totals.working}</span>
@@ -176,6 +186,12 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
               if (node?.nodeId !== undefined) onOpenRemote(node.nodeId, project.projectId, undefined)
             }
           }}>Project chat</button>
+          {/* The person's own chat with Sparky lives on this computer, beside the project's board here. */}
+          {onSparky !== undefined && localChip !== undefined && (
+            <button type="button" className="rail-tab" title={unread > 0 ? `Sparky · ${unread} new` : 'Sparky'} onClick={() => onSparky(project)}>
+              Sparky{unread > 0 && <span className="rail-count" aria-label={`${unread} new`}>{unread}</span>}
+            </button>
+          )}
           {project.threads.length === 0
             ? <p className="rail-project-empty" title="No conversations yet.">No conversations yet.</p>
             : (

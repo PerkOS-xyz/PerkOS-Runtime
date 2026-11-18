@@ -264,6 +264,13 @@ export class OpLog {
     return fields === undefined ? undefined : { scope: row.scope, fields }
   }
 
+  /** The computer that wrote the creation time of each entity. */
+  creators(scope: string, entity: string): Map<string, string> {
+    const rows = this.database.prepare(`SELECT s.entity_id AS id, o.node FROM state s JOIN ops o ON o.id = s.op
+      WHERE s.scope = ? AND s.entity = ? AND s.field = 'createdAt'`).all(scope, entity) as Array<{ id: string; node: string }>
+    return new Map(rows.map(row => [row.id, row.node]))
+  }
+
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
   changedAt(scope: string, entity: string, field?: string, entityId?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
@@ -387,8 +394,8 @@ export class OpLog {
         }
         // Made without seeing the value shown here: keep both, and show the same one every node shows.
         const wins = op.lamport > now.lamport || (op.lamport === now.lamport && op.node > now.node)
-        // The same value written in two places is no choice to make: only which change every node shows.
-        if (json === now.value) {
+        // A matching value or a status timestamp needs no separate conflict decision.
+        if (json === now.value || (op.entity === 'task' && op.field === 'statusAt')) {
           if (wins) this.show(op, json)
           continue
         }
@@ -571,6 +578,10 @@ export class Oplog extends Service {
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {
     return this.log.find(entity, entityId)
+  }
+
+  creators(scope: string, entity: string): Map<string, string> {
+    return new Map(this.keep(scope, `creators\0${scope}\0${entity}`, () => this.log.creators(scope, entity)))
   }
 
   changedAt(scope: string, entity: string, field?: string): Map<string, string> {

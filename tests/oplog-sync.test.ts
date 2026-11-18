@@ -152,11 +152,11 @@ describe('shared data between two nodes', () => {
     expect(restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance).toBe(online ? 'A peer holds this' : undefined)
     expect(existsSync(database.marker)).toBe(false)
     const changesLost = online ? 1 : 2
-    expect(restored.ctx.log.query({ eventPrefix: UPDATE_RESTORED })).toEqual([
+    expect((await restored.ctx.log.query({ eventPrefix: UPDATE_RESTORED })).entries.reverse()).toEqual([
       expect.objectContaining({ level: 'warn', data: expect.objectContaining({ lost: changesLost }) }),
     ])
     await restored.ctx.plugin(Health, { dataDir: restored.dataDir, everyMs: 0 })
-    expect(restored.ctx.health.report().updateRollback?.text).toContain(`${changesLost} local log`)
+    expect((await restored.ctx.health.report()).updateRollback?.text).toContain(`${changesLost} local log`)
 
     const [next] = restored.ctx.oplog.write(scope, 'task', task.id, { name: 'Edited after rollback' })
     expect(next?.seq).toBe((lost?.seq ?? 0) + 1)

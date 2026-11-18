@@ -45,11 +45,11 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-function Page({ page, paired, nodes }) {
-  const activity = useNodeAgentActivity(nodes, page === 'agents')
+function Page({ page, paired, nodes, localTeam = local }) {
+  const activity = useNodeAgentActivity(nodes, page === 'agents' || page === 'nodes')
   return <OnDevice.Provider value={paired}>
-    {page === 'agents' && <AgentsView {...{ local, nodes, teams, activity, onEdit, onChat }} onNew={noop} />}
-    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} />}
+    {page === 'agents' && <AgentsView local={localTeam} {...{ nodes, teams, activity, onEdit, onChat }} onNew={noop} />}
+    {page === 'nodes' && <NodesView {...{ nodes, teams, activity, onChat }} local={{ team: { bots: localTeam.agents, runtimes: localTeam.runtimes }, activity: localTeam.activity, onEdit }} />}
   </OnDevice.Provider>
 }
 
@@ -121,6 +121,27 @@ it('uses the same status line in both views for the same agent activity', async 
   expect(section('Mac Studio').querySelector('.agent-card-doing').textContent).toBe(expected)
 })
 
+it('shows matching local and linked task counts when Nodes is opened first', async () => {
+  const localTeam = { ...local, activity: { ...local.activity, loads: [{ ...load, current: 'Local task', backlog: 8, working: 4, review: 5, done: 9 }] } }
+  const computers = [{ ...studio, queued: [{ botId: bot.id, state: 'waiting' }] }, mini]
+  const show = page => act(async () => root.render(<Page page={page} nodes={computers} localTeam={localTeam} />))
+  const counts = name => {
+    const card = [...container.querySelectorAll('.agent-card')].find(item => item.querySelector('.agent-card-name').textContent === name)
+    return [...card.querySelectorAll('dt, dd')].map(item => item.textContent)
+  }
+  await show('nodes')
+  expect(call).toHaveBeenCalledWith(studio.id, 'home.summary')
+  const localCounts = counts('Local Codex')
+  const linkedCounts = counts('Studio Codex')
+  expect(localCounts).toEqual(['Backlog', '8', 'Working', '4', 'Review', '5', 'Done', '9'])
+  expect(linkedCounts).toEqual(['Backlog', '3', 'Working', '1', 'Review', '2', 'Done', '7'])
+  expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
+  expect(section('Mac Studio').querySelector('.computer-waiting').textContent).toBe('1 waiting')
+  await show('agents')
+  expect(counts('Local Codex')).toEqual(localCounts)
+  expect(counts('Studio Codex')).toEqual(linkedCounts)
+})
+
 it('waits for the reconnected computer’s answer before showing work again', async () => {
   await render('agents')
   await render('agents', false, [{ ...studio, state: 'offline', lastSeenAt: 1 }, mini])
@@ -131,4 +152,14 @@ it('waits for the reconnected computer’s answer before showing work again', as
   expect(call).toHaveBeenCalledTimes(3)
   await act(async () => vi.advanceTimersByTimeAsync(5000))
   expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
+})
+
+it.each([
+  [undefined, undefined, false],
+  [{ ...runtime, state: 'busy' }, undefined, false],
+  [{ ...runtime, modelCatalog: [] }, undefined, true],
+  [{ ...runtime, modelCatalog: [] }, { model: 'reported', effort: 'high' }, false],
+])('only labels effort unavailable for a known ready catalog', async (status, observedRuntime, unavailable) => {
+  await act(async () => root.render(<AgentsView local={{ ...local, agents: [{ ...bot, effort: 'high', observedRuntime }], runtimes: status ? [status] : [] }} nodes={[]} teams={{}} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(container.textContent.includes('Effort unavailable on this computer')).toBe(unavailable)
 })

@@ -2,12 +2,14 @@ import { spawn } from 'node:child_process'
 import { openSync, closeSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** Dev's parent exits with Electron, so restart the entire dev server in its own process group. */
+/** A dev server started by hand dies with Electron, so a detached launcher restarts the app from the built files (`npm run start`), never the dev server. */
 export async function restartAfterUpdate(
   app: { relaunch(): void; exit(code: number): void },
   root: string,
   dataDir: string,
+  stopServer: () => Promise<void>,
   env: NodeJS.ProcessEnv = process.env,
+  stopping?: () => void,
 ): Promise<void> {
   if (env.ELECTRON_RENDERER_URL !== undefined) {
     const log = openSync(join(dataDir, 'update-restart.log'), 'a')
@@ -29,13 +31,18 @@ export async function restartAfterUpdate(
   } else {
     app.relaunch()
   }
-  app.exit(0)
+  stopping?.()
+  try {
+    await stopServer()
+  } finally {
+    app.exit(0)
+  }
 }
 
 /** The detached launcher cannot start Electron until the old process and listener are gone. */
-export function restartScript(config: { parent: number; dataDir: string; root: string }): string {
+export function restartScript(config: { parent: number; dataDir: string; root: string; port?: number; executable?: string }): string {
   return `
-const { parent, dataDir, root } = ${JSON.stringify(config)};
+const { parent, dataDir, root, port = 3170, executable } = ${JSON.stringify(config)};
 const fs = require('node:fs');
 const net = require('node:net');
 const { join } = require('node:path');
@@ -44,7 +51,7 @@ const sleep = () => new Promise(resolve => setTimeout(resolve, 250));
 const portFree = () => new Promise(resolve => {
   const server = net.createServer();
   server.once('error', () => resolve(false));
-  server.listen(3170, () => server.close(() => resolve(true)));
+  server.listen(port, () => server.close(() => resolve(true)));
 });
 (async () => {
   while (alive(parent)) await sleep();
@@ -55,8 +62,8 @@ const portFree = () => new Promise(resolve => {
     if (!locked && await portFree()) break;
     await sleep();
   }
-  const child = require('node:child_process').spawn('npm', ['run', 'dev'], {
-    cwd: root, detached: true, stdio: 'inherit', env: { ...process.env, PERKOS_DATA_DIR: dataDir }
+  const child = require('node:child_process').spawn(executable ?? 'npm', executable ? [] : ['run', 'start'], {
+    cwd: root, detached: true, stdio: 'inherit', env: { ...process.env, PERKOS_DATA_DIR: dataDir, ELECTRON_RENDERER_URL: undefined, ELECTRON_RUN_AS_NODE: undefined }
   });
   child.once('error', error => { console.error(error); process.exitCode = 1; });
   child.unref();

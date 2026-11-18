@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { useNodeLoad } from '../src/renderer/src/nodes/useNodeLoad'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
@@ -24,12 +25,14 @@ beforeEach(() => {
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
     if (method === 'runtimes.list') return [runtime]
     if (method === 'bots.create') return { id: 'new-agent', ...args[0], createdAt: 1 }
     if (method === 'bots.update') return { ...existing, ...args[1] }
     throw new Error(`Unexpected method ${method}`)
   })
   window.perkos = {
+    runtimes: { refresh: vi.fn(async () => {}) },
     nodes: { self: vi.fn().mockResolvedValue({ name: 'Here' }), call },
     bots: { create: vi.fn().mockResolvedValue({ id: 'local' }), update: vi.fn() },
     onEvent: () => () => {},
@@ -38,6 +41,72 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals(); delete window.perkos })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+it('renders all load levels and dates the last sample of an offline computer', async () => {
+  const at = Date.UTC(2026, 10, 17, 12)
+  const makeLoad = (cpuBusy, memoryFreePercent) => {
+    const latest = { at, cpuBusy, cores: 8, loadAverage: [12, 7, 3], memoryUsedBytes: 4 * 1024 ** 3, memoryFreePercent, work: { agents: 2, checks: 1, reviews: 3, merges: 1, queued: 4 } }
+    return { latest, series: [{ ...latest, at: at - 2000, cpuBusy: 35 }, latest] }
+  }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{
+    local: makeLoad(59, 45),
+    linked: { studio: makeLoad(60, 15), laptop: makeLoad(85.1, 40) },
+  }} onChat={() => {}} />))
+  const [local, studio, laptop] = container.querySelectorAll('.node-load')
+  expect(local.textContent).toContain('Room for work')
+  expect(studio.textContent).toContain('Busy')
+  expect(studio.textContent).toContain('1.50 load per core')
+  expect(studio.textContent).toContain('4 queued')
+  expect(studio.querySelector('meter[aria-label="Memory"]').value).toBe(85)
+  expect(studio.querySelectorAll('svg polyline')).toHaveLength(2)
+  expect(laptop.textContent).toContain('Full')
+  expect(laptop.dataset.offline).toBe('true')
+  expect(laptop.querySelector('time').dateTime).toBe(new Date(at).toISOString())
+})
+
+it('subscribes only while Nodes is open and keeps the last offline sample on return', async () => {
+  const listeners = new Set()
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  const watchLoad = window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(undefined)
+  const at = Date.UTC(2026, 10, 17, 12)
+  const latest = { at, cpuBusy: 32, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 0, memoryFreePercent: 78, work: { agents: 1, checks: 0, reviews: 0, merges: 0, queued: 0 } }
+  function Page({ open, computers }) {
+    const loads = useNodeLoad(open)
+    return open ? <NodesView nodes={computers} teams={{}} loads={loads} onChat={() => {}} /> : null
+  }
+  const show = (open, computers = nodes) => act(async () => root.render(<Page open={open} computers={computers} />))
+  await show(false)
+  expect(watchLoad).not.toHaveBeenCalled()
+  await show(true)
+  expect(watchLoad).toHaveBeenLastCalledWith(true)
+  await act(async () => {
+    for (const receive of listeners) receive({ type: 'nodes/load', local: { latest: null, series: [] }, linked: { studio: { latest, series: [latest] } } })
+  })
+  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('32%')
+  await show(false)
+  expect(watchLoad).toHaveBeenLastCalledWith(false)
+  expect(listeners.size).toBe(0)
+  await show(true, [{ ...nodes[0], state: 'offline' }])
+  const panel = container.querySelector('[aria-label="Studio Mac"] .node-load')
+  expect(panel.textContent).toContain('32%')
+  expect(panel.querySelector('time').dateTime).toBe(new Date(at).toISOString())
+})
+
+it('renders Nodes without a load panel or error when the load monitor is unavailable', async () => {
+  window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(false)
+  function Page() {
+    const loads = useNodeLoad(true)
+    return <NodesView nodes={nodes} teams={teams} loads={loads} onChat={() => {}} />
+  }
+  await act(async () => root.render(<Page />))
+  expect(window.perkos.nodes.watchLoad).toHaveBeenCalledWith(true)
+  expect(container.querySelector('h1').textContent).toBe('Nodes')
+  expect(container.textContent).toContain('Builder')
+  expect(container.querySelector('.node-load, [role="alert"]')).toBeNull()
+})
+
 const renderAgents = (computers = nodes, current = teams, onDevice = false) => act(async () => root.render(
   <OnDevice.Provider value={onDevice}><NodesView nodes={computers} teams={current} onChat={() => {}} /></OnDevice.Provider>,
 ))
@@ -77,10 +146,11 @@ it('offers editing on online linked agent cards and explains when editing is off
 
 it('edits with the target runtime and catalog, sends only changed fields and replaces the card', async () => {
   await renderAgents()
-  call.mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{ ...runtime, models: ['studio-large', 'studio-newest'] }])
   await click('Edit')
   expect(container.querySelector('[role="dialog"] h2').textContent).toBe('Edit Builder on Studio Mac')
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
   expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual([runtime.id])
   expect([...container.querySelector('#bot-model').options].map(item => item.value)).toEqual(['', 'studio-large', 'studio-newest'])
   expect(container.querySelector('#bot-model').value).toBe('studio-large')
@@ -153,7 +223,7 @@ it('edits with the linked computer’s Codex catalog and its default', async () 
   const remote = { ...local, models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
   let receive
   window.perkos.onEvent = listener => { receive = listener; return () => {} }
-  call.mockResolvedValueOnce([{
+  call.mockResolvedValueOnce(undefined).mockResolvedValueOnce([{
     ...local,
     models: ['gpt-6.1-sol', 'gpt-6.2-sol'],
     defaultModel: 'gpt-6.1-sol',
@@ -205,5 +275,32 @@ it('continues to create locally with the supplied runtimes when no computer is s
   await click('Create agent')
   expect(window.perkos.bots.create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Local researcher', runtime: runtime.id }))
   expect(call).not.toHaveBeenCalled()
+  expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
   expect(saved).toHaveBeenCalledWith({ id: 'local' })
+})
+
+it('an idle Mac with normal memory reads Room for work', async () => {
+  const latest = { at: Date.now(), cpuBusy: 7, cores: 8, loadAverage: [1, 1, 1], memoryUsedBytes: 42, memoryFreePercent: 58, work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: { studio: { latest, series: [latest] } } }} onChat={() => {}} />))
+  expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('Room for work')
+})
+
+it('offers advertised effort levels from the linked computer and saves its own setting', async () => {
+  const remote = { ...runtime, id: 'codex', defaultModel: 'thinking', models: ['thinking', 'plain'],
+    modelCatalog: [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 1000, effortLevels: ['low', 'high'] },
+      { slug: 'plain', displayName: 'Plain', contextWindow: 1000 }] }
+  call.mockImplementation(async (_id, method, args) => {
+    if (method === 'runtimes.refresh') return
+    if (method === 'runtimes.list') return [remote]
+    return { id: 'new', ...args[0] }
+  })
+  await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  expect(call).toHaveBeenCalledWith('studio', 'runtimes.refresh')
+  await change('#bot-name', 'Thinker')
+  expect([...container.querySelector('#bot-effort').options].map(each => each.value)).toEqual(['', 'low', 'high'])
+  await change('#bot-effort', 'high')
+  await click('Create agent')
+  expect(call).toHaveBeenCalledWith('studio', 'bots.create', [expect.objectContaining({ effort: 'high' })])
+  await change('#bot-model', 'plain')
+  expect(container.querySelector('#bot-effort')).toBeNull()
 })

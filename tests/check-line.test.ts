@@ -41,10 +41,12 @@ it('runs two checks at once with 2 slots and a third waits', async () => {
   const c = line.run({ code: 'C', waiting }, async () => { order.push('C') })
   await Promise.resolve()
   expect(order).toEqual(['A', 'B'])
+  expect(line.running).toBe(2)
   expect(waiting).toHaveBeenCalledWith('A')
   second.release(); await b
   expect(order).toEqual(['A', 'B', 'C'])
   first.release(); await Promise.all([a, c])
+  expect(line.running).toBe(0)
 })
 
 it('gives the next free slot to a merge check before an older build check', async () => {
@@ -58,6 +60,72 @@ it('gives the next free slot to a merge check before an older build check', asyn
   hold.release()
   await Promise.all([a, b, c, m1, m2])
   expect(order).toEqual(['M1', 'M2', 'B', 'C'])
+})
+
+it('admits a deferred merge retry only when all ordinary checks have finished', async () => {
+  const line = lineOf(2), first = latch(), second = latch(), last = latch()
+  const retry = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, () => first.promise)
+  const b = line.run({ code: 'B' }, () => second.promise)
+  const m = line.run({ code: 'retry', kind: 'merge', whenIdle: true }, retry)
+  const c = line.run({ code: 'C', kind: 'build' }, () => last.promise)
+  first.release(); await a
+  second.release(); await b
+  expect(retry).not.toHaveBeenCalled()
+  last.release(); await Promise.all([c, m])
+  expect(retry).toHaveBeenCalledOnce()
+})
+
+it('removes waiters whose notices throw and preserves the running result and queue order', async () => {
+  const line = lineOf(1), hold = latch()
+  const order: string[] = []
+  const broken = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, async () => { await hold.promise; return 42 })
+  const initial = line.run({ code: 'initial', kind: 'merge', waiting: () => { throw new Error('initial wait') } }, broken)
+  const initialRejected = expect(initial).rejects.toThrow('initial wait')
+  const b = line.run({ code: 'B' }, async () => { order.push('B') })
+  const updated = line.run({ code: 'updated', waiting: holder => {
+    if (holder === 'M') throw new Error('updated wait')
+  } }, broken)
+  const updatedRejected = expect(updated).rejects.toThrow('updated wait')
+  const c = line.run({ code: 'C' }, async () => { order.push('C') })
+  const merge = line.run({ code: 'M', kind: 'merge' }, async () => { order.push('M') })
+  hold.release()
+  await expect(a).resolves.toBe(42)
+  await Promise.all([initialRejected, updatedRejected, b, c, merge])
+  expect(broken).not.toHaveBeenCalled()
+  expect(order).toEqual(['M', 'B', 'C'])
+})
+
+it('runs checks and releases the slot when ready and log notices throw', async () => {
+  const line = lineOf(1), hold = latch()
+  const fail = () => { throw new Error('notice failed') }
+  const waiting = vi.fn(), ready = vi.fn(fail), write = vi.fn(fail)
+  const order: string[] = []
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const b = line.run({ code: 'B', waiting, ready, log: { write } as any }, async () => { order.push('B'); return 42 })
+  const c = line.run({ code: 'C' }, async () => { order.push('C') })
+  hold.release()
+  await expect(b).resolves.toBe(42)
+  await Promise.all([a, c])
+  expect(waiting).toHaveBeenCalledWith('A')
+  expect(ready).toHaveBeenCalledOnce()
+  expect(write.mock.calls).toHaveLength(2)
+  expect(order).toEqual(['B', 'C'])
+})
+
+it('releases a slot when its next turn is aborted during handoff', async () => {
+  const line = lineOf(1), hold = latch(), stop = new AbortController()
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const skipped = vi.fn(async () => {})
+  const b = line.run({ code: 'B', signal: stop.signal }, skipped)
+  const rejected = expect(b).rejects.toThrow('stopped during handoff')
+  const c = line.run({ code: 'C', waiting: holder => {
+    if (holder === 'B') stop.abort(new Error('stopped during handoff'))
+  } }, async () => 42)
+  hold.release()
+  await Promise.all([a, rejected, expect(c).resolves.toBe(42)])
+  expect(skipped).not.toHaveBeenCalled()
 })
 
 it('picks 1, 2 and 3 slots for 4, 12 and 14 cores, and one less under high load, never 0', () => {

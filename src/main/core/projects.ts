@@ -8,6 +8,8 @@ import type {} from './log'
  * business.
  */
 import { cycleId } from '../../shared/cycles'
+import { isDeepStrictEqual } from 'node:util'
+import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
@@ -16,6 +18,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { waitingForReviewer } from '../../shared/review'
+import { isReviewReason } from '../../shared/review-reasons'
+import { isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
@@ -36,6 +40,7 @@ declare module '@deepseek-ai/cordis' {
     'projects/changed'(projects: Project[]): void
     /** A project's board changed, here or on a linked computer. */
     'tasks/changed'(projectId: string, tasks: Task[]): void
+    'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
   }
 }
 
@@ -65,10 +70,15 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  waitNotice: string | null
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
+  healthCause: string | null
   reviewRounds: number | null
+  reviewRoundLimit: number | null
+  reviewRoundLimitNote: string | null
+  uncountedReviews: string[] | null
   reviewRetry: Task['reviewRetry'] | null
   repair: Task['repair'] | null
   splitInto: string[] | null
@@ -81,8 +91,10 @@ export type WorkRecord = Partial<{
   reviewedBy: string | null
   reviewedOn: string | null
   reviewedAt: number | null
+  lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
   result: string | null
+  changeSummary: string | null
   error: string | null
   feedback: string | null
   feedbackBy: FeedbackBy | null
@@ -108,6 +120,17 @@ export type WorkRecord = Partial<{
 
 /** Who does a task: an agent and the computer it is on. */
 type Assignee = { agentId: string | null; agentName: string | null; ownerNode: string | null; ownerName: string | null }
+function pinFields(choice: boolean | undefined, changed: boolean, assignment: { ownerNode?: string | null; agentId?: string | null }, by?: Initiator): Record<string, unknown> {
+  if (choice === undefined && !changed) return {}
+  const person = by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
+  if (!(choice ?? person)) return { pin: null }
+  if (!assignment.ownerNode) {
+    if (choice === true) throw new Error('Give the task an agent or a computer before pinning it.')
+    return { pin: null }
+  }
+  return { pin: { nodeId: assignment.ownerNode, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) } }
+}
+
 const NOBODY: Assignee = { agentId: null, agentName: null, ownerNode: null, ownerName: null }
 
 function cleanName(name: string, what: string): string {
@@ -138,6 +161,11 @@ export class Projects extends Service {
   private readonly reviewsRead = new Map<string, Map<string, CachedReview>>()
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
+
+  private readonly boardTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly boardEpoch = randomUUID()
+  private readonly published = new Map<string, BoardSnapshot>()
+  private readonly boards = new Map<string, { generation: number; tasks: Task[] }>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -173,19 +201,70 @@ export class Projects extends Service {
         records.set(id, this.readReview(projectId, id, taskId, owners))
       }
     }, { prepend: true })
-    // A board changes here or arrives from a linked computer: the window and the summary follow.
+    // Internal consumers see transitions immediately. Clients receive the settled board once per interval.
     ctx.on('oplog/changed', scope => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       this.ensureCodes(projectId)
+      this.scheduleBoard(projectId)
       ctx.emit('tasks/changed', projectId, this.board(projectId))
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.desk(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.mergePolicy(projectId), this.project(projectId)?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.desk(projectId), this.project(projectId)?.rebalanceWaiting])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
     })
-    for (const project of this.items) this.ensureCodes(project.id)
+    for (const project of this.items) {
+      const org = ctx.orgs.list().find(org => org.id === project.orgId)
+      // Older adoptions fell into the default business. An original business supplies the shared name.
+      if (org !== undefined && (!org.isDefault || org.name !== 'My business') && this.sharedBusiness(project.id) === undefined) {
+        ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: org.name })
+      }
+      this.ensureCodes(project.id)
+      this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
+    }
+    ctx.effect(() => () => {
+      for (const timer of this.boardTimers.values()) clearTimeout(timer)
+    })
+  }
+
+  /** The full board at the latest published revision, also used to start a delta stream. */
+  publishedBoard(projectId: string): BoardSnapshot {
+    return this.published.get(projectId) ?? { type: 'tasks', projectId, tasks: [], version: BOARD_VERSION, epoch: this.boardEpoch, revision: 0 }
+  }
+
+  private scheduleBoard(projectId: string): void {
+    if (this.boardTimers.has(projectId)) return
+    this.boardTimers.set(projectId, setTimeout(() => {
+      this.boardTimers.delete(projectId)
+      const before = this.publishedBoard(projectId)
+      const tasks = this.board(projectId)
+      const previous = new Map(before.tasks.map(task => [task.id, task]))
+      const revision = (before.revision ?? 0) + 1
+      const delta: BoardDelta = { type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: this.boardEpoch, revision, added: [], removed: [], changed: [] }
+      for (const task of tasks) {
+        const old = previous.get(task.id)
+        if (old === undefined) {
+          delta.added.push(task)
+          continue
+        }
+        previous.delete(task.id)
+        const keys = new Set([...Object.keys(old), ...Object.keys(task)] as Array<keyof Task>)
+        const fields: Partial<Task> = {}
+        const unset: Array<keyof Task> = []
+        for (const key of keys) {
+          if (isDeepStrictEqual(old[key], task[key])) continue
+          if (task[key] === undefined) unset.push(key)
+          else Object.assign(fields, { [key]: task[key] })
+        }
+        if (unset.length > 0 || Object.keys(fields).length > 0) delta.changed.push({ id: task.id, fields, unset })
+      }
+      delta.removed = [...previous.keys()]
+      if (delta.added.length + delta.changed.length + delta.removed.length === 0) return
+      const snapshot: BoardSnapshot = { ...before, revision, tasks }
+      this.published.set(projectId, snapshot)
+      this.ctx.emit('tasks/published', delta, snapshot)
+    }, 250).unref())
   }
 
   /**
@@ -215,7 +294,13 @@ export class Projects extends Service {
   /** A project with its board's shared settings. */
   private withBoard(project: Project): Project {
     const allow = this.allowed(project.id)
-    return { ...project, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    const business = this.sharedBusiness(project.id)
+    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
+    return { ...project, rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+  }
+
+  private sharedBusiness(id: string): string | undefined {
+    return text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['business'])
   }
 
   /** The desk a project came from and who sits in its seats, as the shared log holds them. */
@@ -367,12 +452,13 @@ export class Projects extends Service {
     return this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)?.['autoRun'] === true
   }
 
-  /**
-   * Let each computer's agents start the ready tasks of the board on their
-   * own, or only when the person says. Every computer on the project follows.
-   * @param id - the project.
-   * @param on - whether the board runs on its own.
-   */
+  setRebalanceWaiting(id: string, on: boolean): Project {
+    if (!this.project(id)) throw new Error('That project no longer exists.')
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { rebalanceWaiting: on })
+    return this.project(id)!
+  }
+
+  /** Let each computer start its ready tasks automatically. Shared by the project. */
   setAutoRun(id: string, on: boolean): Project {
     const project = this.items.find(item => item.id === id)
     if (project === undefined) throw new Error('That project no longer exists.')
@@ -391,13 +477,14 @@ export class Projects extends Service {
     this.items.push(project)
     this.saveProjects()
     this.seedMergePolicy(project.id)
+    this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name })
     return this.setReview(project.id, 'reviewer')
   }
 
   /**
    * Take on a project another computer works on, under the same id, so both
    * computers' work on it shows as one project. It goes into the business of
-   * the same name here, or the default one; its folder here is chosen here.
+   * the same name here, creating it when needed; its folder here is chosen here.
    * A project this computer already has stays as it is.
    * @param shared - the project's id, name and goal, and its business's name.
    * @returns the project here.
@@ -405,9 +492,13 @@ export class Projects extends Service {
   adopt(shared: { id: string; name: string; goal?: string; business?: string }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
     const known = this.items.find(project => project.id === shared.id)
-    if (known !== undefined) return { ...known }
-    const business = shared.business?.trim().toLowerCase()
-    const org = this.ctx.orgs.list().find(item => business !== undefined && item.name.trim().toLowerCase() === business) ?? this.ctx.orgs.defaultOrg()
+    const business = shared.business?.trim() || this.sharedBusiness(shared.id)
+    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) {
+      this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, { business })
+    }
+    if (known !== undefined) return this.withBoard(known)
+    const org = business === undefined ? this.ctx.orgs.defaultOrg()
+      : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
     const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
@@ -501,7 +592,17 @@ export class Projects extends Service {
    */
   board(projectId: string): Task[] {
     const scope = projectScope(projectId)
+    const generation = this.ctx.oplog.scopeGeneration?.(scope)
+    const kept = this.boards.get(projectId)
+    if (kept !== undefined && kept.generation === generation) return kept.tasks
+    const tasks = this.readBoard(projectId, scope)
+    if (generation !== undefined) this.boards.set(projectId, { generation, tasks })
+    return tasks
+  }
+
+  private readBoard(projectId: string, scope: string): Task[] {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
+    const creators = this.ctx.oplog.creators(scope, TASK)
     const conflicts = this.ctx.oplog.conflicts(scope, TASK)
     const reviews = new Map<string, TaskReview[]>()
     for (const review of this.reviewSummaries(projectId)) {
@@ -512,7 +613,8 @@ export class Projects extends Service {
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
-        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.get(task.id) ?? [] }]
+        const createdOn = creators.get(each.id)
+        return task === undefined ? [] : [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.get(task.id) ?? [] }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -582,14 +684,18 @@ export class Projects extends Service {
 
   /**
    * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
+   * @param sharedId - optional identity for a task that linked computers may create independently.
    * @returns the new task.
    */
-  createTask(draft: TaskDraft, by?: Initiator): Task {
+  createTask(draft: TaskDraft, by?: Initiator, sharedId?: string): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const existing = sharedId === undefined ? undefined : this.task(sharedId)
+    if (existing !== undefined) return existing
     const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
     const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
-    const id = randomUUID()
+    const id = sharedId ?? randomUUID()
+    const now = Date.now()
     const assignee = (draft.agentId ?? '') === '' && draft.ownerNode === undefined ? {} : this.assign(project, draft.agentId ?? '', draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       cycleId: this.currentCycleId(project.id),
@@ -597,10 +703,14 @@ export class Projects extends Service {
       name: cleanName(draft.name, 'task'),
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
+      ...(draft.status === 'In progress' ? { firstStartedAt: now } : {}),
+      statusAt: now,
       priority: draft.priority ?? 'Medium',
+      ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan(draft),
       ...assignee,
-      createdAt: Date.now(),
+      ...pinFields(draft.pin, Object.keys(assignee).length > 0, assignee, by),
+      createdAt: now,
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     })
@@ -650,7 +760,10 @@ export class Projects extends Service {
     const request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
     if (request.taskId !== taskId || typeof request.nodeId !== 'string') return { taskId, owner }
     const progress = request.nodeId === owner ? request : this.ctx.oplog.authored(scope, 'review', id, request.nodeId, 'summary')
-    const summary = { ...request, observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
+      ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
+      : []
+    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 
@@ -658,7 +771,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
-    const { state: _state, note: _note, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
+    const { state: _state, note: _note, reasons: _reasons, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
@@ -667,7 +780,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
@@ -695,13 +808,16 @@ export class Projects extends Service {
     const agentId = patch.agentId ?? current.agentId ?? ''
     const ownerNode = patch.ownerNode ?? (patch.agentId === undefined || patch.agentId === current.agentId ? current.ownerNode : undefined)
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
+    const assignment = reassigned ? this.assign(project, agentId, ownerNode) : current
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
+      ...pinFields(patch.pin, reassigned, assignment, by),
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
-      ...(patch.status === undefined ? {} : { status: patch.status }),
+      ...(patch.status === undefined || patch.status === current.status ? {} : { status: patch.status, statusAt: Date.now() }),
+      ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan(patch),
-      ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
+      ...(!reassigned ? {} : assignment),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -751,13 +867,25 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
     const fields: Record<string, unknown> = {}
-    if (record.status !== undefined) fields['status'] = record.status
+    if (record.status !== undefined && record.status !== current.status) {
+      if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
+      fields.status = record.status
+      fields.statusAt = Date.now()
+    }
+    if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'reviewRounds', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
+    }
+    if (record.reviewRounds === null) {
+      fields.reviewRoundsResetAfter = current.reviews?.at(-1)?.id ?? null
+      fields.reviewRoundLimit = null
+      fields.reviewRoundLimitNote = null
+      const repair = record.repair ?? current.repair
+      if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     this.transition(current, this.task(id)!, by)
@@ -767,19 +895,30 @@ export class Projects extends Service {
   /**
    * The person's decision on a task, from any computer: a column, or clearing their note once the work is approved.
    * @param id - the task.
-   * @param decision - the new column and note.
+   * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    const reviewAgain = !decision.approval && current.status === 'Review'
+      && (decision.status === undefined || decision.status === current.status)
+      && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
-      reviewAttempt: null, reviewNotice: 'Person decided.',
-      ...(decision.status === undefined ? {} : { status: decision.status }),
+      reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
+      ...(reviewAgain ? { reviewRetry: null } : {}),
+      ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
     this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
+  }
+
+  /** Restore the assignment named by a pin in one shared-log write. */
+  returnToPin(id: string, to: { ownerNode: string; ownerName: string | null; agentId?: string; agentName?: string | null }): void {
+    const current = this.task(id)
+    if (current === undefined || !this.owns(current) || current.pin?.nodeId !== to.ownerNode) return
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, to)
   }
 
   /**
@@ -790,10 +929,10 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string; pin?: null }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, status: 'Backlog', dispatchState: null, failures: null, error: null })
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 
@@ -807,8 +946,15 @@ export class Projects extends Service {
   resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    if (current.conflicts?.some(each => each.id === conflictId) !== true) throw new Error('That change was already settled.')
-    this.ctx.oplog.resolve(projectScope(current.projectId), conflictId, choice)
+    const conflict = current.conflicts?.find(each => each.id === conflictId)
+    if (conflict === undefined) throw new Error('That change was already settled.')
+    const scope = projectScope(current.projectId)
+    this.ctx.db.transaction(() => {
+      this.ctx.oplog.resolve(scope, conflictId, choice)
+      if (conflict.field === 'status' && conflict[choice] !== current.status) {
+        this.ctx.oplog.write(scope, TASK, id, { statusAt: Date.now() })
+      }
+    })
     return this.task(id) as Task
   }
 

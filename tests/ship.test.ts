@@ -109,12 +109,13 @@ describe('the texts of shipped work', () => {
 
   it('builds the body from a model call, not from the agent last message', async () => {
     const consult = async (_prompt: string): Promise<string> => 'Added the opening-day menu with eight dishes.'
-    const { title, body } = await pullRequestText({
+    const { title, body, summary } = await pullRequestText({
       name: 'Write the menu',
       prompt: 'Eight dishes.',
       proof: [{ status: 'passed', label: 'Tests', command: 'npm test', at: 1 }, { status: 'failed', label: 'Lint', at: 1 }, { status: 'passed', label: 'Pull request #3', at: 1 }],
     }, { diff: 'diff --git a/menu.md b/menu.md\n+eight dishes', consult })
     expect(title).toBe('Write the menu')
+    expect(summary).toBe('Added the opening-day menu with eight dishes.')
     expect(body).toBe('Added the opening-day menu with eight dishes.\n\nChecks: Tests passed, Lint failed.')
     // Not the agent last message
     expect(body).not.toContain('## Summary')
@@ -144,11 +145,12 @@ describe('the texts of shipped work', () => {
 
   it('falls back to the task name when the model call fails', async () => {
     const consult = async (_prompt: string): Promise<string> => { throw new Error('No model available') }
-    const { body } = await pullRequestText({
+    const { body, summary } = await pullRequestText({
       name: 'Write the menu',
       prompt: 'Eight dishes.',
       proof: [{ status: 'passed', label: 'Tests', at: 1 }],
     }, { diff: '', consult })
+    expect(summary).toBeUndefined()
     expect(body).toBe('Write the menu\n\nChecks: Tests passed.')
   })
 
@@ -392,7 +394,7 @@ describe('approving work done in a repository', () => {
     await ctx.plugin(Chats, { dataDir })
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests, mergeCheckMs: 60_000 })
+    await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir, pullRequests, mergeCheckMs: 60_000 })
     ctx.effect(() => ctx.runtimes.add(fake))
     const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
     try {
@@ -417,6 +419,7 @@ describe('approving work done in a repository', () => {
       expect(JSON.stringify(diff)).not.toContain('.perkos')
       const approved = await ctx.work.approve(menu)
       expect(approved).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: 'https://github.com/perkos-test/cafe/pull/1' })
+      expect(approved.changeSummary).toBe('The menu now lists dishes and prices.')
       expect(approved.approvedHead).toBe(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim())
       expect(approved.proof?.map(each => each.label)).toEqual(['Tests', 'Pull request #1'])
       // The lead writes the description from the diff, independently of the worker.
@@ -443,7 +446,10 @@ describe('approving work done in a repository', () => {
       write = 'Soup, $8\nBread, $4'
       ctx.work.sendBack(menu, 'Add bread.')
       await expect.poll(() => ctx.projects.task(menu)?.dispatchState, { timeout: 20_000 }).toBeUndefined()
-      expect((await ctx.work.approve(menu)).pr).toBe('https://github.com/perkos-test/cafe/pull/1')
+      expect(await ctx.work.approve(menu)).toMatchObject({
+        pr: 'https://github.com/perkos-test/cafe/pull/1',
+        changeSummary: 'The menu now lists dishes and prices.',
+      })
       expect(prompts).toHaveLength(1)
       expect(opened).toHaveLength(1)
       expect(git(origin, 'rev-parse', branch)).toBe(git(worktree, 'rev-parse', 'HEAD'))

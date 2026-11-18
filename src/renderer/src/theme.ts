@@ -1,3 +1,18 @@
+import { useSyncExternalStore } from 'react'
+
+export function onThemeChange(listener: () => void): () => void {
+  window.addEventListener('perkos:theme-change', listener)
+  return () => window.removeEventListener('perkos:theme-change', listener)
+}
+
+function currentRevision(): number {
+  return window.perkosTheme?.getRevision() ?? 0
+}
+
+export function useThemeRevision(): number {
+  return useSyncExternalStore(onThemeChange, currentRevision, () => 0)
+}
+
 /** Resolve custom properties for consumers that cannot accept CSS var() values. */
 export function readTheme(element = typeof document === 'undefined' ? undefined : document.documentElement) {
   const style = element?.ownerDocument.defaultView?.getComputedStyle(element)

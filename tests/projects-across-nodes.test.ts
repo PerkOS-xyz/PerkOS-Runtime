@@ -60,7 +60,7 @@ describe('joinProjectOverviews', () => {
         nodeId: 'a',
         nodeName: 'Alpha',
         offline: false,
-        overviews: [overview({ projectId: 'p', orgId: 'b', name: 'P', waiting: 2, working: 1 })],
+        overviews: [overview({ projectId: 'p', orgId: 'b', name: 'P', waiting: 2, waitingSince: 20, working: 1 })],
       },
       {
         nodeId: 'b',
@@ -74,7 +74,17 @@ describe('joinProjectOverviews', () => {
     expect(chips.a?.state).toBe('waiting')
     expect(chips.b?.state).toBe('working')
     expect(chips.b?.offline).toBe(true)
-    expect(joined?.waiting).toBe(true)
+    expect(joined?.waiting).toBe(2)
+  })
+
+  it('sums the owned counts and keeps the oldest wait across computers', () => {
+    const project = { projectId: 'p', orgId: 'b', name: 'Project' }
+    const [joined] = joinProjectOverviews({
+      local: [overview({ ...project, waiting: 2, waitingSince: 40 })],
+      localName: 'Local',
+      remote: [{ nodeId: 'studio', nodeName: 'Studio', offline: false, overviews: [overview({ ...project, waiting: 3, waitingSince: 20 })] }],
+    })
+    expect(joined).toMatchObject({ waiting: 5, waitingSince: 20 })
   })
 
   it('groups threads from every node, waiting first, then working, then newest', () => {
