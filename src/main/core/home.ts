@@ -58,11 +58,13 @@ export class Home extends Service {
     ctx.on('bots/changed', invalidateBoards)
     ctx.on('chats/changed', invalidateBoards)
     ctx.on('work/changed', work => {
+      this.summaryCache = undefined
       if (this.workingProjects !== workingProjects(work)) this.overviewCache = undefined
     })
     ctx.on('orgs/changed', () => { this.summaryCache = undefined })
     ctx.on('runtimes/changed', () => { this.summaryCache = undefined })
     ctx.on('turn/event', event => {
+      this.summaryCache = undefined
       if (event.type === 'turn/start' || event.type === 'turn/done' || event.type === 'turn/error' || event.type === 'turn/approval') {
         this.overviewCache = undefined
       }

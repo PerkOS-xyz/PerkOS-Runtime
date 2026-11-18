@@ -8,6 +8,7 @@ export interface BoardSnapshot {
   tasks: Task[]
   version?: typeof BOARD_VERSION
   revision?: number
+  epoch?: string
 }
 
 export interface BoardDelta {
@@ -15,6 +16,7 @@ export interface BoardDelta {
   projectId: string
   version: typeof BOARD_VERSION
   revision: number
+  epoch?: string
   added: Task[]
   removed: string[]
   changed: Array<{ id: string; fields: Partial<Task>; unset: Array<keyof Task> }>
@@ -23,7 +25,7 @@ export interface BoardDelta {
 /** Apply a delta to its preceding snapshot. Full boards also work with older senders. */
 export function applyBoardEvent(before: BoardSnapshot | undefined, event: BoardSnapshot | BoardDelta): BoardSnapshot | undefined {
   if (event.type === 'tasks') return event
-  if (event.version !== BOARD_VERSION || before?.projectId !== event.projectId || before.revision !== event.revision - 1) return undefined
+  if (event.version !== BOARD_VERSION || before?.projectId !== event.projectId || before.epoch !== event.epoch || before.revision !== event.revision - 1) return undefined
   const tasks = new Map(before.tasks.map(task => [task.id, task]))
   for (const id of event.removed) tasks.delete(id)
   for (const task of event.added) tasks.set(task.id, task)
@@ -35,7 +37,7 @@ export function applyBoardEvent(before: BoardSnapshot | undefined, event: BoardS
     tasks.set(id, task)
   }
   return {
-    type: 'tasks', projectId: event.projectId, version: BOARD_VERSION, revision: event.revision,
+    type: 'tasks', projectId: event.projectId, version: BOARD_VERSION, epoch: event.epoch, revision: event.revision,
     tasks: [...tasks.values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)),
   }
 }

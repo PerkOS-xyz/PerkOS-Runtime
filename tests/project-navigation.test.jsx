@@ -105,6 +105,24 @@ it('patches the open board and requests a full snapshot after a revision gap', a
   await publish(4)
   expect(board()).toBe('Caught up')
   expect(read).toHaveBeenCalledTimes(2)
+
+  // A host restart resets its revision counter while this window stays open.
+  await act(async () => {
+    listeners.forEach(fn => fn({ ...snapshot(0, { ...original, name: 'Restarted' }), epoch: 'new-boot' }))
+  })
+  expect(board()).toBe('Restarted')
+  await act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, epoch: 'new-boot', projectId: 'p', revision: 1, added: [], removed: [], changed: [{ id: 'task', fields: { name: 'After restart' }, unset: [] }] }))
+  })
+  expect(board()).toBe('After restart')
+
+  // A delta can arrive before the new boot's full snapshot during recovery.
+  read.mockResolvedValueOnce({ ...snapshot(0, { ...original, name: 'Recovered restart' }), epoch: 'another-boot' })
+  await act(async () => {
+    listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, epoch: 'another-boot', projectId: 'p', revision: 1, added: [], removed: [], changed: [] }))
+  })
+  expect(board()).toBe('Recovered restart')
+  expect(read).toHaveBeenCalledTimes(3)
 })
 
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {

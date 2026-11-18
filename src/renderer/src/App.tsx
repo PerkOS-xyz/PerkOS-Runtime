@@ -134,7 +134,7 @@ export function App() {
   const showBoard = (board: BoardSnapshot): void => {
     if (projectRef.current !== board.projectId) return
     const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
-    if (previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
+    if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
     boardRef.current = board
     setTasks(board.tasks)
   }
@@ -239,7 +239,7 @@ export function App() {
         case 'tasks/delta': {
           if (event.projectId !== projectRef.current) return
           const previous = boardRef.current
-          if (previous?.projectId === event.projectId && (previous.revision ?? 0) >= event.revision) return
+          if (previous?.projectId === event.projectId && previous.epoch === event.epoch && (previous.revision ?? 0) >= event.revision) return
           const board = applyBoardEvent(previous, event)
           if (board === undefined) loadBoard(event.projectId)
           else showBoard(board)

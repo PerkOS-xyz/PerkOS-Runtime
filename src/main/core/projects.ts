@@ -141,6 +141,7 @@ export class Projects extends Service {
   private readonly settings = new Map<string, string>()
 
   private readonly boardTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly boardEpoch = randomUUID()
   private readonly published = new Map<string, BoardSnapshot>()
   private readonly boards = new Map<string, { generation: number; tasks: Task[] }>()
 
@@ -202,7 +203,7 @@ export class Projects extends Service {
 
   /** The full board at the latest published revision, also used to start a delta stream. */
   publishedBoard(projectId: string): BoardSnapshot {
-    return this.published.get(projectId) ?? { type: 'tasks', projectId, tasks: [], version: BOARD_VERSION, revision: 0 }
+    return this.published.get(projectId) ?? { type: 'tasks', projectId, tasks: [], version: BOARD_VERSION, epoch: this.boardEpoch, revision: 0 }
   }
 
   private scheduleBoard(projectId: string): void {
@@ -213,7 +214,7 @@ export class Projects extends Service {
       const tasks = this.board(projectId)
       const previous = new Map(before.tasks.map(task => [task.id, task]))
       const revision = (before.revision ?? 0) + 1
-      const delta: BoardDelta = { type: 'tasks/delta', projectId, version: BOARD_VERSION, revision, added: [], removed: [], changed: [] }
+      const delta: BoardDelta = { type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: this.boardEpoch, revision, added: [], removed: [], changed: [] }
       for (const task of tasks) {
         const old = previous.get(task.id)
         if (old === undefined) {
