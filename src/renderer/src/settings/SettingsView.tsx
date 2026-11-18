@@ -58,7 +58,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   }
   const ready = runtimes.filter(runtime => runtime.state === 'ready').length
   useEffect(() => {
-    if (tab === 'models') void window.perkos.runtimes.refresh()
+    if (tab === 'models') void window.perkos.runtimes.refresh().catch(console.error)
   }, [tab])
   return (
     <main className="stage settings">

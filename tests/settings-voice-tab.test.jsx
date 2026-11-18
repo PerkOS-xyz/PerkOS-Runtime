@@ -71,6 +71,18 @@ it('shows Auto and the eight computer-wide builder limits and saves the selected
   expect(select.value).toBe('3')
 })
 
+it('handles a failed model refresh when Settings opens', async () => {
+  const error = new Error('Runtime unavailable')
+  const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+  window.perkos.runtimes.refresh.mockRejectedValueOnce(error)
+  try {
+    await settings('models')
+    expect(report).toHaveBeenCalledWith(error)
+  } finally {
+    report.mockRestore()
+  }
+})
+
 it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
