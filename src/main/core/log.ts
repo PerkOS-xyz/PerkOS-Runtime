@@ -45,6 +45,16 @@ export function redact(value: unknown, key = '', seen = new Set<object>(), depth
   return result
 }
 
+function redactEntry(entry: LogEntry | Record<string, unknown>): LogEntry {
+  const clean = redact(entry) as LogEntry
+  // This event's key is a hash of a diagnostic, with a fixed format.
+  if (entry.event === 'merge.checks_without' && clean.data && typeof clean.data === 'object') {
+    const key = (entry.data as { key?: unknown } | null)?.key
+    if (typeof key === 'string' && /^[0-9a-f]{16}$/.test(key)) Object.assign(clean.data, { key })
+  }
+  return clean
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context { log: Log }
   interface Events {
@@ -79,7 +89,7 @@ export class Log extends Service {
       entry.by = fields.by === undefined ? null : initiatorText(fields.by)
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
-      const clean = redact(entry) as LogEntry
+      const clean = redactEntry(entry)
       this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(clean) + '\n' })
       this.ctx.emit('log/entry', clean)
       // Bound memory when a disk stays unavailable.
@@ -175,7 +185,7 @@ export class Log extends Service {
   async query(filter: LogQuery = {}, positions = false): Promise<LogPage> {
     this.flush()
     if (this.pending.length) throw new Error('Journal writes could not be read from disk.')
-    return readJournal(this.dir, filter, entry => redact(entry) as LogEntry, positions)
+    return readJournal(this.dir, filter, redactEntry, positions)
   }
 
   /** Audit reads identify every retained file and surface storage failures. */

@@ -312,6 +312,8 @@ export interface Task {
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
+  /** Merge checks that also failed on the default branch. */
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   reviewRoundLimit?: number
@@ -589,6 +591,7 @@ export interface CoordinationMessage {
   /** `lead` for whoever leads, `person` for the person. */
   to: 'lead' | 'person'
   taskId?: string
+  key?: string
   text: string
   /** Settled: the lead decided, or the person dealt with it. */
   ok?: boolean
