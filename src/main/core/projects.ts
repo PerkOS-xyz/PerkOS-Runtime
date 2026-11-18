@@ -846,13 +846,15 @@ export class Projects extends Service {
   /**
    * The person's decision on a task, from any computer: a column, or clearing their note once the work is approved.
    * @param id - the task.
-   * @param decision - the new column and note.
+   * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    const reviewAgain = current.status === 'Review' && (decision.status === undefined || decision.status === current.status) && current.dispatchState !== 'awaiting_merge'
+    const reviewAgain = !decision.approval && current.status === 'Review'
+      && (decision.status === undefined || decision.status === current.status)
+      && current.dispatchState !== 'awaiting_merge'
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
       reviewAttempt: null, reviewNotice: reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),

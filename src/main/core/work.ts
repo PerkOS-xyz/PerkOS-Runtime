@@ -765,7 +765,7 @@ export class Work extends Service {
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
     if (!reviewer) {
       // Approval already belongs to the person while shipping is still asynchronous.
-      this.ctx.projects.record(taskId, { reviewAttempt: null, reviewNotice: 'Person decided.' })
+      this.ctx.projects.decide(taskId, { approval: true })
     }
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
