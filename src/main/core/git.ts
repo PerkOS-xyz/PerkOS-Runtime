@@ -21,6 +21,7 @@ const LOCAL_MS = 20_000
 const NETWORK_MS = 120_000
 /** The most diff text sent to a window. */
 const MOST_DIFF = 200_000
+const REVIEW_DIFF_UNREADABLE = 'Waiting for you: diff: the change could not be read for review'
 
 interface Run {
   code: number | null
@@ -475,21 +476,24 @@ async function baseBranch(folder: string): Promise<string | undefined> {
  * @param folder - a project's folder.
  * @param path - one file, or every change when absent.
  * @param from - the commit to compare with; the last one when absent.
+ * @param limit - the most diff characters to show, or Infinity for a complete read.
  * @returns the diff against that commit, new files included, shortened when it is long.
  */
-export async function gitDiff(folder: string, path?: string, from = 'HEAD'): Promise<string> {
+export async function gitDiff(folder: string, path?: string, from = 'HEAD', limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   const untracked = status.files.filter(file => file.status === 'untracked' && (path === undefined || file.path === path))
   const hasHead = (await git(folder, ['rev-parse', '--verify', '--quiet', 'HEAD'])).code === 0
   const tracked = await git(folder, hasHead ? ['diff', from, '--', ...(path === undefined ? [] : [path])] : ['diff', '--cached', '--', ...(path === undefined ? [] : [path])])
+  if (limit === Infinity && tracked.code !== 0) throw new Error(REVIEW_DIFF_UNREADABLE)
   let text = tracked.stdout
   for (const file of untracked) {
     // A new file shows as all added lines.
     const added = await git(folder, ['diff', '--no-index', '--', '/dev/null', file.path])
+    if (limit === Infinity && added.code !== 0 && added.code !== 1) throw new Error(REVIEW_DIFF_UNREADABLE)
     text += added.stdout
   }
-  return text.length > MOST_DIFF ? `${text.slice(0, MOST_DIFF)}\n… (the rest is too long to show here)\n` : text
+  return text.length > limit ? `${text.slice(0, limit)}\n… (the rest is too long to show here)\n` : text
 }
 
 /**
@@ -868,11 +872,14 @@ export async function gitDefaultComparisonBase(folder: string, signal?: AbortSig
 
 /**
  * @param folder - a task's worktree.
+ * @param limit - the most diff characters to show, or Infinity to require a complete read from the base.
  * @returns everything its branch changed since it started, committed or not, new files included.
  */
-export async function gitWorkDiff(folder: string): Promise<string> {
+export async function gitWorkDiff(folder: string, limit = MOST_DIFF): Promise<string> {
   ensureFolder(folder)
-  return gitDiff(folder, undefined, (await workBase(folder)) ?? 'HEAD')
+  const base = await workBase(folder)
+  if (limit === Infinity && base === undefined) throw new Error(REVIEW_DIFF_UNREADABLE)
+  return gitDiff(folder, undefined, base ?? 'HEAD', limit)
 }
 
 // Read without changing the index. NUL records preserve unusual filenames.

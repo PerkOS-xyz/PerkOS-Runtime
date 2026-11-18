@@ -1371,6 +1371,34 @@ it('waits for a person on a long review diff', async () => {
   expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
   expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(true)
 })
+it.each([500_000, 200_000])('checks the full review diff against a %s-token window', async window => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: window, maxTokens: 1000 })
+  const diff = 'x'.repeat(250_000)
+  const read = vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  answer = () => new Promise(() => {})
+  const worktree = machines.at(-1)!.dir
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree })
+  if (window === 500_000) {
+    await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+    const prompt = ctx.projects.reviews(t.projectId)[0]?.prompt
+    expect(prompt).toContain('The diff was not cut.')
+    expect(prompt).toContain(diff)
+  } else {
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer (250000 characters; largest window 200000 tokens)')
+    expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  }
+  expect(read).toHaveBeenCalledWith(worktree, Infinity)
+})
+it('leaves the read failure on the task without queuing a review', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const notice = 'Waiting for you: diff: the change could not be read for review'
+  vi.spyOn(git, 'gitWorkDiff').mockRejectedValue(new Error(notice))
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(notice)
+  expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
+  expect(asked).toHaveLength(0)
+})
 it('refuses content changed during evidence collection', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.mocked(mergePolicy.reviewedTree).mockResolvedValueOnce('first').mockResolvedValue('second')
