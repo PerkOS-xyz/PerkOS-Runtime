@@ -21,6 +21,7 @@ import { type ApiHost, createApi, type Handler } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { type PublicJwk, signedBy } from './core/node-key'
 import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
+import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { forOthers, forwardEvents } from './events'
@@ -200,6 +201,7 @@ interface Session {
 export class RemoteAccess {
   private server: Server | undefined
   private readonly servers = new Set<Server>()
+  private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
   private pairing: { code: string; expiresAt: number; tries: number } | undefined
@@ -314,7 +316,7 @@ export class RemoteAccess {
   /** End a device's open connections at once, without waiting for it to agree: it may be a computer that will not. */
   private cutOff(deviceId: string): void {
     for (const client of this.sockets.clients) {
-      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) this.terminate(client, 'revoked')
     }
   }
 
@@ -624,7 +626,7 @@ export class RemoteAccess {
     }
     for (const client of this.sockets.clients) {
       // Ended at once, not asked to close: until it closes, a connection still answers with its old limits.
-      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) client.terminate()
+      if ((client as WebSocket & { deviceId?: string }).deviceId === deviceId) this.terminate(client, 'session-restarted')
     }
     this.changed()
     return this.status()
@@ -656,7 +658,11 @@ export class RemoteAccess {
           const deviceId = admitted.deviceId
           const since = params.has('since') ? Number(params.get('since')) : NaN
           const boot = params.get('boot') ?? undefined
-          this.sockets.handleUpgrade(request, socket, head, client => this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, params.get('boardVersion') === String(BOARD_VERSION)))
+          const deltas = params.get('boardVersion') === String(BOARD_VERSION)
+          const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
+          this.sockets.handleUpgrade(request, socket, head, client => {
+            this.connect(client, deviceId, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake)
+          })
         })
         await new Promise<void>((done, fail) => {
           server.once('error', fail)
@@ -694,7 +700,7 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       const watched = client as WebSocket & { alive?: boolean }
       if (watched.alive === false) {
-        watched.terminate()
+        this.terminate(watched, 'silence')
         continue
       }
       watched.alive = false
@@ -703,12 +709,18 @@ export class RemoteAccess {
     }
   }
 
+  private terminate(client: WebSocket, reason: LinkEnd): void {
+    const journal = this.peerLinks.get(client)
+    if (journal !== undefined) journal.reason ??= reason
+    client.terminate()
+  }
+
   /** Close the server and every connection. */
   async stop(): Promise<void> {
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()
-    for (const client of this.sockets.clients) client.terminate()
+    for (const client of this.sockets.clients) this.terminate(client, 'stopped')
     for (const [deviceId, session] of this.sessions) {
       if (session.idle !== undefined) clearTimeout(session.idle)
       session.api.dispose()
@@ -819,7 +831,7 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || older.key !== undefined ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean): void {
+  private connect(client: WebSocket, deviceId: string, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
@@ -838,6 +850,21 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
+    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
+    const startedAt = Date.now()
+    const started = performance.now()
+    let handshakeTimer: NodeJS.Timeout | undefined
+    if (journal !== undefined) {
+      this.peerLinks.set(client, journal)
+      if (peerHandshake) {
+        send({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version } })
+        handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
+      } else journal.connect()
+    }
+    client.on('error', error => {
+      if (journal !== undefined) journal.reason ??= 'socket-error'
+      this.ctx.get('log')?.error('link.socket', 'remote.ts socket', error, { expected: true })
+    })
     const load = peer === undefined ? this.ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, event => send({ event })) : undefined
     // A device that dropped names the last event it saw: it gets what it missed, or starts over when that is gone
     // or when its cursor cannot be replayed.
@@ -878,7 +905,7 @@ export class RemoteAccess {
     }
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -888,6 +915,12 @@ export class RemoteAccess {
       // Text that is JSON and no message (null, a number, a list) is no call either. Reading a field of it would
       // throw here, where nothing catches it.
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
+      const ack = message.peerLinkAck
+      if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
+        clearTimeout(handshakeTimer)
+        journal.connect(linkHandshake(ack.version, ack.at, startedAt, performance.now() - started))
+        return
+      }
       if (peer !== undefined && message.activity !== undefined) {
         this.ctx.nodes.receiveActivity(peer, message.activity)
         return
@@ -916,7 +949,9 @@ export class RemoteAccess {
         .then(async () => handler(...fromJson(args)))
         .then(result => send({ id, result: result ?? null }), (error: unknown) => send({ id, error: error instanceof Error ? error.message : String(error) }))
     })
-    client.on('close', () => {
+    client.on('close', code => {
+      clearTimeout(handshakeTimer)
+      journal?.disconnect(code === 4401 ? 'revoked' : 'closed')
       load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)

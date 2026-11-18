@@ -21,6 +21,9 @@ import { freePort } from './free-port'
 import { recoveryScript } from '../src/main/core/auto-update'
 import { MIGRATIONS, openDatabase } from '../src/main/core/db'
 import { Health } from '../src/main/core/health'
+import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
+import type { NodeLink } from '../src/main/core/node-link'
+import type { WebSocket } from 'ws'
 import { Log } from '../src/main/core/log'
 import { backupDatabase } from '../src/main/core/update-backup'
 import { recoverUpdate, UPDATE_RESTORED } from '../src/main/core/update-restore'
@@ -80,6 +83,93 @@ afterEach(async () => {
 })
 
 describe('shared data between two nodes', () => {
+  it('journals moved operations, warnings and failures, and skips an idle pass', async () => {
+    const { laptop, home, homeId } = await pair()
+    const sync = () => laptop.ctx.oplogSync.sync(homeId)
+    const entries = async () => (await laptop.ctx.log.query({ eventPrefix: 'sync.finished' })).entries
+    const before = await entries()
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const stopTiming = journalPerformance(laptop.ctx.log)
+    try {
+      await sync()
+      expect(await entries()).toEqual(before)
+      vi.advanceTimersByTime(MINUTE_MS)
+      expect((await laptop.ctx.log.query({ eventPrefix: 'perf.counters' })).entries).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({
+          'sync.oplog': expect.objectContaining({ count: 1 }),
+          'nodes.call': expect.objectContaining({ count: expect.any(Number) }),
+          'NodeLink.call': expect.objectContaining({ count: expect.any(Number) }),
+        }),
+      }))
+    } finally {
+      stopTiming()
+      vi.useRealTimers()
+    }
+
+    home.ctx.oplog.write('global', 'note', 'shared', { text: 'From home' })
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    const remote = vi.spyOn(laptop.ctx.nodes, 'call')
+    remote.mockImplementation(async (...args) => {
+      if (args[1] === 'oplog.since') return [...(await call(...args) as unknown[]), {}]
+      return call(...args)
+    })
+    try {
+      await sync()
+      expect(await entries()).toContainEqual(expect.objectContaining({
+        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 1, refused: 1, failed: false }),
+      }))
+
+      await sync()
+      expect(await entries()).toContainEqual(expect.objectContaining({
+        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 0, refused: 1, failed: false }),
+      }))
+
+      home.ctx.oplog.write('global', 'note', 'later', { text: 'Pulled before the failure' })
+      remote.mockImplementation(async (...args) => {
+        if (args[1] === 'oplog.vector') throw new Error('link dropped')
+        return call(...args)
+      })
+      await expect(sync()).rejects.toThrow('link dropped')
+      expect(await entries()).toContainEqual(expect.objectContaining({
+        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 1, failed: true }),
+      }))
+    } finally {
+      remote.mockRestore()
+    }
+  })
+
+  it('journals handshake measurements and keeps the disconnect reason in each direction', async () => {
+    const home = await machine(true)
+    const laptop = await machine(false)
+    home.ctx.nodes.version = { version: 'home-test' }
+    laptop.ctx.nodes.version = { version: 'laptop-test' }
+    const node = await laptop.ctx.nodes.link(`127.0.0.1:${home.port}`, home.remote!.pair().pairing!.code)
+    const log = async (machine: Machine, eventPrefix: string) => (await machine.ctx.log.query({ eventPrefix })).entries
+    for (const [machine, direction, version] of [[laptop, 'outgoing', 'home-test'], [home, 'incoming', 'laptop-test']] as const) {
+      await vi.waitFor(async () => expect(await log(machine, 'node.online')).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ direction, version, rttMs: expect.any(Number), clockOffsetMs: expect.any(Number) }),
+      })))
+    }
+
+    const link = (laptop.ctx.nodes as unknown as { links: Map<string, NodeLink> }).links.get(node.id)!
+    const incoming = [...(home.remote as unknown as { sockets: { clients: Set<WebSocket> } }).sockets.clients][0]!
+    incoming.emit('error', new Error('socket failed'))
+    // Let the outgoing watchdog expire without changing the wall clock or waiting for its next real tick.
+    const watchdog = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30_000)
+    try {
+      const tick = (link as unknown as { watchdog: { _onTimeout: () => void } }).watchdog._onTimeout
+      tick()
+    } finally {
+      watchdog.mockRestore()
+    }
+    expect(link.open).toBe(false)
+    for (const [machine, direction, reason] of [[laptop, 'outgoing', 'silence'], [home, 'incoming', 'socket-error']] as const) {
+      await vi.waitFor(async () => expect(await log(machine, 'node.offline')).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ direction, reason, durationMs: expect.any(Number) }),
+      })))
+    }
+  })
+
   it.each([true, false])('rolls back a failed schema upgrade and syncs the next change (peer online: %s)', async online => {
     const { laptop, home, homeId } = await pair()
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Restored board' })
