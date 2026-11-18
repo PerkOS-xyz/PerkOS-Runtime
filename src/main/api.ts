@@ -1,3 +1,4 @@
+import { localJournal, queryAll } from './core/logs-query'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
@@ -134,6 +135,8 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
  */
 export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
 
+/** Journal reads are reserved for people and their coordinating devices. */
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll'])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read'])
 
@@ -153,7 +156,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
@@ -431,7 +434,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'desks.create': value => ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local }),
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
-      const audit = projectAudit(ctx, text(id, 'project'))
+      const audit = await projectAudit(ctx, text(id, 'project'))
       return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
     },
     'projects.list': () => ctx.projects.list(),
@@ -782,6 +785,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const file = await health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
       return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
     },
+    'logs.query': filter => localJournal(ctx, filter),
+    'logs.queryAll': (filter, computers) => queryAll(ctx, filter, computers, through()),
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId } = asked
@@ -883,6 +888,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer
       // checks the fields and its lists, and both journals keep it.
@@ -961,7 +967,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // After those, so that an agent's run gets one answer for all it may not do.
   if (agent) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
+      if (!VIEW_CALLS.has(name) || FOR_A_PERSON_LOOKING.has(name) || READS_CLOSED_TO_AGENTS.has(name)) handlers[name] = () => { throw new Error(NOT_FOR_AN_AGENT) }
     }
   }
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.

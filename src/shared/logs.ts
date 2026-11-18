@@ -26,9 +26,14 @@ export interface LogQuery {
   agentId?: string
   text?: string
   limit?: number
+  positions?: boolean
+  manifest?: boolean
   cursor?: string | null
 }
-export interface LogPage { entries: LogEntry[]; truncated: boolean; cursor: string | null }
+export interface JournalFile { file: string; firstTime: string | null; lastTime: string | null }
+export interface LogComputer { id: string; name: string; answered: boolean; truncated: boolean; error?: string }
+export interface LogResults { entries: LogEntry[]; computers: LogComputer[]; cursor: string | null; files?: Array<JournalFile & { computer: string }> }
+export interface LogPage { entries: LogEntry[]; truncated: boolean; cursor: string | null; positions?: string[]; start?: string | null; files?: JournalFile[] }
 
 const isoTime = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/
 
