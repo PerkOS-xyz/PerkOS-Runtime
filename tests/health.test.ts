@@ -595,8 +595,8 @@ it('lists the errors of the last 24 hours in one row for each code and place, re
   const errors = (await ctx.health.report()).errors!
   expect(errors.map(row => `${row.code} ${row.where}`).sort()).toEqual(['link.socket node-link.ts socket', 'work.reconcile work.ts reviewTasks'])
   const row = errors.find(each => each.code === 'work.reconcile')!
-  // 'third' repeats 'second' (same code, place and task): it is counted, and the run's first message stays.
-  expect(row).toMatchObject({ count: 3, message: 'second', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
+  // The message is part of the line, so each of the three is its own line and the row shows the last message.
+  expect(row).toMatchObject({ count: 3, message: 'third', firstAt: start - 3 * 60_000, lastAt: start - 60_000 })
   expect(row.tasks.sort()).toEqual([tasks[0]!.id, tasks[1]!.id].sort())
 })
 

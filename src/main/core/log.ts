@@ -121,7 +121,8 @@ export class Log extends Service {
       const hashed = frames.length > 0 ? frames.map(frame => `${frame.name}@${frame.file}`).join('|') : `${code}|${where}|${name}`
       const stackHash = createHash('sha1').update(hashed).digest('hex').slice(0, 12)
       this.write(expected === true ? 'warn' : 'error', ERROR_EVENT, {
-        ...ids, msg: `${code} at ${where}`,
+        // The message is part of the line's msg, so errors with different messages do not fold and the last one is kept.
+        ...ids, msg: `${code} at ${where}${message ? `: ${message}` : ''}`,
         data: { ...extra, code, where, errorName: name, message, stackHash, frames: frames.map(frame => `${frame.name} ${frame.file}:${frame.line}`.trim()) },
       })
     } catch { /* Journalling an error must never cause one. */ }
@@ -129,7 +130,9 @@ export class Log extends Service {
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
-      const folded = !event.endsWith('.repeated') && this.fold(now, level, event, fields)
+      // task.* lines are lifecycle steps (a task finishing again after a send-back is a real step, not a repeat): readers
+      // of the timeline, digest and approval flow need each of them, so they are never folded.
+      const folded = !event.endsWith('.repeated') && !event.startsWith('task.') && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }
