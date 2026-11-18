@@ -217,6 +217,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     nodes: {
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
+      updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),

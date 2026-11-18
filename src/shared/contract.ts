@@ -1011,6 +1011,7 @@ export interface ComputerVersion {
   version?: string
   updatesSupported?: boolean
   keepLatest?: boolean
+  updatePending?: boolean
   updatingTo?: string
   updateError?: string
 }
@@ -1548,6 +1549,7 @@ export interface PerkosApi {
     self(): Promise<{ id: string; name: string } & ComputerVersion>
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
+    updateNow(): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
