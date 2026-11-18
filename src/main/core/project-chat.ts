@@ -15,6 +15,7 @@ import { groupRepeats, projectChatId } from '../../shared/chats'
 import { projectScope, scopeProject } from './board'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { manualMergeLine } from '../../shared/review'
+import { screenshotsOf } from '../../shared/proof'
 import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type {} from './knowledge'
@@ -223,6 +224,19 @@ export class ProjectChat extends Service {
     })
     // Sparky's lines come from the shared log, so they read the same on every computer; repeats show once.
     return groupRepeats([...messages, ...merges, ...this.notes(projectId)].sort((a, b) => a.at - b.at))
+  }
+
+  /**
+   * Say what the reviewer left to look at once the task is merged: a report, never a question. Once per task and
+   * pull request, whichever computer says it first.
+   */
+  lookAfterMerge(task: Task): void {
+    const look = task.lookAfterMerge
+    if (look === undefined || look.note.trim() === '') return
+    const id = `look-after-merge-${createHash('sha256').update(`${task.id}:${task.pr ?? ''}`).digest('hex').slice(0, 24)}`
+    const text = look.note.trim()
+    const shots = screenshotsOf(task.proof).length
+    this.note(task.projectId, `${task.code || task.name} merged. When you have a moment, look at: ${text}${shots === 0 ? '' : `${/[.!?…]$/.test(text) ? '' : '.'} Screenshots: ${shots} in its checks.`}`, id)
   }
 
   manualMerge(task: Task, line: string): void {
