@@ -529,8 +529,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.projects.setMerger(text(id, 'project'), merger)
     },
     'projects.setRouter': (id, value) => {
+      const projectId = text(id, 'project')
+      const current = ctx.projects.router(projectId)
+      const moves = field(value, 'moves')
+      if (typeof moves === 'boolean') {
+        if (current === undefined) throw new Error('Choose a routing computer first.')
+        return ctx.projects.setRouter(projectId, { ...current, moves })
+      }
       const self = ctx.nodes.self()
-      return ctx.projects.setRouter(text(id, 'project'), value == null ? null : { nodeId: self.id, name: self.name })
+      return ctx.projects.setRouter(projectId, value == null ? null : {
+        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
+      })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),
     'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
@@ -1005,7 +1014,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (router === undefined) return refuse('router is off')
       return router.handover(taskId, {
         ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName: to.agentName,
-      }, { rule: explanation.rule, text: explanation.text })
+      }, {
+        rule: explanation.rule, text: explanation.text,
+        ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
+        ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
+          ? { expectedAgentId: explanation.expectedAgentId } : {}),
+      })
     },
     'nodes.link': (address, code) => {
       linksHere()

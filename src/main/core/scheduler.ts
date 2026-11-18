@@ -106,7 +106,7 @@ export class Scheduler extends Service {
     const runtime = assigned?.runtime
     const agentName = assigned?.name ?? task.agentName ?? 'Assigned agent'
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
-    const computers = [self, ...this.ctx.nodes.list().filter(node => node.state === 'online')]
+    const computers = project.router?.moves === true ? [self] : [self, ...this.ctx.nodes.list().filter(node => node.state === 'online')]
     const results = await Promise.allSettled(computers.map(async computer => {
       const local = computer.id === self.id
       const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
@@ -137,13 +137,15 @@ export class Scheduler extends Service {
     candidates.sort((a, b) => Number(b.bot.runtime === runtime) - Number(a.bot.runtime === runtime) || a.use - b.use || a.bot.id.localeCompare(b.bot.id))
     const chosen = candidates[0]
     const current = this.ctx.projects.task(task.id)
+    const currentProject = this.ctx.projects.project(project.id)
     if (this.ctx.get('brakes')?.stopped || this.ctx.nodes.updater?.updating
-      || this.ctx.projects.project(project.id)?.autoRun !== true) return false
+      || currentProject?.autoRun !== true) return false
     if (!chosen || !current || current.ownerNode !== self.id || current.agentId !== task.agentId
       || current.dispatchState !== undefined || !this.ctx.work.canRebalance(current)
       || (waitingFor(this.ctx.projects.board(project.id)).get(task.id)?.length ?? 0) > 0
-      || (chosen.computer.id !== self.id && !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online'))
-      || this.ctx.projects.project(project.id)?.rebalanceWaiting === false
+      || (chosen.computer.id !== self.id && (currentProject.router?.moves === true
+        || !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online')))
+      || currentProject.rebalanceWaiting === false
       || !this.ctx.work.busy(task.agentId ?? '')) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }

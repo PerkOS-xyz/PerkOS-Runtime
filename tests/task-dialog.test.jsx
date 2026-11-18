@@ -54,6 +54,18 @@ async function mount(task, tasks = board) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={[]} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+it('lists the latest route moves under the agent, newest first', async () => {
+  const { node } = await mount({ ...board[0], route: { last: [
+    { at: 1, fromName: 'Office', toName: 'Studio', agentName: 'Builder A', text: 'Office was full.' },
+    { at: 2, fromName: 'Studio', toName: 'Laptop', agentName: 'Builder B', text: 'Studio was updating.' },
+  ] } })
+  const agent = node.querySelector('#task-agent').closest('.field')
+  expect([...agent.querySelectorAll('p')].map(line => line.textContent)).toEqual([
+    'Moved from Studio to Laptop, Builder B: Studio was updating.',
+    'Moved from Office to Studio, Builder A: Office was full.',
+  ])
+})
+
 async function type(node, selector, text) {
   const input = node.querySelector(selector)
   await act(async () => {
