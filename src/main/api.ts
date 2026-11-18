@@ -583,13 +583,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
-    'tasks.update': (id, patch) => {
+    'tasks.update': (id, patch, project) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
-      if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
+      const projectId = project === undefined ? undefined : text(project, 'project')
+      if (coordinate && update.status !== undefined && update.status !== (projectId === undefined
+        ? ctx.projects.task(taskId)
+        : ctx.projects.resolveTask(projectId, taskId))?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.

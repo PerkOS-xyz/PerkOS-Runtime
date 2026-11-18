@@ -247,3 +247,24 @@ it('refuses a task field over 64 KB and a review diff over 2 MB', () => {
   expect(() => owner.write('global', 'task', 't1', { diff: 'x'.repeat(70 * 1024) })).toThrow('diff is larger than 64 KB.')
   expect(() => owner.write('global', 'review', 'r1', { diff: 'x'.repeat(2 * 1024 * 1024 + 1) })).toThrow('diff is larger than 2048 KB.')
 })
+
+it('refuses a task change based on a field from another project scope', () => {
+  const sender = log('sender')
+  const receiver = log('receiver')
+  const [otherPrompt] = sender.write('project:other', 'task', 'other-task', { prompt: 'Other prompt' })
+  receiver.apply('project:other', [otherPrompt])
+  const [prompt] = sender.write('project:mine', 'task', 'my-task', { prompt: 'My prompt' })
+  receiver.apply('project:mine', [prompt])
+  const [edit] = sender.write('project:mine', 'task', 'my-task', { prompt: 'Other prompt' })
+  expect(receiver.apply('project:mine', [{ ...edit, base: otherPrompt!.id }])).toMatchObject({ applied: 0, refused: 1 })
+  expect(receiver.get('project:mine', 'task', 'my-task')?.prompt).toBe('My prompt')
+})
+
+it('requires a scope when an entity id exists in more than one project', () => {
+  const oplog = log('node')
+  oplog.write('project:mine', 'task', 'shared-id', { prompt: 'My prompt' })
+  expect(oplog.find('task', 'shared-id')?.scope).toBe('project:mine')
+  oplog.write('project:other', 'task', 'shared-id', { prompt: 'Other prompt', deleted: true })
+  expect(oplog.find('task', 'shared-id')).toBeUndefined()
+  expect(oplog.get('project:mine', 'task', 'shared-id')?.prompt).toBe('My prompt')
+})
