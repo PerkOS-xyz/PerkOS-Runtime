@@ -35,6 +35,27 @@ import { OplogSync } from '../src/main/core/oplog-sync'
 import { freePort } from './free-port'
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('waits for an indirectly reached reviewer to stop draining before retrying', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  // The reviewer is reachable through a relay, absent from the direct node list.
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([])
+  vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
+  ctx.oplog.write('global', 'node', 'remote', {
+    name: 'Remote', updateDraining: true, reachable: [], busy: 0,
+    agents: [{ id: 'r', name: 'R', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }],
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+  ctx.oplog.write('global', 'node', 'remote', { updateDraining: false })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + REVIEWER_WAIT_MS + 1)
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ nodeId: 'remote', state: 'queued' })])
+})
 let asked: RuntimeChatRequest[] = []
 let answer: (request: RuntimeChatRequest) => Promise<string> = async () => 'Checked the diff and tests.\nVERDICT: approve'
 afterEach(async () => {
