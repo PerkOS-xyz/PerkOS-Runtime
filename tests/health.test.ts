@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -37,6 +37,7 @@ async function machine(): Promise<{ ctx: Context; dir: string }> {
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   return { ctx, dir }
 }
 /** The health service of the last machine made, to stop and start it as a restart of the app does. */
@@ -52,6 +53,200 @@ function project(ctx: Context, pushRepo?: string) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it('watches a silent computer across versions and settles after five minutes answering', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx)
+  const { project: unrelated } = project(ctx)
+  const journal = vi.spyOn(ctx.log, 'write')
+  const now = Date.now()
+  const node = { id: 'other', name: 'Studio', url: '', state: 'offline' as 'offline' | 'online', linkedAt: 0, lastSeenAt: now - 600_000, queued: [], version: 'first' }
+  vi.spyOn(ctx.nodes, 'list').mockImplementation(() => [{ ...node }])
+  for (const task of tasks) {
+    ctx.projects.record(task.id, { status: 'In progress' })
+    ctx.projects.updateTask(task.id, { ownerNode: 'other' })
+  }
+  vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: [], latest: null })
+  await ctx.health.watchComputers(now)
+  const first = questions(ctx, made.id)[0]!.id
+  expect(questions(ctx, made.id)[0]!.text).toContain(tasks[0]!.code)
+  node.version = 'second'
+  await ctx.health.watchComputers(now + 60_000)
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  expect(questions(ctx, unrelated.id)).toHaveLength(0)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.offline')).toHaveLength(1)
+  expect((await ctx.health.report(now + 3 * 60 * 60_000)).problems).toMatchObject([{ nodeId: node.id, over: false }])
+  node.state = 'online'
+  await ctx.health.watchComputers(now + 120_000)
+  await ctx.health.watchComputers(now + 420_000)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  expect((await ctx.health.report(now + 420_000)).problems).toMatchObject([{ nodeId: node.id, over: true }])
+  node.state = 'offline'
+  await ctx.health.watchComputers(now + 480_000)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.offline')).toHaveLength(2)
+})
+
+it('journals behind and busy notices once and routes them to the computer owning the work', async () => {
+  const { ctx } = await machine()
+  const { project: local } = project(ctx)
+  const { project: remote, tasks } = project(ctx)
+  const { project: empty, tasks: completed } = project(ctx)
+  const now = Date.now()
+  ctx.nodes.version = { versionDate: '2026-01-01', keepLatest: true, updateBlocked: 'not on main' }
+  const node = { id: 'other', name: 'Studio', url: '', state: 'online' as const, linkedAt: 0, queued: [], versionDate: '2026-02-01' }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([node])
+  for (const task of tasks) ctx.projects.updateTask(task.id, { ownerNode: node.id })
+  for (const task of completed) ctx.projects.record(task.id, { status: 'Done' })
+  const series = Array.from({ length: 331 }, (_, index) => ({
+    at: now - 600_000 + index * 2000,
+    app: { cpuPercent: 90, memoryBytes: 0 },
+    work: { agents: 0, checks: 1, reviews: 0, merges: 0, queued: 0 },
+  }))
+  const load = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ series: series.slice(0, 301), latest: null })
+  const journal = vi.spyOn(ctx.log, 'write')
+  await ctx.health.watchComputers(now)
+  load.mockResolvedValue({ series, latest: null })
+  await ctx.health.watchComputers(now + 60_000)
+  expect(questions(ctx, local.id).map(message => message.text)).toEqual([expect.stringContaining('not on main')])
+  expect(questions(ctx, remote.id).map(message => message.text)).toEqual([expect.stringContaining("Studio's app has used 90 percent")])
+  expect(questions(ctx, empty.id)).toHaveLength(0)
+  expect(journal.mock.calls.filter(([, event]) => event === 'health.behind' || event === 'health.busy').map(([, event]) => event)).toEqual(['health.behind', 'health.busy'])
+})
+
+const TEST_FILE = 'tests/example-2.test.ts'
+const APP_REPO = 'PerkOS-xyz/PerkOS-Runtime'
+const HOUR = 60 * 60_000
+
+function failedCheck(ctx: Context, task: ReturnType<typeof project>['tasks'][number], data = {}) {
+  ctx.log.write('info', 'check.finished', {
+    taskId: task.id,
+    taskCode: task.code,
+    data: { status: 'failed', untouchedFailedFiles: [TEST_FILE], failingNames: ['waits for the worker'], loadavg: [8, 6, 4], processors: 10, ...data },
+  })
+}
+
+it('raises one high-priority fix with the evidence from three tasks in a day, including before a restart', async () => {
+  const { ctx, dir } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  failedCheck(ctx, tasks[0]!)
+  failedCheck(ctx, tasks[0]!)
+  ctx.log.flush()
+  await health.dispose()
+  vi.setSystemTime(start + 20 * HOUR)
+  health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
+  failedCheck(ctx, tasks[1]!)
+  failedCheck(ctx, tasks[2]!)
+  const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
+  expect(fixes).toHaveLength(1)
+  expect(fixes[0]).toMatchObject({ priority: 'High', name: `Fix a test that fails in tasks that did not change it: ${TEST_FILE}` })
+  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', ...tasks.map(task => task.code!)]) {
+    expect(fixes[0]?.prompt).toContain(fact)
+  }
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  expect(readFileSync(join(dir, 'health', 'reports.jsonl'), 'utf8')).toContain('"rule":"flaky-test"')
+  const events = await ctx.log.query({ eventPrefix: 'health.flaky-test' })
+  expect(events.entries).toHaveLength(1)
+
+  ctx.projects.updateTask(fixes[0]!.id, { status: 'Done' })
+  vi.setSystemTime(start + 45 * HOUR)
+  for (const task of tasks) failedCheck(ctx, task)
+  const open = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE && task.status !== 'Done')
+  expect(open).toHaveLength(1)
+  expect(open[0]?.id).not.toBe(fixes[0]!.id)
+})
+
+it('needs three different tasks and ignores changed files and passing checks', async () => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  for (let n = 0; n < 3; n++) failedCheck(ctx, tasks[0]!)
+  for (const task of tasks) {
+    failedCheck(ctx, task, { ownFailedFiles: [TEST_FILE] })
+    failedCheck(ctx, task, { status: 'passed' })
+  }
+  expect(ctx.projects.board(made.id)).toHaveLength(3)
+})
+
+it('raises one cause for twelve untouched files failing at once', async () => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const files = Array.from({ length: 12 }, (_, n) => `tests/file-${n}.test.ts`)
+  for (const task of tasks) failedCheck(ctx, task, { untouchedFailedFiles: files })
+  expect(ctx.projects.board(made.id).filter(task => task.healthCause).map(task => task.healthCause)).toEqual(['many test files failed at once'])
+})
+
+it('adds one note per day from a second computer across versions', async () => {
+  const { ctx, dir } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  for (const task of tasks) failedCheck(ctx, task)
+  const self = ctx.nodes.self()
+  const current = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, version: 'next-version' })
+  failedCheck(ctx, tasks[0]!)
+  current.mockReturnValue({ ...self, id: 'second-computer', name: 'Second computer', version: 'next-version' })
+  // Start the second computer's watch with its own journal.
+  await health.dispose()
+  vi.spyOn(ctx.log, 'query').mockResolvedValue({ entries: [], truncated: false, cursor: null })
+  health = await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
+  for (const task of tasks) failedCheck(ctx, task)
+  failedCheck(ctx, tasks[0]!)
+  const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
+  expect(fixes).toHaveLength(1)
+  expect(fixes[0]?.notes).toHaveLength(1)
+  expect(fixes[0]?.notes?.[0]?.text).toContain('Seen again on Second computer')
+})
+
+it('uses the same fix task ID when two computers reach the limit before syncing', async () => {
+  const first = (await machine()).ctx
+  const second = (await machine()).ctx
+  first.nodes.updateOrigin = second.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(first, APP_REPO)
+  second.projects.adopt({ id: made.id, name: made.name })
+  for (const task of tasks) {
+    failedCheck(first, task)
+    const other = second.projects.createTask({ projectId: made.id, name: task.name, prompt: 'x' })
+    second.projects.record(other.id, { pushRepo: APP_REPO })
+    failedCheck(second, other)
+  }
+  const fix = first.projects.board(made.id).find(task => task.healthCause === TEST_FILE)
+  expect(fix).toBeDefined()
+  expect(second.projects.task(fix!.id)?.healthCause).toBe(TEST_FILE)
+})
+
+it('tells the person once in another project and keeps the other rules on one hour', async () => {
+  const { ctx } = await machine()
+  const { project: made, tasks } = project(ctx, 'someone/other')
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const reviewFailed = (taskId: string) => ctx.log.write('warn', 'review.failed', { taskId, msg: 'Reviewer returned an invalid verdict.' })
+  failedCheck(ctx, tasks[0]!)
+  reviewFailed(tasks[0]!.id)
+  vi.setSystemTime(start + 2 * HOUR)
+  for (const task of tasks.slice(1)) reviewFailed(task.id)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  for (const task of tasks.slice(1)) failedCheck(ctx, task)
+  failedCheck(ctx, tasks[0]!)
+  expect(ctx.projects.board(made.id)).toHaveLength(3)
+  const notices = questions(ctx, made.id)
+  expect(notices).toHaveLength(1)
+  for (const fact of [TEST_FILE, tasks[0]!.code!, 'waits for the worker', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name]) {
+    expect(notices[0]?.text).toContain(fact)
+  }
+  vi.setSystemTime(start + 4 * HOUR)
+  expect(ctx.health.settle()).toBe(0)
+  vi.setSystemTime(start + 27 * HOUR)
+  expect(ctx.health.settle()).toBe(1)
+  for (const task of tasks.slice(1)) failedCheck(ctx, task)
+  expect(questions(ctx, made.id)).toHaveLength(0)
+})
 
 it('treats the same failure with other numbers or ids as one cause', () => {
   expect(causeOf('Diff too large: 31200 chars in 4f60a52')).toBe(causeOf('Diff too large: 30010 chars in cbd8283'))
@@ -141,8 +336,9 @@ it('keeps one open notice per cause when a new version reports it again', async 
   ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
   const open = questions(ctx, made.id)
   expect(open).toHaveLength(1)
-  expect(open[0]!.id).not.toBe(first[0]!.id)
-  expect(ctx.coordinator.messages(made.id).find(message => message.id === first[0]!.id)).toMatchObject({ ok: true, answer: 'A newer notice replaced it.' })
+  expect(open[0]!.id).toBe(first[0]!.id)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')[0]!.fields['versions']).toContain('next-version')
 })
 
 it('keeps its clock across a restart, so a cause long gone still settles', async () => {
@@ -158,6 +354,7 @@ it('keeps its clock across a restart, so a cause long gone still settles', async
   await health.dispose()
   vi.setSystemTime(start + 40 * 60_000)
   await ctx.plugin(Health, { dataDir: dir })
+  await ctx.health.ready
   // What it saw before the restart still counts: the cause was there 31 minutes ago.
   vi.setSystemTime(start + 61 * 60_000)
   expect(ctx.health.settle()).toBe(0)
@@ -176,9 +373,9 @@ it('reports each computer and what kept failing on it, what still happens first'
   await ctx.roster.announce()
   const start = Date.now()
   vi.useFakeTimers({ toFake: ['Date'], now: start })
-  expect(ctx.health.report().problems).toEqual([])
+  expect((await ctx.health.report()).problems).toEqual([])
   for (let n = 0; n < 20; n++) ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  const report = ctx.health.report()
+  const report = (await ctx.health.report())
   const self = ctx.nodes.self()
   expect(report.computers).toEqual([expect.objectContaining({ nodeId: self.id, name: self.name, local: true, online: true, reviewers: ['Reader'] })])
   expect(report.problems).toEqual([expect.objectContaining({
@@ -189,33 +386,33 @@ it('reports each computer and what kept failing on it, what still happens first'
   // Still happening 15 minutes later: the record says when it was last seen.
   vi.setSystemTime(start + 15 * 60_000)
   ctx.log.write('warn', 'reviewer.none_reachable', { projectId: made.id })
-  expect(ctx.health.report().problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
+  expect((await ctx.health.report()).problems[0]).toMatchObject({ over: false, at: start + 15 * 60_000 })
   // Once it stops for an hour, it stays in the list as over.
   vi.setSystemTime(start + 76 * 60_000)
   expect(ctx.health.settle()).toBe(1)
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
 })
 
 it('reads the reports of older versions, which did not name their computer by id', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
   const self = ctx.nodes.self()
   ctx.oplog.write(`project:${made.id}`, 'health', 'old', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, version: '754442b', at: Date.now() - 5 * 60 * 60_000 })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'old', nodeId: self.id, over: true, version: '754442b', times: 1, text: `The same failure stopped reviews of several tasks on ${self.name}: diff too large for grok` })])
   // The same cause told again by a later version is one line, with the latest version.
   ctx.oplog.write(`project:${made.id}`, 'health', 'newer', { rule: 'repeated', cause: 'Waiting for you: diff too large for grok', computer: self.name, node: self.id, version: '34ec4e7', at: Date.now() - 4 * 60 * 60_000, quiet: true })
-  expect(ctx.health.report().problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
+  expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ id: 'newer', version: '34ec4e7', times: 2, over: true })])
 })
 
 it('lists this computer\'s crashes, the same crash after an update as one cause', async () => {
   const { ctx, dir } = await machine()
-  expect(ctx.health.report().crashes).toEqual([])
+  expect((await ctx.health.report()).crashes).toEqual([])
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reloaded', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   ctx.log.write('error', 'crash.main_error', { msg: 'The app hit an error it did not expect', data: { kind: 'main_error', message: 'Cannot read properties of undefined (reading \'id\')', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   // After an update, the same window crash again, this time once too often.
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reload_page', version: '0.0.1-bbb2222', commit: 'bbb2222' } })
   // Not a crash: a window that stopped answering for a while.
   ctx.log.write('warn', 'window.unresponsive', { msg: 'The window stopped answering' })
-  const crashes = ctx.health.report().crashes!
+  const crashes = (await ctx.health.report()).crashes!
   expect(crashes).toHaveLength(2)
   expect(crashes.find(crash => crash.kind === 'window_gone')).toMatchObject({ times: 2, versions: 2, version: '0.0.1-bbb2222', commit: 'bbb2222', text: 'The window stopped (killed) and showed the Reload page.' })
   expect(crashes.find(crash => crash.kind === 'main_error')).toMatchObject({ times: 1, versions: 1, commit: 'aaa1111', text: 'The app hit an error it did not expect: Cannot read properties of undefined (reading \'id\')' })
@@ -223,19 +420,50 @@ it('lists this computer\'s crashes, the same crash after an update as one cause'
   // A restart reads the journal again, and does not count its crashes twice.
   await health.dispose()
   health = await ctx.plugin(Health, { dataDir: dir })
-  expect(ctx.health.report().crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+  expect((await ctx.health.report()).crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+})
+
+it('lists watchdog recovery with crashes and keeps the switch on this computer', async () => {
+  const { ctx, dir } = await machine()
+  expect((await ctx.health.report()).watchdogEnabled).toBe(true)
+  ctx.health.setWatchdog(false)
+  expect(JSON.parse(readFileSync(join(dir, 'watchdog.json'), 'utf8'))).toEqual({ enabled: false })
+  ctx.log.write('warn', 'watchdog.restarted', { msg: 'The app ended by itself and was started again.', data: { kind: 'ended' } })
+  ctx.log.write('warn', 'watchdog.gave_up', { msg: 'The app stopped trying to restart.', data: { kind: 'gave_up' } })
+  const report = await ctx.health.report()
+  expect(report.watchdogEnabled).toBe(false)
+  expect(report.crashes).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: 'ended', text: 'The app ended by itself and was started again.' }),
+    expect.objectContaining({ kind: 'gave_up', text: 'The app stopped trying to restart.' }),
+  ]))
 })
 
 it('saves one report with the redacted journal, the crash list and the versions, and no dumps', async () => {
   const { ctx } = await machine()
   ctx.log.write('error', 'crash.child_gone', { msg: 'A helper process (GPU) stopped: crashed', data: { kind: 'child_gone', process: 'GPU', reason: 'crashed', exitCode: 5, version: '0.0.1-ccc3333', commit: 'ccc3333' } })
   ctx.log.write('info', 'task.started', { data: { note: 'token=abcdef1234567890' } })
-  const file = JSON.parse(ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
+  const file = JSON.parse(await ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
   expect(file.versions).toEqual(expect.objectContaining({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64', app: expect.any(String), commit: expect.any(String) }))
   expect(file.crashes).toEqual([expect.objectContaining({ kind: 'child_gone', text: 'A helper process (GPU) stopped (crashed).', commit: 'ccc3333' })])
   expect(file.journal.map(entry => entry.event)).toEqual(expect.arrayContaining(['crash.child_gone', 'task.started']))
   expect(JSON.stringify(file)).not.toContain('abcdef1234567890')
   expect(JSON.stringify(file)).not.toMatch(/\.dmp|crashDumps/)
+})
+
+it('saves the newest 20,000 lines from the last seven days in time order', async () => {
+  const { ctx, dir } = await machine()
+  const now = Date.now()
+  // Start the report fixture after the startup daily summary.
+  writeFileSync(join(dir, 'logs', new Date(now).toISOString().slice(0, 10) + '.jsonl'), '')
+  const line = (at: number, msg: string) => JSON.stringify({ ts: new Date(at).toISOString(), event: 'sample', level: 'info', msg })
+  const old = now - 8 * 86_400_000
+  writeFileSync(join(dir, 'logs', new Date(old).toISOString().slice(0, 10) + '.jsonl'), line(old, 'outside the window') + '\n')
+  const at = Date.parse(new Date(now).toISOString().slice(0, 10)) - 60_000
+  const lines = Array.from({ length: 20_002 }, (_, i) => line(at + i, String(i)))
+  writeFileSync(join(dir, 'logs', new Date(at).toISOString().slice(0, 10) + '.jsonl'), lines.join('\n') + '\n')
+
+  const report = JSON.parse(await ctx.health.crashFile({}, now)) as { journal: Array<{ msg: string }> }
+  expect(report.journal.map(entry => entry.msg)).toEqual(Array.from({ length: 20_000 }, (_, i) => String(i + 2)))
 })
 
 it('counts the last day of this computer from its event log', async () => {
@@ -256,9 +484,90 @@ it('counts the last day of this computer from its event log', async () => {
   ctx.log.write('warn', 'merge.blocked', { projectId: made.id, taskId: tasks[2]!.id, data: { message: 'default branch changed during checks' } })
   ctx.log.write('info', 'repair.retried', { projectId: made.id, taskId: tasks[2]!.id })
   ctx.log.write('info', 'repair.asked', { projectId: made.id, taskId: tasks[2]!.id })
-  expect(ctx.health.report().day).toEqual({
+  expect((await ctx.health.report()).day).toEqual({
     finished: 1, approved: 1, sentBack: 1, reviewsFailed: 2, mergesStopped: 1, moved: 1, asked: 1,
-    causes: [{ text: 'diff too large for grok (# characters)', count: 2, tasks: 2 }, { text: 'default branch changed during checks', count: 1, tasks: 1 }],
+    causes: [{ text: 'the diff was too large for the reviewer', count: 2, tasks: 2 }, { text: 'the work changed during the review', count: 1, tasks: 1 }],
   })
 })
 
+
+
+it('uses the exit reason for different reviewers', () => {
+  expect(causeOf('Waiting for you: diff too large for a')).toBe('the diff was too large for the reviewer')
+  expect(causeOf('Waiting for you: diff too large for a')).toBe(causeOf('Waiting for you: diff too large for b'))
+})
+
+it.each(['healthCause', 'prompt'] as const)('notes an existing task covered by %s once a day', async field => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = 'git@github.com:PerkOS-xyz/PerkOS-Runtime.git'
+  const { project: made, tasks } = project(ctx, 'PerkOS-xyz/PerkOS-Runtime')
+  const cause = causeOf('diff too large for a')
+  const existing = ctx.projects.createTask({ projectId: made.id, name: 'Existing fix', prompt: field === 'prompt' ? `Fix ${cause} here` : 'Fix it', ...(field === 'healthCause' ? { healthCause: cause } : {}), ownerNode: ctx.nodes.self().id })
+  for (let n = 0; n < 2; n++) for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for a' })
+  expect(ctx.projects.board(made.id)).toHaveLength(4)
+  expect(ctx.projects.task(existing.id)?.notes).toEqual([expect.objectContaining({ text: `Seen again on ${ctx.nodes.self().name} in 3 tasks.` })])
+})
+
+it('raises looping on the twentieth failure on one task and names it', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const fail = () => ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  for (let n = 0; n < 19; n++) fail()
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  fail()
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.text).toContain(tasks[0]!.code!)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')[0]!.fields['rule']).toBe('looping')
+})
+
+it('throttles health record writes while a review loop continues', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const fail = () => ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  for (let n = 0; n < 20; n++) fail()
+  expect(questions(ctx, made.id)).toHaveLength(1)
+
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const healthWrites = () => write.mock.calls.filter(([scope, table]) => scope === `project:${made.id}` && table === 'health')
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(0)
+  vi.setSystemTime(start + 10 * 60_000)
+  for (let n = 0; n < 100; n++) fail()
+  expect(healthWrites()).toHaveLength(1)
+  expect(healthWrites()[0]?.[3]).toEqual({ seenAt: Date.now() })
+})
+
+it.each(['connection', 'pressure'])('tells %s once across updates, closes it, and tells its return', async rule => {
+  const { ctx } = await machine(); const { project: made } = project(ctx)
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
+  const first = questions(ctx, made.id)[0]!.id
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'next-version' }))
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  ctx.health.over(rule, 'offline')
+  expect(questions(ctx, made.id)).toHaveLength(0)
+  ctx.health.tellOnce(rule, 'offline', 'Please connect.')
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]!.id).not.toBe(first)
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+})
+
+
+it('keeps one repeated-cause record and notice across reviewer names and versions', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for a' })
+  const first = questions(ctx, made.id)[0]!.id
+  const self = ctx.nodes.self.bind(ctx.nodes)
+  vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'version-B' }))
+  for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'diff too large for b' })
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([first])
+  expect(ctx.oplog.list(`project:${made.id}`, 'health')).toHaveLength(1)
+})
+
+it('does not combine different tasks to reach the looping limit', async () => {
+  const { ctx } = await machine(); const { project: made, tasks } = project(ctx)
+  for (let n = 0; n < 19; n++) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[0]!.id, msg: 'diff too large for a' })
+  ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[1]!.id, msg: 'diff too large for b' })
+  expect(questions(ctx, made.id)).toHaveLength(0)
+})

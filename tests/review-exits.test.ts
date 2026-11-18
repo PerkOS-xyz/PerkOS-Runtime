@@ -45,3 +45,8 @@ it.each(['diff is larger than 64 KB.', 'prompt is larger than 2048 KB.'])('route
   expect(reviewExit(notice)).toEqual({ kind: 'local reviewer', reason: 'the review was too large to share with another computer' })
   expect(noticeLine(notice)).toBe('The review was too large to share with another computer. Sparky asks a reviewer on this computer.')
 })
+
+
+it('leaves a stopped fourth reviewer round to the person', () => {
+  expect(reviewExit('Stopped after 4 reviewer rounds. The person needs to review this task.').kind).toBe('person')
+})

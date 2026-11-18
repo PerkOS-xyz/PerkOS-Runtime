@@ -8,6 +8,8 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   const previousApi = window.perkos
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  // Keep the screenshot fixture at its initial card batches.
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
   Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
   const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   vi.stubGlobal('matchMedia', vi.fn(query => ({
@@ -30,7 +32,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Projects')
     expect(host.textContent).toContain('PerkOS Runtime')
-    expect(host.querySelector('.board-col-hold').textContent).toBe('New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4)')
+    expect(host.querySelector('.board-col-hold').textContent).toBe('New tasks wait: 2 in review (limit 2), 1 awaiting merge (limit 4), 0 waiting for person (limit 4)')
     expect(host.querySelector('.project-computers').closest('.rail')).toBeTruthy()
     expect(host.querySelector('.room .project-computers')).toBeNull()
     expect(host.querySelector('.app').dataset.railMinimized).toBe(team === 'minimized' ? 'true' : undefined)

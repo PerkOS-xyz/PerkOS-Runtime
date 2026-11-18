@@ -117,6 +117,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: checks: (?!no project checks|dependency setup)/, kind: 'send back', reason: 'checks failed', note: 'These checks failed before the merge. Fix them without changing behavior.' },
   // Only the person.
   { match: /Stopped after 3 reviewer rounds/, kind: 'person', reason: 'the reviewer sent it back three times' },
+  { match: /Stopped after \d+ reviewer rounds/, kind: 'person', reason: 'the reviewer round limit was reached' },
   { match: /^The reviewer asks you to decide \((spending money|security|product direction|deleting data)\):/, kind: 'person', reason: 'the reviewer asks you to decide' },
   // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
@@ -153,6 +154,7 @@ const NEXT: Record<Exclude<ReviewExitKind, 'person' | 'none'>, string> = {
 export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'both reviewers ran out of time': 'Review it yourself or split the change.',
   'the reviewer ran out of time twice': 'Review it yourself or split the change.',
+  'the reviewer round limit was reached': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'diff too large for every reviewer': 'Split the task or review it yourself.',
   'the reviewer asks you to decide': "Read the reviewer's question, then approve it or send it back with your note.",

@@ -10,6 +10,7 @@ import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
+import { SelfRepair } from './SelfRepair'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -177,6 +178,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
           })}
         </div>
       )}
+      {summary !== undefined && <SelfRepair />}
     </section>
   )
 

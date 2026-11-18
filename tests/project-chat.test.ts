@@ -38,14 +38,14 @@ const echo: BotRuntime = {
   },
 }
 
-async function core(): Promise<Context> {
+async function core(directory = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await ctx.plugin(Chats, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Orgs, { dataDir: directory })
+  await ctx.plugin(Bots, { dataDir: directory })
+  await ctx.plugin(Chats, { dataDir: directory })
+  await sharedData(ctx, directory)
+  await ctx.plugin(Projects, { dataDir: directory })
   await ctx.plugin(ProjectChat)
   ctx.effect(() => ctx.runtimes.add(echo))
   return ctx
@@ -179,6 +179,43 @@ it('Sparky posts a manual merge once per pull request, including after restartin
   restarted.projectChat.manualMerge({ ...shipped, pr: 'https://github.com/a/b/pull/98' }, line)
   expect(restarted.projectChat.history(project.id)).toHaveLength(2)
   expect(events).toHaveLength(1)
+  await restarted.fiber.dispose()
+})
+
+it('shows one task report after concurrent reports from two computers and a restart', async () => {
+  const first = await core()
+  const second = await core(join(dataDir, 'second'))
+  expect(first.nodes.self().id).not.toBe(second.nodes.self().id)
+  const project = first.projects.create({ orgId: first.orgs.active(), name: 'Reports', goal: '' })
+  const task = first.projects.createTask({ projectId: project.id, name: 'Update the menu' })
+  const pr = 'https://github.com/a/b/pull/97'
+  const mergeRequest = { id: 'merge', head: 'head', pr, summary: 'Legacy summary', state: 'merged', reason: '', mergedBy: 'Merger', mergedAt: Date.now() }
+  first.projects.setMerger(project.id, { nodeId: first.nodes.self().id, agentId: 'agent', name: 'Merger' })
+  first.projects.recordMerge(task, mergeRequest)
+  const merged = first.projects.record(task.id, { status: 'Done', pr, changeSummary: 'The menu shows prices.' })
+  const scope = `project:${project.id}`
+  second.projects.adopt(project)
+  expect(first.projectChat.history(project.id)).toEqual([expect.objectContaining({ source: 'PerkOS Runtime' })])
+  first.projectChat.report(merged)
+  second.projectChat.report(merged)
+  const firstOps = first.oplog.since(scope, {})
+  const secondOps = second.oplog.since(scope, {})
+  first.oplog.apply(scope, secondOps)
+  second.oplog.apply(scope, firstOps)
+  const report = expect.objectContaining({ source: 'Sparky', content: `${task.code} merged: The menu shows prices. ${pr}` })
+  expect(first.projectChat.history(project.id)).toEqual([report])
+  expect(second.projectChat.history(project.id)).toEqual([report])
+  await first.fiber.dispose()
+  await second.fiber.dispose()
+
+  const restarted = await core()
+  restarted.projectChat.report(merged)
+  expect(restarted.projectChat.history(project.id)).toEqual([report])
+  const local = restarted.projects.createTask({ projectId: project.id, name: 'Write the menu notes' })
+  restarted.projectChat.report({ ...local, status: 'Done' })
+  expect(restarted.projectChat.history(project.id)).toEqual([
+    report, expect.objectContaining({ source: 'Sparky', content: `${local.code} is done: Write the menu notes` }),
+  ])
   await restarted.fiber.dispose()
 })
 
