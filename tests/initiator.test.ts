@@ -462,7 +462,7 @@ it('journals the applied high effort beside the runtime-reported model', async (
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
-  await expect.poll(() => ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })[0]?.data)
+  await expect.poll(async () => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })).entries.at(-1)?.data)
     .toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })

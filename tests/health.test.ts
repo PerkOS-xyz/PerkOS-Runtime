@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -210,14 +210,14 @@ it('reads the reports of older versions, which did not name their computer by id
 
 it('lists this computer\'s crashes, the same crash after an update as one cause', async () => {
   const { ctx, dir } = await machine()
-  expect(ctx.health.report().crashes).toEqual([])
+  expect((await ctx.health.report()).crashes).toEqual([])
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reloaded', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   ctx.log.write('error', 'crash.main_error', { msg: 'The app hit an error it did not expect', data: { kind: 'main_error', message: 'Cannot read properties of undefined (reading \'id\')', version: '0.0.1-aaa1111', commit: 'aaa1111' } })
   // After an update, the same window crash again, this time once too often.
   ctx.log.write('error', 'crash.window_gone', { msg: 'The window stopped: killed', data: { kind: 'window_gone', reason: 'killed', exitCode: 9, action: 'reload_page', version: '0.0.1-bbb2222', commit: 'bbb2222' } })
   // Not a crash: a window that stopped answering for a while.
   ctx.log.write('warn', 'window.unresponsive', { msg: 'The window stopped answering' })
-  const crashes = ctx.health.report().crashes!
+  const crashes = (await ctx.health.report()).crashes!
   expect(crashes).toHaveLength(2)
   expect(crashes.find(crash => crash.kind === 'window_gone')).toMatchObject({ times: 2, versions: 2, version: '0.0.1-bbb2222', commit: 'bbb2222', text: 'The window stopped (killed) and showed the Reload page.' })
   expect(crashes.find(crash => crash.kind === 'main_error')).toMatchObject({ times: 1, versions: 1, commit: 'aaa1111', text: 'The app hit an error it did not expect: Cannot read properties of undefined (reading \'id\')' })
@@ -225,19 +225,33 @@ it('lists this computer\'s crashes, the same crash after an update as one cause'
   // A restart reads the journal again, and does not count its crashes twice.
   await health.dispose()
   health = await ctx.plugin(Health, { dataDir: dir })
-  expect(ctx.health.report().crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
+  expect((await ctx.health.report()).crashes!.find(crash => crash.kind === 'window_gone')!.times).toBe(2)
 })
 
 it('saves one report with the redacted journal, the crash list and the versions, and no dumps', async () => {
   const { ctx } = await machine()
   ctx.log.write('error', 'crash.child_gone', { msg: 'A helper process (GPU) stopped: crashed', data: { kind: 'child_gone', process: 'GPU', reason: 'crashed', exitCode: 5, version: '0.0.1-ccc3333', commit: 'ccc3333' } })
   ctx.log.write('info', 'task.started', { data: { note: 'token=abcdef1234567890' } })
-  const file = JSON.parse(ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
+  const file = JSON.parse(await ctx.health.crashFile({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64' })) as { versions: Record<string, string>; crashes: unknown[]; journal: Array<{ event: string; data: unknown }> }
   expect(file.versions).toEqual(expect.objectContaining({ electron: '39.0.0', platform: 'darwin 25.6.0 arm64', app: expect.any(String), commit: expect.any(String) }))
   expect(file.crashes).toEqual([expect.objectContaining({ kind: 'child_gone', text: 'A helper process (GPU) stopped (crashed).', commit: 'ccc3333' })])
   expect(file.journal.map(entry => entry.event)).toEqual(expect.arrayContaining(['crash.child_gone', 'task.started']))
   expect(JSON.stringify(file)).not.toContain('abcdef1234567890')
   expect(JSON.stringify(file)).not.toMatch(/\.dmp|crashDumps/)
+})
+
+it('saves the newest 20,000 lines from the last seven days in time order', async () => {
+  const { ctx, dir } = await machine()
+  const now = Date.now()
+  const line = (at: number, msg: string) => JSON.stringify({ ts: new Date(at).toISOString(), event: 'sample', level: 'info', msg })
+  const old = now - 8 * 86_400_000
+  writeFileSync(join(dir, 'logs', new Date(old).toISOString().slice(0, 10) + '.jsonl'), line(old, 'outside the window') + '\n')
+  const at = Date.parse(new Date(now).toISOString().slice(0, 10)) - 60_000
+  const lines = Array.from({ length: 20_002 }, (_, i) => line(at + i, String(i)))
+  writeFileSync(join(dir, 'logs', new Date(at).toISOString().slice(0, 10) + '.jsonl'), lines.join('\n') + '\n')
+
+  const report = JSON.parse(await ctx.health.crashFile({}, now)) as { journal: Array<{ msg: string }> }
+  expect(report.journal.map(entry => entry.msg)).toEqual(Array.from({ length: 20_000 }, (_, i) => String(i + 2)))
 })
 
 it('counts the last day of this computer from its event log', async () => {

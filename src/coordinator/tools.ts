@@ -1,4 +1,3 @@
-import { logLevels, logTimeBounds, type LogPage, type LogQuery } from '../shared/logs'
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
 import { Coordinator } from './client'
 
@@ -13,9 +12,6 @@ export const tools = [
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
-  tool('logs_query', 'Only reads journal lines. Choose a computer ID or all, or omit computer for this one. Use ISO times, a minimum level, an event prefix, a task ID or code, and a project ID.', {
-    computer: string, from: string, to: string, level: { type: 'string', enum: logLevels }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 },
-  }),
   tool('list_agents', 'List agents on a computer (omit for this computer).', { computer: string }),
   tool('task_create', 'Create a task. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt', 'agent', 'computer']),
   tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
@@ -45,28 +41,6 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
-  if (name === 'logs_query') {
-    const self = await client.call<{ id: string; name: string }>('nodes.self')
-    const computer = (input.computer as string | undefined) ?? self.id
-    const computers = computer === 'all' ? [self.id, ...(await client.call<{ id: string }[]>('nodes.list')).map(node => node.id)] : [computer]
-    const limit = (input.limit as number | undefined) ?? 200
-    const filter: LogQuery = { from: s('from'), to: s('to'), level: input.level as LogQuery['level'], eventPrefix: s('event'), task: s('task'), projectId: s('project'), limit }
-    logTimeBounds(filter)
-    const pages = await Promise.all(computers.map(async id => {
-      try {
-        const page = id === self.id
-          ? await client.call<LogPage>('logs.query', [filter])
-          : await client.call<LogPage>('nodes.call', [id, 'logs.query', [filter]])
-        return { id, answered: true, truncated: page.truncated, entries: page.entries }
-      } catch (error) {
-        return { id, answered: false, truncated: false, error: error instanceof Error ? error.message : String(error), entries: [] }
-      }
-    }))
-    const entries = pages.flatMap(page => page.entries)
-      .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, limit)
-      .map(({ ts, computer, level, event, taskCode, msg, data }) => ({ ts, computer, level, event, taskCode, msg, data }))
-    return { entries, computers: pages.map(({ entries: _entries, ...status }) => status) }
-  }
   if (name === 'list_agents') {
     const self = await client.call<{ id: string; name: string }>('nodes.self')
     const remote = input.computer && input.computer !== self.id

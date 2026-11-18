@@ -112,7 +112,7 @@ describe('builder slots', () => {
       ctx.work.start(third.id)
       await vi.advanceTimersByTimeAsync(60_000)
       expect(ctx.work.states().find(run => run.taskId === third.id)).toMatchObject({ state: 'queued', activity: 'Waits for a free slot on this computer (2 of 2 working)' })
-      const waits = ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === third.id)
+      const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
       expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
       release.get(second.agentId!)!()
       await vi.advanceTimersByTimeAsync(0)
@@ -224,7 +224,7 @@ describe('builder slots', () => {
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(30_000)
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
-      expect(ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === queued.id)).toHaveLength(1)
+      expect((await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === queued.id)).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()
       vi.useRealTimers()

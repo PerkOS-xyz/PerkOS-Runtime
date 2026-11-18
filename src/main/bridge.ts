@@ -24,13 +24,6 @@ export const EVENT_CHANNEL = 'perkos:event'
 export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess): () => void {
   const api = createApi(ctx, {
     local: true,
-    saveLogs: async jsonl => {
-      const picked = await dialog.showSaveDialog(window, { title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }] })
-      if (picked.canceled || !picked.filePath) return false
-      const path = picked.filePath.toLowerCase().endsWith('.jsonl') ? picked.filePath : picked.filePath + '.jsonl'
-      await writeFile(path, jsonl, { mode: 0o600 })
-      return true
-    },
     saveAudit: async (name, json) => {
       const picked = await dialog.showSaveDialog(window, { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false

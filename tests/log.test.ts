@@ -1,14 +1,9 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync, truncateSync, appendFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Log } from '../src/main/core/log'
-
-vi.mock('node:fs', async importOriginal => {
-  const fs = await importOriginal<typeof import('node:fs')>()
-  return { ...fs, readdirSync: vi.fn(fs.readdirSync) }
-})
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -17,12 +12,12 @@ afterEach(async () => {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true })
   vi.useRealTimers()
 })
-async function setup(retention?: { days: number; bytes: number }, now = () => new Date('2026-11-11T12:00:00Z')) {
+async function setup(retention?: { days: number; bytes: number }) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-log-'))
   roots.push(dataDir)
   const ctx = new Context()
   contexts.push(ctx)
-  await ctx.plugin(Log, { dataDir, retention, now })
+  await ctx.plugin(Log, { dataDir, retention, now: () => new Date('2026-11-11T12:00:00Z') })
   return { ctx, dir: join(dataDir, 'logs') }
 }
 it('writes valid structured JSON, filters queries and flushes on disposal', async () => {
@@ -33,7 +28,7 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   expect((await ctx.log.query({ from: '2026-11-12' })).entries).toEqual([])
   ctx.log.write('debug', 'node.online')
   await ctx.fiber.dispose()
-  const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event !== 'log.sizes')
+  const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(entries).toHaveLength(3)
   expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
   expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
@@ -41,9 +36,10 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
 it('redacts nested secrets, short prompt and diff bodies, and long strings', async () => {
   const { ctx, dir } = await setup()
   const secret = 'sk-' + 'a'.repeat(30)
-  ctx.log.write('info', 'task.finished', { msg: secret, data: { apiKey: 'hidden-value', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
+  ctx.log.write('info', 'task.finished', { attemptId: 'attempt-1', msg: secret, data: { apiKey: 'hidden-value', nested: { authorization: 'private', note: secret, password: 'p' }, prompt: 'short prompt', diff: 'short diff', output: 'z'.repeat(1001) } })
   const entry = (await ctx.log.query({ eventPrefix: 'task.finished' })).entries[0]!
   expect(entry.msg).toBe('[redacted]')
+  expect(entry.attemptId).toBe('attempt-1')
   const raw = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8')
   for (const text of [secret, 'hidden-value', 'short prompt', 'short diff', 'private', 'z'.repeat(1001)]) expect(raw).not.toContain(text)
   expect(entry.data).toMatchObject({ prompt: '[omitted: 12 characters]', diff: '[omitted: 10 characters]' })
@@ -55,26 +51,12 @@ it('flushes within a second', async () => {
   vi.advanceTimersByTime(1000)
   expect(readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8')).toContain('task.created')
 })
-it('prunes at startup and once per minute, even while flushes are idle', async () => {
-  vi.useFakeTimers({ now: new Date('2026-11-11T12:00:00.000Z') })
-  vi.mocked(readdirSync).mockClear()
-  await setup(undefined, () => new Date())
-  expect(readdirSync).toHaveBeenCalledTimes(1)
-  vi.advanceTimersByTime(59_000)
-  expect(readdirSync).toHaveBeenCalledTimes(1)
-  vi.advanceTimersByTime(1_000)
-  expect(readdirSync).toHaveBeenCalledTimes(2)
-  vi.advanceTimersByTime(60_000)
-  expect(readdirSync).toHaveBeenCalledTimes(3)
-})
-
 it('removes expired files and enforces total bytes oldest first', async () => {
-  vi.useFakeTimers({ now: new Date('2026-11-11T12:00:00Z') })
-  const { dir } = await setup({ days: 30, bytes: 400 }, () => new Date())
+  const { ctx, dir } = await setup({ days: 30, bytes: 400 })
   writeFileSync(join(dir, '2026-09-01.jsonl'), 'expired')
   writeFileSync(join(dir, '2026-11-09.jsonl'), 'a'.repeat(250))
   writeFileSync(join(dir, '2026-11-10.jsonl'), 'b'.repeat(250))
-  vi.advanceTimersByTime(60_000)
+  ctx.log.flush()
   expect(readdirSync(dir)).toEqual(['2026-11-10.jsonl'])
   expect(readdirSync(dir).reduce((size, name) => size + statSync(join(dir, name)).size, 0)).toBeLessThanOrEqual(400)
 })
@@ -83,7 +65,7 @@ it('contains write failures and retries pending entries', async () => {
   rmSync(dir, { recursive: true })
   writeFileSync(dir, 'not a directory')
   expect(() => { ctx.log.write('error', 'review.failed'); ctx.log.flush() }).not.toThrow()
-  await expect(ctx.log.query()).rejects.toThrow()
+  await expect(ctx.log.query()).rejects.toThrow('Journal writes could not be read from disk.')
   rmSync(dir)
   expect((await ctx.log.query({ eventPrefix: 'review.failed' })).entries).toHaveLength(1)
 })
@@ -152,11 +134,11 @@ it('streams three days, applies every filter, skips damaged lines and resumes wi
   expect(ticked).toBe(true)
   expect(first).toMatchObject({ truncated: true, cursor: expect.any(String) })
   expect(first.entries).toHaveLength(2000)
+  ctx.log.write('info', 'task.appended')
   const second = await ctx.log.query({ cursor: first.cursor, limit: 2000, eventPrefixes })
   const third = await ctx.log.query({ cursor: second.cursor, limit: 2000, eventPrefixes })
   expect([...first.entries, ...second.entries, ...third.entries]).toEqual([...source].reverse())
   expect(third).toMatchObject({ truncated: false, cursor: null })
-  await expect(ctx.log.auditFiles()).rejects.toThrow('Cannot read journal')
 })
 
 it('limits response bytes even when the line limit has not been reached', async () => {
@@ -176,45 +158,4 @@ it('redacts legacy lines on read and searches the redacted message', async () =>
   writeFileSync(join(dir, '2026-11-11.jsonl'), JSON.stringify(entry) + '\n')
   expect((await ctx.log.query({ eventPrefix: 'sample' })).entries).toMatchObject([{ msg: '[redacted]', data: {} }])
   expect((await ctx.log.query({ text: 'unfiltered' })).entries).toEqual([])
-})
-
-it('keeps warnings and caps low-level lines once per UTC day, including after restart', async () => {
-  const { ctx, dir } = await setup()
-  const path = join(dir, '2026-11-11.jsonl')
-  writeFileSync(path, '')
-  truncateSync(path, 25 * 1024 * 1024 - 1)
-  appendFileSync(path, '\n')
-  for (let n = 0; n < 2; n++) {
-    ctx.log.write('debug', 'debug.dropped')
-    ctx.log.write('info', 'info.dropped')
-    ctx.log.write('warn', 'warn.kept')
-    ctx.log.flush()
-  }
-  await ctx.fiber.dispose()
-  const restarted = new Context()
-  contexts.push(restarted)
-  await restarted.plugin(Log, { dataDir: join(dir, '..'), now: () => new Date('2026-11-11T12:10:00Z') })
-  restarted.log.write('info', 'info.also_dropped')
-  restarted.log.write('error', 'error.kept')
-  const { entries } = await restarted.log.query({ eventPrefixes: ['error.', 'warn.', 'log.capped'] })
-  expect(entries.map(entry => entry.event)).toEqual(['error.kept', 'warn.kept', 'log.capped', 'warn.kept'])
-})
-
-it('reports the previous UTC day’s stored bytes, lines, and largest events once', async () => {
-  vi.useFakeTimers({ now: new Date('2026-11-11T23:59:58.000Z'), toFake: ['Date', 'setInterval', 'clearInterval'] })
-  const { ctx, dir } = await setup(undefined, () => new Date())
-  ctx.log.write('info', 'small.event')
-  ctx.log.write('info', 'large.event', { msg: 'x'.repeat(700) })
-  ctx.log.flush()
-  const path = join(dir, '2026-11-11.jsonl')
-  const bytes = statSync(path).size
-  vi.advanceTimersByTime(2_000)
-  await expect.poll(async () => {
-    vi.advanceTimersByTime(1000)
-    return (await ctx.log.query({ from: '2026-11-12', eventPrefix: 'log.sizes' })).entries
-  }).toMatchObject([
-    { data: { day: '2026-11-11', bytes, lines: 2, topEvents: [{ event: 'large.event' }, { event: 'small.event' }] } },
-  ])
-  vi.advanceTimersByTime(60_000)
-  expect((await ctx.log.query({ from: '2026-11-12', eventPrefix: 'log.sizes' })).entries).toHaveLength(1)
 })

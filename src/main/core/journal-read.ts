@@ -1,13 +1,11 @@
 import { open, readdir } from 'node:fs/promises'
-import { createReadStream } from 'node:fs'
-import { createInterface } from 'node:readline'
 import { join } from 'node:path'
-import { logLevels, logTimeBounds, type JournalFile, type LogEntry, type LogPage, type LogQuery } from '../../shared/logs'
+import { logLevels, logTimeBounds, type LogEntry, type LogPage, type LogQuery } from '../../shared/logs'
 
-export const journalName = /^\d{4}-\d{2}-\d{2}\.jsonl$/
-export const PAGE_BYTES = 1024 * 1024
-export const journalDay = 86400_000
-export function pageLimit(limit?: number): number {
+const journalName = /^\d{4}-\d{2}-\d{2}\.jsonl$/
+const PAGE_BYTES = 1024 * 1024
+const journalDay = 86400_000
+function pageLimit(limit?: number): number {
   return Math.max(1, Math.min(2000, typeof limit === 'number' && Number.isFinite(limit) ? Math.trunc(limit) : 200))
 }
 
@@ -51,10 +49,8 @@ async function* reverseLines(path: string, before?: number) {
   } finally { await file.close() }
 }
 
-export async function readJournal(dir: string, filter: LogQuery, protect: (entry: LogEntry) => LogEntry, includePositions: boolean): Promise<LogPage> {
+export async function readJournal(dir: string, filter: LogQuery, protect: (entry: LogEntry) => LogEntry): Promise<LogPage> {
   const entries: LogEntry[] = []
-  const positions: string[] = []
-  let start: string | undefined
   let bytes = 0
   const limit = pageLimit(filter.limit)
   const { from, to } = logTimeBounds(filter)
@@ -82,48 +78,15 @@ export async function readJournal(dir: string, filter: LogQuery, protect: (entry
       const size = Buffer.byteLength(JSON.stringify(clean)) + 1
       if (bytes + size > PAGE_BYTES) {
         if (!entries.length) continue
-        return { entries, truncated: true, cursor: name + ':' + end, ...(includePositions ? { positions, start } : {}) }
+        return { entries, truncated: true, cursor: name + ':' + end }
       }
       entries.push(clean)
-      if (includePositions) {
-        start ??= name + ':' + end
-        positions.push(name + ':' + before)
-      }
       bytes += size
       if (entries.length === limit) {
         const cursor = before > 0 ? name + ':' + before : files[index + 1] ? name + ':0' : null
-        return { entries, truncated: cursor !== null, cursor, ...(includePositions ? { positions, start } : {}) }
+        return { entries, truncated: cursor !== null, cursor }
       }
     }
   }
-  return { entries, truncated: false, cursor: null, ...(includePositions ? { positions, start } : {}) }
-}
-
-export async function* journalLines(path: string) {
-  const input = createReadStream(path)
-  const lines = createInterface({ input, crlfDelay: Infinity })
-  try {
-    for await (const line of lines) yield { line, entry: parse(line) }
-  } finally {
-    lines.close()
-    input.destroy()
-  }
-}
-
-export async function journalFiles(dir: string): Promise<JournalFile[]> {
-  const files: JournalFile[] = []
-  for (const file of (await readdir(dir)).filter(name => journalName.test(name)).sort()) {
-    let firstTime: string | null = null
-    let lastTime: string | null = null
-    try {
-      for await (const { line, entry } of journalLines(join(dir, file))) {
-        if (!line.trim()) continue
-        if (!entry) throw new Error('Damaged line')
-        if (firstTime === null || entry.ts < firstTime) firstTime = entry.ts
-        if (lastTime === null || entry.ts > lastTime) lastTime = entry.ts
-      }
-    } catch (error) { throw new Error('Cannot read journal ' + file, { cause: error }) }
-    files.push({ file, firstTime, lastTime })
-  }
-  return files
+  return { entries, truncated: false, cursor: null }
 }
