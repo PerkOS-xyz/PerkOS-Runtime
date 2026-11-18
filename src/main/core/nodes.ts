@@ -182,7 +182,9 @@ export class Nodes extends Service {
     if (!this.updater) throw new Error('Updates require a source checkout.')
     writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
     this.version.keepLatest = enabled
+    if (!enabled && !this.updater.applying) delete this.version.updatingTo
     this.publishVersion()
+    if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
 
   private readonly file: string
@@ -238,7 +240,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version }
+    return { ...this.identity, ...this.version, largeReviewDiffs: true }
   }
 
   /**
@@ -697,12 +699,21 @@ export class Nodes extends Service {
       },
     }, {
       ...this.config.link,
+      positionFile: join(this.folder(nodeId), 'position.json'),
       // Signed with this computer's key, when it has one, and made for that computer alone: one that let this one
       // in by the account asks for it.
       prove: async request => this.ctx.get('account')?.proof({ ...request, for: nodeId }),
     })
     this.links.set(nodeId, link)
     link.start()
+  }
+
+  /** Ask the running peer, since stored version information can survive a restart or downgrade. */
+  async supportsLargeReviewDiffs(nodeId: string): Promise<boolean> {
+    const link = this.links.get(nodeId)
+    if (link?.open !== true) return false
+    const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
+    return computer?.largeReviewDiffs === true
   }
 
   /** Save what a computer that just came back has now, for when it drops again. */

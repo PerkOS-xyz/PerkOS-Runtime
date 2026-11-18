@@ -4,13 +4,14 @@ import { activityStore } from './work/activity-store'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
-import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
+import { useNodeAgentActivity } from './agents/useNodeAgentActivity'
 import { AgentOrb } from './avatars/AgentOrb'
 import { Conversation } from './chat/Conversation'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
@@ -83,7 +84,7 @@ export function App() {
   const [answeringChats, setAnsweringChats] = useState<Record<string, string>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; version: number }>>({})
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
-  const [dialog, setDialog] = useState<{ bot?: Bot } | undefined>()
+  const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
   // Going Home from the sidebar lands on its first view, with Sparky alone, even when Home is already open.
@@ -128,7 +129,8 @@ export function App() {
   useEffect(() => { if (screen === 'app') { setFirstRun(false); setNamesStart('you') } }, [screen])
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
-  const { nodes, teams } = useNodes()
+  const { nodes, teams, updateBot } = useNodes()
+  const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && view === 'agents')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
   // Chat: the agent whose conversation shows, among every agent here and on the linked computers.
@@ -273,16 +275,17 @@ export function App() {
         case 'turn/error': {
           if (seeding) seenChats.add(event.chatId)
           const running = liveStore.get(event.chatId)
-          if (running !== undefined && running.turnId !== event.turnId) return
-          liveStore.handle(event)
-          setAnsweringChats(current => {
-            if (!Object.hasOwn(current, event.chatId)) return current
-            const next = { ...current }
-            delete next[event.chatId]
-            return next
-          })
-          if (event.type === 'turn/error') setNotice({ chatId: event.chatId, text: event.error })
-          else {
+          if (running === undefined || running.turnId === event.turnId) {
+            liveStore.handle(event)
+            setAnsweringChats(current => {
+              if (!Object.hasOwn(current, event.chatId)) return current
+              const next = { ...current }
+              delete next[event.chatId]
+              return next
+            })
+            if (event.type === 'turn/error') setNotice({ chatId: event.chatId, text: event.error })
+          }
+          if (event.type === 'turn/done') {
             if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
             if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
           }
@@ -732,10 +735,15 @@ export function App() {
         {dialog !== undefined && (
           <BotDialog
             {...(dialog.bot === undefined ? {} : { bot: dialog.bot })}
+            computer={dialog.computer}
             runtimes={runtimes}
             onClose={() => setDialog(undefined)}
             onSaved={saved => {
               setDialog(undefined)
+              if (dialog.computer !== undefined && dialog.bot !== undefined) {
+                updateBot(dialog.computer.id, dialog.bot, saved)
+                return
+              }
               // Saved from Chat: the person stays there, on that agent, whatever business it works for.
               if (view === 'chats') {
                 setChatKey(localKey(saved.id))
@@ -812,7 +820,22 @@ export function App() {
           />
         )
         : view === 'agents'
-        ? <AgentsView agents={agents} org={activeOrg} runtimes={runtimes} loads={summary?.agents} work={work} live={new Set(Object.values(answeringChats))} onChat={id => openChat(id)} onEdit={item => setDialog({ bot: item })} onNew={() => setDialog({})} />
+        ? <AgentsView
+            local={{ agents, runtimes, activity: { loads: summary?.agents ?? [], work, live: new Set(Object.values(answeringChats)) } }}
+            nodes={nodes}
+            teams={teams}
+            activity={nodeAgentActivity}
+            org={activeOrg}
+            onChat={(botId, node) => {
+              if (node === undefined) openChat(botId)
+              else {
+                setNodeChat({ nodeId: node.id, botId })
+                setView('node-chat')
+              }
+            }}
+            onEdit={(bot, computer) => setDialog({ bot, ...(computer === undefined ? {} : { computer }) })}
+            onNew={() => setDialog({})}
+          />
         : view === 'projects'
         ? (
           <ProjectsView
@@ -872,7 +895,7 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} onChat={(nodeId, botId) => {
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} onChat={(nodeId, botId) => {
           setNodeChat({ nodeId, botId })
           setView('node-chat')
         }} />
@@ -885,7 +908,10 @@ export function App() {
           ? <RemoteProjectChat key={`${remoteChatNode.id}:${remoteChat.projectId}:${remoteChat.botId ?? 'team'}`} node={remoteChatNode} projectId={remoteChat.projectId} projectName={remoteChatProjectName} bot={remoteChatBot} />
           : <main className="stage"><div className="transcript"><div className="empty"><h2>That project is not here</h2><p>The computer was unlinked, or the project was removed there.</p></div></div></main>)
         : view === 'settings'
-        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        ? <SettingsView tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+          computer: computer.name ?? "this computer",
+          peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
+        }} connections={connections} bots={bots} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>

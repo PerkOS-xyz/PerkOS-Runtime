@@ -1,12 +1,14 @@
-import type { RunAssignment } from '../../../shared/work-assignments'
 import { agentModel } from '../../../shared/model'
+import { useState } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
-import type { AgentLoad, Bot, Org, RuntimeStatus } from '../../../shared/contract'
+import type { AgentLoad, Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
 import { useEntry } from '../snapshots'
 import { workStore } from '../work/work-store'
+import type { NodeTeam } from '../nodes/useNodes'
+import { agentActivity, type AgentActivity } from './agentActivity'
 
 const STAGES: Array<{ key: keyof Omit<AgentLoad, 'botId' | 'current'>; label: string }> = [
   { key: 'backlog', label: 'Backlog' },
@@ -15,86 +17,110 @@ const STAGES: Array<{ key: keyof Omit<AgentLoad, 'botId' | 'current'>; label: st
   { key: 'done', label: 'Done' },
 ]
 
-/**
- * The Agents tab: the business's team at a glance. Each agent with the model
- * it thinks with, what it is doing now and its share of the work in every
- * project. Sparky works for every business, so it is always here.
- */
-export function AgentsView({ agents, org, runtimes, loads, work, live, onChat, onEdit, onNew }: {
+interface AgentSection {
+  node?: NodeView
   agents: Bot[]
-  org: Org | undefined
   runtimes: RuntimeStatus[]
-  loads: AgentLoad[] | undefined
-  work: RunAssignment[]
-  /** Agents answering in a chat now. */
-  live: Set<string>
-  onChat: (botId: string) => void
-  onEdit: (bot: Bot) => void
+  activity: AgentActivity | undefined
+}
+
+export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit, onNew }: {
+  local: AgentSection
+  nodes: NodeView[]
+  teams: Record<string, NodeTeam>
+  activity: Record<string, AgentActivity>
+  org: Org | undefined
+  onChat: (botId: string, node?: NodeView) => void
+  onEdit: (bot: Bot, node?: NodeView) => void
   onNew: () => void
 }) {
-  // Agents are made and changed at a computer: a paired phone or browser sees them and talks to them.
   const onDevice = useOnDevice()
+  const [filter, setFilter] = useState<string>()
+  const sections: AgentSection[] = [local, ...nodes.map(node => ({
+    node,
+    agents: teams[node.id]?.bots ?? [],
+    runtimes: teams[node.id]?.runtimes ?? [],
+    activity: activity[node.id],
+  }))]
+  const groups = sections.map(({ node, agents, runtimes, activity }) => {
+    const cards = agents.map(agent => {
+      const runtime = runtimes.find(item => item.id === agent.runtime)
+      const taskId = node === undefined ? activity?.work.find(run => run.agentId === agent.id && run.state === 'working')?.taskId : undefined
+      return { agent, runtime, taskId, ...agentActivity(agent.id, activity, runtime, node) }
+    })
+    return { key: node === undefined ? 'local' : `node:${node.id}`, node, cards, working: cards.filter(card => card.busy).length }
+  })
+  const total = groups.reduce((sum, group) => sum + group.cards.length, 0)
+  const working = groups.reduce((sum, group) => sum + group.working, 0)
+  const selected = groups.find(group => group.key === filter)
   return (
     <main className="stage overview">
       <header className="stage-head">
         <span className="head-tile"><Users aria-hidden="true" /></span>
         <div>
           <h1>Agents</h1>
-          <div className="source">{agents.length} {agents.length === 1 ? 'agent' : 'agents'} in {org?.name ?? 'this business'} · Sparky works for every business</div>
+          <div className="source">{total} {total === 1 ? 'agent' : 'agents'} on {groups.length} {groups.length === 1 ? 'computer' : 'computers'} · {working} working now</div>
         </div>
         <div className="head-actions">
           {!onDevice && <button type="button" className="primary" onClick={onNew}>+ New agent</button>}
         </div>
       </header>
       <div className="overview-scroll">
-        <ul className="overview-grid">
-          {agents.map((agent, index) => {
-            const runtime = runtimes.find(item => item.id === agent.runtime)
-            const load = loads?.find(item => item.botId === agent.id)
-            const run = work.find(item => item.agentId === agent.id && item.state === 'working')
-            const busy = run !== undefined || live.has(agent.id)
-            const model = agentModel(agent)
-            const doing = run !== undefined ? `Working on ${load?.current ?? 'a task'}`
-              : live.has(agent.id) ? 'Answering in a chat'
-              : load?.current !== undefined ? `In progress: ${load.current}`
-              : (load?.review ?? 0) > 0 ? `${load?.review} waiting for your review`
-              : runtime?.state === 'ready' ? 'Free for the next task' : runtime?.detail ?? 'Its model is not available.'
-            return (
-              <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
-                <article className="agent-card" data-busy={busy} data-sparky={agent.avatar === SPARKY_AVATAR}>
-                  <button type="button" className="agent-card-main" onClick={() => onChat(agent.id)} aria-label={`Chat with ${agent.name}`}>
-                    <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={68} status={runtime?.state === 'ready' ? 'available' : null} thinking={busy} />
-                    <span className="agent-card-text">
-                      <span className="agent-card-name">{agent.name}</span>
-                      <span className="agent-card-role">{agent.avatar === SPARKY_AVATAR ? 'Coordinator' : agent.role === '' ? 'Generalist' : agent.role}</span>
-                      <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
-                    </span>
+        <div className="agents-filters" role="group" aria-label="Filter by computer">
+          <button type="button" className="ghost" aria-pressed={selected === undefined} onClick={() => setFilter(undefined)}>All <span>{working} working</span></button>
+          {groups.map(group => (
+            <button key={group.key} type="button" className="ghost" aria-pressed={group === selected} onClick={() => setFilter(group.key)}>{group.node?.name ?? 'This computer'} <span>{group.working} working</span></button>
+          ))}
+        </div>
+        {(selected === undefined ? groups : [selected]).map(({ key, node, cards }) => {
+          const name = node?.name ?? 'This computer'
+          const offline = node?.state === 'offline'
+          return (
+            <section key={key} className="agents-section" aria-label={name}>
+              <h2>{name}{node !== undefined && <small>{offline ? 'Offline' : 'Online'}</small>}</h2>
+              {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
+              <ul className="overview-grid">
+                {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
+                  const model = agentModel(agent)
+                  return (
+                    <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
+                      <article className="agent-card" data-busy={busy} data-offline={offline} data-sparky={agent.avatar === SPARKY_AVATAR}>
+                        <button type="button" className="agent-card-main" onClick={() => onChat(agent.id, node)} aria-label={`Chat with ${agent.name}${node === undefined ? '' : ` on ${node.name}`}`}>
+                          <AgentOrb name={agent.name} role={agent.role} {...(agent.avatar === undefined ? {} : { avatar: agent.avatar })} size={68} status={!offline && runtime?.state === 'ready' ? 'available' : null} thinking={busy} />
+                          <span className="agent-card-text">
+                            <span className="agent-card-name">{agent.name}</span>
+                            <span className="agent-card-role">{agent.avatar === SPARKY_AVATAR ? 'Coordinator' : agent.role === '' ? 'Generalist' : agent.role}</span>
+                            <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={offline ? 'unavailable' : runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
+                          </span>
+                        </button>
+                        <AgentDoing taskId={taskId} busy={busy} fallback={doing} />
+                        {!offline && (node === undefined || activity[node.id] !== undefined) && <dl className="agent-card-load">
+                          {STAGES.map(stage => (
+                            <div key={stage.key} data-stage={stage.key}>
+                              <dt>{stage.label}</dt>
+                              <dd>{load?.[stage.key] ?? 0}</dd>
+                            </div>
+                          ))}
+                        </dl>}
+                        <footer className="agent-card-foot">
+                          <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id, node)}><MessageSquare aria-hidden="true" />Chat</button>
+                          {!onDevice && <button type="button" className="ghost" disabled={offline} onClick={() => onEdit(agent, node)}>Edit</button>}
+                        </footer>
+                      </article>
+                    </li>
+                  )
+                })}
+                {!onDevice && node === undefined && <li style={{ animationDelay: `${cards.length * 45}ms` }}>
+                  <button type="button" className="overview-new" onClick={onNew}>
+                    <Plus aria-hidden="true" />
+                    <span>New agent</span>
+                    <small>Give it a role and a model; it joins {org?.name ?? 'this business'}.</small>
                   </button>
-                  <AgentDoing taskId={run?.taskId} busy={busy} fallback={doing} />
-                  <dl className="agent-card-load">
-                    {STAGES.map(stage => (
-                      <div key={stage.key} data-stage={stage.key}>
-                        <dt>{stage.label}</dt>
-                        <dd>{load?.[stage.key] ?? 0}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                  <footer className="agent-card-foot">
-                    <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id)}><MessageSquare aria-hidden="true" />Chat</button>
-                    {!onDevice && <button type="button" className="ghost" onClick={() => onEdit(agent)}>Edit</button>}
-                  </footer>
-                </article>
-              </li>
-            )
-          })}
-          {!onDevice && <li style={{ animationDelay: `${agents.length * 45}ms` }}>
-            <button type="button" className="overview-new" onClick={onNew}>
-              <Plus aria-hidden="true" />
-              <span>New agent</span>
-              <small>Give it a role and a model; it joins {org?.name ?? 'this business'}.</small>
-            </button>
-          </li>}
-        </ul>
+                </li>}
+              </ul>
+            </section>
+          )
+        })}
       </div>
     </main>
   )
