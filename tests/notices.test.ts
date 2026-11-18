@@ -8,6 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import * as git from '../src/main/core/git'
 import { Home } from '../src/main/core/home'
 import { LiveTurns } from '../src/main/core/live'
 import { OpLog } from '../src/main/core/oplog'
@@ -136,6 +137,11 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     await ctx.plugin(ProjectChat)
     await ctx.plugin(Home)
     ctx.effect(() => ctx.runtimes.add(fake))
+    // The fixture represents a plain folder even when TMPDIR is inside a Git worktree.
+    const gitStatus = git.gitStatus
+    const folderStatus = vi.spyOn(git, 'gitStatus').mockImplementation(path =>
+      path === folder ? Promise.resolve({ repo: false, ahead: 0, behind: 0, files: [] }) : gitStatus(path),
+    )
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
@@ -162,6 +168,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       expect(ctx.projects.board(project.id).filter(each => each.status === 'Review')).toHaveLength(2)
       expect(ctx.home.projects().find(each => each.projectId === project.id)?.waiting).toBe(1)
     } finally {
+      folderStatus.mockRestore()
       await ctx.fiber.dispose()
     }
   })
