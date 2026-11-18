@@ -50,7 +50,7 @@ const DAILY_LIMITS: ReadonlyArray<readonly [number, string]> = [
 /** Create or edit an agent: name, role, avatar, where it runs, model, daily limit and instructions. */
 export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onSaved }: {
   bot?: Bot
-  computer?: { id: string; name: string }
+  computer?: { id: string; name: string } | undefined
   runtimes: RuntimeStatus[]
   onClose: () => void
   onSaved: (bot: Bot) => void
