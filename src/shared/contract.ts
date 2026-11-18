@@ -889,11 +889,31 @@ export interface HealthDay {
   causes: Array<{ text: string; count: number; tasks: number }>
 }
 
+/**
+ * A crash of this computer's app: a window or helper process that went, or an error the main process did not
+ * expect. The same crash in other versions is one cause, shown with the latest time it happened.
+ */
+export interface HealthCrash {
+  id: string
+  kind: 'window_gone' | 'child_gone' | 'main_error'
+  /** What happened, in one sentence. */
+  text: string
+  /** The latest time, and the app version and commit it happened in. */
+  at: number
+  version: string
+  commit: string
+  times: number
+  /** How many app versions it happened in. */
+  versions: number
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
+  crashes?: HealthCrash[]
   updateRollback?: { text: string; at: number }
 }
 
@@ -1413,6 +1433,12 @@ export interface PerkosApi {
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    /**
+     * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
+     * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
+     * @returns false when the person cancelled.
+     */
+    saveReport(): Promise<boolean>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
