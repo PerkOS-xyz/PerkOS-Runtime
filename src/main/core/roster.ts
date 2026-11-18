@@ -3,9 +3,10 @@
  * its agents (with the business each works for) and how many tasks they are
  * on, so the leader can plan work across computers it may not be linked to.
  */
+import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import type { RosterNode } from '../../shared/contract'
+import type { ComputerVersion, RosterNode } from '../../shared/contract'
 import type {} from './bots'
 import type {} from './nodes'
 import type {} from './oplog'
@@ -19,6 +20,8 @@ declare module '@deepseek-ai/cordis' {
 }
 
 const NODE = 'node'
+const COMPUTER = 'computer'
+type Announcement = Pick<ComputerVersion, 'version' | 'versionCommit' | 'largeReviewDiffs'> & { session: string; revision: number }
 
 function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode | undefined {
   if (typeof fields['name'] !== 'string') return undefined
@@ -35,8 +38,11 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
 export class Roster extends Service {
   static readonly inject = ['oplog', 'nodes', 'bots', 'orgs', 'work', 'chats']
   private lastPublished = ''
+  private lastComputer = ''
   private disposed = false
-
+  private readonly session = randomUUID()
+  private revision = 0
+  private readonly computers = new Map<string, Announcement>()
 
   constructor(ctx: Context) {
     super(ctx, 'roster')
@@ -46,9 +52,46 @@ export class Roster extends Service {
     ctx.on('orgs/changed', () => this.announce())
     ctx.on('nodes/changed', () => this.announce())
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') this.announce() })
+    ctx.on('nodes/version', () => this.publishComputer())
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (scope !== 'global') return
+      if (touched === undefined) {
+        this.computers.clear()
+        return
+      }
+      const self = this.ctx.nodes.self().id
+      let reply = false
+      for (const { entity, entityId, field } of touched) {
+        if (entity !== NODE || field !== COMPUTER || entityId === self) continue
+        const value = this.ctx.oplog.authored(scope, NODE, entityId, entityId)[COMPUTER] as Announcement | undefined
+        if (typeof value?.session !== 'string') {
+          this.computers.delete(entityId)
+          continue
+        }
+        reply ||= this.computers.get(entityId)?.session !== value.session
+        this.computers.set(entityId, value)
+      }
+      // A newly started peer may already have our last announcement on disk. Send it a fresh one.
+      if (reply) this.publishComputer(true)
+    })
     // Only a run starting or ending changes the load; streamed text does not.
     ctx.on('work/changed', () => this.announce())
     this.announce()
+    this.publishComputer()
+  }
+
+  private publishComputer(reply = false): void {
+    const { id, version, versionCommit, largeReviewDiffs } = this.ctx.nodes.self()
+    const published = JSON.stringify([version, versionCommit, largeReviewDiffs])
+    if (!reply && published === this.lastComputer) return
+    const computer: Announcement = { version, versionCommit, largeReviewDiffs, session: this.session, revision: ++this.revision }
+    this.ctx.oplog.write('global', NODE, id, { [COMPUTER]: computer })
+    this.lastComputer = published
+  }
+
+  /** Only announcements received while this service is running can authorize a relayed large diff. */
+  supportsLargeReviewDiffs(nodeId: string): boolean {
+    return this.computers.get(nodeId)?.largeReviewDiffs === true && this.reviewReachable().has(nodeId)
   }
 
   /** Write this computer's agents and load; a value that did not change is not written again. */

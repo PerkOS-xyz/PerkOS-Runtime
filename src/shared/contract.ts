@@ -177,6 +177,8 @@ export interface ReviewRecord {
   changedLines?: number
   /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
+  /** A review of only the files the builder resolved after main conflicted with the approved change `from`. */
+  resolves?: { from: string; files: string[] }
   /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
   covers?: { chars: number; sha: string } | null
   /** Reviewer’s digest of the diff supplied to its model. */
@@ -344,6 +346,8 @@ export interface Task {
   /** Commit shipped by Approve, shared with the merger computer. */
   approvalBy?: string
   approvedHead?: string
+  /** After main conflicted with the approved change: what the approval covered, until the resolution is reviewed. */
+  catchUp?: { from: string; tree: string; main: string; files: string[]; reviewer: string; reviewedAt: number; diffLimit?: number }
   /** Builder run and time captured when this head was approved. */
   mergeApproval?: { at: number; attempt?: TaskAttempt }
   diffStart?: string
@@ -353,14 +357,18 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
-  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number }
+  checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
+  /** Times the owner merged this reviewer-approved task again by itself, and when last. Clears with the approval. */
+  mergeAgain?: { tries: number; at: number }
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
   /** Times main conflicted with a reviewed task and its builder resolved it; separate from reviewRounds. */
   catchUps?: number
+  conflictFiles?: string[]
+  conflictCardRepair?: string
   reviewRoundLimit?: number
   /** What Sparky did when it granted one more round. */
   reviewRoundLimitNote?: string

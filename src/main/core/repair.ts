@@ -22,12 +22,13 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { canRepairTask, commitSecretDetails, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, canRepairTask, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, PERSON_ACTIONS, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
+import { git } from './git'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './chats'
@@ -146,15 +147,70 @@ export class Repair extends Service {
       this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
       this.carryRequests(project, self)
+      await this.ctx.work.recheckBase(project.id)
       const board = this.ctx.projects.board(project.id)
       const now = Date.now()
       const budget = { today: board.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < DAY).length ?? 0), 0) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
-        if (task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
+        if (task.status === 'Review') {
+          if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
+            if (project.selfRepair !== false) await this.repairMergeCard(project, task, now)
+          } else await this.stuckReview(project, task, noticeAt, budget, now)
+        }
         if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
+    }
+  }
+
+  private async repairMergeCard(project: Project, task: Task, now: number): Promise<void> {
+    const card = task.mergeRequest
+    if (card?.state !== 'blocked' || card.head !== task.approvedHead || card.pr !== task.pr
+      || task.agentId === undefined || task.worktree === undefined || task.pushRepo === undefined || task.branch === undefined) return
+    const since = Math.max(card.blockedAt ?? this.ctx.work.mergeCardReasonSince(task), task.mergeApproval?.at ?? 0)
+    if (!Number.isFinite(since) || now - since < 5 * 60_000) return
+    const signature = repairSignature(card.id, card.head, String(task.mergeApproval?.at ?? since))
+    if (task.conflictCardRepair === signature) return
+    const stillApproved = (): boolean => {
+      const current = this.ctx.projects.task(task.id)
+      return current?.status === 'Review' && this.ctx.projects.owns(current)
+        && current.dispatchState === 'awaiting_merge' && current.approvalBy === 'person'
+        && current.approvedHead === card.head && current.pr === card.pr && current.mergeApproval?.at === task.mergeApproval?.at
+    }
+    if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
+    const currentCard = this.ctx.projects.task(task.id)?.mergeRequest
+    if (currentCard?.id !== card.id || currentCard.state !== 'blocked' || currentCard.reason !== MERGE_CARD_CONFLICT
+      || this.ctx.projects.project(project.id)?.selfRepair === false || this.ctx.get('brakes')?.stopped) return
+    // The owner remembers this approval even when the merge cannot finish or the app restarts.
+    this.ctx.projects.record(task.id, { conflictCardRepair: signature })
+    const reason = 'the pull request has conflicts'
+    this.journal('repair.merging_main', task, reason, since, { data: { card: true } })
+    try {
+      const result = await this.ctx.work.bringUpToDate(task.id, true)
+      if (result.kind === 'conflicts' && result.kept) {
+        let sent = false
+        try {
+          if (await this.ctx.work.reconcilePullRequest(task) !== 'OPEN' || !stillApproved()) return
+          this.ctx.work.sendBack(task.id, resolveConflictsNote(result.files), 'sparky', { kind: 'sparky' }, result.files)
+          sent = true
+          this.journal('repair.sent_back', task, reason, since, { data: { card: true, files: result.files } })
+        } finally {
+          if (!sent) await git(task.worktree, ['merge', '--abort'])
+        }
+      } else if ((result.kind === 'merged' || result.kind === 'current') && stillApproved()) {
+        const approval = { dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null } as const
+        if (this.ctx.projects.project(project.id)?.review === 'reviewer') {
+          const repair = task.repair ?? this.fresh(this.version())
+          const started = this.ctx.work.repairReview(task.id, { ...repair, note: 'The latest main was merged into it, so it is reviewed again.' }, true)
+          this.ctx.projects.record(task.id, {
+            ...approval,
+            ...(started ? {} : { reviewNotice: null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewRounds: null, uncountedReviews: null }),
+          })
+        } else this.ctx.projects.record(task.id, { ...approval, reviewNotice: APPROVE_AFTER_MAIN })
+      }
+    } catch (error) {
+      this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: error })
     }
   }
 
@@ -182,6 +238,8 @@ export class Repair extends Service {
       .some(message => message.taskId === task.id && message.kind === 'question' && message.to === 'person' && message.review && message.ts >= since)) return
     const exit = reviewExit(notice)
     if (exit.kind === 'none') return
+    // The owner merges a reviewer-approved task again by itself: no review again, no repair try.
+    if (mergeAgainTries(task) !== undefined) return
     // The owner brings the latest main into a reviewer-approved task itself: no repair try, no daily budget.
     if (task.approvalBy === 'reviewer' && task.dispatchState === 'awaiting_merge' && exit.reason === 'the pull request has conflicts') return
     const version = this.version()

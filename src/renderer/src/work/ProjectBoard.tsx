@@ -1,4 +1,6 @@
 import { boardPace, slowCardLine } from '../../../shared/board-pace'
+import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
+import { ColumnProgress, useProgressClock } from './ColumnProgress'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
@@ -23,11 +25,11 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
-import { REVIEW_AGAIN } from '../../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
-import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, CoordinationMessage, CoreEvent, GitStatus, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
@@ -254,12 +256,21 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   }
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
+  const moves = useMemo(() => {
+    const log = new MoveLog(project.id)
+    log.seed(tasks, Date.now())
+    return log
+  }, [project.id])
+  const [, refreshMoves] = useState(0)
   useEffect(() => {
     window.perkos.coordination.get(project.id).then(setCoordination, () => undefined)
-    return window.perkos.onEvent((event: CoreEvent) => {
+    const unsubscribe = window.perkos.onEvent((event: CoreEvent) => {
+      moves.add(event)
       if (event.type === 'coordination' && event.projectId === project.id) setCoordination({ ...(event.lead === undefined ? {} : { lead: event.lead }), messages: event.messages })
     })
-  }, [project.id])
+    const timer = setInterval(() => refreshMoves(value => value + 1), 60_000)
+    return () => { clearInterval(timer); unsubscribe() }
+  }, [project.id, moves])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
   const askedTasks = new Set(questions.map(question => question.taskId))
@@ -364,6 +375,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
   const holdNotice = reviewHoldNotice(project, tasks)
   const attention = needsYou(project, tasks, questions)
   const attentionTasks = new Set(attention.map(item => item.taskId))
+  const states = new Map(visible.map(task => [task.id, marked.has(task.id) ? { kind: 'attention', label: 'needs you' }
+    : compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))]))
+  const progressInput = { project, tasks: visible, states, needsYou: attention }
+  const progressGroups = inProgressLine({ ...progressInput, runs: work,
+    computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] })
+  const reviewProgress = reviewLine(progressInput)
+  const progressClock = useProgressClock(`${project.id}:${shown}`, visible, progressGroups, reviewProgress)
+  const [pointed, setPointed] = useState<string>()
+  useEffect(() => setPointed(undefined), [project.id, shown])
   const oldest = attention[0]
   const holding = holdNotice === undefined ? 0 : tasks.filter(task => task.status === 'Backlog').length
   const finishedToday = doneToday(visible)
@@ -494,9 +514,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
               const column = visible.filter(task => task.status === status)
               const counts = new Map<string, number>()
               if (compact) for (const task of column) {
-                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))
-                const counted = marked.has(task.id) ? 'attention' : kind
-                counts.set(counted, (counts.get(counted) ?? 0) + 1)
+                const { kind } = states.get(task.id)!
+                counts.set(kind, (counts.get(kind) ?? 0) + 1)
               }
               const breakdown = ['working', 'queued', 'waiting', 'reviewing', 'merging', 'attention'].flatMap(kind => {
                 const count = counts.get(kind)
@@ -521,6 +540,10 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                     {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
+                  {!readOnly && status === 'In progress' && <ColumnProgress column={status} groups={progressGroups} clock={progressClock}
+                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
+                  {!readOnly && status === 'Review' && <ColumnProgress column={status} review={reviewProgress} clock={progressClock}
+                    log={moves} typicalMs={typicalMs} onPoint={setPointed} />}
                   {status === 'In progress' && hasQueue && (
                     <BoardQueue tasks={projectTasks} crews={crews} work={work} onOpen={task => setDialog({ task })} />
                   )}
@@ -529,7 +552,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                     renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork}
-                        run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)}
+                        run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)} lit={!readOnly && pointed === task.id}
                         blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
                         approve={approve} openTask={openTask}
@@ -636,7 +659,7 @@ const CARD_TASK_FIELDS = [
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked,
-  approvalBusy, approvalError, approve, openTask, slowLine,
+  approvalBusy, approvalError, approve, openTask, slowLine, lit,
 }: {
   task: Task
   index: number
@@ -653,6 +676,7 @@ const TaskCard = memo(function TaskCard({
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
+  lit: boolean
   approve: (task: Task) => Promise<void>
   openTask: (task: Task) => void
 }) {
@@ -711,7 +735,7 @@ const TaskCard = memo(function TaskCard({
       : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
       : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
       : quiet && ownerMerge !== undefined ? <span className="board-card-live" role="status">{ownerMerge}</span>
-      : task.reviewNotice === REVIEW_AGAIN ? <span className="board-card-review">{reviewText}</span>
+      : (task.reviewNotice === REVIEW_AGAIN || task.reviewNotice === APPROVE_AFTER_MAIN) ? <span className="board-card-review">{reviewText}</span>
       : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
       : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
@@ -722,12 +746,13 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
       <div
         className="board-card"
+        data-lit={lit || undefined}
         data-needs-you={marked}
         data-reviewing={pendingReview !== undefined}
         data-working={run?.state === 'working' || away === 'working'}
@@ -756,7 +781,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || task.reviewNotice === APPROVE_AFTER_MAIN) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
