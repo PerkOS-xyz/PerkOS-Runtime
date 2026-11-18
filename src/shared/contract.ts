@@ -1598,7 +1598,7 @@ export interface PerkosApi {
   }
   stats: {
     /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
-    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+    get(range: { from: number; to: number; projectId?: string; todayFrom?: number }): Promise<StatFacts>
   }
   /** The window's own errors, journalled on this computer. Only this computer's own window can send them. */
   diagnostics: {

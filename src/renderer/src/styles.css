@@ -1643,6 +1643,13 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .agent-card-model .dot { flex: none; }
 .agent-card-doing { margin: 0; padding: 9px 11px; border-radius: 11px; border: 1px solid var(--line); background: var(--white-025); font-size: 13px; line-height: 1.4; color: var(--text-muted); }
 .agent-card-doing[data-busy='true'] { color: var(--info-soft); border-color: var(--info-30); background: var(--info-06); }
+.node-today, .agent-week { color: var(--text-muted); font-size: 12px; }
+.node-today { display: grid; gap: 4px; margin: 0 0 12px; }
+.node-today p, .agent-week { margin: 0; }
+.activity-done { color: var(--ok); }
+.activity-failed { color: var(--danger); }
+.activity-wait { color: var(--warn); }
+.node-today button { color: inherit; background: none; border: 0; padding: 0; font: inherit; text-decoration: underline; cursor: pointer; }
 .agent-card-load { margin: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .agent-card-load div { display: flex; flex-direction: column-reverse; align-items: center; gap: 1px; padding: 7px 4px 6px; border-radius: 10px; background: var(--white-025); }
 .agent-card-load dt { font-family: var(--font-mono); font-size: 9.5px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-faint); }

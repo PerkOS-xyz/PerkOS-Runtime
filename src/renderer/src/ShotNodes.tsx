@@ -1,4 +1,5 @@
 import { UserMenu } from './settings/UserMenu'
+import { shotActivity } from './shotActivity'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
@@ -30,7 +31,14 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
 if (new URLSearchParams(location.search).get('shot') === 'nodes') {
   // This fixture proves the list and its load panels.
   try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
-  window.perkos = { nodes: { self: async () => ({ name: 'MacBook Pro', version: '21843bd', updatingTo: 'abcdef0' }) }, onEvent: () => noop } as unknown as PerkosApi
+  window.perkos = {
+    stats: { get: async () => shotActivity(10) },
+    nodes: {
+      self: async () => ({ name: 'MacBook Pro', version: '21843bd', updatingTo: 'abcdef0' }),
+      call: async () => shotActivity(13, true),
+    },
+    onEvent: () => noop,
+  } as unknown as PerkosApi
 }
 
 export function ShotNodes() {
@@ -38,7 +46,9 @@ export function ShotNodes() {
     <NodesView nodes={nodes}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1' }], runtimes: [], activity }}
       onEditLocal={noop}
-      teams={{ studio: { bots: [{ ...agent, name: 'Codex 2' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
+      onSignIn={noop}
+      onTask={noop}
+      teams={{ studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
       activity={{ studio: { ...activity, loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
         local: history(now, 99, 88, 3),

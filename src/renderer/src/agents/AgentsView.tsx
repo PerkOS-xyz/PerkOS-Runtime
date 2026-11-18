@@ -9,7 +9,8 @@ import { useEntry } from '../snapshots'
 import { workStore } from '../work/work-store'
 import type { NodeTeam } from '../nodes/useNodes'
 import { agentActivity, type AgentActivity } from './agentActivity'
-import { AgentTaskCounts } from './AgentTaskCounts'
+import { AgentTaskCounts, AgentWeekLine } from './AgentTaskCounts'
+import { useActivityStats } from './useActivityStats'
 
 interface AgentSection {
   node?: NodeView
@@ -29,6 +30,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
   onNew: () => void
 }) {
   const onDevice = useOnDevice()
+  const statsFor = useActivityStats(nodes)
   const [filter, setFilter] = useState<string>()
   const sections: AgentSection[] = [local, ...nodes.map(node => ({
     node,
@@ -69,12 +71,14 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
         {(selected === undefined ? groups : [selected]).map(({ key, node, cards }) => {
           const name = node?.name ?? 'This computer'
           const offline = node?.state === 'offline'
+          const stats = statsFor(node)
           return (
             <section key={key} className="agents-section" aria-label={name}>
               <h2>{name}{node !== undefined && <small>{offline ? 'Offline' : 'Online'}</small>}</h2>
               {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
               <ul className="overview-grid">
                 {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
+                  const week = stats?.week[agent.id]
                   const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
                     <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
@@ -88,7 +92,8 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                           </span>
                         </button>
                         <AgentDoing taskId={taskId} busy={busy} fallback={doing} />
-                        {!offline && (node === undefined || activity[node.id] !== undefined) && <AgentTaskCounts load={load} />}
+                        {!offline && (node === undefined || activity[node.id] !== undefined) && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
+                        <AgentWeekLine week={week} role={agent.role} />
                         <footer className="agent-card-foot">
                           <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id, node)}><MessageSquare aria-hidden="true" />Chat</button>
                           {!onDevice && <button type="button" className="ghost" disabled={offline} onClick={() => onEdit(agent, node)}>Edit</button>}
