@@ -893,6 +893,25 @@ export async function gitExclude(folder: string, pattern: string): Promise<void>
 }
 
 /**
+ * Which of these paths git ignores in a folder: what stays on this computer, such as secrets kept beside the work.
+ * A tracked file is never ignored. A folder outside any repository ignores nothing.
+ * @param folder - the work's folder.
+ * @param paths - paths inside it, relative to it, with `/` between names.
+ * @returns the ignored ones; every path when git cannot tell, so nothing it would ignore is taken for ordinary.
+ */
+export async function gitIgnored(folder: string, paths: readonly string[]): Promise<Set<string>> {
+  if (paths.length === 0 || topOf(folder) === undefined) return new Set()
+  // Git quotes a name with these in it when it prints it back, so it could not be matched: it counts as ignored.
+  const odd = new Set(paths.filter(path => /["\\\x00-\x1f\x7f]/.test(path)))
+  const plain = paths.filter(path => !odd.has(path))
+  if (plain.length === 0) return odd
+  const result = await git(folder, ['-c', 'core.quotePath=false', 'check-ignore', '--', ...plain])
+  if (result.code === 1 && result.stderr.trim() === '') return new Set(odd)
+  if (result.code !== 0) return new Set(paths)
+  return new Set([...odd, ...result.stdout.split('\n').filter(path => path !== '')])
+}
+
+/**
  * Open a pull request from the branch to the base branch. The branch is pushed
  * first when GitHub does not have its last commit yet.
  * @param folder - a project's folder.

@@ -2,7 +2,7 @@ import { constants } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep, win32 } from 'node:path'
 import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
-import { gitTaskDiff } from './git'
+import { gitIgnored, gitTaskDiff } from './git'
 
 export const TASK_FILE_LIMIT = 200_000
 const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
@@ -15,7 +15,7 @@ const outside = (where: Where): string => `Path must stay inside the ${where} fo
 /** The most entries one project folder lists: a project's folder may hold far more than a task's changes. */
 export const PROJECT_FOLDER_LIMIT = 1_000
 
-async function locate(folder: string, value: unknown, where: Where = 'task'): Promise<{ path: string; target: string; blocked: boolean }> {
+async function locate(folder: string, value: unknown, where: Where = 'task'): Promise<{ path: string; target: string; rel: string; blocked: boolean }> {
   if (typeof value !== 'string' || value.includes('\0') || isAbsolute(value) || win32.isAbsolute(value)
     || value.split(/[\\/]/).includes('..')) throw new Error(outside(where))
   const root = await realpath(folder)
@@ -23,36 +23,57 @@ async function locate(folder: string, value: unknown, where: Where = 'task'): Pr
   const target = await realpath(resolve(root, path))
   const rel = relative(root, target)
   if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw new Error(outside(where))
-  return { path, target, blocked: protectedPath(path) || protectedPath(rel) }
+  return { path, target, rel: rel.split(sep).join('/'), blocked: protectedPath(path) || protectedPath(rel) }
 }
+
+/**
+ * Whether git ignores this path of a project's folder. A task's folder holds only what its work tracks, but a
+ * project's own folder also holds what stays on this computer, such as local secrets: that is never read out.
+ */
+const ignoredInProject = async (folder: string, rel: string, where: Where): Promise<boolean> =>
+  where === 'project' && rel !== '' && (await gitIgnored(folder, [rel])).size > 0
 
 async function readFolder(folder: string, value: unknown, where: Where = 'task'): Promise<TaskFolderEntry[]> {
   const location = await locate(folder, value, where)
-  if (location.blocked) throw new Error('This folder is protected.')
+  if (location.blocked || await ignoredInProject(folder, location.rel, where)) throw new Error('This folder is protected.')
   // A task's folder says what its work changed; a project's folder is read as it is, git or not.
   const changes = where === 'task' ? await gitTaskDiff(folder, undefined, true) : { files: [] }
   const entries: TaskFolderEntry[] = []
+  /** Where each entry really is inside the folder, when it may be read. */
+  const real: Array<string | undefined> = []
   const names = (await readdir(location.target)).sort((a, b) => a.localeCompare(b))
   for (const name of where === 'project' ? names.slice(0, PROJECT_FOLDER_LIMIT) : names) {
     const path = location.path ? location.path + '/' + name : name
     const info = await lstat(resolve(location.target, name))
     let reason: string | undefined
+    let rel: string | undefined
     if (protectedPath(path)) reason = 'Protected'
     else {
-      try { if ((await locate(folder, path, where)).blocked) reason = 'Protected' }
-      catch { reason = `Outside ${where} folder or unavailable` }
+      try {
+        const entry = await locate(folder, path, where)
+        if (entry.blocked) reason = 'Protected'
+        else rel = entry.rel
+      } catch { reason = `Outside ${where} folder or unavailable` }
     }
     if (info.isSymbolicLink()) reason ??= 'Symbolic link'
     if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) reason ??= 'Unsupported file'
+    real.push(rel)
     entries.push({ name, path, kind: info.isDirectory() ? 'folder' : 'file', size: info.size,
       state: changes.files.find(file => file.path === path)?.state, ...(reason ? { reason } : {}) })
+  }
+  if (where === 'project') {
+    const ignored = await gitIgnored(folder, [...new Set(real.filter((rel): rel is string => rel !== undefined))])
+    entries.forEach((entry, index) => {
+      const rel = real[index]
+      if (rel !== undefined && ignored.has(rel)) entry.reason = 'Protected'
+    })
   }
   return entries.sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || a.name.localeCompare(b.name))
 }
 
 async function readFile(folder: string, value: unknown, where: Where = 'task'): Promise<TaskFileRead> {
-  const { path, target, blocked } = await locate(folder, value, where)
-  if (blocked) return { path, reason: 'protected' }
+  const { path, target, rel, blocked } = await locate(folder, value, where)
+  if (blocked || await ignoredInProject(folder, rel, where)) return { path, reason: 'protected' }
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   let text: string
   try {
@@ -103,7 +124,7 @@ export const taskFolder = (folder: string, value: unknown): Promise<TaskFolderEn
 export const taskFile = (folder: string, value: unknown): Promise<TaskFileRead> =>
   safeRead(() => readFile(folder, value))
 
-/** A project's own folder on this computer, read the same way: inside it only, no link out of it, nothing protected. */
+/** A project's own folder on this computer, read the same way: inside it only, no link out of it, nothing protected and nothing git ignores. */
 export const projectFolder = (folder: string, value: unknown): Promise<TaskFolderEntry[]> =>
   safeRead(() => readFolder(folder, value, 'project'))
 

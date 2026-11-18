@@ -42,6 +42,11 @@ const FOLLOWERS = 3
 
 const PLAIN = 'Keep it short, in plain text: the chat shows no Markdown, so no asterisks or headings.'
 
+/** The id of Sparky's line that a task's pull request needs a manual merge: one per task and pull request. */
+export function manualMergeNoteId(taskId: string, pr: string): string {
+  return `manual-merge-${createHash('sha256').update(`${taskId}:${pr}`).digest('hex').slice(0, 24)}`
+}
+
 const excerpt = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length <= WORK_EXCERPT ? flat : `${flat.slice(0, WORK_EXCERPT - 1)}…`
@@ -242,7 +247,7 @@ export class ProjectChat extends Service {
   manualMerge(task: Task, line: string): void {
     if (!line.startsWith('Needs a manual merge on GitHub:') || !task.pr) return
     // Once per task and pull request, whichever computer says it first.
-    const id = `manual-merge-${createHash('sha256').update(`${task.id}:${task.pr}`).digest('hex').slice(0, 24)}`
+    const id = manualMergeNoteId(task.id, task.pr)
     const text = manualMergeLine({ ...task, mergeRequest: undefined, reviewNotice: line }, this.ctx.projects.selfRepair(task.projectId)) ?? line
     this.note(task.projectId, `${taskLabel(task)}: ${text}${text.endsWith('.') ? '' : '.'} ${task.pr}`, id)
   }

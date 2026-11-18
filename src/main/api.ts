@@ -530,7 +530,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.sparky.unread': () => ctx.sparkyDesk.unread(),
     'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
     'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
-    // The project's folder on this computer, read only and kept inside it, as a task's folder is.
+    // The project's folder on this computer, read only and kept inside it, as a task's folder is. What git ignores
+    // there, such as local secrets, stays on this computer.
     'projects.folder': (id, path) => projectFolder(folderOf(id), path),
     'projects.file': (id, path) => projectFile(folderOf(id), path),
     // The plan is the person's to edit and approve, from any computer; this computer's Sparky drafts it.

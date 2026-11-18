@@ -206,6 +206,31 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it("says a merge to do by hand once, in Sparky's own words from the team chat", async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page' })
+    const sent: string[] = []
+    const detector = new Milestones(join(dataDir, 'milestones.json'), 'self', event => {
+      sent.push(event.milestone)
+      ctx.emit('task/milestone', event)
+    })
+    const owned = () => [{ ...ctx.projects.task(task.id)!, ownerNode: 'self' }]
+    detector.board(ctx.projects.project(project.id)!, owned(), true)
+    const notice = 'Needs a manual merge on GitHub: the base branch requires signed commits.'
+    ctx.projects.record(task.id, { status: 'Review', result: 'Built it.', pr: 'https://github.com/o/r/pull/12', reviewNotice: notice })
+    detector.board(ctx.projects.project(project.id)!, owned())
+    ctx.projectChat.manualMerge(ctx.projects.task(task.id)!, notice)
+
+    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+    expect(sent).toContain('needs-you')
+    const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
+    if (news.card?.kind !== 'news') throw new Error('No news card.')
+    expect(news.card.items.map(item => item.what)).toEqual(['sparky'])
+    expect(news.content).toBe(`${task.code} Checkout page: ${notice} https://github.com/o/r/pull/12`)
+    await ctx.fiber.dispose()
+  })
+
   it('says each question about a computer once, under Computer health as its card does', async () => {
     const ctx = await core(true)
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })

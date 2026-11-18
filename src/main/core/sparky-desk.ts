@@ -22,6 +22,7 @@ import { actionLine, type DeskAction, type NewsItem, newsText, type SparkyStatus
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { withoutUnseen } from '../../shared/unseen'
 import { computerName } from './computer'
+import { manualMergeNoteId } from './project-chat'
 import { readJson, writeJson } from './store'
 import type {} from './bots'
 import type {} from './chats'
@@ -325,10 +326,16 @@ export class SparkyDesk extends Service {
     this.pending.delete(projectId)
     const project = this.ctx.projects.project(projectId)
     if (project === undefined || queued.length === 0) return
-    // A cancelled review is why its task needs the person, and both lines would read its notice: it is said once.
+    // A cancelled review, or a merge Sparky said in the team's chat to do by hand, is why its task needs the person,
+    // and both lines would read its notice: it is said once.
     const cancelled = new Set(queued.filter(item => item.what === 'review-cancelled').map(item => item.taskId))
+    const notes = new Set(queued.filter(item => item.what === 'sparky').map(item => item.key))
+    const saidElse = (taskId: string): boolean => {
+      const pr = this.ctx.projects.task(taskId)?.pr
+      return cancelled.has(taskId) || (pr !== undefined && pr !== '' && notes.has(`note:${manualMergeNoteId(taskId, pr)}`))
+    }
     const kept = queued.filter((item, index) => item.taskId === undefined || item.what === 'sparky'
-      || (queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index && !(item.what === 'needs-you' && cancelled.has(item.taskId))))
+      || (queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index && !(item.what === 'needs-you' && saidElse(item.taskId))))
     const items: NewsItem[] = kept.map(pending => {
       const { key: _key, messageId: _messageId, ...item } = pending
       return { ...item, line: item.line ?? this.lineOf(project, pending) }

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -47,6 +48,31 @@ it("reads a project's folder like a task's: read only, inside it, nothing protec
   await expect(projectFile(folder, 'missing')).rejects.toThrow('That path does not exist.')
   // An error never names a path of the computer.
   try { await projectFile(folder, 'missing') } catch (error) { expect(String(error)).not.toContain(dir) }
+})
+
+it('never reads out what git ignores in the project folder, such as local secrets, but does read a tracked file', async () => {
+  execFileSync('git', ['init', '-q', folder], { stdio: 'pipe' })
+  write('.gitignore', '.secrets/\nservice-account.json\n*.log\n')
+  mkdirSync(join(folder, '.secrets'))
+  write('.secrets/github-token', 'token')
+  write('service-account.json', '{"private_key":"x"}')
+  write('kept.log', 'tracked on purpose')
+  write('README.md', '# Shop\n')
+  execFileSync('git', ['-C', folder, 'add', '-f', 'kept.log'], { stdio: 'pipe' })
+  symlinkSync(join(folder, '.secrets'), join(folder, 'keys'))
+
+  const listing = await projectFolder(folder, '')
+  expect(listing).toEqual(expect.arrayContaining([
+    expect.objectContaining({ name: '.secrets', reason: 'Protected' }),
+    expect.objectContaining({ name: 'service-account.json', reason: 'Protected' }),
+    expect.objectContaining({ name: 'keys', reason: 'Protected' }),
+  ]))
+  expect(listing.find(entry => entry.name === 'README.md')?.reason).toBeUndefined()
+  expect(listing.find(entry => entry.name === 'kept.log')?.reason).toBeUndefined()
+  for (const path of ['.secrets', 'keys']) await expect(projectFolder(folder, path)).rejects.toThrow('This folder is protected.')
+  for (const path of ['.secrets/github-token', 'keys/github-token', 'service-account.json']) expect(await projectFile(folder, path)).toEqual({ path, reason: 'protected' })
+  expect(await projectFile(folder, 'kept.log')).toEqual({ path: 'kept.log', text: 'tracked on purpose' })
+  expect(await projectFile(folder, 'README.md')).toEqual({ path: 'README.md', text: '# Shop\n' })
 })
 
 it('lists at most a bounded number of entries in one folder', async () => {
