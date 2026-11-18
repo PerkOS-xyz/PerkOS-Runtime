@@ -59,7 +59,8 @@ function readProof(value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
-    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
+    return [{ status: raw['status'] as TaskProof['status'], label, at, ...(tree === undefined ? {} : { tree }), ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
