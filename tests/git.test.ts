@@ -154,7 +154,9 @@ describe('a branch, a commit and a push, each the person\'s click', () => {
     await gitCommit(repo, 'Update adjacent setting')
     expect(sh(repo, 'show', 'HEAD:settings.txt')).toBe(existing + 'new setting\n')
     writeFileSync(file, existing + 'new setting\n' + existing)
-    await expect(gitCommit(repo, 'Add key')).rejects.toThrow(/settings\.txt.*look like they carry a key/)
+    const refused = gitCommit(repo, 'Add key')
+    await expect(refused).rejects.toThrow(/settings\.txt.*look like they carry a key/)
+    await expect(refused).rejects.toMatchObject({ matches: [{ path: 'settings.txt', lines: [3] }] })
     expect((await gitStatus(repo)).files.every(file => !file.staged)).toBe(true)
   })
 

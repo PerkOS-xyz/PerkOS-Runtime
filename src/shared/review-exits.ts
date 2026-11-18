@@ -77,7 +77,21 @@ export function resolveConflictsNote(files: readonly string[]): string {
 export const REVIEW_AGAIN = 'Edited. A new review follows.'
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 
+const TEST_COMMIT_SECRET = 'Commit secret check refused changes in tests at'
+const WAIT_COMMIT_SECRET = 'Waiting for you: Commit secret check refused changes at'
+
+export function commitSecretNotice(locations: readonly string[], repairable: boolean): string {
+  return `${repairable ? TEST_COMMIT_SECRET : WAIT_COMMIT_SECRET}\n${locations.join('\n')}`
+}
+
+export function commitSecretDetails(notice: string | undefined): string | undefined {
+  if (notice === undefined) return undefined
+  return /^(?:Commit secret check refused changes in tests at|Waiting for you: Commit secret check refused changes at)\n([\s\S]+)$/.exec(notice)?.[1]
+}
+
 export const REVIEW_EXITS: readonly Rule[] = [
+  { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time so no added line holds it whole. Unchanged lines are not checked.' },
+  { match: /^Waiting for you: Commit secret check refused changes at\n/, kind: 'person', reason: 'it may add a secret', waitMs: 0 },
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
   { match: /^(Merged by |Already merged|Merged\b)/, kind: 'none', reason: 'merged' },
@@ -135,7 +149,10 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
   // Failed checks name which ones failed, so the builder knows where to look.
   const checks = /^Waiting for you: checks: (.+)$/.exec(notice)?.[1]
-  const note = rule.note === undefined ? undefined : checks !== undefined && rule.reason === 'checks failed' ? `${rule.note} Failed: ${checks}.` : rule.note
+  const locations = commitSecretDetails(notice)
+  const note = rule.note === undefined ? undefined
+    : locations !== undefined ? `${rule.note}\n\nMatched added lines:\n${locations}`
+    : checks !== undefined && rule.reason === 'checks failed' ? `${rule.note} Failed: ${checks}.` : rule.note
   return { kind: rule.kind, reason: rule.reason, ...(rule.waitMs === undefined ? {} : { waitMs: rule.waitMs }), ...(note === undefined ? {} : { note }) }
 }
 
@@ -185,6 +202,11 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   sparky = canRepairTask(sparky, repair)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
+  const locations = commitSecretDetails(notice)
+  if (locations !== undefined) {
+    const next = exit.kind === 'person' ? PERSON_ACTIONS[exit.reason] : sparky ? NEXT['send back'] : 'Needs you: review it yourself or send it back.'
+    return `The commit secret check refused changes at ${locations.split('\n').join(', ')}. ${next}`
+  }
   if (exit.kind === 'person') {
     // An unknown notice keeps its own words, without the app's "Waiting for you" prefix.
     // What the reviewer asks the person to decide, or to look at, is the cause: it keeps the reviewer's words.

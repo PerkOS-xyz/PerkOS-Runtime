@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, Project, Task, TaskRepair } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
-import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
+import { canRepairTask, commitSecretDetails, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, REVIEW_EXIT_WAIT_MS, reviewExit, type ReviewExit, type ReviewExitKind } from '../../shared/review-exits'
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
@@ -129,7 +129,7 @@ export class Repair extends Service {
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
-        if (project.review === 'reviewer' && task.status === 'Review') await this.stuckReview(project, task, noticeAt, budget, now)
+        if (task.status === 'Review' && (project.review === 'reviewer' || commitSecretDetails(task.reviewNotice) !== undefined)) await this.stuckReview(project, task, noticeAt, budget, now)
         if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
     }
@@ -212,13 +212,21 @@ export class Repair extends Service {
       return true
     }
     if (exit.kind === 'send back') {
-      this.ctx.projects.record(task.id, { repair: next })
+      const secretLocations = commitSecretDetails(task.reviewNotice)
+      if (secretLocations === undefined) this.ctx.projects.record(task.id, { repair: next })
+      else {
+        const current = this.ctx.projects.task(task.id)
+        if (current?.status !== 'Review' || current.reviewNotice !== task.reviewNotice || !this.ctx.projects.owns(current)) return false
+        const paths = secretLocations.split('\n').map(location => location.slice(0, location.lastIndexOf(':')))
+        next.secretFiles = [...new Set([...(repair.secretFiles ?? []), ...paths])]
+      }
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, data: error })
         return false
       }
+      if (secretLocations !== undefined) this.ctx.projects.record(task.id, { repair: next })
     } else if (!this.ctx.work.repairReview(task.id, next)) return false
     this.tell(project, task, note)
     this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count } })
@@ -312,7 +320,7 @@ export class Repair extends Service {
   }
 
   private fresh(version: string, earlier?: TaskRepair): TaskRepair {
-    return { version, count: 0, done: earlier?.done ?? [], times: earlier?.times ?? [], note: '' }
+    return { version, count: 0, done: earlier?.done ?? [], times: earlier?.times ?? [], note: '', ...(earlier?.secretFiles === undefined ? {} : { secretFiles: earlier.secretFiles }) }
   }
 }
 
