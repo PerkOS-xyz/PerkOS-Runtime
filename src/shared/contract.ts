@@ -310,6 +310,11 @@ export interface Task {
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
+  reviewRoundLimit?: number
+  /** What Sparky did when it granted one more round. */
+  reviewRoundLimitNote?: string
+  /** Last review before the rounds restarted. */
+  reviewRoundsResetAfter?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
   reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; model?: string; contextWindow?: number; failed?: boolean }
@@ -557,6 +562,8 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** The reviewer to ask first, as `nodeId:agentId`. */
+  prefer?: string
   /** This repair must run on the task owner’s computer. */
   localReviewNotice?: string
 }

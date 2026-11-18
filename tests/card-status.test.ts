@@ -80,3 +80,10 @@ it('offers Review again only for a task stuck in Review that nobody is reviewing
   expect(canReviewAgain({ status: 'Done', reviewNotice: 'Reviewer timed out.' })).toBe(false)
 })
 
+
+
+it('shows the person what to do after a fourth reviewer round', () => {
+  const reviewNotice = 'Stopped after 4 reviewer rounds. The person needs to review this task.'
+  expect(noticeLine(reviewNotice)).toBe('The reviewer round limit was reached. Read the reviewer notes, then approve it, send it back with your note, or split it.')
+  expect(canReviewAgain({ status: 'Review', reviewNotice })).toBe(true)
+})

@@ -21,7 +21,7 @@ export interface Notice {
 }
 
 function sendBackReason(task: Task): string | undefined {
-  if (!task.reviewNotice?.startsWith('Stopped after 3 reviewer rounds')) return undefined
+  if (!/^Stopped after \d+ reviewer rounds/.test(task.reviewNotice ?? '')) return undefined
   return latestSendBackReason(task)
 }
 

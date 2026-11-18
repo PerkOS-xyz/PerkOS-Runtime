@@ -386,6 +386,9 @@ it('third reviewer round stays for the person', async () => {
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('3 reviewer rounds')
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(2)
+  expect(ctx.oplog.list(`project:${t.projectId}`, 'coordination')).toEqual([
+    expect.objectContaining({ fields: expect.objectContaining({ taskId: t.id, text: 'Stopped after 3 reviewer rounds', to: 'person' }) }),
+  ])
 })
 it('approval records the reviewer and keeps work without a repository in Review', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -1088,17 +1091,27 @@ it('failed attempts do not consume or exceed the send-back round count', async (
   expect(history.every(record => record.round === 1)).toBe(true)
 })
 
-it('third send-back notifies the lead for person escalation', async () => {
+it.each([[true, 3], [false, 3], [true, 4]] as const)('takes the round-limit path with Stuck work set to %s and a limit of %i', async (selfRepair, limit) => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   const escalation = vi.fn()
+  const roundLimit = vi.fn(async () => undefined)
+  ctx.projects.setSelfRepair(t.projectId, selfRepair)
   class Lead extends Service {
-    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation }) }
+    constructor(ctx: Context) { super(ctx, 'coordinator'); Object.assign(this, { reviewEscalation: escalation, roundLimit }) }
   }
   await ctx.plugin(Lead)
   answer = async () => 'Still missing.\nVERDICT: send back'
-  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: 2 })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewRounds: limit - 1, ...(limit === 3 ? {} : { reviewRoundLimit: limit }) })
   await settled(ctx, t.id)
-  expect(escalation).toHaveBeenCalledWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  if (selfRepair) {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe(`Sparky is rethinking this task after ${limit} send-backs.`)
+    expect(roundLimit).toHaveBeenCalledExactlyOnceWith(t.id)
+    expect(escalation).not.toHaveBeenCalled()
+  } else {
+    expect(ctx.projects.task(t.id)?.reviewNotice).toBe('Stopped after 3 reviewer rounds. The person needs to review this task.')
+    expect(roundLimit).not.toHaveBeenCalled()
+    expect(escalation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: t.id }), 'Still missing.')
+  }
 })
 
 it('person review cards preserve the original line only when a result exists', async () => {
