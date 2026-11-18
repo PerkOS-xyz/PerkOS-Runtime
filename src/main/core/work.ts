@@ -1934,7 +1934,7 @@ export class Work extends Service {
       }
       const tree = task.worktree ? await reviewedTree(task.worktree) : undefined
       if (task.reviewNotice === REVIEW_AGAIN && tree !== task.reviewTree) throw new Error('Content changed while preparing review. The person needs to review.')
-      const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree)
+      const diff = task.worktree === undefined ? '(No repository diff.)' : await gitWorkDiff(task.worktree, Infinity)
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       const diffLength = JSON.stringify(diff).length
       if (diffLength > MAX_REVIEW_VALUE) throw new Error(`diff is larger than ${MAX_REVIEW_VALUE / 1024} KB.`)
