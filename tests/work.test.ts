@@ -14,7 +14,7 @@ import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readPlan } from '../src/main/core/work'
+import { Work, builderCapacity, readPlan, reviewSource, type WorkConfig } from '../src/main/core/work'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 
 let dataDir: string
@@ -41,7 +41,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests): Promise<Context> {
+async function core(pullRequests?: PullRequests, options?: Pick<WorkConfig, 'builderSpacingMs'>): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -49,7 +49,8 @@ async function core(pullRequests?: PullRequests): Promise<Context> {
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, pullRequests, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  if (options === undefined) ctx.work.setBuilderLimit(8)
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx
 }
@@ -65,6 +66,170 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+describe('builder slots', () => {
+  it.each([[4, 1], [8, 2], [12, 2], [14, 3]])('uses %i cores to allow %i builders in Auto', (cores, limit) => {
+    expect(builderCapacity('auto', cores, 0)).toEqual({ limit, loadPerCore: 0 })
+  })
+
+  it('reduces Auto only above 2.5 load per core and keeps at least one slot', () => {
+    expect(builderCapacity('auto', 14, 35)).toEqual({ limit: 3, loadPerCore: 2.5 })
+    expect(builderCapacity('auto', 14, 42)).toEqual({ limit: 2, loadPerCore: 3 })
+    expect(builderCapacity('auto', 4, 12)).toEqual({ limit: 1, loadPerCore: 3 })
+    expect(builderCapacity(8, 4, 12)).toEqual({ limit: 8, loadPerCore: 3 })
+  })
+
+  function holdBuilders(): Map<string, () => void> {
+    const release = new Map<string, () => void>()
+    reply = async function* ({ bot, signal }) {
+      await new Promise<void>(resolve => {
+        release.set(bot.id, resolve)
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      yield 'Done'
+    }
+    return release
+  }
+
+  it('spaces starts by 30 seconds, then waits across projects until either slot frees and journals each wait once', async () => {
+    const ctx = await core(undefined, {})
+    vi.useFakeTimers()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.setBuilderLimit(2)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const second = setup(ctx).task('Second')
+      const third = setup(ctx).task('Third')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(second.id)
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(ctx.projects.task(second.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(ctx.projects.task(second.id)?.dispatchState).toBe('working')
+      ctx.work.start(third.id)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(ctx.work.states().find(run => run.taskId === third.id)).toMatchObject({ state: 'queued', activity: 'Waits for a free slot on this computer (2 of 2 working)' })
+      const waits = ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === third.id)
+      expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
+      release.get(second.agentId!)!()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.projects.task(third.id)?.dispatchState).toBe('working')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('lets reviews start during a builder wait and prefers a manual start, then priority and age', async () => {
+    const ctx = await core(undefined, {})
+    vi.useFakeTimers()
+    try {
+      ctx.work.setBuilderLimit(1)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const low = setup(ctx).task('Low priority')
+      const older = setup(ctx).task('Older high priority')
+      await vi.advanceTimersByTimeAsync(1)
+      const newer = setup(ctx).task('Newer high priority')
+      const manual = setup(ctx).task('Manual')
+      for (const task of [older, newer]) ctx.projects.updateTask(task.id, { priority: 'High' })
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const task of [low, newer, older, manual]) ctx.work.start(task.id, { kind: 'sparky' })
+      ctx.work.start(manual.id, { kind: 'person' })
+
+      const reviewed = setup(ctx).task('Ready for review')
+      const started = ctx.nodes.self()
+      ctx.projects.setReview(reviewed.projectId, 'reviewer')
+      ctx.projects.record(reviewed.id, { status: 'Review', reviewAttempt: 'slot-review' })
+      vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('Looks good.\nVERDICT: approve')
+      ctx.projects.createReview({ id: 'slot-review', taskId: reviewed.id, projectId: reviewed.projectId, round: 1, agentId: low.agentId!, agentName: 'Scout', nodeId: started.id, nodeName: started.name, source: reviewSource(ctx.projects.task(reviewed.id)!), prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.projects.reviewRecord(reviewed.projectId, 'slot-review')?.state).toBe('approved')
+      expect(ctx.projects.task(first.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(low.id)?.dispatchState).toBe('queued')
+
+      release.get(first.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(manual.id)?.dispatchState).toBe('working')
+      release.get(manual.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(older.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(newer.id)?.dispatchState).toBe('queued')
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('drops stopped tasks and removed agents while waiting for a slot', async () => {
+    const ctx = await core(undefined, {})
+    vi.useFakeTimers()
+    try {
+      ctx.work.setBuilderLimit(1)
+      const release = holdBuilders()
+      const first = setup(ctx).task('First')
+      const stopped = setup(ctx).task('Stop this')
+      const removed = setup(ctx).task('Remove this agent')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(stopped.id)
+      ctx.work.start(removed.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.stop(stopped.id)
+      ctx.bots.remove(removed.agentId!)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.work.states().map(run => run.taskId)).toEqual([first.id])
+      for (const task of [stopped, removed]) expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+      release.get(first.agentId!)!()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.work.states()).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the setting, queued starts and remaining spacing through a relaunch', async () => {
+    let ctx = await core(undefined, {})
+    vi.useFakeTimers()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.setBuilderLimit(2)
+      holdBuilders()
+      const first = setup(ctx).task('First')
+      const queued = setup(ctx).task('Queued')
+      const deferred = setup(ctx).task('Deferred')
+      ctx.work.start(first.id)
+      await vi.advanceTimersByTimeAsync(0)
+      ctx.work.start(queued.id)
+      await vi.advanceTimersByTimeAsync(10_000)
+      ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+      ctx.work.start(deferred.id, { kind: 'person' })
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('after_update')
+
+      await ctx.fiber.dispose()
+      ctx = await core(undefined, {})
+      await ctx.plugin(Log, { dataDir })
+      ctx.work.recover()
+      expect(ctx.work.getBuilderLimit()).toBe(2)
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('working')
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
+      expect(ctx.log.query({ eventPrefix: 'work.slot_wait' }).filter(entry => entry.taskId === queued.id)).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
+})
+
 it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
   let ctx = await core()
   try {
@@ -74,7 +239,7 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     ctx.nodes.updater = updater as never
     await ctx.work.assignAndStart(item.id, { kind: 'person' })
     expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
-    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).toContain(item.id)
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
     expect(ctx.work.computerBusy()).toBe(false)
     expect(ctx.log.query({ eventPrefix: 'task.start_deferred' })).toEqual([expect.objectContaining({ taskId: item.id })])
     updater.applying = true
@@ -91,7 +256,7 @@ it.each(['restart', 'failed update'] as const)('starts work saved during the upd
     }
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
     expect(ctx.projects.task(item.id)?.startedBy).toBe('person:window')
-    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).not.toContain(item.id)
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).not.toContain(item.id)
   } finally { await ctx.fiber.dispose() }
 })
 
