@@ -132,7 +132,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const sizeRepair = fields['sizeRepair']
   if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
-  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
+  if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') {
+    const original = splitFrom as Record<string, unknown>
+    optional.splitFrom = { name: original['name'] as string, prompt: original['prompt'] as string,
+      ...(typeof original['acceptance'] === 'string' ? { acceptance: original['acceptance'] } : {}) }
+  }
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
   return {
     id,
