@@ -1239,6 +1239,52 @@ button { cursor: pointer; }
   text-transform: uppercase;
   white-space: nowrap;
 }
+button.column-progress {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--transparent);
+  text-align: left;
+  cursor: pointer;
+}
+button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); outline-offset: 2px; }
+.project-settings.column-progress-details {
+  top: anchor(bottom);
+  left: anchor(left);
+  right: auto;
+  position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
+  width: min(420px, calc(100vw - 24px));
+}
+.column-progress-details[data-fallback='true'], .project-settings[data-review-limit-fallback='true'] { display: block; }
+.column-progress-details:is(:popover-open, [data-fallback='true']) {
+  animation: column-progress-fade 120ms ease-out;
+}
+@keyframes column-progress-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .column-progress-details:is(:popover-open, [data-fallback='true']) { animation: none; }
+}
+@media (max-width: 720px) {
+  .project-settings.column-progress-details {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: 70vh;
+    position-try-fallbacks: none;
+    margin: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+}
+.column-progress-details > section { margin-block: 12px; padding-block-start: 12px; border-top: 1px solid var(--line); }
+.column-progress-details :is(h3, h4) { margin: 0 0 6px; font-size: 12px; }
+.column-progress-details p { margin: 0 0 8px; }
+.column-progress-details ul { margin: 0 0 8px; padding-inline-start: 20px; }
+.column-progress-details footer { display: flex; flex-wrap: wrap; gap: 8px; }
+.column-progress-details .column-progress { margin: 0; }
+.column-progress-details .column-progress-tracks,
+.column-progress-details .column-progress-marks { height: 16px; }
+.column-progress-details .column-progress-cell { height: 10px; }
+.column-progress-details .column-progress-cell[data-state='you'] { height: 16px; }
+.column-progress-details .column-progress-name { top: 20px; }
 .column-progress-ruler { position: absolute; visibility: hidden; }
 .column-progress-tracks { display: flex; gap: 7px; height: 10px; }
 .column-progress-tracks[data-review='true'] { gap: 0; }
@@ -1282,10 +1328,8 @@ button { cursor: pointer; }
 .board-col[data-status='Review'] .board-col-head i { background: var(--warn); }
 .board-col[data-status='Done'] .board-col-head i { background: var(--ok); }
 .board-count { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); }
-.board-typical, .board-queue { color: var(--text-muted); font-size: 11px; font-weight: 500; }
+.board-typical { color: var(--text-muted); font-size: 11px; font-weight: 500; }
 .board-typical { white-space: nowrap; }
-.board-queue { margin: 0 12px 8px; padding: 0; background: none; border: 0; text-align: left; line-height: 1.4; overflow-wrap: anywhere; }
-.board-queue:hover { text-decoration: underline; }
 .board-slow { display: block; color: var(--warn); font-size: 11px; }
 .board-cards { list-style: none; margin: 0; padding: 0 10px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 40px; }
 .board-cards li { animation: rise 320ms cubic-bezier(.2,.8,.2,1) both; }

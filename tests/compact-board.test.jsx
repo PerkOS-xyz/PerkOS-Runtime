@@ -468,7 +468,11 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
   expect(get).toHaveBeenCalledTimes(2)
-  await act(async () => host.querySelector('.board-queue').click())
+  await act(async () => host.querySelector('button.column-progress').click())
+  const panel = host.querySelector('.column-progress-details[role="dialog"]')
+  expect(panel.textContent).toContain(working.name)
+  const oldest = [...panel.querySelectorAll('button')].find(button => button.textContent === 'Open the oldest')
+  await act(async () => oldest.click())
   expect(host.querySelector('[role="dialog"]').textContent).toContain(working.name)
 })
 
@@ -513,7 +517,7 @@ it('shows and clears the pin beside the agent in full and compact cards', async 
   expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
 })
 
-it('updates only the queue line when a linked agent starts or finishes work', async () => {
+it('updates the details when a linked agent starts or finishes work', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const listeners = new Set()
   const run = { agentId: 'peer-agent' }
@@ -533,15 +537,17 @@ it('updates only the queue line when a linked agent starts or finishes work', as
   }]
   const queued = { ...task, status: 'In progress', dispatchState: 'queued' }
   await act(async () => root.render(<ProjectBoard project={project} tasks={[queued]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
-  const line = () => host.querySelector('.board-queue').textContent
+  await act(async () => host.querySelector('button.column-progress').click())
+  const line = () => [...host.querySelectorAll('.column-progress-details h3')]
+    .find(heading => heading.textContent === 'Mac mini').nextElementSibling.textContent
   expect(call).toHaveBeenCalledWith('peer', 'tasks.work')
-  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(line()).toBe('0 free agents')
   const update = async work => act(async () => {
     for (const listener of listeners) listener({ type: 'node/event', nodeId: 'peer', event: { type: 'work', work } })
   })
   await update([])
-  expect(line()).toBe('1 queued: Mac Studio 1 · Mac mini has 1 free agent')
+  expect(line()).toBe('1 free agent')
   await update([run])
-  expect(line()).toBe('1 queued: Mac Studio 1')
+  expect(line()).toBe('0 free agents')
   expect(call).toHaveBeenCalledTimes(1)
 })

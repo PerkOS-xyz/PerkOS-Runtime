@@ -46,6 +46,20 @@ export function queueSummary<T extends Pick<Task, 'status' | 'dispatchState' | '
     if (group !== undefined) group.count++
     else groups.set(owner, { name: computers.find(computer => computer.nodeId === owner)?.short ?? shortNodeName(task.ownerName ?? 'Another computer'), count: 1 })
   }
+  const availability = freeAgentsByComputer(tasks, computers, work)
+  const free = computers.flatMap(computer => {
+    const count = availability.get(computer.nodeId) ?? 0
+    return count === 0 ? [] : [`${computer.short} has ${count} free ${count === 1 ? 'agent' : 'agents'}`]
+  })
+  const counts = [...groups.values()].map(group => `${group.name} ${group.count}`).join(', ')
+  return { first, line: [`${queued.length} queued: ${counts}`, ...free].join(' · ') }
+}
+
+export function freeAgentsByComputer(
+  tasks: readonly Pick<Task, 'status' | 'dispatchState' | 'ownerNode' | 'agentId' | 'reviewAttempt' | 'reviews'>[],
+  computers: readonly QueueComputer[], work: readonly Pick<WorkState, 'agentId'>[],
+): ReadonlyMap<string, number> {
+  const local = computers.find(computer => computer.local)?.nodeId
   const busy = new Map<string | undefined, Set<string>>()
   const markBusy = (node: string | undefined, agent: string): void => {
     const ids = busy.get(node) ?? new Set<string>()
@@ -58,15 +72,9 @@ export function queueSummary<T extends Pick<Task, 'status' | 'dispatchState' | '
     const review = task.reviews?.find(record => record.id === task.reviewAttempt)
     if (review?.state === 'queued' || review?.state === 'reviewing') markBusy(review.nodeId, review.agentId)
   }
-  const free = computers.flatMap(computer => {
-    if (computer.offline) return []
-    const count = computer.agents.filter(agent => !busy.get(computer.nodeId)?.has(agent.id)
-      && !computer.busyAgents?.has(agent.id)
-      && computer.runtimes?.some(runtime => runtime.id === agent.runtime && runtime.state === 'ready')).length
-    return count === 0 ? [] : [`${computer.short} has ${count} free ${count === 1 ? 'agent' : 'agents'}`]
-  })
-  const counts = [...groups.values()].map(group => `${group.name} ${group.count}`).join(', ')
-  return { first, line: [`${queued.length} queued: ${counts}`, ...free].join(' · ') }
+  return new Map(computers.map(computer => [computer.nodeId, computer.offline ? 0 : computer.agents.filter(agent =>
+    !busy.get(computer.nodeId)?.has(agent.id) && !computer.busyAgents?.has(agent.id)
+    && computer.runtimes?.some(runtime => runtime.id === agent.runtime && runtime.state === 'ready')).length]))
 }
 
 export function reviewPace(task: Pick<Task, 'reviewRounds' | 'reviewRoundLimit' | 'statusAt'>, typical: number | undefined, now: number): string {

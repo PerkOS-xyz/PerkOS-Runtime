@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { ComponentPropsWithoutRef, CSSProperties, RefObject } from 'react'
 import {
   cellTitle, IDLE_AFTER_MS, idleSince, inProgressLabel, isIdle, reviewLabel, settledWord, WORD_AFTER_MS,
 } from '../../../shared/column-progress'
@@ -10,7 +10,7 @@ type ReviewLine = ReturnType<typeof reviewLine>
 type ReviewWord = 'place' | 'review' | 'merge'
 
 export function useProgressClock(scope: string, tasks: readonly Task[], groups: ProgressGroup[], review: ReviewLine) {
-  const observed = useRef<{ scope: string; idle: IdleTimes; emptySeen: Map<string, number>; words: Map<ReviewWord, number> }>(undefined)
+  const observed = useRef<{ scope: string; idle: IdleTimes; emptySeen: Map<string, number>; words: Map<ReviewWord, number>; held: boolean; holdSince?: number }>(undefined)
   const [, refresh] = useState(0)
   const now = Date.now()
   const before = observed.current?.scope === scope ? observed.current : undefined
@@ -29,13 +29,14 @@ export function useProgressClock(scope: string, tasks: readonly Task[], groups: 
   for (const since of words.values()) deadlines.push(since + WORD_AFTER_MS)
   const next = Math.min(...deadlines.filter(at => at > now))
 
-  useLayoutEffect(() => { observed.current = { scope, idle, emptySeen, words } })
+  const holdSince = review.held && before ? (before.held ? before.holdSince : now) : undefined
+  useLayoutEffect(() => { observed.current = { scope, idle, emptySeen, words, held: review.held, holdSince } })
   useLayoutEffect(() => {
     if (!Number.isFinite(next)) return
     const timer = setTimeout(() => refresh(value => value + 1), Math.max(0, next - Date.now()))
     return () => clearTimeout(timer)
   }, [next, scope])
-  return { now, idle, emptySeen, words }
+  return { now, idle, emptySeen, words, holdSince }
 }
 
 type Mark = ProgressCell | ProgressDot | 'room' | 'room-bar' | 'divider' | 'stub'
@@ -110,13 +111,14 @@ type Props = {
   clock: ReturnType<typeof useProgressClock>
   log: MoveLog
   typicalMs?: number
-  onPoint: (taskId: string | undefined) => void
+  onPoint?: (taskId: string | undefined) => void
+  trigger?: ComponentPropsWithoutRef<'button'> & { ref: RefObject<HTMLButtonElement | null> }
 } & ({ column: 'In progress'; groups: ProgressGroup[] } | { column: 'Review'; review: ReviewLine })
 
 export function ColumnProgress(props: Props) {
   const { column, clock, log, typicalMs, onPoint } = props
   const { now, idle, emptySeen, words } = clock
-  const element = useRef<HTMLDivElement>(null)
+  const element = useRef<HTMLElement>(null)
   const ruler = useRef<HTMLSpanElement>(null)
   const [{ width, ch }, setSize] = useState({ width: Infinity, ch: 6 })
   useLayoutEffect(() => {
@@ -194,28 +196,28 @@ export function ColumnProgress(props: Props) {
     if (typeof mark === 'string') return <span key={index} className={`column-progress-${mark}`} />
     if (!isCell(mark)) return <span key={mark.task.id + mark.kind} className="column-progress-dot" data-state={mark.state} />
     return <span key={mark.task.id} className="column-progress-cell" data-state={mark.state}
-      title={cellTitle(mark, now)} onPointerEnter={() => onPoint(mark.task.id)} onPointerLeave={() => onPoint(undefined)} />
+      title={cellTitle(mark, now)} onPointerEnter={() => onPoint?.(mark.task.id)} onPointerLeave={() => onPoint?.(undefined)} />
   }
 
-  return <div ref={element} className="column-progress" role="img" style={style} data-hold={review?.held || review?.oneLeft}
-    aria-label={review ? reviewLabel(review) : inProgressLabel(groups, idle, now)}>
+  const label = review ? reviewLabel(review) : inProgressLabel(groups, idle, now)
+  const content = <>
     <span ref={ruler} className="column-progress-ruler" aria-hidden="true">0000000000</span>
-    <div className="column-progress-tracks" data-review={!!review} aria-hidden="true">
+    <span className="column-progress-tracks" data-review={!!review} aria-hidden="true">
       {fitted.tracks.map(({ group, marks }, index) => {
         const { track, name } = layout[index]!
-        return <div className="column-progress-track" key={group?.nodeId ?? 'review'}
+        return <span className="column-progress-track" key={group?.nodeId ?? 'review'}
           data-computer={group?.nodeId} data-offline={group?.offline} style={group ? { width: track } : undefined}>
-          <div className="column-progress-marks">{marks.map(drawMark)}</div>
+          <span className="column-progress-marks">{marks.map(drawMark)}</span>
           {group && hasName(group) &&
             <span className="column-progress-name" style={{ width: name }}
               data-idle={idleWord(group)} title={group.short}>
               {group.local && '◆ '}{idleWord(group) && '◌ '}{group.short}
             </span>}
-        </div>
+        </span>
       })}
       {fitted.hidden > 0 && <span className="column-progress-more">+{fitted.hidden}</span>}
-    </div>
-    <div className="column-progress-bottom" aria-hidden="true">
+    </span>
+    <span className="column-progress-bottom" aria-hidden="true">
       {review && <span className="column-progress-caption">
         <span>{caption}</span><span data-warn={!!roomWord}>{roomWord}</span>
         {showMerge && <span data-warn={!!mergeWord}>{mergeCaption}</span>}
@@ -225,6 +227,12 @@ export function ColumnProgress(props: Props) {
           ? <>✓{moves.done.moves} <span data-back={moves.back.moves > moves.done.moves}>↩{moves.back.moves}</span></>
           : moveText}
       </span>}
-    </div>
-  </div>
+    </span>
+  </>
+  const track = { className: 'column-progress', 'data-hold': review?.held || review?.oneLeft }
+  const trigger = props.trigger
+  return trigger
+    ? <button {...trigger} {...track} ref={node => { element.current = node; trigger.ref.current = node }} type="button"
+        style={{ ...style, ...trigger.style }} aria-label={label}>{content}</button>
+    : <div {...track} ref={node => { element.current = node }} style={style} role="img" aria-label={label}>{content}</div>
 }
