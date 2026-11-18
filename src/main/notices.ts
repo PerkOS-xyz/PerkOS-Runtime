@@ -8,12 +8,19 @@ import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { noticeLine, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
+import { latestSendBackReason } from '../shared/review-reasons'
 
 export interface Notice {
   key: string
   title: string
   body: string
   projectId: string
+  reason?: string
+}
+
+function sendBackReason(task: Task): string | undefined {
+  if (!task.reviewNotice?.startsWith('Stopped after 3 reviewer rounds')) return undefined
+  return latestSendBackReason(task)
 }
 
 /** The current work only the person can settle, grouped into one project notice. */
@@ -30,7 +37,8 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const held = input.autoRun === true && hold.held && hold.inReview >= hold.limit && input.tasks.filter(task => task.status === 'Review' && task.dispatchState !== 'awaiting_merge').every(task => ids.has(task.id))
   if (count === 0) return { notice: undefined, count, held: false }
   const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
-  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? reviewHoldLine(hold) : 'Open the project to review the waiting work.' } }
+  const reason = count === 1 && waiting.length === 1 ? sendBackReason(waiting[0]!) : undefined
+  return { count, held, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: held ? reviewHoldLine(hold) : 'Open the project to review the waiting work.', ...(reason === undefined ? {} : { reason }) } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */
@@ -80,7 +88,8 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
       const exit = reviewExit(notice)
       const automaticKey = `merge:${task.id}:${notice}`
       if ((exit.kind === 'person' || (exit.kind !== 'none' && !sparky)) && (hub || task.ownerNode === self) && told.first(automaticKey, seeding)) {
-        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240) })
+        const reason = sendBackReason(task)
+        notices.push({ key: automaticKey, projectId, title: `${taskLabel(task)} needs you`, body: noticeLine(notice, sparky, task.repair).slice(0, 240), ...(reason === undefined ? {} : { reason }) })
       }
       continue
     }
