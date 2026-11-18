@@ -1,3 +1,4 @@
+import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
@@ -115,6 +116,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
   await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
   watchMilestones(ctx, options.dataDir)
+  watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.health.ready

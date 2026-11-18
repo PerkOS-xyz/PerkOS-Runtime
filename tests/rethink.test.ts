@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import { roundLimitRethinking } from '../src/shared/review-rounds'
 import { waitingFor } from '../src/shared/tasks'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -243,4 +244,142 @@ it('asks the person when only they can unblock it', async () => {
   expect(await ctx.coordinator.rethink(task.id, 'It needs a key.')).toBe(true)
   expect(ctx.coordinator.messages(project.id).find(message => message.ok !== true)?.text).toBe('Which API key should the agent use?')
   expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Sparky asked you about it.')
+})
+
+
+function atLimit(ctx: Context, task: ReturnType<typeof board>['task'], rounds = 3) {
+  const sender = ctx.bots.list().find(agent => agent.name === 'Reviewer')!
+  const { id: nodeId, name: nodeName } = ctx.nodes.self()
+  ctx.projects.record(task.id, {
+    status: 'Review', result: 'Author result', reviewRounds: rounds, reviewNotice: roundLimitRethinking(rounds),
+    uncountedReviews: ['uncounted'],
+    proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: ['src/own.ts'], untouchedFailedFiles: ['src/old.ts'] }],
+  })
+  for (const [i, id] of ['uncounted', 'first', 'second', 'third'].entries()) {
+    ctx.projects.createReview({
+      id, projectId: task.projectId, taskId: task.id, round: Math.max(1, i), agentId: sender.id, agentName: sender.name,
+      nodeId, nodeName, state: 'queued', note: '',
+      source: '', prompt: '', createdAt: i + 1,
+    })
+    const review = ctx.projects.reviewSummaries(task.projectId).find(each => each.id === id)!
+    ctx.projects.recordReview(review, { state: 'sent back', note: id === 'third' ? 'Fix src/own.ts.' : 'Earlier feedback.', finishedAt: i + 2 })
+  }
+}
+
+it('asks the named reviewer first, then stops after its counted fourth send-back', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const other = ctx.bots.create({ name: 'Other', role: 'Reviewer', runtime: 'ollama', model: '', instructions: '' })
+  const named = ctx.bots.create({ name: 'Named', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const prefer = `${ctx.nodes.self().id}:${named.id}`
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: prefer }))
+  const approve = vi.spyOn(ctx.work, 'approve')
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(ctx.projects.task(task.id)).toMatchObject({ reviewRoundLimit: 4, repair: { prefer, note: 'Sparky asks another reviewer after 3 send-backs' } })
+  expect(consult).toHaveBeenCalledTimes(1)
+  const evidence = JSON.parse(consult.mock.calls[0]![0].split('\n\n')[1]!)
+  expect(evidence).toMatchObject({
+    doneWhen: task.acceptance, builderResult: 'Author result',
+    proof: [{ check: 'Tests', status: 'failed', ownFailedFiles: ['src/own.ts'], untouchedFailedFiles: ['src/old.ts'] }],
+    reviews: [{ counted: false }, { counted: true }, { counted: true }, { counted: true }],
+    reviewers: [{ reviewer: other.name }, { reviewer: named.name }],
+  })
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 4 reviewer rounds/)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)).toMatchObject({ agentId: named.id, round: 4, state: 'sent back' })
+  const messages = ctx.coordinator.messages(project.id)
+  expect(messages.filter(message => message.ok)).toHaveLength(1)
+  expect(messages.filter(message => !message.ok)).toEqual([
+    expect.objectContaining({ detail: expect.stringMatching(/^Sparky asks another reviewer after 3 send-backs/) }),
+  ])
+  expect(consult).toHaveBeenCalledTimes(1)
+  expect(approve).not.toHaveBeenCalled()
+})
+
+it('keeps counted senders behind other reviewers when the named reviewer is unavailable', async () => {
+  const ctx = await machine()
+  const { task } = board(ctx)
+  const other = ctx.bots.create({ name: 'Other', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const named = ctx.bots.create({ name: 'Named', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  const pick = ctx.chats.pick.bind(ctx.chats)
+  vi.spyOn(ctx.chats, 'pick').mockImplementation((agent, ...rest) =>
+    agent.id === named.id ? Promise.resolve({ error: 'Unavailable' }) : pick(agent, ...rest))
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'reviewer', reviewer: `${ctx.nodes.self().id}:${named.id}` }))
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  await expect.poll(() => ctx.projects.task(task.id)?.reviews?.at(-1)?.round).toBe(4)
+  expect(ctx.projects.task(task.id)?.reviews?.at(-1)?.agentId).toBe(other.id)
+  await expect.poll(() => ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 4 reviewer rounds/)
+})
+
+it('sends only the focused note back as Sparky and grants one more round', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const note = 'In src/own.ts, fix the undefined input.'
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'focus', note, report: 'The input handling is the remaining defect.' }))
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(sendBack).toHaveBeenCalledExactlyOnceWith(task.id, note, 'sparky')
+  expect(ctx.projects.task(task.id)).toMatchObject({ reviewRoundLimit: 4, repair: { note: expect.stringContaining('The input handling') } })
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ ok: true })])
+})
+
+it('splits at a configured limit and restarts the rounds', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({
+    action: 'split', note: 'Too large for one review.',
+    tasks: [{ name: 'First', prompt: 'Change the parser.', acceptance: 'Parser tests pass.' },
+      { name: 'Second', prompt: 'Change the caller.', acceptance: 'Caller tests pass.' }],
+  }))
+  atLimit(ctx, task, 5)
+  ctx.projects.record(task.id, { reviewRoundLimit: 5 })
+  await ctx.coordinator.roundLimit(task.id)
+  const current = ctx.projects.task(task.id)!
+  expect(current.name).toBe('First')
+  expect(current.reviewRounds).toBeUndefined()
+  expect(current.reviewRoundLimit).toBeUndefined()
+  expect(current.repair?.note).toContain('Sparky split')
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ ok: true })])
+  expect(sendBack).toHaveBeenCalledOnce()
+})
+
+it.each([
+  ['ask', '{"action":"ask","question":"Which account?"}', 'Which account?'],
+  ['unreadable', 'No JSON here.', 'Stopped after 3 reviewer rounds'],
+  ['unlisted reviewer', '{"action":"reviewer","reviewer":"other:unknown"}', 'Stopped after 3 reviewer rounds'],
+  ['publication request', '{"action":"focus","note":"Open a pull request.","report":"Needs a PR."}', 'Stopped after 3 reviewer rounds'],
+  ['approval', '{"action":"approve"}', 'Stopped after 3 reviewer rounds'],
+])('stops with one open question for %s', async (_case, response, question) => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(response)
+  const approve = vi.spyOn(ctx.work, 'approve')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack')
+  atLimit(ctx, task)
+  await ctx.coordinator.roundLimit(task.id)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ text: question })])
+  expect(ctx.coordinator.messages(project.id)[0]?.ok).toBeUndefined()
+  expect(approve).not.toHaveBeenCalled()
+  expect(sendBack).not.toHaveBeenCalled()
+})
+
+it('stops when the consult times out even if it never returns', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const abort = new AbortController()
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(abort.signal)
+  vi.spyOn(ctx.work, 'consult').mockReturnValue(new Promise(() => {}))
+  atLimit(ctx, task)
+  const deciding = ctx.coordinator.roundLimit(task.id)
+  expect(ctx.coordinator.isRethinking(task.id)).toBe(true)
+  abort.abort()
+  await deciding
+  expect(ctx.coordinator.isRethinking(task.id)).toBe(false)
+  expect(ctx.projects.task(task.id)?.reviewNotice).toMatch(/^Stopped after 3 reviewer rounds/)
+  expect(ctx.coordinator.messages(project.id)).toEqual([expect.objectContaining({ text: 'Stopped after 3 reviewer rounds' })])
+  expect(ctx.coordinator.messages(project.id)[0]?.ok).toBeUndefined()
 })
