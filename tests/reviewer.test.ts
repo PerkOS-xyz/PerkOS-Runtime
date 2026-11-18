@@ -1350,14 +1350,14 @@ it('handles reviewer shipping failure after Work is disposed', async () => {
   expect(record).not.toHaveBeenCalled()
 })
 
-it('reviewed branch without GitHub destination stays in Review', async () => {
+it('ships a reviewed branch without a GitHub destination', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
-  const ship = vi.spyOn(shipping, 'shipTask')
+  const ship = vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir, branch: 'local' })
-  await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review', reviewedBy: 'Reviewer' })
-  expect(ship).not.toHaveBeenCalled()
+  await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Done')
+  expect(ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ship).toHaveBeenCalledOnce()
 })
 
 it('merge gates do not block reconciliation and reviewer approval preserves the person decision', async () => {
@@ -1411,12 +1411,12 @@ it('records the owner captured tree in the review request', async () => {
   ctx.projects.record(t.id, { reviewTree: 'later-tree' })
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ tree: 'review-tree', deadlineMs: 120_000 })
 })
-it('reviewer shipping without an origin keeps the branch in Review', async () => {
+it('reviewer shipping without an origin finishes the task on its branch', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   ctx.projects.record(t.id, { status: 'Review', reviewedBy: 'Reviewer', worktree: machines.at(-1)!.dir })
   vi.spyOn(shipping, 'shipTask').mockResolvedValue({ kind: 'branch', branch: 'local', head: 'head' })
   await ctx.work.approve(t.id, true)
-  expect(ctx.projects.task(t.id)?.status).toBe('Review')
+  expect(ctx.projects.task(t.id)?.status).toBe('Done')
 })
 
 it('waits for a person on a long review diff', async () => {

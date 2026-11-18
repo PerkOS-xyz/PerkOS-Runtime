@@ -21,7 +21,7 @@ import { runAssignments, sameAssignments, type RunAssignment } from '../../share
  * pull request is merged. Sparky's plan is only a proposal; the window adds
  * the tasks the person accepts.
  */
-import { changedLineCount, diffBudget, diffCharacters, diffSize, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF } from '../../shared/review'
+import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF } from '../../shared/review'
 import { ActivityThrottle, THINKING } from '../../shared/activity'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
@@ -36,13 +36,13 @@ import { resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { supportsReview } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
+import { baseBranch, CommitSecretError, gitChangesNothing, gitDefaultComparisonBase, gitTaskComparisonPoints, git, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitCommitTaskEdit, gitRecordTaskWork, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, type MergeBaseResult, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { ASKS_TO_DECIDE, commitSecretDetails, commitSecretNotice, decideNotice, isReviewDecision, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_RUNNING, MERGE_RUNNING_MS, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { projectScope, TASK } from './board'
 import { CATCH_UP_NOTICE, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, type MergeAttempt, type MergeOptions, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
-import { githubPullRequests, type PullRequests, shipTask } from './ship'
+import { closeEmptyPullRequest, githubPullRequests, type PullRequests, shipTask } from './ship'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from './knowledge'
 import type {} from './brakes'
@@ -1095,12 +1095,15 @@ export class Work extends Service {
     } catch { /* Description falls back when unavailable. */ }
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000)).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
-    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window))
+    const current = reviewer ? () => this.currentReviewerApproval(task) : undefined
+    const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window), current)
     if (this.gone()) throw new Error('Work stopped.')
+    if (current && !current()) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
       const comparison = await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree)
       if (this.gone()) throw new Error('Work stopped.')
+      if (current && !current()) return this.ctx.projects.task(taskId)!
       this.ctx.get('coordinator')?.proposeRule(task)
       return this.ctx.projects.record(taskId, {
         ...comparison,
@@ -1109,7 +1112,8 @@ export class Work extends Service {
         proof: [...checks, { status: 'passed', label: `Pull request #${shipped.pr.number}`, note: shipped.pr.url, at: Date.now() }],
       }, by)
     }
-    if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
+    if (reviewer && shipped.kind === 'nothing') return this.finishEmptyApproval(task, by)
+    if (reviewer) this.journalEmptyApproval(task, 'The repository has no GitHub origin.', by)
     const local = { ...task, mergeApproval: approval, pr: undefined }
     this.ctx.get('coordinator')?.proposeRule(task)
     this.ctx.projects.recordApproval(task, by)
@@ -1120,10 +1124,65 @@ export class Work extends Service {
       log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'merged', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
       log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
-    return this.done(this.ctx.projects.record(taskId, {
+    const done = this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
+      ...(reviewer ? { reviewNotice: null } : {}),
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
     }, by))
+    if (reviewer) this.ctx.get('projectChat')?.report(done)
+    return done
+  }
+
+  private currentReviewerApproval(task: Task): boolean {
+    const current = this.ctx.projects.task(task.id)
+    return !this.gone() && !this.braked() && task.reviewedBy !== undefined && task.approvalBy !== 'person'
+      && current?.status === 'Review' && this.ctx.projects.owns(current)
+      && current.reviewedAt === task.reviewedAt && current.reviewedBy === task.reviewedBy
+      && current.reviewNotice === task.reviewNotice && current.reviewAttempt === task.reviewAttempt
+      && current.approvalBy === task.approvalBy && current.approvedHead === task.approvedHead
+      && current.pr === task.pr && current.branch === task.branch
+      && current.pushRepo === task.pushRepo && reviewSource(current) === reviewSource(task) && !editedSinceReview(current)
+  }
+
+  private journalEmptyApproval(task: Task, reason: string, by?: Initiator): void {
+    this.ctx.get('log')?.write('info', 'task.closed_empty', { ...mergeJournal(task), by, data: { reason } })
+  }
+
+  private finishEmptyApproval(task: Task, by: Initiator | undefined = REVIEWER): Task {
+    const reason = 'Nothing to merge: the branch has no change over main.'
+    if (task.dispatchState !== 'awaiting_merge') this.ctx.projects.recordApproval(task, by)
+    this.journalEmptyApproval(task, reason, by)
+    const done = this.done(this.ctx.projects.record(task.id, {
+      status: 'Done', feedback: null, error: null, reviewNotice: null, dispatchState: null, pr: null,
+      proof: [...(task.proof ?? []), { status: 'passed', label: 'Nothing to merge', note: reason, at: Date.now() }],
+    }, by))
+    this.ctx.get('projectChat')?.report(done)
+    return done
+  }
+
+  /** Recheck an older reviewer approval without committing, pushing or opening a PR. */
+  async repairEmptyApproval(task: Task): Promise<boolean> {
+    if (!task.reviewedBy || task.approvalBy === 'person' || !task.worktree || task.reviewAttempt
+      || this.shipping.has(task.id) || this.merging.has(task.id) || this.editingTask(task.id)) return false
+    return this.checkEmptyApproval(task)
+  }
+
+  private async checkEmptyApproval(task: Task, requiredPR = false): Promise<boolean> {
+    const folder = task.worktree
+    const current = () => this.currentReviewerApproval(task) && !this.shipping.has(task.id)
+    if (!folder || !current() || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return false
+    const status = await gitStatus(folder)
+    const repo = task.pushRepo ?? status.github
+    if (!status.repo || !status.base || (task.branch && task.branch !== status.branch) || status.base === status.branch
+      || status.files.some(file => file.status !== 'untracked' || !/^(?:\.perkos|proof)\//.test(file.path))
+      || (status.github && status.github.toLowerCase() !== repo?.toLowerCase())) return false
+    const head = await git(folder, ['rev-parse', 'HEAD'])
+    if (head.code !== 0 || !await gitChangesNothing(folder, status.base, head.stdout.trim())) return false
+    const pr = repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
+    if (requiredPR && (!pr || pr.url !== task.pr || pr.headRefOid !== task.approvedHead)) return false
+    if (!await closeEmptyPullRequest(folder, status.base, head.stdout.trim(), repo, pr, this.pullRequests, current)) return false
+    this.finishEmptyApproval(task)
+    return true
   }
 
   /** Approved work becomes what the project knows. */
@@ -1320,6 +1379,7 @@ export class Work extends Service {
 
   /** The reviewer's merge of a task this computer owns; the notice it ends with is recorded on the task. */
   private async reviewerMerge(project: Project, shipped: Task, record: TaskReview, history = this.reviewerMergeHistory(shipped, record), idle = false): Promise<string | undefined> {
+    if (await this.checkEmptyApproval(shipped, true)) return undefined
     const taskId = shipped.id
     const { fields } = history
     const source = reviewSource(shipped)
@@ -1365,7 +1425,7 @@ export class Work extends Service {
         if (await this.reviewerMerge(project, shipped, record, history, idle) === CATCH_UP_NOTICE) catchUp = history
       }
     } catch (error) {
-      if (this.gone()) return
+      if (this.gone() || this.ctx.projects.task(task.id)?.status !== 'Review') return
       // A merge parked in the check line may end after this computer stopped: nothing is left to record then.
       try {
         this.ctx.get('log')?.write('warn', 'merge.blocked', { ...taskJournal(task), reviewId: record.id, data: error })
@@ -1404,7 +1464,7 @@ export class Work extends Service {
     if (task === undefined || project === undefined || this.gone() || this.braked() || this.ctx.nodes.updater?.applying || this.ctx.nodes.updater?.draining) return false
     if (project.review !== 'reviewer' || !this.ctx.projects.owns(task) || task.status !== 'Review' || task.reviewedBy === undefined || task.reviewedAt === undefined
       || !(task.approvalBy === 'reviewer' || (task.approvalBy === undefined && task.dispatchState === undefined))
-      || task.worktree === undefined || task.pushRepo === undefined || task.reviewAttempt !== undefined
+      || task.worktree === undefined || task.reviewAttempt !== undefined
       || this.merging.has(taskId) || this.mergeBusy.has(taskId) || this.shipping.has(taskId)) return false
     const record = this.ctx.projects.reviewSummaries(project.id).filter(each => each.taskId === taskId && each.state === 'approved' && each.finishedAt !== undefined && each.finishedAt === task.reviewedAt).at(-1)
     if (record === undefined) return false
@@ -1973,7 +2033,7 @@ export class Work extends Service {
           // A look is a report for after the merge, not a question: the person is not asked and the merge goes on.
           if (look !== undefined) this.ctx.get('log')?.write('info', 'review.look_approved', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: look.note, data: { reviewId: record.id, look: look.note } })
           // Consume the attempt before any asynchronous work: only its owner ships it once.
-          if (!task.worktree || !task.pushRepo || this.merging.has(task.id)) continue
+          if (!task.worktree || this.merging.has(task.id)) continue
           void this.shipAndMerge(project, task, record).catch(this.caught('work.review', 'work.ts reviewer ship and merge', undefined, { taskId: task.id }))
         } else if (record.finishedAt !== undefined && (
           (record.state === 'failed' && record.note === GIT_ONLY_REVIEW) ||

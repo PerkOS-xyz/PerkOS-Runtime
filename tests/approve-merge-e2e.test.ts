@@ -8,7 +8,7 @@ import { createApi } from '../src/main/api'
 import { watchMilestones } from '../src/main/milestones'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { hostGithub } from '../src/main/core/git'
+import { gitClosePullRequest, hostGithub } from '../src/main/core/git'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -267,4 +267,88 @@ console.log(JSON.stringify(value));
   expect(requests.every(args => args[0] === 'api')).toBe(true)
   expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
   expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
+}, 60_000)
+
+it.each(['empty', 'in main', 'real change', 'local branch'] as const)('Ships a reviewer approval with %s', async scenario => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-empty-approval-'))
+  vi.stubEnv('TMPDIR', dir)
+  const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), worktree = join(dir, 'task')
+  const local = scenario === 'local branch'
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin)
+  git(dir, 'clone', '-q', origin, repo)
+  git(repo, 'config', 'user.name', 'Test')
+  git(repo, 'config', 'user.email', 'test@example.com')
+  git(repo, 'commit', '-qm', 'Initial', '--allow-empty')
+  git(repo, 'push', '-qu', 'origin', 'main')
+  if (local) git(repo, 'remote', 'remove', 'origin')
+  git(repo, 'worktree', 'add', '-qb', 'task', worktree)
+  if (scenario !== 'empty') {
+    writeFileSync(join(worktree, 'feature.txt'), 'Feature\n')
+    git(worktree, 'add', '.')
+    git(worktree, 'commit', '-qm', 'Task change')
+  }
+  const head = git(worktree, 'rev-parse', 'HEAD')
+  const pr = { number: 1, url: 'https://github.com/a/b/pull/1', state: 'OPEN', title: 'Add feature', headRefOid: head }
+  if (scenario === 'in main') {
+    git(worktree, 'push', '-q', 'origin', 'task')
+    // Push from a separate clone so the task's origin/main starts out stale.
+    const upstream = join(dir, 'upstream')
+    git(dir, 'clone', '-q', origin, upstream)
+    writeFileSync(join(upstream, 'feature.txt'), 'Feature\n')
+    writeFileSync(join(upstream, 'other.txt'), 'Unrelated change\n')
+    git(upstream, 'add', '.')
+    git(upstream, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Feature landed elsewhere')
+    git(upstream, 'push', '-q', 'origin', 'main')
+    expect(git(upstream, 'rev-parse', 'HEAD')).not.toBe(head)
+  }
+  if (!local) scratchPush(dir, origin)
+  const closedWith = join(dir, 'closed-with.json')
+  writeFileSync(join(dir, 'gh'), `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] !== 'pr') process.exit(1);
+if (args[1] === 'view') console.log(${JSON.stringify(JSON.stringify({ ...pr, baseRefName: 'main' }))});
+else if (args[1] === 'close') writeFileSync(${JSON.stringify(closedWith)}, JSON.stringify(args));
+else process.exit(1);
+`)
+  chmodSync(join(dir, 'gh'), 0o755)
+  vi.stubEnv('PATH', `${dir}:${process.env.PATH}`)
+  const open = vi.fn(async () => pr)
+  const find = async () => scenario === 'in main' ? pr : undefined
+  ctx = new Context()
+  await ctx.plugin(Log, { dataDir: dir })
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await ctx.plugin(Chats, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  await ctx.plugin(ProjectChat)
+  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { open, find, view: find, close: gitClosePullRequest } })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shipping test' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature' })
+  ctx.projects.record(task.id, { status: 'Review', reviewedBy: 'Reviewer', reviewedAt: Date.now(), worktree, branch: 'task',
+    ...(local ? {} : { pushRepo: 'a/b' }), ...(scenario === 'in main' ? { pr: pr.url } : {}) })
+
+  const result = await ctx.work.approve(task.id, true)
+  const closed = (await ctx.log.query({ eventPrefix: 'task.closed_empty', taskId: task.id })).entries
+  if (scenario === 'real change') {
+    expect(result).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url, approvedHead: head })
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(head)
+    expect(closed).toEqual([])
+  } else {
+    expect(result.status).toBe('Done')
+    expect(result.pr).toBeUndefined()
+    expect(open).not.toHaveBeenCalled()
+    const reason = local ? 'The repository has no GitHub origin.' : 'Nothing to merge: the branch has no change over main.'
+    expect(result.proof).toContainEqual(expect.objectContaining(local
+      ? { label: 'Committed', status: 'passed', note: expect.stringContaining('On the branch task.') }
+      : { label: 'Nothing to merge', status: 'passed', note: reason }))
+    expect(closed).toEqual([expect.objectContaining({ data: { reason } })])
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${task.code} is done:`))).toHaveLength(1)
+  }
+  if (scenario === 'in main') {
+    expect(JSON.parse(readFileSync(closedWith, 'utf8'))).toEqual(['pr', 'close', '1', '--repo', 'a/b', '--comment', 'Nothing left to merge: main already has this change.'])
+  } else expect(existsSync(closedWith)).toBe(false)
 }, 60_000)

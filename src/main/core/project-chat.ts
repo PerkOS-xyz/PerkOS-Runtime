@@ -248,7 +248,8 @@ export class ProjectChat extends Service {
   report(task: Task): void {
     const { taskId, code, name, summary, pr, at } = taskReport(task)
     const label = code || name
-    const line = pr === undefined ? `${label} is done: ${summary}` : `${label} merged: ${summary} ${pr}`
+    const empty = task.proof?.findLast(item => item.label === 'Nothing to merge' && item.status === 'passed')?.note
+    const line = pr === undefined ? `${label} is done: ${empty ?? summary}` : `${label} merged: ${summary} ${pr}`
     const look = pr === undefined ? undefined : task.lookAfterMerge?.note.trim()
     const shots = look ? screenshotsOf(task.proof).length : 0
     const followUp = look ? ` Look at: ${look}${/[.!?…]$/.test(look) ? '' : '.'} Screenshots: ${shots}.` : ''

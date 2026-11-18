@@ -82,6 +82,44 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it.each(['empty', 'changed', 'dirty', 'unapproved'] as const)('rechecks a reviewer shipping notice on the next repair pass: %s', async scenario => {
+  const ctx = await machine()
+  const { task } = board(ctx)
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const folder = join(machines.at(-1)!.dir, 'worktree')
+  mkdirSync(folder)
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  sh('init', '-q', '-b', 'main')
+  sh('config', 'user.name', 'Test')
+  sh('config', 'user.email', 'test@example.com')
+  sh('commit', '-qm', 'Base', '--allow-empty')
+  sh('checkout', '-qb', 'task')
+  if (scenario === 'changed' || scenario === 'dirty') writeFileSync(join(folder, 'change.txt'), 'Change\n')
+  if (scenario === 'changed') {
+    sh('add', '.')
+    sh('commit', '-qm', 'Change')
+  }
+  const reviewNotice = 'Waiting for you: no GitHub destination'
+  ctx.projects.record(task.id, { status: 'Review', worktree: folder, branch: 'task', reviewNotice,
+    ...(scenario === 'unapproved' ? {} : { reviewedBy: 'Reviewer', reviewedAt: Date.now() }) })
+
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  const current = ctx.projects.task(task.id)
+  const { entries } = await ctx.log.query({ eventPrefix: 'task.closed_empty', taskId: task.id })
+  if (scenario === 'empty') {
+    const note = 'Nothing to merge: the branch has no change over main.'
+    expect(current?.status).toBe('Done')
+    expect(current?.reviewNotice).toBeUndefined()
+    expect(current?.proof).toContainEqual(expect.objectContaining({ status: 'passed', note }))
+    expect(entries).toEqual([expect.objectContaining({ data: { reason: note } })])
+  } else {
+    expect(current).toMatchObject({ status: 'Review', reviewNotice })
+    expect(entries).toEqual([])
+  }
+})
+
 it.each([false, true])('asks immediately about the line limit, replacing an older question: %s', async older => {
   const ctx = await machine(); const { project, task } = board(ctx)
   vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)

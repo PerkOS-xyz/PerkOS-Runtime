@@ -145,7 +145,16 @@ export class Repair extends Service {
         if (task.status === 'Review') {
           if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
             if (project.selfRepair !== false) await this.repairMergeCard(project, task, now)
-          } else await this.stuckReview(project, task, noticeAt, budget, now)
+          } else {
+            if (task.reviewNotice === 'Waiting for you: no GitHub destination') {
+              try {
+                if (await this.ctx.work.repairEmptyApproval(task)) continue
+              } catch (error) {
+                this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: error })
+              }
+            }
+            await this.stuckReview(project, task, noticeAt, budget, now)
+          }
         }
         if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }

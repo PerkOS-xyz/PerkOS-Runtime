@@ -725,6 +725,26 @@ export async function gitMergeBase(folder: string, keepConflicts = false): Promi
   return { kind: 'conflicts', files }
 }
 
+/** Compare a clean merge with the current base tree without changing the index or working copy. */
+export async function gitChangesNothing(folder: string, base: string, head = 'HEAD'): Promise<boolean> {
+  if ((await git(folder, ['check-ref-format', `refs/heads/${base}`])).code !== 0) return false
+  const origin = await git(folder, ['config', '--get', 'remote.origin.url'])
+  let ref = `refs/heads/${base}`
+  if (origin.code === 0) {
+    ref = `refs/remotes/origin/${base}`
+    const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:${ref}`], NETWORK_MS)
+    if (fetched.code !== 0) return false
+  } else if (origin.code !== 1) return false
+  const commit = await git(folder, ['rev-parse', '--verify', ref])
+  if (commit.code !== 0) return false
+  const sha = commit.stdout.trim()
+  const tree = await git(folder, ['rev-parse', '--verify', `${sha}^{tree}`])
+  if (tree.code !== 0) return false
+  const baseTree = tree.stdout.trim()
+  const merged = await git(folder, ['merge-tree', '--write-tree', '--', sha, head])
+  return merged.code === 0 && baseTree !== '' && merged.stdout.trim() === baseTree
+}
+
 /** What finishing a merge left open for the builder did. */
 export type MergeFinish = { kind: 'none' | 'merged' } | { kind: 'markers'; files: string[] }
 
@@ -825,13 +845,27 @@ export async function gitFindPullRequest(_folder: string, destination: { github:
   if (base.code !== 0) throw failure(base, 'GitHub could not read the default branch.')
   const branch = (JSON.parse(base.stdout) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name
   if (!branch) throw new Error('GitHub did not return a default branch.')
-  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
+  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', 'open', '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub could not look up the task pull request.')
   const values = JSON.parse(result.stdout) as Array<{ state: string; headRefName: string; baseRefName: string; isCrossRepository: boolean; headRepository?: { name: string }; headRepositoryOwner?: { login: string } }>
   const found = values.find(pr => pr.state === 'OPEN' && pr.headRefName === destination.branch && pr.baseRefName === branch
     && pr.isCrossRepository === false
     && `${pr.headRepositoryOwner?.login}/${pr.headRepository?.name}`.toLowerCase() === destination.github.toLowerCase())
   return found === undefined ? undefined : readPullRequest(JSON.stringify(found))
+}
+
+/** Close an empty pull request and keep its branch. */
+export async function gitClosePullRequest(repo: string, number: number, head: string, base: string, comment: string): Promise<boolean> {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request destination.')
+  const binary = ghBinary()
+  const target = [String(number), '--repo', repo]
+  const latest = await run(binary, ['pr', 'view', ...target, '--json', 'number,state,headRefOid,baseRefName'], tmpdir(), NETWORK_MS)
+  if (latest.code !== 0) throw failure(latest, 'GitHub could not check the empty pull request.')
+  const pr = JSON.parse(latest.stdout) as { number: number; state: string; headRefOid: string; baseRefName: string }
+  if (pr.state !== 'OPEN' || pr.number !== number || pr.headRefOid !== head || pr.baseRefName !== base) return false
+  const result = await run(binary, ['pr', 'close', ...target, '--comment', comment], tmpdir(), NETWORK_MS)
+  if (result.code !== 0) throw failure(result, 'GitHub could not close the empty pull request.')
+  return true
 }
 
 /**
