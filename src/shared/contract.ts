@@ -7,8 +7,8 @@ import type { StatFacts } from './stats'
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
-/** Identity reported by the runtime, never inferred from a configured alias. */
-export interface RuntimeIdentity { model: string; cliVersion?: string }
+/** The model used or expected for a turn, with the evidence for that name. */
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -890,6 +890,7 @@ export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
