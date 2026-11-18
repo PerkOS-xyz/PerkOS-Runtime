@@ -2,11 +2,13 @@ import { identityLabel } from './model'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Project, Task, TaskReview } from './contract'
 
-/** Conservative chars: reserve half the tokens for instructions, evidence and reply.
- * One char per token also allows for dense code and escaped JSON. */
+/** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
+ * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
+ * (context-budget.ts). One char per token held a 65,536-token reviewer to a quarter of that, so a small task's diff
+ * was too large for every reviewer on the built-in model. */
 export function diffBudget(contextWindow?: number, fallback = 30_000): number {
   return contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.floor(contextWindow / 2) : fallback
+    ? Math.floor(contextWindow) : fallback
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()

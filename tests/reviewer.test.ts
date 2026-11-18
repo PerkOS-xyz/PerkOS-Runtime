@@ -1281,7 +1281,7 @@ it('reviewer shipping without an origin keeps the branch in Review', async () =>
 
 it('waits for a person on a long review diff', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(40_000))
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(80_000))
   answer = () => new Promise(() => {})
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('diff too large for every reviewer')
@@ -1339,8 +1339,26 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: task or project changed during checks')
 })
 
-it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
+it.each([[8192, 8192], [131072, 131072], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
   expect(diffBudget(window)).toBe(expected)
+})
+it('queues a small task for a reviewer on the built-in model instead of calling its diff too large', async () => {
+  // Seen on 2026-11-18: "diff too large for every reviewer" stopped three small tasks whose reviewers ran the
+  // built-in model with a 65,536-token window; the prompt was held to 32,768 characters.
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  ctx.runtimes.get('builtin')!.route = async () => ({ id: 'builtin', label: 'Built-in', baseURL: '', apiKey: '', model: 'm', contextWindow: 65_536, maxTokens: 8192 })
+  const diff = 'diff --git a/src/a.ts b/src/a.ts\n' + '+const value = "a small change";\n'.repeat(1100)
+  expect(JSON.stringify(diff).length).toBeGreaterThan(32_768)
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  answer = () => new Promise(() => {})
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.reviews(t.projectId).length).toBe(1)
+  const review = ctx.projects.reviews(t.projectId)[0]!
+  expect(review.prompt).toContain('The diff was not cut.')
+  expect(ctx.projects.task(t.id)?.reviewNotice).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewDiffCut).toBe(false)
+  // The merge later checks the same diff against the limit recorded with the review.
+  expect(review.diffLimit).toBeGreaterThanOrEqual(diff.length)
 })
 it('preserves the task name even when mandatory evidence exceeds the prompt target', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
@@ -1516,7 +1534,7 @@ it.each(['x'.repeat(11754), '\"\\\n'.repeat(3918)])('preserves an 11754-characte
   if (evidence.result.length < 12000) expect(evidence.proof.every((proof: { note: string }) => proof.note === '')).toBe(true)
   expect(evidence.proof.map((proof: { label: string; status: string }) => [proof.label, proof.status])).toEqual([['Tests', 'passed'], ['Build', 'failed']])
   expect(evidence.proof[0].note.length).toBeLessThan(56000)
-  expect(prompt.length).toBeLessThanOrEqual(32768)
+  expect(prompt.length).toBeLessThanOrEqual(diffBudget(65536))
   expect(prompt).toContain('The diff was not cut.')
 })
 
@@ -1585,10 +1603,10 @@ it.each([false, true])('uses the largest remote window and skips missing windows
     { id: 'medium', name: 'Medium', role: 'reviewer', runtime: 'builtin', contextWindow: 32000 },
     { id: 'large', name: 'Large', role: 'reviewer', runtime: 'builtin', contextWindow: 131072 },
   ] }])
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(oversized ? 100000 : 5000))
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(oversized ? 200000 : 5000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
   if (oversized) {
-    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('100000 characters; largest window 131072 tokens')
+    await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('200000 characters; largest window 131072 tokens')
     expect(ctx.projects.reviews(t.projectId)).toHaveLength(0)
     return
   }
@@ -1602,10 +1620,10 @@ it('when the diff is too large for one reviewer, tries the other reviewer next',
   const { task: t } = task(ctx)
   reviewer(ctx, 'SmallContext', 'builtin')
   reviewer(ctx, 'LargeContext', 'ollama')
-  // builtin has a small context window: budget = 4096 chars (8192 / 2)
+  // builtin has a small context window: budget = 8192 chars (two per token for half of 8192 tokens)
   ctx.runtimes.get('builtin')!.route = async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 8192, maxTokens: 1000 })
   // The larger reviewer's window fits the diff.
-  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(5_000))
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('x'.repeat(10_000))
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('LargeContext')
   expect(asked).toHaveLength(1)
