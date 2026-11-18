@@ -1,4 +1,4 @@
-import type { ReviewDecision, TaskRepair } from './contract'
+import type { ReviewDecision, Task, TaskRepair } from './contract'
 
 /** The decisions only a person makes, as a reviewer names them on its DECISION line and as the person reads them. */
 export const REVIEW_DECISIONS: Readonly<Record<ReviewDecision, string>> = {
@@ -65,6 +65,36 @@ export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>)
   return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK
 }
 
+/** The most times one approval is merged again by itself. */
+export const MERGE_AGAIN_TRIES = 4
+const MERGE_AGAIN_MS = 2 * 60_000
+const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
+/** A merge notice older than this, with no merge under way on this computer, was cut short by a restart. */
+export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
+export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
+export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
+const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
+
+/**
+ * How long an approved task's merge waits before its owner merges it again by itself, or undefined when it does not.
+ * No notice stands for an approval that was never shipped; the caller checks that nothing was shipped or is under way,
+ * and that a merge notice is older than MERGE_RUNNING_MS before it counts as cut short.
+ * @param tries - the merges again already made for this approval.
+ */
+export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
+  if (tries >= MERGE_AGAIN_TRIES) return undefined
+  if (notice === undefined || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
+  return MERGE_RUNNING.test(notice) ? 0 : undefined
+}
+
+/** @returns the merges again made so far when the owner merges this task again by itself, or undefined for any other task. */
+export function mergeAgainTries(task: Pick<Task, 'approvalBy' | 'dispatchState' | 'mergeAgain' | 'reviewNotice'>): number | undefined {
+  if (task.approvalBy !== 'reviewer' || task.dispatchState !== 'awaiting_merge') return undefined
+  const tries = task.mergeAgain?.tries ?? 0
+  return mergeAgainAfter(task.reviewNotice, tries) === undefined ? undefined : tries
+}
+
 export const REVIEW_EXIT_WAIT_MS = 15 * 60_000
 
 const REBASE = mergeMainNote()
@@ -101,6 +131,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
   { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
+  { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },
   // Sparky is already on it: rethinking the task, or waiting for the person's answer.
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
@@ -192,6 +223,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the checks need the person': 'Add checks to the project, or allow its setup, in Project settings.',
   'the latest main could not be brought in': 'Bring the latest main into it yourself, or send it back with your note.',
   'main conflicted with it again after 3 resolutions': 'Split the change, or hold other merges in these files until it merges.',
+  'tests it did not change keep failing': 'Run those tests on main. If they pass there, send it back with what you saw.',
   'the merge needs the person': 'Open the pull request and merge it yourself.',
   'GitHub refused the request': 'Check the GitHub sign-in on that computer, then review it again.',
 }
@@ -207,7 +239,8 @@ function sentenceCase(text: string): string {
  * @param notice - the task's review notice.
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
-export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>): string {
+export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number): string {
+  if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) return 'The merge runs again by itself.'
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
