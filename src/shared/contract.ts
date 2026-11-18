@@ -638,6 +638,8 @@ export interface CoordinationMessage {
 
 /** The agents of one computer as it announces them to the others, and how busy it is. */
 export interface RosterNode {
+  /** Forced update drain; relayed so indirect peers do not assign new reviews. */
+  updateDraining?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
