@@ -5,3 +5,5 @@ Run `node scripts/measure-node-load.cjs` on a quiet Mac, with builds and tests s
 Add `--electron` in a desktop session to include the real `app.getAppMetrics()` callback, without opening a window. The Node mode measures the sampler without this callback. Both modes use zero active work, as appropriate for an idle application. The report records the host's observed CPU load, the number of metrics and sysctl calls, and sysctl failures (which exercise the real fallback path).
 
 Results and raw timing logs go to `.perkos/proof/node-load-cost/`, outside the change. A desktop measurement is needed to cover successful macOS memory reads and Electron metrics when the agent sandbox blocks those facilities. This is an explicit benchmark rather than a wall-clock assertion in the test suite, where concurrent tests would distort the measurement.
+
+`passed` requires Electron metrics, successful memory reads, and an observed host CPU below 10% busy as well as a sampler cost below 1%. Node-only or busy-host runs are incomplete and exit unsuccessfully even if `samplerBelowOnePercent` is true; they do not establish an upper bound for the complete sampler.

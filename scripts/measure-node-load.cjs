@@ -16,7 +16,7 @@ if (!process.argv.includes('--worker')) {
     const executable = process.argv.includes('--electron') ? require('electron') : process.execPath
     const result = spawnSync('/usr/bin/time', ['-p', executable, __filename, '--worker', mode], { env, encoding: 'utf8', timeout: 60_000 })
     fs.writeFileSync(path.join(proof, `${mode}.log`), result.stdout + result.stderr)
-    if (result.status !== 0) throw new Error(`${mode} failed: ${result.error || result.stderr}`)
+    if (result.status !== 0) throw new Error(`${mode} failed (signal ${result.signal || 'none'}): ${result.error || result.stderr}`)
     const timings = Object.fromEntries([...result.stderr.matchAll(/^(real|user|sys)\s+(\d+(?:\.\d+)?)/gm)].map(match => [match[1], Number(match[2])]))
     if (!timings.real || timings.user === undefined || timings.sys === undefined) throw new Error('Missing time output')
     const details = JSON.parse(result.stdout.trim().split('\n').find(line => line.startsWith('{')))
@@ -24,13 +24,17 @@ if (!process.argv.includes('--worker')) {
     // active run alone is a conservative upper bound, independent of baseline.
     runs.push({ ...details, ...timings, cpuPercent: 100 * (timings.user + timings.sys) / 32 })
   }
+  const complete = process.argv.includes('--electron') && runs[1].sysctlFailures === 0
+    && runs[1].hostCpuBusyPercent !== null && runs[1].hostCpuBusyPercent < 10
   const report = {
     measuredAt: new Date().toISOString(), platform: process.platform, arch: process.arch,
     cores: require('node:os').cpus().length,
     method: '32s each, real os calls and cached sysctl; time user+sys includes startup and waited-for children. Percent of one core.',
     appMetrics: process.argv.includes('--electron'),
     runs, addedCpuPercent: Math.max(0, runs[1].cpuPercent - runs[0].cpuPercent),
-    passed: runs[1].cpuPercent < 1,
+    complete,
+    samplerBelowOnePercent: runs[1].cpuPercent < 1,
+    passed: complete && runs[1].cpuPercent < 1,
   }
   fs.writeFileSync(path.join(proof, 'result.json'), JSON.stringify(report, null, 2) + '\n')
   console.log(JSON.stringify(report, null, 2))

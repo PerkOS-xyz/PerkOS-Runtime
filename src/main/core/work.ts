@@ -458,7 +458,9 @@ export class Work extends Service {
 
   load(): NodeWorkLoad {
     let agents = 0
-    let reviews = this.reviewing.size
+    // reviewing tracks dispatch/preparation by task ID, not executing reviews.
+    // A local review may already be in runs while its dispatch is finishing.
+    let reviews = 0
     let queued = 0
     for (const run of this.runs.values()) {
       if (run.state.state === 'queued') {
