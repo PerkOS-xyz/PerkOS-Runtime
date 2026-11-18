@@ -1,5 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useState } from 'react'
-import { ArrowRight, BookOpen, CircleCheck, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban, UserPlus } from 'lucide-react'
+import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, SquareKanban, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import type { DeskCard } from '../../../shared/desks'
 import type { LivePhase } from '../../../shared/live-talk'
@@ -10,6 +10,7 @@ import { ModelSwitch } from '../chat/ModelSwitch'
 import { useOnDevice } from '../remote/device'
 import { categoryHue, KnowledgeView } from '../knowledge/KnowledgeView'
 import { KnowledgeGraph } from './KnowledgeGraph'
+import { RecapCard } from './RecapCard'
 
 /** Short relative time: "now", "5 min", "3 h", "2 d". */
 function ago(at: number): string {
@@ -36,7 +37,7 @@ const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avat
  * computer: businesses, agents, projects, tasks, the work the team finished
  * and the conversations the system keeps.
  */
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, lacksModel, history, live, notice, onModel, onOpenChat, onOpenProject, onOpenProjectKnowledge, onOpenNodes, onOpenProjectSettings, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -63,6 +64,10 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   onOpenProject: (projectId: string, orgId: string) => void
   /** Open a project on its knowledge instead of its board. */
   onOpenProjectKnowledge: (projectId: string, orgId: string) => void
+  /** Open the Nodes view, from a computer's part of the recap's bar. */
+  onOpenNodes?: (nodeId: string) => void
+  /** Open a project's settings at its Review limit. */
+  onOpenProjectSettings?: (projectId: string, orgId: string) => void
   onPickNode: (node: GraphNode) => void
   /** Switch what Sparky thinks with. Left out where it cannot be changed. */
   onModel?: (runtime: string, model: string) => void
@@ -110,7 +115,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const businessOf = (orgId: string | undefined): string | undefined => (orgs.length < 2 || orgId === undefined ? undefined : orgs.find(org => org.id === orgId)?.name)
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 19 ? 'Good afternoon' : 'Good evening'
-  const review = summary?.review.slice(0, PICK) ?? []
+  const review = summary?.review ?? []
   const projects = summary?.projects.slice(0, PICK) ?? []
   const chats = summary?.chats.filter(item => item.botId !== sparky?.id).slice(0, PICK) ?? []
   const anything = review.length > 0 || projects.length > 0 || chats.length > 0
@@ -124,24 +129,8 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
         {sparky !== undefined && <AgentOrb name={sparky.name} role={sparky.role} {...faceOf(sparky)} size={26} />}
         <p>{summary === undefined ? 'Looking at your work…' : anything ? 'Here is where we left off. Pick something up, start a new project, or just ask me anything.' : 'Nothing to pick up yet. Start a project, or just ask me anything.'}</p>
       </div>
-      {review.length > 0 && (
-        <div className="home-pick-group">
-          <h3><CircleCheck aria-hidden="true" />Waiting for your review</h3>
-          {review.map(item => {
-            const agent = bots.find(bot => bot.id === item.agentId)
-            return (
-              <button key={item.taskId ?? item.questionId} type="button" className="resume-item" onClick={() => onOpenProject(item.projectId, item.orgId)}>
-                {agent !== undefined ? <AgentOrb name={agent.name} role={agent.role} {...faceOf(agent)} size={28} /> : <span className="resume-dot" />}
-                <span className="resume-text">
-                  <span className="resume-name">{item.name}</span>
-                  <span className="resume-meta">{[item.reason, agent?.name, businessOf(item.orgId), ago(item.since)].filter(Boolean).join(' · ')}</span>
-                </span>
-                <ArrowRight className="resume-go" aria-hidden="true" />
-              </button>
-            )
-          })}
-        </div>
-      )}
+      {/* The recap lists what waits for the person ("Waiting for you"); the old group would show it twice. */}
+      {summary !== undefined && <RecapCard waiting={summary.review} projects={summary.projects} onOpenProject={onOpenProject} {...(onOpenNodes === undefined ? {} : { onOpenNodes })} {...(onOpenProjectSettings === undefined ? {} : { onOpenProjectSettings })} />}
       {projects.length > 0 && (
         <div className="home-pick-group">
           <h3><SquareKanban aria-hidden="true" />Projects</h3>

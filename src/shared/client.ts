@@ -192,6 +192,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       remove: (scopeId, noteId) => call('knowledge.remove', scopeId, noteId),
       open: scopeId => call('knowledge.open', scopeId),
     },
+    recap: {
+      seen: () => call('recap.seen'),
+      markSeen: () => call('recap.markSeen'),
+    },
     folders: {
       info: () => call('folders.info'),
     },

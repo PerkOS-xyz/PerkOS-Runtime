@@ -26,6 +26,7 @@ import type {} from './core/plan'
 import { cleanVector } from './core/oplog'
 import { isSharedScope } from './core/oplog-sync'
 import { projectScope } from './core/board'
+import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
@@ -139,7 +140,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
+  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get', 'recap.seen',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
@@ -759,6 +760,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       await host.openFolder(ctx.knowledge.path(text(scopeId, 'scope')))
     },
     // How this client chooses folders: the native picker on the computer itself, a typed path elsewhere.
+    'recap.seen': () => {
+      const seenAt = ctx.oplog.get('global', RECAP_ENTITY, RECAP_ID, RECAP_FIELD)?.[RECAP_FIELD]
+      return typeof seenAt === 'number' && Number.isFinite(seenAt) ? seenAt : undefined
+    },
+    'recap.markSeen': () => {
+      const seenAt = Date.now()
+      ctx.oplog.write('global', RECAP_ENTITY, RECAP_ID, { [RECAP_FIELD]: seenAt })
+      return seenAt
+    },
     'folders.info': () => ({ picker: host.local, home: homedir(), example: folderExample() }),
     // Knowledge sync: only a linked computer (or this computer's own window) may, never a paired phone.
     'knowledge.sync.hello': () => {

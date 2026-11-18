@@ -15,9 +15,30 @@ export type StatStepName =
   | 'task.created' | 'task.started' | 'task.run_finished' | 'task.approved' | 'task.finished' | 'task.done' | 'task.sent_back' | 'task.pr_merged'
   | 'merge.ready' | 'merge.merging' | 'merge.blocked' | 'merge.merged'
   | 'check.finished' | 'check.waiting' | 'check.started'
+  | 'scheduler.held' | 'scheduler.released'
+
+/** A task that reached Done, from the history of its status in the shared records; only ids, a code and a name. */
+export interface StatDone {
+  taskId: string
+  projectId: string
+  /** When the task first went to Done in the range, in milliseconds. */
+  at: number
+  code?: string
+  name: string
+  ownerNode?: string
+}
+
+/** How long new work waited for room in Review in one project, from the journal's held and released lines. */
+export interface StatHeld {
+  projectId: string
+  ms: number
+  limit: number
+}
 
 /** One journal line, reduced to what the table needs. */
 export interface StatStep {
+  /** The Review limit a scheduler.held line names. */
+  limit?: number
   /** Milliseconds since the epoch. */
   at: number
   step: StatStepName
@@ -71,6 +92,12 @@ export interface StatFacts {
   steps: StatStep[]
   reviews: StatReview[]
   tasks: StatTaskState[]
+  /** Tasks that went to Done in the range and are still Done, from the shared status history; each id once. */
+  done?: StatDone[]
+  /** How long new work waited for room in Review, per project, from this computer's journal. */
+  held?: StatHeld[]
+  /** The first day this computer's journal holds data, as local midnight in milliseconds. */
+  journalFrom?: number
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */

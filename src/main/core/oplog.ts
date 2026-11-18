@@ -264,6 +264,19 @@ export class OpLog {
     return fields === undefined ? undefined : { scope: row.scope, fields }
   }
 
+  /**
+   * Every change ever made to one field of the entities of one kind, as it happened, so a moment in the past can be read.
+   * @returns the changes in clock order: which entity, the value it got, and when.
+   */
+  history(scope: string, entity: string, field: string): Array<{ entityId: string; value: unknown; at: number }> {
+    const rows = this.database.prepare('SELECT entity_id, value, at FROM ops WHERE scope = ? AND entity = ? AND field = ? ORDER BY lamport, node, seq')
+      .all(scope, entity, field) as Array<{ entity_id: string; value: string; at: string }>
+    return rows.flatMap(row => {
+      const at = Date.parse(row.at)
+      return Number.isFinite(at) ? [{ entityId: row.entity_id, value: JSON.parse(row.value) as unknown, at }] : []
+    })
+  }
+
   /** The computer that wrote the creation time of each entity. */
   creators(scope: string, entity: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, o.node FROM state s JOIN ops o ON o.id = s.op
@@ -541,6 +554,11 @@ export class Oplog extends Service {
 
   scopes(): string[] {
     return this.log.scopes()
+  }
+
+  /** See `OpLog.history`. */
+  history(scope: string, entity: string, field: string): Array<{ entityId: string; value: unknown; at: number }> {
+    return this.log.history(scope, entity, field)
   }
 
   vector(scope: string): Vector {

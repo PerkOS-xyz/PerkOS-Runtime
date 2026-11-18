@@ -9,10 +9,13 @@ import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
+import { firstDone, heldTime } from '../../shared/recap'
+import type { StatDone, StatFacts, StatReview, StatStep, StatStepName, StatTaskState } from '../../shared/stats'
+import { projectScope, TASK } from './board'
 import type {} from './bots'
 import type {} from './log'
 import type {} from './nodes'
+import type {} from './oplog'
 import type {} from './projects'
 
 declare module '@deepseek-ai/cordis' {
@@ -24,7 +27,7 @@ declare module '@deepseek-ai/cordis' {
 /** The file names the journal writes (see `Log`). */
 const FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/
 /** The events the table counts; tested on the raw line before it is parsed. */
-const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started))"/
+const EVENT = /"event":"(task\.(?:created|started|run_finished|approved|finished|done|sent_back|pr_merged)|merge\.(?:ready|merging|blocked|merged)|check\.(?:finished|waiting|started)|scheduler\.(?:held|released))"/
 /** A failed review whose reason is running out of time (the rule `Work` uses). */
 const TIMED_OUT = /timed out|before the deadline/i
 
@@ -38,13 +41,16 @@ export function stepOf(line: string): StatStep | undefined {
   try {
     const entry = JSON.parse(line) as Record<string, unknown>
     const at = typeof entry['ts'] === 'string' ? Date.parse(entry['ts']) : NaN
-    const taskId = entry['taskId']
-    if (!Number.isFinite(at) || typeof taskId !== 'string' || taskId === '') return undefined
+    const step = matched[1] as StatStepName
+    // A scheduler line belongs to a project, not to a task.
+    const scheduler = step.startsWith('scheduler.')
+    const taskId = scheduler ? '' : entry['taskId']
+    if (!Number.isFinite(at) || typeof taskId !== 'string' || (taskId === '' && !scheduler)) return undefined
     const data = typeof entry['data'] === 'object' && entry['data'] !== null ? entry['data'] as Record<string, unknown> : {}
     const mergedAt = typeof data['mergedAt'] === 'number' ? data['mergedAt'] : typeof data['mergedAt'] === 'string' ? Date.parse(data['mergedAt']) : NaN
-    const step = matched[1] as StatStepName
     return {
       at, step, taskId,
+      ...(scheduler && typeof data['limit'] === 'number' ? { limit: data['limit'] } : {}),
       // check.* lines carry none; the service fills it from the task.
       projectId: typeof entry['projectId'] === 'string' ? entry['projectId'] : '',
       ...(typeof entry['agentId'] === 'string' && entry['agentId'] !== '' ? { agentId: entry['agentId'] } : {}),
@@ -61,6 +67,8 @@ export class Stats extends Service {
   private readonly kept = new Map<string, Kept>()
   /** The longest time a whole file took to read from its first byte, in milliseconds. */
   private coldMs = 0
+  /** The first day the journal holds, as local midnight. */
+  private journalFrom: number | undefined
 
   constructor(ctx: Context, config: { dataDir: string }) {
     super(ctx, 'stats')
@@ -79,7 +87,8 @@ export class Stats extends Service {
     const readMs = performance.now() - began
 
     const steps: StatStep[] = []
-    for (const kept of this.kept.values()) for (const step of kept.steps) steps.push(step)
+    const scheduler: StatStep[] = []
+    for (const kept of this.kept.values()) for (const step of kept.steps) (step.step.startsWith('scheduler.') ? scheduler : steps).push(step)
 
     // A check line carries no project: take it from the task's other lines, or from the board.
     const projectOf = new Map<string, string>()
@@ -126,12 +135,30 @@ export class Stats extends Service {
       tasks.push({ taskId, status: task.status, ...(task.dispatchState === undefined ? {} : { dispatchState: task.dispatchState }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
     }
 
+    // Tasks that went to Done in the range and are still Done, from the shared status history: it holds what the
+    // journal only writes since task.done existed, and what a computer that is now offline did.
+    const done: StatDone[] = []
+    const oplog = this.ctx.get('oplog')
+    if (oplog !== undefined) {
+      for (const project of projects) {
+        if (projectId !== undefined && project.id !== projectId) continue
+        const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+        const history = oplog.history(projectScope(project.id), TASK, 'status').map(change => ({ taskId: change.entityId, status: String(change.value), at: change.at }))
+        for (const [taskId, at] of firstDone(history, new Map([...board].map(([id, task]) => [id, task.status])), { from, to })) {
+          const task = board.get(taskId)!
+          done.push({ taskId, projectId: project.id, at, name: task.name, ...(task.code === undefined ? {} : { code: task.code }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }) })
+        }
+      }
+    }
+    const held = heldTime(scheduler.filter(step => projectId === undefined || step.projectId === projectId), { from, to }, Date.now())
+
     const self = this.ctx.nodes.self()
     return {
       nodeId: self.id, nodeName: self.name, from, to,
       projects: projects.map(project => ({ id: project.id, name: project.name })),
       agents: this.ctx.bots.list().map(bot => ({ id: bot.id, name: bot.name })),
-      steps: own, reviews, tasks,
+      steps: own, reviews, tasks, done, held,
+      ...(this.journalFrom === undefined ? {} : { journalFrom: this.journalFrom }),
       readMs: Math.round(readMs * 100) / 100, dayMs: Math.round(dayMs * 100) / 100, coldDayMs: Math.round(this.coldMs * 100) / 100,
     }
   }
@@ -144,6 +171,9 @@ export class Stats extends Service {
     let names: string[] = []
     try { names = readdirSync(this.dir).filter(name => FILE.test(name)) } catch { /* No journal yet. */ }
     for (const name of [...this.kept.keys()]) if (!names.includes(name)) this.kept.delete(name)
+    const first = [...names].sort()[0]
+    const day = first === undefined ? undefined : /^(\d{4})-(\d{2})-(\d{2})/.exec(first)
+    this.journalFrom = day === null || day === undefined ? undefined : new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])).getTime()
     let slowest = 0
     for (const name of names) {
       const began = performance.now()

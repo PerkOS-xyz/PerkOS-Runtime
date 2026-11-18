@@ -819,6 +819,7 @@ export function App() {
             onOpenChat={openChat}
             onOpenProject={openProject}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
+            onOpenNodes={() => setView('nodes')}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return
