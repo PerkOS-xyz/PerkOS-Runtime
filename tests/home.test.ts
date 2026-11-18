@@ -59,7 +59,7 @@ describe('home', () => {
       ctx.emit('work/changed', [])
       await ctx.home.summary()
       expect(statuses).toHaveBeenCalledTimes(2)
-      ctx.emit('turn/event', { type: 'turn/start', chatId: 'chat', botId: 'bot', turnId: 'turn' })
+      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
       await ctx.home.summary()
       expect(statuses).toHaveBeenCalledTimes(3)
     } finally {
