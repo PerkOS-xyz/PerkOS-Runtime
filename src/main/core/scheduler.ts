@@ -163,6 +163,19 @@ export class Scheduler extends Service {
     if (await this.ctx.nodes.updater?.beforeWork()) return []
     const self = this.ctx.nodes.self().id
     const started: string[] = []
+    const capacity = this.ctx.work.builderStatus()
+    let free = capacity.limit - capacity.running - capacity.queued
+    const slotAvailable = (task: Task): boolean => {
+      const current = this.ctx.projects.task(task.id)
+      if (current?.ownerNode !== self) return false
+      if (free > 0) return true
+      if (current.waitNotice === undefined) {
+        const occupied = capacity.running + capacity.queued + started.length
+        this.ctx.projects.record(task.id, { waitNotice: `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)` })
+        this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: capacity.queued + started.length } })
+      }
+      return false
+    }
     const reserved = new Map<string, Set<string>>()
     for (const project of this.ctx.projects.list()) {
       if (project.autoRun !== true) continue
@@ -174,8 +187,16 @@ export class Scheduler extends Service {
         else this.holding.delete(project.id)
         this.ctx.get('log')?.write('info', hold.held ? 'scheduler.held' : 'scheduler.released', { projectId: project.id, msg: reviewHoldLine(hold), data: hold })
       }
-      if (hold.held) continue
       const waiting = waitingFor(board)
+      if (free > 0) {
+        for (const task of board) {
+          if (task.ownerNode === self && task.status === 'Backlog' && task.waitNotice !== undefined
+            && (hold.held || task.dispatchState !== undefined || (waiting.get(task.id)?.length ?? 0) > 0)) {
+            this.ctx.projects.record(task.id, { waitNotice: null })
+          }
+        }
+      }
+      if (hold.held) continue
       const ready = board
         .filter(task => task.ownerNode === self && task.status === 'Backlog' && task.dispatchState === undefined && (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
@@ -183,14 +204,17 @@ export class Scheduler extends Service {
       for (const task of ready) {
         try {
           if (this.ctx.nodes.updater?.updating) return started
+          const hasSlot = slotAvailable(task)
           const agentId = task.agentId ?? (await this.ctx.work.pickAgent(task.id)).agentId
           if (this.ctx.nodes.updater?.updating) return started
           // One task at a time per agent: the next one starts when it is free.
-          if (agentId === undefined) continue
-          if (taken.has(agentId) || this.ctx.work.busy(agentId)) {
+          if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
+            if (hasSlot && task.waitNotice !== undefined) this.ctx.projects.record(task.id, { waitNotice: null })
+            if (agentId === undefined) continue
             if (await this.rebalance(task, project, reserved)) {
               const moved = this.ctx.projects.task(task.id)!
-              if (moved.ownerNode === self) {
+              if (moved.ownerNode === self && slotAvailable(moved)) {
+                free -= 1
                 taken.add(moved.agentId!)
                 this.ctx.work.start(task.id, { kind: 'sparky' })
                 started.push(task.id)
@@ -198,6 +222,8 @@ export class Scheduler extends Service {
             }
             continue
           }
+          if (!slotAvailable(task)) continue
+          free -= 1
           taken.add(agentId)
           // The board that runs on its own: nobody pressed Start.
           this.ctx.work.start(task.id, { kind: 'sparky' })
