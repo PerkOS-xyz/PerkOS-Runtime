@@ -1459,11 +1459,13 @@ export interface PerkosApi {
   folders: {
     info(): Promise<FolderInfo>
   }
-  /** A real terminal on this computer, for the person, in the agent's or project's folder (or the home folder). */
+  /** A real terminal on this computer for the person. */
   terminal: {
     open(botId: string, cols: number, rows: number): Promise<string>
     /** In the project's folder, or the home folder while it has none. */
     openProject(projectId: string, cols: number, rows: number): Promise<string>
+    /** In an existing task worktree on the computer that owns it. */
+    openTask(taskId: string, cols: number, rows: number): Promise<string>
     write(terminalId: string, data: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): Promise<void>
     close(terminalId: string): Promise<void>
