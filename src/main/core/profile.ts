@@ -11,6 +11,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Profile } from '../../shared/contract'
+import { type NoticePrefs, noticePrefs } from '../../shared/notice-prefs'
 import { NO_NAME } from '../../shared/sparky-knows'
 import { field } from './json'
 import { readJson, writeJson } from './store'
@@ -18,6 +19,9 @@ import { readJson, writeJson } from './store'
 declare module '@deepseek-ai/cordis' {
   interface Context {
     profile: ProfileService
+  }
+  interface Events {
+    'notices/prefs'(): void
   }
 }
 
@@ -33,6 +37,9 @@ const IN_USE = ['node.json', 'bots.json'] as const
 export class ProfileService extends Service {
   private readonly file: string
   private current: Profile
+  private prefs: NoticePrefs
+  /** Whether the person ever changed the notice kinds; only then are they written. */
+  private prefsSet: boolean
 
   constructor(ctx: Context, config: ProfileConfig) {
     super(ctx, 'profile')
@@ -45,6 +52,8 @@ export class ProfileService extends Service {
     const introduced = typeof asked === 'boolean' ? asked : IN_USE.some(file => existsSync(join(config.dataDir, file)))
     const start = (): string => (typeof config.defaultName === 'function' ? config.defaultName() : config.defaultName).trim()
     this.current = { name: typeof name === 'string' && name.trim() !== '' ? name : start() || NO_NAME, introduced }
+    this.prefsSet = field(stored, 'notices') !== undefined
+    this.prefs = noticePrefs(field(stored, 'notices'))
     if (typeof asked !== 'boolean') writeJson(this.file, { ...(typeof name === 'string' && name.trim() !== '' ? { name } : {}), introduced })
   }
 
@@ -62,7 +71,28 @@ export class ProfileService extends Service {
     if (name !== undefined && name === '') throw new Error('Your name cannot be empty.')
     // Being asked happens once: it never goes back to not asked.
     this.current = { ...this.current, ...(name === undefined ? {} : { name }), ...(patch.introduced === true ? { introduced: true } : {}) }
-    writeJson(this.file, this.current)
+    this.save()
     return this.get()
+  }
+
+  /** @returns which kinds of system notice are on. */
+  noticePrefs(): NoticePrefs {
+    return { ...this.prefs }
+  }
+
+  /**
+   * @param patch - kinds to turn on or off.
+   * @returns the stored prefs.
+   */
+  setNoticePrefs(patch: Partial<NoticePrefs>): NoticePrefs {
+    this.prefs = noticePrefs({ ...this.prefs, ...patch })
+    this.prefsSet = true
+    this.save()
+    this.ctx.emit('notices/prefs')
+    return this.noticePrefs()
+  }
+
+  private save(): void {
+    writeJson(this.file, { ...this.current, ...(this.prefsSet ? { notices: this.prefs } : {}) })
   }
 }

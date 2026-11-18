@@ -1,19 +1,23 @@
 /**
  * Notices from the operating system when an agent waits for the person: an
  * approval asked on a linked computer, or here while the window is not in
- * front; and work ready for review or a question from the lead Sparky, on
- * any computer of a project. A click brings the window forward.
+ * front; and work waiting for the person on any computer of a project. A click brings the window forward,
+ * to the project and the task the notice is about.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { type BrowserWindow, Notification } from 'electron'
+import { app, type BrowserWindow, Notification } from 'electron'
 import type { ApprovalView, CoreEvent } from '../shared/contract'
 import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
 import { closedNotice } from './core/nodes'
+import type {} from './core/profile'
 import type {} from './core/projects'
 import { waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
+
+/** Notices shown and not yet clicked or closed. */
+const kept = new Set<Notification>()
 
 /** One approval is announced once, however often its turn repeats it. */
 const announced = new Set<string>()
@@ -26,17 +30,23 @@ function show(window: BrowserWindow, title: string, approval: ApprovalView): voi
 }
 
 /** Show and log a notice, including an explicit test while Settings is focused. */
-export function showNotice(window: BrowserWindow, title: string, body: string): void {
+export function showNotice(window: BrowserWindow, title: string, body: string, open?: { projectId: string; taskIds: string[] }): void {
   if (!Notification.isSupported()) throw new Error('System notices are not supported on this computer.')
   if (window.isDestroyed()) throw new Error('The app window has closed.')
   const notice = new Notification({ title, body })
+  // The system drops a notice nobody holds, and its click with it: keep it until it is clicked or closed.
+  kept.add(notice)
+  const release = (): void => { kept.delete(notice) }
   notice.on('click', () => {
+    release()
     if (window.isDestroyed()) return
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
+    if (open !== undefined) window.webContents.send('perkos:event', { type: 'work/open', projectId: open.projectId, taskIds: open.taskIds })
   })
-  notice.on('failed', (_event, error) => console.error('[notice] Failed', { title, error }))
+  notice.on('close', release)
+  notice.on('failed', (_event, error) => { release(); console.error('[notice] Failed', { title, error }) })
   notice.show()
   console.info('[notice] Shown', { title, body })
 }
@@ -68,6 +78,9 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const holds = new Set<string>()
   const known = new Set<string>()
   const waiting = new Map<string, ReturnType<typeof waitingNotice>>()
+  // The tasks that waited at the last look, by project: a task is told at once only when it was not waiting for any reason before.
+  const seen = new Map<string, Set<string>>()
+  let lastBadge = -1
   const sent = new Map<string, { text: string | undefined; reason: string | undefined; announce: boolean }>()
   const send = (id: string, text: string | undefined, announce: boolean, reason: string | undefined): void => {
     const previous = sent.get(id)
@@ -77,36 +90,51 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   }
   const remind = (id: string, value: ReturnType<typeof waitingNotice>, startup = false): void => {
     const { notice, count, held } = value
+    // A task that just stopped or conflicted is told at once, not at the next turn of the clock.
+    const before = seen.get(id)
+    const fresh = !startup && before !== undefined && value.items.some(item => (item.kind === 'stopped' || item.kind === 'conflicts') && !before.has(item.id))
+    seen.set(id, new Set(value.taskIds))
     const reminder = workReminder(Date.now(), count, clocks.get(id))
-    const newHold = held && !holds.has(id)
+    const newHold = (held && !holds.has(id)) || fresh
     if (held) holds.add(id)
     else holds.delete(id)
     if (reminder.state === undefined) clocks.delete(id)
     else clocks.set(id, reminder.state)
     send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold, notice?.reason)
     if (notice === undefined || (!reminder.due && !newHold)) return
-    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.reason === undefined ? notice.body : `[${notice.reason}] ${notice.body}`)
+    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.reason === undefined ? notice.body : `[${notice.reason}] ${notice.body}`, { projectId: id, taskIds: value.taskIds })
+  }
+  /** The total waiting on the app's icon. */
+  const badge = (): void => {
+    let total = 0
+    for (const value of waiting.values()) total += value.count
+    if (lastBadge === total) return
+    lastBadge = total
+    app.setBadgeCount(total)
   }
   let pending: ReturnType<typeof setTimeout> | undefined
   const look = (startup = false): void => {
     if (window.isDestroyed()) return
     const projects = ctx.projects.list()
+    const prefs = ctx.profile.noticePrefs()
     for (const id of known) {
       if (projects.some(project => project.id === id)) continue
       clocks.delete(id)
       holds.delete(id)
       known.delete(id)
       waiting.delete(id)
+      seen.delete(id)
       sent.delete(id)
       window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, announce: false })
     }
     for (const project of projects) {
       known.add(project.id)
-      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit, merger: project.merger })
+      const value = waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id), messages: ctx.coordinator.messages(project.id), self: ctx.nodes.self().id, hub: ctx.nodes.list().length > 0, review: project.review, sparky: project.selfRepair !== false, autoRun: project.autoRun, reviewLimit: project.reviewLimit, merger: project.merger, prefs })
       if (value.notice === undefined) waiting.delete(project.id)
       else waiting.set(project.id, value)
       remind(project.id, value, startup)
     }
+    badge()
   }
   const schedule = (): void => {
     if (pending !== undefined) return
@@ -115,6 +143,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const offTasks = ctx.on('tasks/changed', schedule)
   const offQuestions = ctx.on('coordination/changed', schedule)
   const offProjects = ctx.on('projects/changed', schedule)
+  const offPrefs = ctx.on('notices/prefs', schedule)
   const timer = setInterval(() => {
     if (window.isDestroyed()) return
     for (const [id, value] of waiting) remind(id, value)
@@ -129,6 +158,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     offTasks()
     offQuestions()
     offProjects()
+    offPrefs()
   }
 }
 
@@ -142,13 +172,13 @@ export function notifyApprovals(ctx: Context, window: BrowserWindow): () => void
   const asking = (event: CoreEvent): ApprovalView | undefined => (event.type === 'turn/approval' && event.approval.state === 'asking' ? event.approval : undefined)
   const offLocal = ctx.on('turn/event', event => {
     const approval = asking(event)
-    if (approval === undefined || window.isDestroyed() || window.isFocused() || event.type !== 'turn/approval') return
+    if (approval === undefined || window.isDestroyed() || window.isFocused() || event.type !== 'turn/approval' || !ctx.profile.noticePrefs().approvals) return
     const agent = ctx.bots.get(event.botId)?.name ?? 'An agent'
     show(window, `${agent} asks to go further`, approval)
   })
   const offNodes = ctx.on('nodes/event', (nodeId, event) => {
     const approval = asking(event)
-    if (approval === undefined || window.isDestroyed() || event.type !== 'turn/approval') return
+    if (approval === undefined || window.isDestroyed() || event.type !== 'turn/approval' || !ctx.profile.noticePrefs().approvals) return
     const { node, agent } = ctx.nodes.names(nodeId, event.botId)
     show(window, `${agent} on ${node} asks to go further`, approval)
   })
