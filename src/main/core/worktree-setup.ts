@@ -40,7 +40,7 @@ export async function readSetup(folder: string): Promise<string | undefined> {
   return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
 }
 
-async function reuseDependencies(projectRoot: string, worktreePath: string): Promise<boolean> {
+async function reuseDependencies(projectRoot: string, worktreePath: string, command: string): Promise<boolean> {
   if (process.platform !== 'darwin') return false
   const destination = join(worktreePath, 'node_modules')
   if (await lstat(destination).then(() => true, () => false)) return false
@@ -53,6 +53,13 @@ async function reuseDependencies(projectRoot: string, worktreePath: string): Pro
         lstat(join(projectRoot, 'node_modules')),
       ])
       if (!projectLock.equals(worktreeLock) || !modules.isDirectory()) return false
+      // A production-only npm install can have the same lockfile as a dev install.
+      if (lockfile === 'package-lock.json' && /(?:^|\s)--include=dev(?:\s|$)/.test(command)) {
+        const manifest = JSON.parse(await readFile(join(worktreePath, 'package.json'), 'utf8'))
+        const missingDevDependency = Object.keys(manifest.devDependencies ?? {}).some(name =>
+          !existsSync(join(projectRoot, 'node_modules', name, 'package.json')))
+        if (missingDevDependency) return false
+      }
       await gitExclude(worktreePath, '/node_modules')
       try {
         // -c requires copy-on-write cloning; never fall back to a full copy.
@@ -112,7 +119,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   let output = ''
   try {
     signal?.throwIfAborted()
-    if (isSafeSetup(command) && await reuseDependencies(projectRoot, worktreePath)) {
+    if (isSafeSetup(command) && await reuseDependencies(projectRoot, worktreePath, command)) {
       const note = "Reused the project's installed dependencies (same lockfile)."
       await writeFile(join(markers, 'setup-done'), note + '\n')
       finish('passed', note, note)
