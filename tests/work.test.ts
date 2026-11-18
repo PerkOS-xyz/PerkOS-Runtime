@@ -18,6 +18,7 @@ import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkCo
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { Scheduler } from '../src/main/core/scheduler'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
+import * as gitOperations from '../src/main/core/git'
 
 let dataDir: string
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
@@ -438,7 +439,8 @@ describe('automatic agent selection', () => {
 })
 
 describe('agents working their tasks', () => {
-  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
+  // Setup, comparison and removal use real Git subprocesses, which share CPU with other checks.
+  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', { timeout: 30_000 }, async scenario => {
     const repo = join(dataDir, 'repo')
     mkdirSync(repo)
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -974,6 +976,8 @@ describe('agents working their tasks', () => {
 
   it('keeps a non-repository project in its existing folder', async () => {
     const ctx = await core()
+    // A sandbox's temporary folder can be inside the checkout, where Git discovers its parent repository.
+    const status = vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     try {
       const { task } = setup(ctx)
       const item = task('Ordinary folder')
@@ -990,6 +994,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
     } finally {
       await ctx.fiber.dispose()
+      status.mockRestore()
     }
   })
 
