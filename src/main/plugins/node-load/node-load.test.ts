@@ -162,14 +162,14 @@ it('requires full three-minute windows for pressure and recovery with strict bou
   expect(pressureOf([high[0]!, high.at(-1)!])).toBe('none')
 })
 
-it('sweeps, holds, tells once with process names and resumes after recovery', async () => {
+it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])('sweeps, holds, tells once with process names and resumes after recovery (%s)', async (swap, swapText) => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
   let memory = '7'
   vi.mocked(execFile).mockImplementation(((_file: string, args: string[], _options: unknown, done: Function) => {
     if (args.includes('kern.memorystatus_level')) done(null, memory)
-    else if (args.includes('vm.swapusage')) done(null, 'total = 10G used = 1G')
+    else if (args.includes('vm.swapusage')) done(null, swap)
     else done(null, '10 /bin/six\n80 /bin/first\n70 /bin/second\n60 /bin/third\n50 /bin/fourth\n40 /bin/fifth')
     return {} as ReturnType<typeof execFile>
   }) as typeof execFile)
@@ -193,7 +193,7 @@ it('sweeps, holds, tells once with process names and resumes after recovery', as
     await vi.advanceTimersByTimeAsync(2000)
     expect(ctx.nodeLoad.pressure).toBe(true)
     expect(entries).toEqual(['pressure.high', 'pressure.sweep', 'pressure.held', 'tell', 'pressure.told'])
-    expect(tellOnce).toHaveBeenCalledWith('pressure', 'memory pressure', 'Studio is short of memory: 7% free, swap 10% used. The app stopped 4 leftover model servers and starts no new task there until it passes. Largest processes: first, second, third, fourth, fifth.')
+    expect(tellOnce).toHaveBeenCalledWith('pressure', 'memory pressure', `Studio is short of memory: 7% free, ${swapText}. The app stopped 4 leftover model servers and starts no new task there until it passes. Largest processes: first, second, third, fourth, fifth.`)
     await vi.advanceTimersByTimeAsync(600000)
     expect(sweep).toHaveBeenCalledTimes(1)
     expect(tellOnce).toHaveBeenCalledTimes(1)
@@ -205,5 +205,26 @@ it('sweeps, holds, tells once with process names and resumes after recovery', as
     expect(over).toHaveBeenCalledWith('pressure', 'memory pressure')
     expect(entries.at(-1)).toBe('pressure.passed')
     expect(publishVersion).toHaveBeenCalledTimes(2)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('closes a pressure notice from an earlier run after the first clean window', async () => {
+  const ctx = await macSampler('20')
+  const notices = new Set(['pressure:memory pressure'])
+  const over = vi.fn((rule: string, cause: string) => { notices.delete(`${rule}:${cause}`) })
+  const write = vi.fn()
+  ctx.provide('health', { over })
+  ctx.provide('log', { write })
+  try {
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(notices.size).toBe(1)
+    expect(over).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ctx.nodeLoad.pressure).toBe(false)
+    expect(notices.size).toBe(0)
+    expect(over).toHaveBeenCalledExactlyOnceWith('pressure', 'memory pressure')
+    expect(write).toHaveBeenCalledExactlyOnceWith('info', 'pressure.passed', { data: { recoveredAfterRestart: true } })
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(over).toHaveBeenCalledTimes(1)
   } finally { await ctx.fiber.dispose() }
 })

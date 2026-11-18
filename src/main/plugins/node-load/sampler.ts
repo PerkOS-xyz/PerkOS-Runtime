@@ -43,6 +43,7 @@ export class NodeLoadSampler extends Service {
   private readonly series: NodeLoadSample[] = []
 
   pressure = false
+  private pressureSettled = false
   private highAt = 0
   private swap: number | undefined
   private swapReadAt = -Infinity
@@ -65,7 +66,16 @@ export class NodeLoadSampler extends Service {
 
   private updatePressure(at: number): void {
     const high = pressureOf(this.series, this.pressure ? 'high' : 'none') === 'high'
-    if (high === this.pressure) return
+    if (high === this.pressure) {
+      // A persisted notice can outlive the process that observed the pressure.
+      // Require the same clean window as recovery before closing it on startup.
+      if (this.pressureSettled || high || pressureOf(this.series, 'high') !== 'none') return
+      this.pressureSettled = true
+      this.ctx.get('log')?.write('info', 'pressure.passed', { data: { recoveredAfterRestart: true } })
+      this.ctx.get('health')?.over('pressure', 'memory pressure')
+      return
+    }
+    this.pressureSettled = true
     const log = this.ctx.get('log')
     const sample = this.series.at(-1)!
     if (high) {
@@ -78,7 +88,8 @@ export class NodeLoadSampler extends Service {
       this.highAt = at
       log?.write('info', 'pressure.held')
       const computer = this.ctx.nodes.self()
-      const text = `${computer.name} is short of memory: ${Math.round(sample.memoryFreePercent)}% free, swap ${sample.swapUsedPercent === undefined ? 'unknown' : Math.round(sample.swapUsedPercent)}% used. The app stopped ${stopped} leftover model servers and starts no new task there until it passes.`
+      const swapText = sample.swapUsedPercent === undefined ? 'swap not measured' : `swap ${Math.round(sample.swapUsedPercent)}% used`
+      const text = `${computer.name} is short of memory: ${Math.round(sample.memoryFreePercent)}% free, ${swapText}. The app stopped ${stopped} leftover model servers and starts no new task there until it passes.`
       const command = process.platform === 'win32' ? 'powershell.exe' : '/bin/ps'
       const args = process.platform === 'win32'
         ? ['-NoProfile', '-NonInteractive', '-Command', "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 | ForEach-Object { Write-Output ($_.WorkingSet64.ToString() + ' ' + $_.ProcessName) }"]
