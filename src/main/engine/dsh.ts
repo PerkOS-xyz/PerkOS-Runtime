@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -122,7 +122,8 @@ function profileOf(route: EngineRoute): Record<string, unknown> {
     baseURL: route.baseURL,
     apiKeyEnv: keyRef(route),
     ...(route.headers === undefined ? {} : { headers: route.headers }),
-    models: [{ id: route.model, name: route.model, contextWindow: route.contextWindow, maxTokens: route.maxTokens }],
+    ...(route.id === 'free-openrouter' ? { compat: { thinkingFormat: 'openrouter' } } : {}),
+    models: [{ id: route.model, name: route.model, contextWindow: route.contextWindow, maxTokens: route.maxTokens, ...(route.effortLevels?.length ? { reasoningEfforts: Object.fromEntries(route.effortLevels.map(level => [level === 'none' ? 'off' : level, level])) } : {}) }],
   }
 }
 
@@ -250,7 +251,7 @@ export class DshKernel {
    */
   async turn(agent: Agent, request: TurnRequest): Promise<TurnOutcome> {
     await this.useRoute(request.route)
-    agent.model.select({ provider: request.route.id, model: request.route.model })
+    agent.model.select({ provider: request.route.id, model: request.route.model, ...(request.route.effort ? { reasoningEffort: ReasoningEffortId(request.route.effort === 'none' ? 'off' : request.route.effort) } : {}) })
     const persona = this.personas.get(agent)
     if (persona?.text !== request.persona) {
       persona?.dispose()

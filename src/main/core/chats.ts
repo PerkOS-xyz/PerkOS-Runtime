@@ -467,7 +467,7 @@ export class Chats extends Service {
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
-      const selection = { model, status }
+      const selection = { model, status, effort: bot.effort }
       let identity = resolveRuntimeIdentity(selection)
       this.ctx.bots.observe(botId, identity)
       const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
@@ -589,6 +589,7 @@ export class Chats extends Service {
         folder: turn.folder,
         runtime: turn.runtime,
         model: turn.model,
+        effort: bot.effort,
         persona,
         access,
         text: fitted[offset + 1]!,
@@ -615,7 +616,7 @@ export class Chats extends Service {
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: model => { if (!this.disposed) this.ctx.bots.observe(botId, resolveRuntimeIdentity({ model })) },
+        onIdentity: (model, effort) => { if (!this.disposed) this.ctx.bots.observe(botId, { ...resolveRuntimeIdentity({ model: turn.model }, undefined, { model }), ...(effort ? { effort } : bot.effort ? { effortUnavailable: true } : {}) }) },
         onUsage: (route, prompt, output) => {
           if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
         },
