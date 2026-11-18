@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { noticeLine, reviewExit } from './review-exits'
+import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: reserve half the tokens for instructions, evidence and reply.
@@ -25,6 +25,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
+  if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
   if (waitingForReviewer(task.reviewNotice)) return 'Waiting for a reviewer'
   // The cause in plain words and what happens next, never the notice as the code wrote it.
