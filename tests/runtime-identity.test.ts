@@ -40,3 +40,19 @@ it('groups listed model variants without changing other names', () => {
   expect(modelFamily('grok-4.7-something-else')).toBe('grok-4.7-something-else')
   expect(modelFamily('gpt-6.1-sol')).toBe('gpt-6.1-sol')
 })
+
+it('keeps the applied effort beside the reported model on task records', async () => {
+  const { resolveRuntimeIdentity } = await import('../src/main/core/runtime')
+  const { modelEffort } = await import('../src/shared/model')
+  const { readTask } = await import('../src/main/core/board')
+  const status = { defaultModel: 'thinking', modelCatalog: [{ slug: 'thinking', effortLevels: ['low', 'high'] }] } as import('../src/shared/contract').RuntimeStatus
+  expect(modelEffort(status, '', 'medium')).toBe('low')
+  expect(modelEffort(status, '', 'ultra')).toBe('high')
+  expect(modelEffort(status, 'plain', 'high')).toBeUndefined()
+  const selection = { model: 'thinking', status, effort: 'high' }
+  const identity = resolveRuntimeIdentity(selection, resolveRuntimeIdentity(selection), { model: 'reported-model' })
+  expect(identity).toMatchObject({ model: 'reported-model', effort: 'high' })
+  expect(readTask('p', 't', { name: 'Build', observedRuntime: identity })?.observedRuntime).toEqual(identity)
+  expect(resolveRuntimeIdentity({ model: 'plain', status, effort: 'high' })).toMatchObject({ effortUnavailable: true })
+  expect(identityLabel({ model: 'plain', effortUnavailable: true })).toContain('Effort unavailable')
+})

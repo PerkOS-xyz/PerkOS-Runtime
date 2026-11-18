@@ -32,12 +32,26 @@ export class ActivityStore {
       // A heartbeat refreshes age without rendering the whole app or unchanged text.
       if (before?.text !== next?.text || (before === undefined) !== (next === undefined)) this.notify(e.taskId)
     }
-    if (event.type === 'tasks') for (const task of event.tasks) {
-      if (task.status !== 'In progress' || task.dispatchState !== 'working') {
-        const had = this.entries.delete(task.id); this.owners.delete(task.id)
-        if (had) this.notify(task.id)
+    if (event.type === 'tasks') this.clearStopped(event.tasks)
+    if (event.type === 'tasks/delta') {
+      this.clearStopped(event.added)
+      for (const id of event.removed) this.clear(id)
+      for (const { id, fields, unset } of event.changed) {
+        if ((fields.status !== undefined && fields.status !== 'In progress')
+          || (fields.dispatchState !== undefined && fields.dispatchState !== 'working')
+          || unset.includes('dispatchState')) this.clear(id)
       }
     }
+  }
+
+  private clearStopped(tasks: Extract<CoreEvent, { type: 'tasks' }>['tasks']): void {
+    for (const task of tasks) if (task.status !== 'In progress' || task.dispatchState !== 'working') this.clear(task.id)
+  }
+
+  private clear(id: string): void {
+    const had = this.entries.delete(id)
+    this.owners.delete(id)
+    if (had) this.notify(id)
   }
 }
 export const activityStore = new ActivityStore()

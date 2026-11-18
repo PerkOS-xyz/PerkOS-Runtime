@@ -43,6 +43,31 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('home', () => {
+  it('refreshes cached runtime health after work and turn events', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Home)
+    const statuses = vi.spyOn(ctx.runtimes, 'statuses').mockResolvedValue([])
+    try {
+      const first = ctx.home.summary()
+      expect(ctx.home.summary()).toBe(first)
+      await first
+      ctx.emit('work/changed', [])
+      await ctx.home.summary()
+      expect(statuses).toHaveBeenCalledTimes(2)
+      ctx.emit('turn/event', { type: 'turn/start', source: 'test', chatId: 'chat', botId: 'bot', turnId: 'turn' })
+      await ctx.home.summary()
+      expect(statuses).toHaveBeenCalledTimes(3)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('gathers what to pick up from every business, and draws the system around Sparky', async () => {
     const ctx = new Context()
     await ctx.plugin(Runtimes)

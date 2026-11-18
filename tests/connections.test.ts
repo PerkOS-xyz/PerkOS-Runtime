@@ -245,3 +245,21 @@ describe('free models as each provider describes them', () => {
   })
 })
 
+
+it('exposes provider-reported effort on the real engine route and model catalog', async () => {
+  const base = await fakeProvider({ models: [], entries: [
+    { id: 'thinking:free', context_length: 32000, reasoning: { supported_efforts: ['high', 'low'] } },
+    { id: 'plain:free', context_length: 16000 },
+  ] })
+  const ctx = await core([{ ...provider('openrouter', base, true), prefer: ['thinking:free'] }])
+  try {
+    await ctx.connections.connect('openrouter', 'key')
+    const runtime = ctx.runtimes.get('free')!
+    expect(await runtime.route!('openrouter/thinking:free')).toMatchObject({ model: 'thinking:free', effortLevels: ['low', 'high'] })
+    expect(await runtime.route!('openrouter/plain:free')).toMatchObject({ effortLevels: undefined })
+    expect((await runtime.status()).modelCatalog).toEqual([
+      expect.objectContaining({ slug: 'openrouter/thinking:free', effortLevels: ['low', 'high'] }),
+      expect.objectContaining({ slug: 'openrouter/plain:free', effortLevels: undefined }),
+    ])
+  } finally { await ctx.fiber.dispose() }
+})

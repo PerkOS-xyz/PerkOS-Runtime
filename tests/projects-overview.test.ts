@@ -81,6 +81,23 @@ describe('projects at a glance', () => {
     expect(ctx.home.projects()[0]?.threads[0]?.state).toBe('working')
   })
 
+  it('reuses overview and summary reads until their inputs change', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cached' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+    const overview = ctx.home.projects()
+    const summary = await ctx.home.summary()
+    expect(ctx.home.projects()).toBe(overview)
+    expect(await ctx.home.summary()).toBe(summary)
+    ctx.projects.record(task.id, { status: 'Review', result: 'Five dishes.' })
+    expect(ctx.home.projects()[0]?.waiting).toBe(1)
+    expect((await ctx.home.summary()).projects[0]?.review).toBe(1)
+    const chat = projectChatId(project.id)
+    ctx.chats.post(chat, 'sparky', 'The menu is ready.')
+    expect(ctx.home.projects()[0]?.threads).toHaveLength(1)
+    ctx.chats.clear(chat)
+    expect(ctx.home.projects()[0]?.threads).toEqual([])
+  })
+
   it('takes on a project another computer works on, under the same id, in the business of the same name', () => {
     const cafe = ctx.orgs.create('Two-Table Cafe')
     const adopted = ctx.projects.adopt({ id: 'shared-project-1', name: 'PerkOS-App', goal: 'Ship nodes.', business: 'two-table cafe' })
