@@ -1,12 +1,16 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import * as setup from '../src/main/core/worktree-setup'
 import { mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-let dir: string, repo: string, origin: string, base: string, head: string
+// Real Git and check subprocesses can take longer when other checks are running.
+vi.setConfig({ hookTimeout: 60_000, testTimeout: 60_000 })
+
+let seed: string, seedBase: string, seedHead: string
+let dir: string, repo: string, base: string, head: string
 let merged: boolean
 let response: (route: string, value: any) => any
 let approved: () => boolean
@@ -29,12 +33,23 @@ const github = async (args: string[]) => {
 let pauses: number[], retries: string[], failures: string[][]
 const options = { pause: async (ms: number) => { pauses.push(ms) }, retried: (reason: string) => { retries.push(reason) }, failed: (checks: Array<{ check: { label: string; note?: string } }>) => { failures.push(checks.map(({ check }) => `${check.label}: ${check.note ?? ''}`)) } }
 const run = (node = 'owner') => { task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}'); return mergeReviewedTask(repo, project, task, review, node, github, approved, undefined, options) }
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-')); repo = join(dir, 'repo'); origin = join(dir, 'origin')
-  sh(dir, 'init', '-q', '--bare', '-b', 'main', origin); sh(dir, 'clone', '-q', origin, repo)
+beforeAll(() => {
+  seed = mkdtempSync(join(tmpdir(), 'review-merge-seed-'))
+  repo = join(seed, 'repo')
+  sh(seed, 'init', '-q', '--bare', '-b', 'main', 'origin'); sh(seed, 'clone', '-q', 'origin', 'repo')
+  // Each copy fetches from and pushes to its own copy of the bare origin.
+  sh(repo, 'remote', 'set-url', 'origin', '../origin')
   sh(repo, 'config', 'user.name', 'Test'); sh(repo, 'config', 'user.email', 'test@example.com')
-  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); base = head
+  write('readme', 'base\n'); write('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(0)"'] })); commit(); seedBase = head
   sh(repo, 'push', '-qu', 'origin', 'main'); sh(repo, 'switch', '-qc', 'task'); write('feature', 'new\n'); commit()
+  seedHead = head
+})
+afterAll(() => { if (seed) rmSync(seed, { recursive: true, force: true }) })
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'review-merge-test-'))
+  cpSync(seed, dir, { recursive: true })
+  repo = join(dir, 'repo')
+  base = seedBase; head = seedHead
   merged = false; response = (_route, value) => value; approved = () => true
   pauses = []; retries = []; failures = []
   project = { id: 'p', orgId: 'o', name: 'P', goal: '', review: 'reviewer', access: 'full', createdAt: 1, updatedAt: 1 }
@@ -68,10 +83,11 @@ it.each([false, true])('reuses matching proof only if the base is contained in t
 })
 
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
-it('checks fail only after merging the default branch', async () => {
+it('reports when the default branch started failing after the task pulled it', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "process.exit(require(\'fs\').existsSync(\'break-check\') ? 1 : 0)"'] }))
   execFileSync('node', ['-e', "process.exit(require('fs').existsSync('break-check') ? 1 : 0)"], { cwd: repo })
-  advance('break-check', 'yes'); expect(await run()).toContain('Waiting for you: checks:'); expect(merged).toBe(false)
+  advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
 it('conflict', async () => { write('readme', 'task\n'); commit(); advance('readme', 'main\n'); expect(await run()).toContain('Needs a manual merge on GitHub: conflicts'); expect(merged).toBe(false) })
 it('sensitive path', async () => { write('.github/workflows/test.yml', 'changed'); commit(); expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/test.yml'); expect(merged).toBe(false) })
@@ -179,8 +195,8 @@ it('runs a check that failed once more, and reports what it printed', async () =
   expect(failures).toHaveLength(1)
   expect(failures[0]![0]).toContain('boom: 1 test failed')
 })
-it('asks the person when a check fails twice in a row', async () => {
-  advance('perkos.json', JSON.stringify({ checks: ['node -e "console.error(\'still broken\'); process.exit(1)"'] }))
+it('sends a check failure back when it fails twice on the merged tree and passes on the base', async () => {
+  advance('perkos.json', JSON.stringify({ checks: ['node -e "if (require(\'node:fs\').existsSync(\'feature\')) { console.error(\'still broken\'); process.exit(1) }"'] }))
   expect(await run()).toMatch(/^Waiting for you: checks: /)
   expect(merged).toBe(false)
   expect(retries).toHaveLength(1)

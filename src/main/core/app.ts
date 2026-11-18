@@ -14,6 +14,7 @@ import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Desks } from '../plugins/desks'
 import * as nodeLoad from '../plugins/node-load'
+import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
@@ -59,6 +60,8 @@ export interface CoreOptions {
   appLoad?: () => nodeLoad.AppLoad
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
+  /** Enable the built-in router. Defaults to true. */
+  router?: boolean
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -171,6 +174,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
+  if (options.router !== false) await ctx.plugin(router)
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

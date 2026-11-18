@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Health } from '../src/main/core/health'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Log, type LogEntry } from '../src/main/core/log'
@@ -102,7 +103,7 @@ it('knows a way out of every notice the code writes', () => {
     'Reviewer returned an invalid verdict. The person needs to review this task.', 'Reviewer timed out.', 'Review stopped or timed out.',
     'Sign in to Claude Code to use your plan here. You can also run `claude auth login --claudeai` in a terminal.',
     "This agent's runtime is not available. Open Settings at the bottom left, under Models.",
-    'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
+    'Checks fail without this change: Typecheck: error TS2688', 'Waiting for you: diff too large for sonnet', 'Waiting for you: checks: Tests', 'Waiting for you: sensitive path: package.json',
     'Waiting for you: size: 900 changed lines exceeds 600', 'Waiting for you: fetch: fatal: unable to access',
     'No reachable reviewer other than the author. The person needs to review this task.',
     OLD_LOOK_VERDICT, decideNotice('money', 'Pay for the plan?'), decideNotice('security', 'Let phones read it?'), decideNotice('direction', 'Which order?'), decideNotice('data', 'Delete the rows?'),
@@ -259,6 +260,23 @@ it('tells the person when no reviewer has been reachable for two hours', async (
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + NO_REVIEWER_MS)
   await ctx.repair.pass()
   expect(questions(ctx, project.id)[0]?.text).toContain('Has had no reviewer for')
+  ctx.bots.create({ name: 'Reader', role: 'Reviewer', runtime: 'builtin', model: '', instructions: '' })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+})
+
+it('leaves an open Health proposal as the only question after two hours', async () => {
+  const ctx = await machine()
+  const { project, task, reviewer } = board(ctx)
+  ctx.bots.remove(reviewer.id)
+  await ctx.plugin(Health, { dataDir: machines.at(-1)!.dir, everyMs: 0 })
+  await ctx.health.ready
+  stuck(ctx, task.id, 'No reachable reviewer other than the author. The person needs to review this task.', NO_REVIEWER_MS + 1)
+  ctx.health.settle()
+  const proposal = questions(ctx, project.id)[0]
+  expect(proposal?.action?.kind).toBe('add-reviewer')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id).map(message => message.id)).toEqual([proposal?.id])
 })
 
 it('asks whether to drop the wait on a parent stuck for hours, and drops it on the button', async () => {
@@ -337,6 +355,17 @@ it('sends a task back for a failed merge check with what the check printed', asy
   expect(note).toContain('Failed: Tests.')
   expect(note).toContain('What the failed check printed:')
   expect(note).toContain('AssertionError: expected 86 to be 90')
+})
+
+it('leaves a base check failure with the approved task without asking about it', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  const notice = 'Checks fail without this change: Typecheck: error TS2688'
+  stuck(ctx, task.id, notice, STUCK_MS + 1)
+  await ctx.repair.pass()
+  expect(sendBack).not.toHaveBeenCalled()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', reviewNotice: notice })
 })
 
 it('reviews a task again when the person asks, with three fresh rounds', async () => {

@@ -20,7 +20,7 @@ import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
 import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
-import { supportsReview } from '../../shared/review'
+import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { settledBy } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
@@ -71,6 +71,7 @@ function readMessage(id: string, fields: Record<string, unknown>): CoordinationM
     to,
     ...(typeof fields['taskId'] === 'string' ? { taskId: fields['taskId'] } : {}),
     text: fields['text'],
+    ...(typeof fields['key'] === 'string' ? { key: fields['key'] } : {}),
     ...(fields['ok'] === true ? { ok: true } : {}),
     ...(typeof fields['answer'] === 'string' ? { answer: fields['answer'] } : {}),
     ...(readAction(fields['action']) === undefined ? {} : { action: readAction(fields['action']) }),
@@ -87,6 +88,21 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
   if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
+  if (kind === 'add-reviewer') {
+    const nodeId = field(value, 'nodeId')
+    const agent = field(value, 'agent')
+    const id = field(agent, 'id')
+    const name = field(agent, 'name')
+    const role = field(agent, 'role')
+    const runtime = field(agent, 'runtime')
+    const model = field(agent, 'model')
+    const orgId = field(agent, 'orgId')
+    if (typeof nodeId === 'string' && typeof name === 'string' && role === 'Reviewer'
+      && typeof runtime === 'string' && supportsReview(runtime) && typeof model === 'string'
+      && (orgId === undefined || typeof orgId === 'string') && (id === undefined || typeof id === 'string')) {
+      return { kind, label, nodeId, agent: { ...(id === undefined ? {} : { id }), name, role, runtime, model, ...(orgId === undefined ? {} : { orgId }) } }
+    }
+  }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
   return undefined
@@ -162,9 +178,8 @@ export function readDecision(reply: string): Decision | undefined {
   return undefined
 }
 
-function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }): string {
+function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }, id: string = randomUUID()): string {
   const self = ctx.nodes.self()
-  const id = randomUUID()
   ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, from: self.id, fromName: self.name, ts: Date.now() })
   return id
 }
@@ -207,7 +222,7 @@ function readRoundLimit(reply: string) {
 }
 
 export class Coordinator extends Service {
-  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs']
+  static readonly inject = ['projects', 'oplog', 'nodes', 'work', 'roster', 'orgs', 'bots']
 
   private deciding: Promise<void> | undefined
   private readonly rethinking = new Set<string>()
@@ -310,7 +325,14 @@ export class Coordinator extends Service {
     let settled = 0
     try {
       for (const message of this.messages(projectId)) {
-        const answer = settledBy(message, id => this.ctx.projects.task(id))
+        let answer = settledBy(message, id => this.ctx.projects.task(id))
+        if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
+          && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
+          const task = this.ctx.projects.task(message.taskId)
+          const project = this.ctx.projects.project(projectId)
+          if (task !== undefined && project !== undefined && this.ctx.projects.owns(task)
+            && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
+        }
         if (answer === undefined) continue
         this.close(projectId, message.id, answer)
         settled += 1
@@ -354,10 +376,46 @@ export class Coordinator extends Service {
    * @param messageId - the message.
    * @param by - who pressed it, for the journal.
    */
-  act(projectId: string, messageId: string, by?: Initiator): void {
+  act(projectId: string, messageId: string, by?: Initiator, agentManager?: {
+    forward(nodeId: string): Promise<unknown>
+  }): void | Promise<unknown> {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
     if (message.action?.kind === 'keep-latest' && (by?.kind !== 'person' || by.device !== undefined)) throw new Error('Only the person at this computer’s own window can keep it updated.')
+    if (message.action?.kind === 'add-reviewer') {
+      if (agentManager === undefined && (by?.kind !== 'person' || by.device !== undefined)) {
+        throw new Error('Only the person at their own window or a device allowed to manage agents can add this reviewer.')
+      }
+      if (message.ok === true) return
+      const { nodeId, agent } = message.action
+      if (message.from !== nodeId) throw new Error('That reviewer proposal no longer matches the computer.')
+      if (nodeId !== this.ctx.nodes.self().id) {
+        if (agentManager === undefined) throw new Error('Open this question from the desktop to reach that computer.')
+        return agentManager.forward(nodeId).then(() => this.close(projectId, messageId, `${agent.name} is ready to review.`))
+      }
+      const project = this.ctx.projects.project(projectId)
+      const orgs = this.ctx.orgs.list()
+      const business = project === undefined ? undefined : reviewBusiness(project, orgs)
+      if (project === undefined || localReviewerBusiness(business, orgs) !== agent.orgId) {
+        throw new Error('That reviewer proposal no longer matches the business.')
+      }
+      const { id, ...draft } = agent
+      if (id !== undefined) {
+        const existing = this.ctx.bots.get(id)
+        if (existing === undefined || existing.role.trim().toLowerCase() !== 'reviewer'
+          || !matchesReviewerBusiness(existing, business, orgs) || supportsReview(existing.runtime)) {
+          throw new Error('That reviewer changed since it was proposed.')
+        }
+      }
+      const reviewer = id === undefined
+        ? this.ctx.bots.create({ ...draft, instructions: '' }, { unscoped: agent.orgId === undefined })
+        : this.ctx.bots.update(id, { runtime: agent.runtime, model: agent.model })
+      this.close(projectId, messageId, `${agent.name} is ready to review.`)
+      this.ctx.get('log')?.write('info', 'reviewer.added', { projectId, by, data: { nodeId, agentId: reviewer.id, runtime: reviewer.runtime, name: reviewer.name, updated: id !== undefined } })
+      // The bot change also ends the no-reviewer backoff for the waiting tasks.
+      void this.ctx.work.reviewTasks().catch(() => undefined)
+      return
+    }
     if (message.ok === true) return
     if (message.action?.kind === 'keep-latest') {
       const local = message.action.nodeId === this.ctx.nodes.self().id
@@ -840,7 +898,17 @@ export class Coordinator extends Service {
    * health of a computer, as one question in the project.
    * @returns the message id.
    */
-  notify(projectId: string, text: string, action?: CoordinationAction): string {
-    return this.send(projectId, { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) })
+  notify(projectId: string, text: string, action?: CoordinationAction, key?: string): string {
+    const message = { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) } as const
+    if (key === undefined) return this.send(projectId, message)
+    const scope = projectScope(projectId)
+    const matching = this.ctx.oplog.list(scope, MESSAGE).filter(({ fields }) => fields.kind === 'question' && fields.key === key)
+    const open = matching.find(({ fields }) => fields.ok !== true)
+    if (open !== undefined) {
+      if (open.fields.text !== text) this.ctx.oplog.write(scope, MESSAGE, open.id, { text })
+      return open.id
+    }
+    // Owners on linked computers can report the same cause before their boards sync.
+    return sendMessage(this.ctx, projectId, { ...message, key }, `merge-checks:${key}:${matching.length}`)
   }
 }

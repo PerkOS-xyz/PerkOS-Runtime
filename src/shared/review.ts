@@ -1,16 +1,33 @@
 import { identityLabel } from './model'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
-import type { Project, ReviewRecord, Task, TaskReview } from './contract'
+import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
-/** Conservative chars: reserve half the tokens for instructions, evidence and reply.
- * One char per token also allows for dense code and escaped JSON. */
+/** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
+ * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
+ * (context-budget.ts). One char per token held a 65,536-token reviewer to a quarter of that, so a small task's diff
+ * was too large for every reviewer on the built-in model. */
 export function diffBudget(contextWindow?: number, fallback = 30_000): number {
   return contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
-    ? Math.floor(contextWindow / 2) : fallback
+    ? Math.floor(contextWindow) : fallback
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
 export const REVIEW_MERGE_DIFF_CAP = 60_000
+
+type ReviewProject = Pick<Project, 'orgId' | 'sharedBusiness'>
+type ReviewOrg = Pick<Org, 'id' | 'name'>
+
+export function reviewBusiness(project: ReviewProject, orgs: readonly ReviewOrg[]): string | undefined {
+  return (project.sharedBusiness ?? orgs.find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
+}
+
+export function matchesReviewerBusiness(agent: Pick<Bot, 'orgId'>, business: string | undefined, orgs: readonly ReviewOrg[]): boolean {
+  return agent.orgId === undefined || orgs.find(org => org.id === agent.orgId)?.name.trim().toLowerCase() === business
+}
+
+export function localReviewerBusiness(business: string | undefined, orgs: readonly ReviewOrg[]): string | undefined {
+  return orgs.find(org => org.name.trim().toLowerCase() === business)?.id
+}
 
 /** Availability failures are temporary, including notices saved by older versions. */
 export function waitingForReviewer(notice: string | undefined): boolean {

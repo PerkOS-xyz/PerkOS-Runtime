@@ -66,13 +66,18 @@ export function appFrames(stack: string | undefined, limit = 3): Array<{ name: s
   return frames
 }
 
-/** The data of a line as text, with every value of type number (at any depth) left out. */
-function shape(data: unknown): string {
-  try { return JSON.stringify(data, (_key, value) => typeof value === 'number' ? 0 : value) ?? '' } catch { return `\0${Math.random()}` }
-}
-
 /** One fold run: the same line repeating, counted instead of written. */
 interface Run { level: LogLevel; msg: string; text: string; ids: LogFields; event: string; first: number; last: number; since: number; count: number; extra: Record<string, unknown> }
+
+function redactEntry(entry: LogEntry | Record<string, unknown>): LogEntry {
+  const clean = redact(entry) as LogEntry
+  // This event's key is a hash of a diagnostic, with a fixed format.
+  if (entry.event === 'merge.checks_without' && clean.data && typeof clean.data === 'object') {
+    const key = (entry.data as { key?: unknown } | null)?.key
+    if (typeof key === 'string' && /^[0-9a-f]{16}$/.test(key)) Object.assign(clean.data, { key })
+  }
+  return clean
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context { log: Log }
@@ -124,8 +129,7 @@ export class Log extends Service {
   write(level: LogLevel, event: string, fields: LogFields = {}): void {
     try {
       const now = (this.config.now?.() ?? new Date()).getTime()
-      // A task's own steps (`task.*`) are state changes that can come back after other steps, and are never folded.
-      const folded = !event.endsWith('.repeated') && !event.startsWith('task.') && this.fold(now, level, event, fields)
+      const folded = !event.endsWith('.repeated') && this.fold(now, level, event, fields)
       // A folded line still reaches the watchers on this computer, as it always did: only the file is spared.
       this.put(level, event, fields, now, !folded)
     } catch { /* Logging must never interrupt work. */ }
@@ -133,9 +137,8 @@ export class Log extends Service {
   /** Count a line that repeats one written lately. @returns whether it was only counted. */
   private fold(now: number, level: LogLevel, event: string, fields: LogFields): boolean {
     const group = `${event}\0${fields.taskId ?? ''}\0${fields.reviewId ?? ''}`
-    // The key is event, level, task, review, message and the data with every number left out: a changing
-    // count or size is still the same line, other text, titles or ids are not.
-    const msg = `${fields.msg ?? ''}\0${shape(fields.data)}`
+    // The key is event, level, task, review and message only: data is not part of it.
+    const msg = fields.msg ?? ''
     const run = this.runs.get(group)
     if (run !== undefined) {
       if (run.level === level && run.msg === msg && now - run.since < FOLD_MS) { run.count += 1; run.last = now; return true }
@@ -173,7 +176,7 @@ export class Log extends Service {
       entry.by = fields.by === undefined ? null : initiatorText(fields.by)
       entry.msg = fields.msg ?? ''
       entry.data = fields.data ?? null
-      const clean = redact(entry) as LogEntry
+      const clean = redactEntry(entry)
       if (write) this.pending.push({ day: ts.slice(0, 10), line: JSON.stringify(clean) + '\n' })
       // A sum-up of repeats is not said again: its lines were each said when they came.
       if (!event.endsWith('.repeated')) this.ctx.emit('log/entry', clean)
@@ -268,10 +271,22 @@ export class Log extends Service {
       bytes -= file.size
     }
   }
+  /** Write the count of every run still going, so a reader of the journal sees repeats as they happen; the runs go on counting. */
+  private sumUp(): void {
+    try {
+      const now = (this.config.now?.() ?? new Date()).getTime()
+      for (const [group, run] of [...this.runs]) {
+        if (run.count === 0) continue
+        this.endRun(group, run, now)
+        this.runs.set(group, { ...run, count: 0, first: now })
+      }
+    } catch { /* Folding is best effort. */ }
+  }
   async query(filter: LogQuery = {}, positions = false): Promise<LogPage> {
+    this.sumUp()
     this.flush()
     if (this.pending.length) throw new Error('Journal writes could not be read from disk.')
-    return readJournal(this.dir, filter, entry => redact(entry) as LogEntry, positions)
+    return readJournal(this.dir, filter, redactEntry, positions)
   }
 
   /** Audit reads identify every retained file and surface storage failures. */
