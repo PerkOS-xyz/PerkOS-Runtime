@@ -93,7 +93,7 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
     }
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, { timeout: 15_000 }).toBe(change === 'stop' ? 'Merge stopped by the person.' : change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
-    await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, AbortController> }).mergeCheckStops.size, { timeout: 15_000 }).toBe(0)
+    await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, { timeout: 15_000 }).toBe(0)
     expect(merged).toBe(change === 'none')
     if (change === 'stop') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))

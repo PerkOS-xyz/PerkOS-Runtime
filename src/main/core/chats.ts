@@ -134,15 +134,21 @@ export class Chats extends Service {
     if (this.watched()) return
     const timer = setTimeout(() => {
       // Answered meanwhile, or someone is here now and can answer.
-      if (this.watched() || (!this.pendingApprovals.has(approvalId) && this.ctx.get('engine')?.asks(approvalId) !== true)) return
+      if (this.disposed || this.watched() || (!this.pendingApprovals.has(approvalId) && this.ctx.get('engine')?.asks(approvalId) !== true)) return
       say(NOBODY_HERE)
       this.answer(approvalId, false, NOBODY_HERE)
     }, this.unwatchedMs)
     timer.unref()
   }
 
+  private disposed = false
+
   constructor(ctx: Context, config: ChatsConfig) {
     super(ctx, 'chats')
+    ctx.effect(() => () => {
+      this.disposed = true
+      for (const controller of this.running.values()) controller.abort()
+    })
     this.unwatchedMs = config.unwatchedMs ?? UNWATCHED_MS
     this.dir = join(config.dataDir, 'chats')
     this.foldersFile = join(config.dataDir, 'folders.json')
@@ -367,18 +373,18 @@ export class Chats extends Service {
     this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
     void this.runAll(thread, content, turnId, controller).finally(() => {
       this.running.delete(thread.id)
-      this.note(thread.id, undefined)
-    })
+      if (!this.disposed) this.note(thread.id, undefined)
+    }).catch(() => undefined)
     return { turnId }
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
   private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController): Promise<void> {
     const answer = await this.run(thread, thread.botId, turnId, controller)
-    if (thread.shared !== true || thread.next === undefined || answer === '') return
+    if (this.disposed || thread.shared !== true || thread.next === undefined || answer === '') return
     const after = [...new Set(thread.next({ message, answer }))].filter(id => id !== thread.botId).slice(0, FOLLOWERS)
     for (const botId of after) {
-      if (controller.signal.aborted) return
+      if (this.disposed || controller.signal.aborted) return
       await this.run(thread, botId, randomUUID(), controller)
     }
   }
@@ -388,7 +394,7 @@ export class Chats extends Service {
     const { id: chatId } = thread
     const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
-      this.ctx.emit('turn/event', event)
+      if (!this.disposed) this.ctx.emit('turn/event', event)
     }
     const bot = this.ctx.bots.get(botId)
     if (bot === undefined) {
@@ -398,6 +404,7 @@ export class Chats extends Service {
     // In a shared conversation the error says whose it is.
     const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
     const picked = await this.pick(bot)
+    if (this.disposed) return ''
     if ('error' in picked) {
       emit({ type: 'turn/error', botId, chatId, turnId, error: whose(picked.error) })
       return ''
@@ -461,7 +468,9 @@ export class Chats extends Service {
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
-      const fitted = buildContext(parts, await modelWindow(runtime, model), render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      const window = await modelWindow(runtime, model)
+      if (this.disposed) return ''
+      const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       if (fitted.some((text, i) => text !== parts[i]!.text)) speaker = { ...bot, instructions: fitted.slice(0, offset).filter(Boolean).join('\n\n') }
       const messages = messagesOf(fitted.slice(offset))
@@ -472,6 +481,7 @@ export class Chats extends Service {
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
+          if (this.disposed) return ''
           if (chunk.type === 'identity') {
             identity = resolveRuntimeIdentity(selection, identity, chunk.identity)
             this.ctx.bots.observe(botId, identity)
@@ -514,6 +524,7 @@ export class Chats extends Service {
       failure = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
     }
 
+    if (this.disposed) return ''
     const partial = controller.signal.aborted || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
@@ -569,12 +580,14 @@ export class Chats extends Service {
     try {
       const briefs = contextBriefs(turn.brief)
       const offset = 1 + briefs.length
+      const window = await modelWindow(turn.runtime, turn.model)
+      if (this.disposed) return ''
       const fitted = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: persona },
         ...briefs.map(text => ({ name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text })),
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
-      ], await modelWindow(turn.runtime, turn.model), undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
+      ], window, undefined, journalTrim(this.ctx.get('log'), { agentId: botId, runId: turnId }))
       this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), { agentId: botId, runId: turnId })
       const changed = fitted.slice(1, offset).some((text, i) => text !== briefs[i])
       persona = changed ? fitted.slice(0, offset).filter(Boolean).join('\n\n') : [persona, turn.brief].filter(part => part.trim() !== '').join('\n\n')
@@ -605,11 +618,14 @@ export class Chats extends Service {
           emit({ type: 'turn/tool', botId, chatId, turnId, tool })
         },
         onApproval: approval => {
+          if (this.disposed) return
           emit({ type: 'turn/approval', botId, chatId, turnId, approval })
           if (approval.state === 'asking') this.unwatched(approval.id, text => emit({ type: 'turn/status', botId, chatId, turnId, text }))
         },
-        onIdentity: model => this.ctx.bots.observe(botId, resolveRuntimeIdentity({ model })),
-        onUsage: (route, prompt, output) => this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output }),
+        onIdentity: model => { if (!this.disposed) this.ctx.bots.observe(botId, resolveRuntimeIdentity({ model })) },
+        onUsage: (route, prompt, output) => {
+          if (!this.disposed) this.ctx.get('usage')?.record({ at: Date.now(), botId, runtime: turn.runtime.id, route: route.id, model: route.model, prompt, output })
+        },
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
       if (result.outcome.kind === 'error') failure = result.outcome.message
@@ -619,6 +635,7 @@ export class Chats extends Service {
       stopped = turn.controller.signal.aborted
     }
 
+    if (this.disposed) return ''
     const partial = stopped || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
@@ -654,6 +671,7 @@ export class Chats extends Service {
   async pick(bot: Bot): Promise<{ runtime: BotRuntime; status: RuntimeStatus; model: string } | { error: string; status?: RuntimeStatus }> {
     const own = this.ctx.runtimes.get(bot.runtime)
     const ownStatus = own === undefined ? undefined : await own.status()
+    if (this.disposed) return { error: 'Chat stopped.' }
     if (own !== undefined && ownStatus !== undefined && answers(ownStatus)) {
       // Codex resolves an empty model itself when launched without -m.
       const model = bot.model !== '' && own.oneModel !== true ? bot.model : own.id === 'codex' ? '' : ownStatus.defaultModel
@@ -663,6 +681,7 @@ export class Chats extends Service {
       for (const id of LOCAL_RUNTIMES) {
         const other = id === bot.runtime ? undefined : this.ctx.runtimes.get(id)
         const otherStatus = other === undefined ? undefined : await other.status()
+        if (this.disposed) return { error: 'Chat stopped.' }
         if (other !== undefined && otherStatus !== undefined && otherStatus.state === 'ready' && otherStatus.defaultModel !== '') {
           return { runtime: other, status: otherStatus, model: otherStatus.defaultModel }
         }

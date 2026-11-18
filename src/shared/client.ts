@@ -208,6 +208,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     terminal: {
       open: (botId, cols, rows) => call('terminal.open', botId, cols, rows),
       openProject: (projectId, cols, rows) => call('terminal.openProject', projectId, cols, rows),
+      openTask: (taskId, cols, rows) => call('terminal.openTask', taskId, cols, rows),
       write: (terminalId, data) => call('terminal.write', terminalId, data),
       resize: (terminalId, cols, rows) => call('terminal.resize', terminalId, cols, rows),
       close: terminalId => call('terminal.close', terminalId),
