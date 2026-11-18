@@ -71,6 +71,8 @@ const MERGE_AGAIN_MS = 2 * 60_000
 const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
 /** A merge notice older than this, with no merge under way on this computer, was cut short by a restart. */
 export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
+export const APPROVE_AFTER_MAIN = 'Main was merged in. The change itself is the same. Approve it again to merge.'
+export const MERGE_CARD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
 export const MERGE_RUNNING =/^(Waiting for checks on |Running merge checks$)/
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
@@ -154,6 +156,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
   { match: /diff too large for every reviewer/i, kind: 'person', reason: 'diff too large for every reviewer' },
+  { match: /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   { match: REVIEW_STORAGE_LIMIT, kind: 'local reviewer', reason: 'the review was too large to share with another computer' },
   // The reviewer could not judge it.
   { match: /invalid verdict/i, kind: 'another reviewer', reason: 'the reviewer gave no clear verdict' },
@@ -184,6 +187,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
 /** @returns the way out of a notice; an unknown notice goes to the person. */
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
+  if (notice === APPROVE_AFTER_MAIN) return { kind: 'none', reason: 'waiting for a fresh approval' }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
   // Failed checks name which ones failed, so the builder knows where to look.

@@ -15,14 +15,15 @@ import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUC
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
-import type { GitPullRequest } from '../src/shared/contract'
+import type { GitPullRequest, Project, Task } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
-import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { decideNotice, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { manualMergeLine, reviewCardLine } from '../src/shared/review'
+import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
+import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -791,3 +792,101 @@ it('recognizes a standing question saved with the old versioned signature', asyn
   expect(questions(ctx, project.id)).toHaveLength(0)
   expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
 })
+
+
+it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'unavailable'] as const)(
+  'repairs a person-approved conflict card: %s', async outcome => {
+    const pr = 'https://github.com/a/b/pull/1'
+    const view = vi.fn(async () => ({
+      number: 1, url: pr, title: 'Change',
+      state: outcome === 'MERGED' || outcome === 'CLOSED' ? outcome : 'OPEN' as const,
+    }))
+    const ctx = await machine(view)
+    const { project, task, reviewer } = board(ctx)
+    const worktree = machines.at(-1)!.dir
+    await ctx.plugin(Log, { dataDir: worktree })
+    const events: LogEntry[] = []
+    ctx.on('log/entry', entry => { events.push(entry) })
+    if (outcome === 'person') ctx.projects.setReview(project.id, 'person')
+    if (outcome === 'disabled') ctx.projects.setSelfRepair(project.id, false)
+    const node = ctx.nodes.self()
+    ctx.projects.setMerger(project.id, { nodeId: node.id, agentId: 'merger', name: 'Merger' })
+    const now = Date.now()
+    const repair = { count: 2, version: node.version ?? 'unknown', note: '', done: [], times: Array(PER_DAY).fill(now) }
+    const approved = ctx.projects.record(task.id, {
+      status: 'Review', pr, worktree, pushRepo: 'a/b', branch: 'task', approvalBy: 'person', approvedHead: 'head',
+      mergeApproval: { at: now }, dispatchState: 'awaiting_merge', reviewNotice: 'Person decided.', repair,
+      reviewRounds: 3, uncountedReviews: ['uncounted'],
+    })
+    for (let round = 1; round <= 3; round++) {
+      ctx.projects.createReview({
+        id: 'review-' + round, projectId: project.id, taskId: task.id, round, agentId: reviewer.id,
+        agentName: reviewer.name, nodeId: node.id, nodeName: node.name, source: '', prompt: '', createdAt: round, state: 'queued', note: '',
+      })
+      const record = ctx.projects.reviewSummaries(project.id).find(item => item.id === 'review-' + round)!
+      ctx.projects.recordReview(record, { state: 'sent back', note: 'Fix it.', finishedAt: round })
+    }
+    ctx.projects.recordMerge(approved, { id: 'card', pr, head: 'head', state: 'blocked', summary: '', reason: MERGE_CARD_CONFLICT, blockedAt: now })
+    const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+    vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+    const review = vi.spyOn(ctx.work, 'repairReview')
+    const decide = vi.spyOn(ctx.work, 'mergeDecision')
+    const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue(outcome === 'conflicts'
+      ? { kind: 'conflicts', files: ['src/app.ts'], kept: true }
+      : outcome === 'unavailable' ? { kind: 'unavailable' } : { kind: 'merged' })
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5 * 60_000 - 1)
+    await ctx.repair.pass()
+    expect(bring).not.toHaveBeenCalled()
+    clock.mockReturnValue(now + 5 * 60_000)
+    await ctx.repair.pass()
+    await ctx.repair.pass()
+    const current = ctx.projects.task(task.id)!
+    expect(current.repair).toMatchObject({ count: repair.count, times: repair.times })
+    expect(decide).not.toHaveBeenCalled()
+    if (outcome === 'MERGED' || outcome === 'CLOSED' || outcome === 'disabled') {
+      expect(bring).not.toHaveBeenCalled()
+      expect(view).toHaveBeenCalledTimes(outcome === 'disabled' ? 0 : 1)
+      if (outcome !== 'disabled') expect(current.dispatchState).toBeUndefined()
+      if (outcome === 'CLOSED') expect(manualMergeLine(current)).toBeUndefined()
+      if (outcome === 'MERGED') expect(current.status).toBe('Done')
+      return
+    }
+    expect(bring).toHaveBeenCalledExactlyOnceWith(task.id, true)
+    expect(events.filter(event => event.event === 'repair.merging_main')).toEqual([expect.objectContaining({ data: expect.objectContaining({ card: true }) })])
+    if (outcome === 'unavailable') {
+      expect(current.approvedHead).toBe('head')
+      // A fresh approval of the same head gets its own attempt without spending a repair.
+      ctx.projects.record(task.id, { mergeApproval: { at: Date.now() } })
+      clock.mockReturnValue(Date.now() + 5 * 60_000)
+      await ctx.repair.pass()
+      expect(bring).toHaveBeenCalledTimes(2)
+      return
+    }
+    expect(current.approvalBy).toBeUndefined()
+    expect(current.approvedHead).toBeUndefined()
+    expect(current.mergeApproval).toBeUndefined()
+    expect(current.dispatchState).toBeUndefined()
+    expect(manualMergeLine(current)).toBeUndefined()
+    if (outcome === 'person') {
+      expect(current.reviewNotice).toBe('Main was merged in. The change itself is the same. Approve it again to merge.')
+      expect(reviewCardLine('person', current)).toBe(current.reviewNotice)
+      expect(review).not.toHaveBeenCalled()
+      return
+    }
+    expect(current.reviewRounds).toBeUndefined()
+    expect(current.uncountedReviews).toBeUndefined()
+    expect(attemptReviews(current)).toEqual([])
+    if (outcome === 'reviewer') expect(review).toHaveBeenCalledOnce()
+    else {
+      expect(start).toHaveBeenCalledWith(task.id, { kind: 'sparky' })
+      expect(current.conflictFiles).toEqual(['src/app.ts'])
+      expect(current.feedback).toContain('stopped at conflicts in src/app.ts')
+      expect(events.some(event => event.event === 'repair.sent_back')).toBe(true)
+      const finished = ctx.projects.record(task.id, { worktree: null, status: 'Review', result: 'Conflicts resolved.' })
+      const work = ctx.work as unknown as { reviewTask(task: Task, project: Project): Promise<void> }
+      await work.reviewTask(finished, ctx.projects.project(project.id)!)
+      const next = ctx.projects.task(task.id)!
+      expect(next.reviews?.find(record => record.id === next.reviewAttempt)).toMatchObject({ round: 1, state: 'queued' })
+    }
+  },
+)

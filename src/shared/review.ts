@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { commitSecretDetails, mergeAgainTries, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { APPROVE_AFTER_MAIN, commitSecretDetails, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -56,6 +56,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
   if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
+  if (task.reviewNotice === APPROVE_AFTER_MAIN) return APPROVE_AFTER_MAIN
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
@@ -151,8 +152,11 @@ export function changedLineCount(diff: string): number {
 }
 
 /** The same refusal line on the board, in the dialog and in project chat. */
-export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair'>, sparky = true): string | undefined {
-  const line = task.mergeRequest?.state === 'blocked' ? task.mergeRequest.reason : task.reviewNotice
+export function manualMergeLine(task: Pick<Task, 'mergeRequest' | 'reviewNotice' | 'repair' | 'dispatchState' | 'approvalBy' | 'conflictCardRepair'>, sparky = true): string | undefined {
+  const card = task.mergeRequest
+  const closedConflictCard = card?.reason === MERGE_CARD_CONFLICT && task.dispatchState !== 'awaiting_merge'
+    && (task.approvalBy === 'person' || task.conflictCardRepair !== undefined)
+  const line = card?.state === 'blocked' && !closedConflictCard ? card.reason : task.reviewNotice
   return line?.startsWith('Needs a manual merge on GitHub:') ? (reviewExit(line).reason === 'the pull request has conflicts' ? noticeLine(line, sparky, task.repair) : line) : undefined
 }
 
