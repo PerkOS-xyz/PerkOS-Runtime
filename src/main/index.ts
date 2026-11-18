@@ -19,6 +19,7 @@ import { keepRunning } from './lifecycle'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
+import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
 import { notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
 import { startCore } from './core/app'
 import { accountName } from './core/account-name'
@@ -172,7 +173,7 @@ async function main(): Promise<void> {
           changed: () => ctx.nodes.publishVersion(),
           relaunch: () => {
             writeJson(restartFile, { hidden: !window.isVisible() })
-            return restartAfterUpdate(app, root, dataDir)
+            return restartAfterUpdate(app, root, dataDir, shutdownBuiltinEngines)
           },
         })
         ctx.nodes.updater = updater
@@ -205,6 +206,7 @@ async function main(): Promise<void> {
     places: trayPlaces(go),
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
+    stopServer: shutdownBuiltinEngines,
     dispose: async () => {
       stopNotices()
       stopSpeech()
@@ -215,7 +217,11 @@ async function main(): Promise<void> {
   })
 }
 
-void main().catch(error => {
+void main().catch(async error => {
   console.error('PerkOS Runtime could not start:', error)
-  app.exit(1)
+  try {
+    await shutdownBuiltinEngines()
+  } finally {
+    app.exit(1)
+  }
 })

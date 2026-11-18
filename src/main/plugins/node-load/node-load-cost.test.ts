@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it } from 'vitest'
-import { NodeLoadSampler, type AppLoad } from '../src/main/core/node-load'
+import { NodeLoadSampler, type AppLoad } from './sampler'
 
 // The desktop benchmark includes Electron metrics and sysctl child CPU.
 // Run node scripts/measure-node-load.cjs --electron for that acceptance check.

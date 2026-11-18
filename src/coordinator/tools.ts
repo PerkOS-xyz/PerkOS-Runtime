@@ -1,5 +1,6 @@
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus } from '../shared/contract'
 import { Coordinator } from './client'
+import type { LogPage, LogQuery } from '../shared/logs'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -9,6 +10,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
 export const tools = [
+  tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
@@ -24,7 +26,7 @@ export const tools = [
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
-  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
+  tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you and question.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
 export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
@@ -38,6 +40,18 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'logs_query') {
+    const self = await client.call<{ id: string; name: string }>('nodes.self')
+    const nodes = input.computer === 'all' ? [self, ...await client.call<Array<{ id: string; name: string }>>('nodes.list')] : [{ id: input.computer as string ?? self.id, name: input.computer as string ?? self.name }]
+    const filter = Object.fromEntries(Object.entries({ from: input.from, to: input.to, level: input.level, eventPrefix: input.event, task: input.task, projectId: input.project, limit: input.limit }).filter(([, value]) => value !== undefined)) as LogQuery
+    const results = await Promise.all(nodes.map(async node => {
+      try {
+        const page = await client.call<LogPage>(node.id === self.id ? 'logs.query' : 'nodes.call', node.id === self.id ? [filter] : [node.id, 'logs.query', [filter]])
+        return { computer: node.id, answered: true, truncated: page.truncated, entries: page.entries.map(({ ts, level, event, taskCode, msg, data }) => ({ ts, computer: node.id, level, event, taskCode, msg, data })) }
+      } catch (error) { return { computer: node.id, answered: false, error: error instanceof Error ? error.message : String(error), entries: [] } }
+    }))
+    return { entries: results.flatMap(result => result.entries).sort((a, b) => b.ts.localeCompare(a.ts)), computers: results.map(({ entries: _, ...status }) => status) }
+  }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
   if (name === 'wait_for') return client.wait(input.codes as string[] | undefined, input.milestones as string[] | undefined, input.timeout_ms as number | undefined)
   if (name === 'list_projects') return (await client.call<Project[]>('projects.list')).map(p => ({ id: p.id, name: p.name }))
