@@ -148,7 +148,7 @@ export class AutoUpdate {
       const settled = now - this.lastSeen >= (this.options.settleMs ?? settleMs)
       const overdue = now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
       if (this.drainingAt !== undefined && this.options.busy()) return
-      if (this.drainingAt === undefined && !this.manual && !settled && !overdue && !(this.retryAt > 0 && !this.options.busy())) return
+      if (this.drainingAt === undefined && !this.manual && !settled && !overdue && this.retryAt === 0) return
       if (this.drainingAt === undefined && now < this.retryAt && this.options.busy() && !this.manual) return
     }
     this.running = true
@@ -203,7 +203,7 @@ export class AutoUpdate {
       }
       this.status.updatingTo = target.slice(0, 7)
       delete this.status.updateError
-      const due = this.manual || (this.retryAt > 0 && !this.options.busy()) || now - this.lastSeen >= (this.options.settleMs ?? settleMs) || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
+      const due = this.manual || this.retryAt > 0 || now - this.lastSeen >= (this.options.settleMs ?? settleMs) || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
       waiting = true
       if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
         this.drainingAt = now

@@ -625,9 +625,9 @@ export class Work extends Service {
   private deferQueued(): void {
     if (!this.ctx.nodes.updater?.updating) return
     for (const [id, run] of this.runs) {
-      if (run.state.state !== 'queued') continue
+      if (run.state.state !== 'queued' || run.review) continue
       const task = this.ctx.projects.task(id)
-      if (!task || !this.ctx.projects.owns(task) || this.ctx.projects.reviewRecord(run.state.projectId, id)) continue
+      if (!task || !this.ctx.projects.owns(task)) continue
       this.runs.delete(id)
       this.deferred.add(id)
       this.ctx.projects.record(id, { dispatchState: 'after_update' })
