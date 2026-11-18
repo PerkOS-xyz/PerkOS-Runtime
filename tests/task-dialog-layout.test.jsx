@@ -197,11 +197,23 @@ it('a long reviewer notice is two lines high with its full text in the title, an
   await act(async () => other.render(<WorkNotice text={long} />))
   expect(holder.querySelector('.notice').getAttribute('title')).toBe(long)
   expect(holder.querySelector('.notice').classList.contains('work-notice')).toBe(true)
+  await act(async () => other.render(<WorkNotice text={long} reason="own tests" />))
+  expect(holder.querySelector('.option-tag').textContent).toBe('own tests')
   act(() => other.unmount())
   holder.remove()
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
   expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
+})
+
+it('tags categorized review rounds with only their primary reason', async () => {
+  const review = { state: 'sent back', note: 'Fix it.', agentName: 'Reviewer', nodeName: 'Laptop', createdAt: 1 }
+  await mount({ id: 't1', name: 'Work', projectId: 'p1', status: 'Review', reviews: [
+    { ...review, id: 'old', round: 1 },
+    { ...review, id: 'new', round: 2, reasons: ['own-tests', 'defect'] },
+  ] })
+  expect(node.querySelector('.review-round-folded .option-tag')).toBeNull()
+  expect(node.querySelector('.review-round .option-tag').textContent).toBe('own tests')
 })
 
 it.each(['In progress', 'Review'])('shows the agent note controls and queued history in %s', async status => {

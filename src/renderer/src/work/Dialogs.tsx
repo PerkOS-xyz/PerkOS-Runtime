@@ -1,4 +1,5 @@
 import { beyondAnAgent } from '../../../shared/auto-run-check'
+import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { TaskFiles } from './TaskFiles'
@@ -528,6 +529,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
                     const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
+                    const heading = <>{headline}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
                       <>
                         {review.note !== '' && <pre className="work-text">{review.note}</pre>}
@@ -539,12 +542,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )
                     return isLatest ? (
                       <div key={review.id} className="review-round">
-                        <p title={identityLabel(review.observedRuntime)}>{headline}</p>
+                        <p title={identityLabel(review.observedRuntime)}>{heading}</p>
                         {body}
                       </div>
                     ) : (
                       <details key={review.id} className="review-round-folded">
-                        <summary title={identityLabel(review.observedRuntime)}>{headline}</summary>
+                        <summary title={identityLabel(review.observedRuntime)}>{heading}</summary>
                         {body}
                       </details>
                     )
