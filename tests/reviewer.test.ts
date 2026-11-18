@@ -2579,3 +2579,13 @@ it('clears stale person decisions at startup only for owned Review tasks without
   const entries = (await ctx.log.query({ eventPrefix: 'review.person_decided_cleared' })).entries
   expect(entries).toEqual([expect.objectContaining({ taskId: t.id, taskCode: t.code })])
 })
+
+it('shows a part reviewer the original whole-task Done when', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const splitFrom = { name: 'Whole change', prompt: 'Build the whole change', acceptance: 'Keep safety checks and tests passing' }
+  const prompt = reviewPrompt({ ...t, splitFrom }, 'diff')
+  expect(prompt).toContain('Part of: Whole change. The whole task was: Build the whole change')
+  expect(prompt).toContain('The whole task was done when: ' + splitFrom.acceptance)
+  const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
+  expect(reviewPrompt(evidence, evidence.diff)).toContain('The whole task was done when: ' + splitFrom.acceptance)
+})

@@ -304,7 +304,7 @@ export interface Task {
   /** Automatic size recovery already attempted for this change. */
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
-  splitFrom?: { name: string; prompt: string }
+  splitFrom?: { name: string; prompt: string; acceptance?: string }
   /** What must be true for the work to count as done. */
   acceptance?: string
   /** The checks run on the work, and links that show it. */
