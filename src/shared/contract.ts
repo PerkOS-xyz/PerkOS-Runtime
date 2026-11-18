@@ -61,6 +61,8 @@ export interface Org {
 export interface Cycle { id: string; number: number; startedAt: number; closedAt?: number }
 
 export interface Project {
+  /** Business name retained in the shared project log. */
+  sharedBusiness?: string
   cycles?: Cycle[]
   currentCycleId?: string
   key?: string
