@@ -30,3 +30,16 @@ it('holds a stale ready request while the owner merges and restores it on a fall
   expect(mergeCardState(merger, { ...remote, approvalBy: 'person' })).toBe('ready')
   expect(mergeCardState(merger, { ...remote, ownerNode: 'n' })).toBe('ready')
 })
+
+it('holds the card of a reviewer-approved task the merger owns itself, until the owner needs the person', () => {
+  const reviewer = { ...merger, review: 'reviewer' as const }
+  const own = { ...task('own', 'ready'), approvalBy: 'reviewer', ownerNode: 'n', ownerName: 'Here' }
+  expect(ownerMergeLine(reviewer, own)).toBe('Merging on Here')
+  expect(mergeCardState(reviewer, own)).toBeUndefined()
+  expect(pendingMerges(reviewer, [own])).toEqual([])
+  for (const reviewNotice of ['Waiting for you: GitHub is unavailable', 'Needs a manual merge on GitHub: changes package.json']) {
+    expect(mergeCardState(reviewer, { ...own, reviewNotice })).toBe('ready')
+  }
+  expect(ownerMergeLine({ ...merger, review: 'person' as const }, own)).toBeUndefined()
+  expect(ownerMergeLine(reviewer, { ...own, approvalBy: 'person' })).toBeUndefined()
+})
