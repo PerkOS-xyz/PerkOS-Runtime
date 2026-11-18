@@ -65,6 +65,46 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
+  let ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    const item = setup(ctx).task('After the update')
+    const updater = { updating: true, applying: false, beforeWork: async () => true }
+    ctx.nodes.updater = updater as never
+    await ctx.work.assignAndStart(item.id, { kind: 'person' })
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', startedBy: 'person:window' })
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).toContain(item.id)
+    expect(ctx.work.computerBusy()).toBe(false)
+    expect(ctx.log.query({ eventPrefix: 'task.start_deferred' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    updater.applying = true
+    expect(() => ctx.work.start(item.id)).toThrow('This computer is updating')
+    expect(ctx.log.query({ eventPrefix: 'task.start_refused' })).toEqual([expect.objectContaining({ taskId: item.id })])
+    if (outcome === 'restart') {
+      await ctx.fiber.dispose()
+      ctx = await core()
+      expect(ctx.work.recover()).toBe(0)
+    } else {
+      updater.applying = updater.updating = false
+      updater.beforeWork = async () => false
+      ctx.nodes.publishVersion()
+    }
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(ctx.projects.task(item.id)?.startedBy).toBe('person:window')
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8'))).not.toContain(item.id)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('allows approval while an update waits for the computer', async () => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Ready for approval')
+    ctx.projects.record(item.id, { status: 'Review', result: 'Result' })
+    ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
+    await expect(ctx.work.approve(item.id)).resolves.toMatchObject({ status: 'Done' })
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('keeps the agent and wait in Backlog until every parent is Done', async () => {
   const ctx = await core()
   try {
@@ -231,10 +271,11 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps explicit awaiting-merge checks unthrottled and skips Done and other computers', async () => {
+  it('keeps awaiting-merge checks unthrottled during an update wait and skips Done and other computers', async () => {
     const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
     const ctx = await core({ view } as unknown as PullRequests)
     try {
+      ctx.nodes.updater = { updating: true, applying: false, beforeWork: async () => true } as never
       const { task } = setup(ctx)
       const waiting = task('Approved')
       ctx.projects.setFolder(waiting.projectId, dataDir)
@@ -247,6 +288,7 @@ describe('agents working their tasks', () => {
       view.mockRejectedValueOnce(new Error('Offline')).mockRejectedValueOnce(new Error('Offline'))
       await ctx.work.checkMerges()
       expect(await ctx.work.checkMerges()).toBe(1)
+      expect(ctx.projects.task(waiting.id)?.status).toBe('Done')
       expect(view).toHaveBeenCalledTimes(3)
     } finally { await ctx.fiber.dispose() }
   })
@@ -698,4 +740,70 @@ describe('agents working their tasks', () => {
     expect(() => readPlan('I could not plan that.', [])).toThrow('Sparky\'s plan could not be read.')
     await ctx.fiber.dispose()
   })
+})
+
+it('queues a mid-run subscription note and includes it in the next send back', async () => {
+  const ctx = await core()
+  let release!: () => void
+  let entered = false
+  let nextPrompt = ''
+  reply = async function* () {
+    entered = true
+    await new Promise<void>(resolve => { release = resolve })
+    yield 'First result'
+  }
+  try {
+    const item = setup(ctx).task('Subscription work')
+    ctx.work.start(item.id)
+    await until(() => entered)
+    await ctx.work.addNote(item.id, 'Use the blue version')
+    expect(ctx.projects.task(item.id)?.notes?.[0]).toMatchObject({ text: 'Use the blue version', state: 'queued' })
+    expect(ctx.projects.task(item.id)?.notes?.[0]?.author).toBeTruthy()
+    release()
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    await ctx.work.addNote(item.id, 'Also keep the title')
+    reply = async function* (request) {
+      nextPrompt = request.messages[0]!.content
+      yield 'Updated result'
+    }
+    ctx.work.sendBack(item.id, 'Apply my notes', 'person')
+    await until(() => nextPrompt !== '')
+    expect(nextPrompt).toContain('Notes from the person while you worked')
+    expect(nextPrompt).toContain('Use the blue version')
+    expect(nextPrompt).toContain('Also keep the title')
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(ctx.projects.task(item.id)?.notes?.every(note => note.state === 'delivered')).toBe(true)
+  } finally {
+    release?.()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('stops a run and restarts it with the queued note', async () => {
+  const ctx = await core()
+  let entered = false
+  let nextPrompt = ''
+  let attempts = 0
+  reply = async function* (request) {
+    attempts++
+    if (attempts === 1) {
+      entered = true
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return
+    }
+    nextPrompt = request.messages[0]!.content
+    yield 'Restarted result'
+  }
+  try {
+    const item = setup(ctx).task('Restart work')
+    ctx.work.start(item.id)
+    await until(() => entered)
+    await ctx.work.addNote(item.id, 'Use the new plan', { kind: 'person' }, true)
+    await until(() => nextPrompt !== '')
+    expect(nextPrompt).toContain('Notes from the person while you worked')
+    expect(nextPrompt).toContain('Use the new plan')
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

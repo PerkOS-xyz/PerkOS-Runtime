@@ -6,11 +6,11 @@ import { promisify } from 'node:util'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
-import type { Project, ReviewRecord, Task, TaskProof } from '../../shared/contract'
+import type { Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { git, hostGithub } from './git'
 import { looksSecret } from './knowledge/note'
-import { readChecks, runChecks } from './proof'
+import { readChecks, runChecks, type CheckFinished } from './proof'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
@@ -42,6 +42,9 @@ export async function reviewedTree(folder: string): Promise<string> {
 
 export interface MergeOptions {
   checkTurn?: CheckTurn
+  /** Serialize merge attempts while letting other tasks merge during the retry delay. */
+  runAttempt?: <T>(run: () => Promise<T>) => Promise<T>
+  waitingToRetry?: (notice: string) => void
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
   /** The most tries of one merge, the first included. */
@@ -51,6 +54,8 @@ export interface MergeOptions {
   /** A try gave way to another: why, and which try it was. */
   retried?: (reason: string, attempt: number) => void
 }
+
+class UntouchedMergeFailures extends Error {}
 
 /**
  * Reasons a merge stops that pass by themselves, so the merge is tried again here instead of handed to the person:
@@ -69,16 +74,40 @@ const PASSING: ReadonlyArray<{ match: RegExp; pauseMs: number; once?: true }> = 
  * anyone is asked.
  * @returns the notice for the task: merged, waiting for the person with the reason, or needing a manual merge.
  */
-export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
-  const pause = options.pause ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+export async function mergeReviewedTask(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github = hostGithub, stillApproved: () => boolean = () => true, acceptedHead?: string, options: MergeOptions = {}): Promise<string> {
+  const signal = options.checkTurn?.signal
+  const pause = options.pause ?? ((ms: number) => new Promise<void>(resolve => {
+    if (signal?.aborted) { resolve(); return }
+    const finish = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal?.addEventListener('abort', finish, { once: true })
+  }))
   const limit = options.attempts ?? 3
   let checksTried = false
+  let untouchedRetried = false
   for (let attempt = 1; ; attempt++) {
     try {
-      return await mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options)
+      const run = () => mergeOnce(folder, project, task, review, nodeId, github, stillApproved, acceptedHead, options)
+      return await (options.runAttempt ? options.runAttempt(run) : run())
     } catch (error) {
-      if (options.checkTurn?.signal?.aborted) return 'Merge stopped by the person.'
+      if (signal?.aborted) return 'Merge stopped by the person.'
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof UntouchedMergeFailures) {
+        if (!stillApproved()) return 'Waiting for you: task or project changed during checks'
+        if (untouchedRetried) return reason
+        untouchedRetried = true
+        checksTried = true
+        options.waitingToRetry?.(`${reason}. Retrying in 10 minutes.`)
+        options.retried?.(reason, attempt)
+        await pause(10 * 60_000)
+        if (signal?.aborted) return 'Merge stopped by the person.'
+        if (!stillApproved()) return 'Waiting for you: task or project changed during checks'
+        continue
+      }
       const passing = PASSING.find(each => each.match.test(reason))
       if (passing === undefined || attempt >= limit || (passing.once === true && checksTried)) {
         return reason.startsWith('Needs a manual merge on GitHub:') ? reason : `Waiting for you: ${reason}`
@@ -91,7 +120,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge: it throws the gate that stopped it. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: ReviewRecord, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions): Promise<string> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, stillApproved: () => boolean, acceptedHead: string | undefined, options: MergeOptions): Promise<string> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   const command = async (args: string[], cwd = folder): Promise<string> => {
@@ -159,16 +188,25 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: R
     const merged = await git(temporary, ['merge', '--no-commit', '--no-ff', head])
     if (merged.code !== 0) manual('conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
+    const failures = new Map<TaskProof, Parameters<CheckFinished>[3]>()
     const checks = await checkLine.run(options.checkTurn ?? { code: task.code ?? task.id }, async () => {
       if (!stillApproved()) wait('task or project changed during checks')
       const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => project.access === 'full' || isSafeSetup(cmd) })
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
-      return runChecks({ folder: temporary!, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal })
+      return runChecks({
+        folder: temporary!, base, checks: checksToRun, full: project.access === 'full', signal: options.checkTurn?.signal,
+        onFinished: (check, _duration, _output, files) => { if (check.status === 'failed') failures.set(check, files) },
+      })
     })
     options.checkTurn?.signal?.throwIfAborted()
     const failed = checks.filter(check => check.status !== 'passed')
     if (failed.length > 0) {
       options.failed?.(failed)
+      const details = failed.map(check => failures.get(check))
+      if (details.every(files => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
+        const names = new Set(details.flatMap(files => files?.untouched ?? []))
+        throw new UntouchedMergeFailures(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
+      }
       wait(`checks: ${failed.map(check => check.label).join(', ')}`)
     }
     if ((await git(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')

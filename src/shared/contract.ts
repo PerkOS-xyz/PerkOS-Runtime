@@ -82,7 +82,7 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
-  /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+  /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
@@ -189,7 +189,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -236,7 +236,16 @@ export interface TaskDiff {
  * agents. Every computer that works on the project shows the same board; the
  * computer whose agent does a task is its owner, and only it records the run.
  */
+export interface TaskNote {
+  id: string
+  text: string
+  author: string
+  at: number
+  state: 'queued' | 'delivered'
+}
+
 export interface Task {
+  notes?: TaskNote[]
   observedRuntime?: RuntimeIdentity
   cycleId?: string
   code?: string
@@ -305,7 +314,9 @@ export interface Task {
   result?: string
   /** Why the last run stopped without a result. */
   error?: string
-  /** The note the work was sent back with, and who sent it: the person, the reviewer agent, or Sparky. */
+  /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
+  sendBackNotes?: string[]
+  /** The latest send-back note and its author. */
   feedback?: string
   feedbackBy?: FeedbackBy
   /**
@@ -521,12 +532,15 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** This repair must run on the task owner’s computer. */
+  localReviewNotice?: string
 }
 
 /** A button on a message for the person, which Sparky carries out. */
 export type CoordinationAction =
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
+  | { kind: 'accept-rule'; label: string; rule: string }
 
 export interface CoordinationMessage {
   id: string
@@ -759,6 +773,8 @@ export interface RuntimeStatus {
   /** One sentence a person can act on. */
   detail: string
   models: string[]
+  cliVersion?: string
+  aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
   defaultModel: string
@@ -899,6 +915,8 @@ export interface DeviceView {
   name: string
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
+  manageAgents?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -922,6 +940,7 @@ export interface QueuedMessage {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  largeReviewDiffs?: boolean
   versionCommit?: string
   versionDate?: string
   version?: string
@@ -1207,7 +1226,7 @@ export interface PerkosApi {
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
     setSelfRepair(id: string, on: boolean): Promise<Project>
-    /** How many tasks may wait in Review before new ones stop starting on their own; 0 for no limit. */
+    /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
@@ -1293,9 +1312,11 @@ export interface PerkosApi {
     approve(id: string): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
     /** Return the work with a note; the agent does it again. */
+    note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
@@ -1375,6 +1396,8 @@ export interface PerkosApi {
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
+    /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
+    setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }

@@ -64,6 +64,8 @@ function readProject(value: unknown): Project | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  sendBackNotes: string[]
+  notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
   reviewRounds: number | null
   reviewRetry: Task['reviewRetry'] | null
@@ -121,11 +123,18 @@ function plan(draft: Partial<Pick<TaskDraft, 'parents' | 'acceptance'>>): Record
   }
 }
 
+interface CachedReview {
+  taskId?: string
+  owner?: string
+  summary?: TaskReview
+}
+
 export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
   private items: Project[]
+  private readonly reviewsRead = new Map<string, Map<string, CachedReview>>()
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
 
@@ -135,6 +144,34 @@ export class Projects extends Service {
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
     this.importTasks(join(config.dataDir, 'tasks.json'))
+    // Refresh cached reviews before other listeners read the board.
+    ctx.on('oplog/changed', (scope, touched) => {
+      const projectId = scopeProject(scope)
+      if (projectId === undefined) return
+      if (touched === undefined) {
+        this.reviewsRead.delete(projectId)
+        return
+      }
+      const records = this.reviewsRead.get(projectId)
+      if (records === undefined) return
+      const reviewIds = new Set<string>()
+      const ownerChanges = new Set<string>()
+      for (const change of touched) {
+        if (change.entity === 'review') reviewIds.add(change.entityId)
+        if (change.entity === TASK && change.field === 'ownerNode') ownerChanges.add(change.entityId)
+      }
+      const owners = new Map<string, string | undefined>()
+      if (ownerChanges.size > 0) {
+        for (const [id, record] of records) {
+          if (record.taskId === undefined || !ownerChanges.has(record.taskId)) continue
+          if (this.reviewOwner(scope, record.taskId, owners) !== record.owner) reviewIds.add(id)
+        }
+      }
+      for (const id of reviewIds) {
+        const taskId = this.ctx.oplog.get(scope, 'review', id, 'taskId')?.taskId
+        records.set(id, this.readReview(projectId, id, taskId, owners))
+      }
+    }, { prepend: true })
     // A board changes here or arrives from a linked computer: the window and the summary follow.
     ctx.on('oplog/changed', scope => {
       const projectId = scopeProject(scope)
@@ -464,12 +501,17 @@ export class Projects extends Service {
   board(projectId: string): Task[] {
     const scope = projectScope(projectId)
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
-    const conflicts = this.ctx.oplog.conflicts(scope)
-    const reviews = this.taskReviews(projectId)
+    const conflicts = this.ctx.oplog.conflicts(scope, TASK)
+    const reviews = new Map<string, TaskReview[]>()
+    for (const review of this.reviewSummaries(projectId)) {
+      const taskReviews = reviews.get(review.taskId) ?? []
+      taskReviews.push(review)
+      reviews.set(review.taskId, taskReviews)
+    }
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
         const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
-        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.filter(review => review.taskId === task.id) }]
+        return task === undefined ? [] : [{ ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: reviews.get(task.id) ?? [] }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -565,46 +607,55 @@ export class Projects extends Service {
     return this.task(id) as Task
   }
 
-  /** Review records are separate entities, never runnable task cards. */
+  /** Full review history, including the evidence supplied by each task's owner. */
   reviews(projectId: string): ReviewRecord[] {
-    const generation = this.ctx.oplog.scopeGeneration?.(projectScope(projectId))
-    if (generation === undefined) return this.readReviews(projectId)
-    let kept = this.reviewsRead.get(projectId)
-    if (kept?.generation !== generation) {
-      kept = { generation, records: this.readReviews(projectId) }
-      this.reviewsRead.set(projectId, kept)
+    return this.reviewSummaries(projectId).map(summary => this.reviewRecord(projectId, summary.id)!)
+  }
+
+  reviewRecord(projectId: string, reviewId: string): ReviewRecord | undefined {
+    const record = this.reviewIndex(projectId).get(reviewId)
+    if (record?.summary === undefined || record.owner === undefined) return undefined
+    const evidence = this.ctx.oplog.authored(projectScope(projectId), 'review', reviewId, record.owner, 'evidence')
+    return { ...record.summary, ...evidence } as ReviewRecord
+  }
+
+  /** Review metadata shared with boards, tasks and the review queue. */
+  reviewSummaries(projectId: string): TaskReview[] {
+    return [...this.reviewIndex(projectId).values()].flatMap(record => record.summary ? [{ ...record.summary }] : [])
+      .sort((a, b) => a.createdAt - b.createdAt || a.round - b.round || (a.id < b.id ? -1 : 1))
+  }
+
+  private reviewIndex(projectId: string): Map<string, CachedReview> {
+    let records = this.reviewsRead.get(projectId)
+    if (records === undefined) {
+      const owners = new Map<string, string | undefined>()
+      records = new Map(this.ctx.oplog.list(projectScope(projectId), 'review', 'taskId')
+        .map(({ id, fields }) => [id, this.readReview(projectId, id, fields.taskId, owners)]))
+      this.reviewsRead.set(projectId, records)
     }
-    return kept.records.map(record => ({ ...record }))
+    return records
   }
 
-  private readonly reviewsRead = new Map<string, { generation: number; records: ReviewRecord[] }>()
-
-  /**
-   * The reviews as tasks carry them: every board snapshot goes to the window, to phones and to linked computers on
-   * each change, so it leaves out the prompt and diff each reviewer read (megabytes in a busy project).
-   */
-  private taskReviews(projectId: string): TaskReview[] {
-    return this.reviews(projectId).map(({ prompt: _prompt, diff: _diff, alternate: _alternate, ...review }) => review)
+  private reviewOwner(scope: string, taskId: string, owners: Map<string, string | undefined>): string | undefined {
+    if (!owners.has(taskId)) owners.set(taskId, text(this.ctx.oplog.get(scope, TASK, taskId, 'ownerNode')?.ownerNode))
+    return owners.get(taskId)
   }
 
-  private readReviews(projectId: string): ReviewRecord[] {
+  private readReview(projectId: string, id: string, taskId: unknown, owners: Map<string, string | undefined>): CachedReview {
+    if (typeof taskId !== 'string') return {}
     const scope = projectScope(projectId)
-    return this.ctx.oplog.list(scope, 'review').flatMap(each => {
-      const taskId = each.fields.taskId
-      if (typeof taskId !== 'string') return []
-      const owner = this.ctx.oplog.get(scope, TASK, taskId)?.ownerNode
-      if (typeof owner !== 'string') return []
-      const request = this.ctx.oplog.authored(scope, 'review', each.id, owner)
-      if (request.taskId !== taskId || typeof request.nodeId !== 'string') return []
-      const progress = this.ctx.oplog.authored(scope, 'review', each.id, request.nodeId)
-      return [{ ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt,
-        ...(typeof request.expiredAt === 'number' ? { state: 'failed', note: 'Reviewer did not finish before the deadline.', finishedAt: request.expiredAt } : {}),
-        id: each.id, projectId } as unknown as ReviewRecord]
-    }).sort((a, b) => a.createdAt - b.createdAt || a.round - b.round)
+    const owner = this.reviewOwner(scope, taskId, owners)
+    if (owner === undefined) return { taskId }
+    const request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
+    if (request.taskId !== taskId || typeof request.nodeId !== 'string') return { taskId, owner }
+    const progress = request.nodeId === owner ? request : this.ctx.oplog.authored(scope, 'review', id, request.nodeId, 'summary')
+    const summary = { ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    if (typeof request.expiredAt === 'number') Object.assign(summary, { state: 'failed', note: 'Reviewer did not finish before the deadline.', finishedAt: request.expiredAt })
+    return { taskId, owner, summary }
   }
 
   createReview(record: ReviewRecord): void {
-    if (this.ctx.oplog.get(projectScope(record.projectId), 'review', record.id) !== undefined) return
+    if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
@@ -612,7 +663,7 @@ export class Projects extends Service {
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
 
-  recordReviewParts(record: ReviewRecord, parts: NonNullable<ReviewRecord['parts']>): void {
+  recordReviewParts(record: TaskReview, parts: NonNullable<ReviewRecord['parts']>): void {
     const task = this.task(record.taskId)
     if (!task || !this.owns(task) || record.part?.group !== record.id) throw new Error('Only the owner records the combined review parts.')
     if (JSON.stringify(record.parts) === JSON.stringify(parts)) return
@@ -629,9 +680,9 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: ReviewRecord, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
-    const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId)
+    const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
       ...(Array.isArray(progress.starts) ? progress.starts : typeof progress.startedAt === 'number' ? [progress.startedAt] : []),
       patch.startedAt,
@@ -666,6 +717,7 @@ export class Projects extends Service {
       ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
+      ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
     })
     this.transition(current, this.task(id)!, by)
     return this.task(id) as Task
@@ -679,8 +731,8 @@ export class Projects extends Service {
     const found = this.ctx.oplog.find(TASK, id)
     const projectId = found === undefined ? undefined : scopeProject(found.scope)
     if (found === undefined || projectId === undefined) return undefined
-    const task = readTask(projectId, id, found.fields, this.ctx.oplog.changedAt(found.scope, TASK).get(id), this.ctx.oplog.conflicts(found.scope))
-    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId).filter(review => review.taskId === id) }
+    const task = readTask(projectId, id, found.fields, this.ctx.oplog.changedAt(found.scope, TASK).get(id), this.ctx.oplog.conflicts(found.scope, TASK))
+    return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.reviewSummaries(projectId).filter(review => review.taskId === id) }
   }
 
   /**
@@ -717,7 +769,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

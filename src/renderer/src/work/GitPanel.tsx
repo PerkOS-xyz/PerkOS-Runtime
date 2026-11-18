@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Monitor, RefreshCw } from 'lucide-react'
 import type { GitPullRequest as PullRequest, GitStatus, Project } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
+import { CodeView } from './CodeView'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -106,11 +107,7 @@ export function GitPanel({ project, onChanged }: { project: Project; onChanged?:
             ))}
           </ul>
           {diff !== '' && (
-            <pre className="git-diff" aria-label="Diff">
-              {diff.split('\n').map((line, index) => (
-                <span key={index} data-line={line.startsWith('+++') || line.startsWith('---') ? 'file' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : line.startsWith('@@') ? 'hunk' : line.startsWith('diff ') ? 'file' : ''}>{line}{'\n'}</span>
-              ))}
-            </pre>
+            <CodeView text={diff} path="changes.diff" diff label="Diff" />
           )}
         </section>
 

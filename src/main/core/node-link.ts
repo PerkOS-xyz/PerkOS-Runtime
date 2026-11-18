@@ -7,11 +7,13 @@
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
+import { readJson, writeJson } from './store'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
+const POSITION_SAVE_MS = 5_000
 /** The longest a call may take before it fails. */
 const CALL_MS = 60_000
 
@@ -38,6 +40,7 @@ export interface LinkOptions {
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
+  positionFile?: string
 }
 
 interface Message {
@@ -60,6 +63,7 @@ export class NodeLink {
   private attempt = 0
   private retry: NodeJS.Timeout | undefined
   private watchdog: NodeJS.Timeout | undefined
+  private positionSave: NodeJS.Timeout | undefined
   private nextId = 1
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
   private stopped = false
@@ -71,7 +75,28 @@ export class NodeLink {
    * @param on - where the link reports.
    * @param options - pauses, for tests.
    */
-  constructor(private readonly url: string, private readonly token: string, private readonly on: LinkEvents, private readonly options: LinkOptions = {}) {}
+  constructor(private readonly url: string, private readonly token: string, private readonly on: LinkEvents, private readonly options: LinkOptions = {}) {
+    if (options.positionFile === undefined) return
+    const saved = readJson(options.positionFile, undefined) as { seq: number; boot: string } | undefined
+    if (saved !== undefined) {
+      this.lastSeq = saved.seq
+      this.boot = saved.boot
+    }
+  }
+
+  private savePosition(): void {
+    clearTimeout(this.positionSave)
+    this.positionSave = undefined
+    if (this.options.positionFile !== undefined && this.boot !== undefined) {
+      writeJson(this.options.positionFile, { seq: this.lastSeq, boot: this.boot })
+    }
+  }
+
+  private schedulePositionSave(): void {
+    if (this.positionSave !== undefined || this.options.positionFile === undefined || this.boot === undefined) return
+    this.positionSave = setTimeout(() => this.savePosition(), POSITION_SAVE_MS)
+    this.positionSave.unref()
+  }
 
   /** @returns whether calls can go now. */
   get open(): boolean {
@@ -100,6 +125,7 @@ export class NodeLink {
   /** Close the link and fail the calls still waiting. */
   stop(): void {
     this.stopped = true
+    if (this.positionSave !== undefined) this.savePosition()
     if (this.retry !== undefined) clearTimeout(this.retry)
     if (this.watchdog !== undefined) clearInterval(this.watchdog)
     this.retry = undefined
@@ -147,7 +173,7 @@ export class NodeLink {
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
     if ('ticket' in key) target.searchParams.set('ticket', key.ticket)
     else target.searchParams.set('token', key.token)
-    if (this.lastSeq > 0 && this.boot !== undefined) {
+    if (this.boot !== undefined) {
       target.searchParams.set('since', String(this.lastSeq))
       target.searchParams.set('boot', this.boot)
     }
@@ -223,6 +249,7 @@ export class NodeLink {
       this.on.state(true)
     })
     socket.on('message', raw => {
+      if (this.socket !== socket) return
       this.heard = Date.now()
       this.receive(String(raw))
     })
@@ -255,11 +282,13 @@ export class NodeLink {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot
       this.on.reset()
+      this.savePosition()
       return
     }
     if (data.hello !== undefined) {
       this.lastSeq = data.hello.seq
       this.boot = data.hello.boot
+      this.savePosition()
       return
     }
     if (data.event !== undefined) {
@@ -268,6 +297,12 @@ export class NodeLink {
         this.lastSeq = data.seq
       }
       this.on.event(data.event)
+      if (data.seq !== undefined) {
+        const event = data.event
+        if (event.type === 'task/milestone' || event.type === 'node/reset'
+          || (event.type === 'node/event' && event.event.type === 'task/milestone')) this.savePosition()
+        else this.schedulePositionSave()
+      }
       return
     }
     if (typeof data.id !== 'number') return
