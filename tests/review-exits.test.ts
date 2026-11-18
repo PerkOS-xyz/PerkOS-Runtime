@@ -51,6 +51,9 @@ it('routes the line limit before manual merge and drops the unused size rule', (
   expect(reviewExit('Waiting for you: size: 900 changed lines exceeds 600').reason).toBe('unknown')
   expect(reviewExit('Needs a manual merge on GitHub: the pull request has conflicts with the default branch').kind).toBe('send back')
   expect(reviewExit('Waiting for you: sensitive path: package.json')).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
+  const manual = 'Needs a manual merge on GitHub: changes src/a.ts (a sensitive path)'
+  expect(reviewExit(manual)).toMatchObject({ kind: 'person', reason: 'it changes a sensitive path' })
+  expect(noticeLine(manual)).toBe('It changes a sensitive path. Look at that change and merge it yourself.')
 })
 
 it('shows the action for a diff over the automatic merge limit', () => {

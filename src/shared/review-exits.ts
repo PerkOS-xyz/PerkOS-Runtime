@@ -59,10 +59,16 @@ export function mergeMainNote(files: readonly string[] = []): string {
 }
 
 export const REPAIR_PER_TASK = 2
+export const REPAIR_PER_DAY = 20
+
+/** Repairs made across the project board in the last 24 hours. */
+export function repairsToday(tasks: readonly Pick<Task, 'repair'>[], now: number): number {
+  return tasks.reduce((sum, task) => sum + (task.repair?.times.filter(at => now - at < 24 * 60 * 60_000).length ?? 0), 0)
+}
 
 /** Whether automatic repair has tries left for this task. */
-export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>): boolean {
-  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK
+export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>, today = 0): boolean {
+  return sparky && (repair?.count ?? 0) < REPAIR_PER_TASK && today < REPAIR_PER_DAY
 }
 
 /** The most times one approval is merged again by itself. */
@@ -174,10 +180,10 @@ export const REVIEW_EXITS: readonly Rule[] = [
   // Written under the old rules, when a reviewer handed a look at the app to the person.
   { match: /^The reviewer asks you to look:/, kind: 'person', reason: 'the reviewer asks you to look' },
   { match: /\d+ changed lines, over the \d+-line limit/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
+  { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /^Needs a manual merge on GitHub:/, kind: 'person', reason: 'it needs a manual merge on GitHub' },
   { match: /^Person decided|^Review stopped\./, kind: 'person', reason: 'the person stopped it' },
   { match: /^Merge stopped by the person\./, kind: 'person', reason: 'the person stopped it' },
-  { match: /sensitive path/, kind: 'person', reason: 'it changes a sensitive path' },
   { match: /secret scan/, kind: 'person', reason: 'it may add a secret' },
   { match: /over the \d+-character limit for automatic merge/, kind: 'person', reason: 'it is larger than the merge limit', waitMs: 0 },
   { match: /no project checks configured|dependency setup needs permission/, kind: 'person', reason: 'the checks need the person' },
@@ -242,13 +248,13 @@ function sentenceCase(text: string): string {
  * @param notice - the task's review notice.
  * @param sparky - false when Sparky does not move stuck work in this project, or has used its tries on this task.
  */
-export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number): string {
+export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) return 'The merge runs again by itself.'
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
   // is off, so that way out stays in the line.
   if (/^Available reviewers cannot guarantee/.test(notice)) return 'No reviewer it can reach runs on something that can review. It looks again by itself; change what a reviewer runs on, turn on or link a computer that has one, or open the task and review it yourself.'
   if (/^No reachable reviewer/.test(notice)) return 'No reviewer can be reached. It looks again by itself; add a reviewer agent or link a computer that has one.'
-  sparky = canRepairTask(sparky, repair)
+  sparky = canRepairTask(sparky, repair, today)
   const exit = reviewExit(notice)
   if (exit.kind === 'none') return notice
   const personAction = PERSON_ACTIONS[exit.reason] ?? PERSON_FALLBACK

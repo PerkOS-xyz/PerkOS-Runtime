@@ -23,7 +23,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
-import { APPROVE_AFTER_MAIN, REVIEW_AGAIN } from '../../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -362,7 +362,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
     && (waiting.get(task.id)?.length ?? 0) === 0 && crewOf(crews, task)?.offline !== true && !work.some(item => item.taskId === task.id))
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
-  const attention = needsYou(project, tasks, questions)
+  const today = repairsToday(projectTasks, now)
+  const attention = needsYou(project, tasks, questions, { repairsToday: today })
   const attentionTasks = new Set(attention.map(item => item.taskId))
   const oldest = attention[0]
   const holding = holdNotice === undefined ? 0 : tasks.filter(task => task.status === 'Backlog').length
@@ -494,7 +495,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
               const column = visible.filter(task => task.status === status)
               const counts = new Map<string, number>()
               if (compact) for (const task of column) {
-                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id))
+                const { kind } = compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id), today)
                 const counted = marked.has(task.id) ? 'attention' : kind
                 counts.set(counted, (counts.get(counted) ?? 0) + 1)
               }
@@ -528,7 +529,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, lo
                   <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
                     renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
-                        compact={compact} readOnly={readOnly} liveWork={liveWork}
+                        compact={compact} readOnly={readOnly} liveWork={liveWork} today={today}
                         run={suppliedRun(task.id)} slowLine={slowCardLine(task, typicalMs, now)}
                         blockers={waiting.get(task.id)} asked={askedTasks.has(task.id)} attention={attentionTasks.has(task.id)} marked={marked.has(task.id)}
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
@@ -636,7 +637,7 @@ const CARD_TASK_FIELDS = [
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked,
-  approvalBusy, approvalError, approve, openTask, slowLine,
+  approvalBusy, approvalError, approve, openTask, slowLine, today,
 }: {
   task: Task
   index: number
@@ -653,13 +654,14 @@ const TaskCard = memo(function TaskCard({
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
+  today: number
   approve: (task: Task) => Promise<void>
   openTask: (task: Task) => void
 }) {
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const ownerMerge = ownerMergeLine(project, task)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
-  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
+  const reviewText = reviewCardLine(project.review, task, pendingReview, project.selfRepair !== false, today) + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
   // A finished card says one thing: that it was merged, where and by whom.
   const finished = task.status === 'Done' ? doneLine(task) : undefined
   const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
@@ -697,7 +699,7 @@ const TaskCard = memo(function TaskCard({
   )
   const mergeOutput = mergeFailureOutput(task)
   if (compact) {
-    const state = compactTaskState(project, task, crews, run, waiting, attention)
+    const state = compactTaskState(project, task, crews, run, waiting, attention, today)
     const quiet = run === undefined && away === undefined
     // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
     const request = task.mergeRequest
@@ -715,7 +717,7 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
       : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
-      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false, today) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false, today)}</span>
       : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
@@ -764,7 +766,7 @@ const TaskCard = memo(function TaskCard({
         })}
         {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
         {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
-        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} />}
+        {ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {task.status !== 'Done' && <MergeApproval project={project} task={task} />}
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
