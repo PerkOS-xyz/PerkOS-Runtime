@@ -18,6 +18,7 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { Work } from '../src/main/core/work'
+import { Milestones } from '../src/main/milestones'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -177,6 +178,48 @@ describe("a project's own chat with Sparky", () => {
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
     await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 2)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')[1]?.content).toBe(`${task.code} Checkout page: Approved by its reviewer.`)
+    await ctx.fiber.dispose()
+  })
+
+  it('says a cancelled review once, though without Sparky repairs it also needs the person', async () => {
+    const ctx = await core()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    ctx.projects.setSelfRepair(project.id, false)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page' })
+    const sent: string[] = []
+    const detector = new Milestones(join(dataDir, 'milestones.json'), 'self', event => {
+      sent.push(event.milestone)
+      ctx.emit('task/milestone', event)
+    })
+    const owned = () => [{ ...ctx.projects.task(task.id)!, ownerNode: 'self' }]
+    detector.board(ctx.projects.project(project.id)!, owned(), true)
+    ctx.projects.record(task.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Review was cancelled because the task or project changed.' })
+    detector.board(ctx.projects.project(project.id)!, owned())
+
+    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+    expect(sent).toEqual(expect.arrayContaining(['needs-you', 'review-cancelled']))
+    const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
+    if (news.card?.kind !== 'news') throw new Error('No news card.')
+    expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['review-cancelled', task.id]])
+    expect(news.content.split('\n')).toHaveLength(1)
+    expect(news.content.startsWith(`${task.code} Checkout page: `)).toBe(true)
+    await ctx.fiber.dispose()
+  })
+
+  it('says each question about a computer once, under Computer health as its card does', async () => {
+    const ctx = await core(true)
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    ctx.coordinator.notify(project.id, 'Studio has been offline for an hour')
+    ctx.coordinator.notify(project.id, 'Mini is almost out of disk space')
+    const messages = ctx.coordinator.messages(project.id)
+    const detector = new Milestones(join(dataDir, 'milestones.json'), messages[0]!.from, event => ctx.emit('task/milestone', event))
+    detector.questions(project.id, messages, ctx.projects.board(project.id))
+
+    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+    const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
+    if (news.card?.kind !== 'news') throw new Error('No news card.')
+    expect(news.card.items.map(item => [item.what, item.taskId, item.name])).toEqual([['needs-you', undefined, 'Computer health'], ['needs-you', undefined, 'Computer health']])
+    expect(news.content.split('\n').sort()).toEqual(['Computer health: Mini is almost out of disk space', 'Computer health: Studio has been offline for an hour'])
     await ctx.fiber.dispose()
   })
 

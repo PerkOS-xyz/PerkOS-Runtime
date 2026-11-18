@@ -30,8 +30,8 @@ export class Milestones {
     writeJson(this.file, this.state)
     return !seed
   }
-  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string): TaskMilestone {
-    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) }
+  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, messageId?: string): TaskMilestone {
+    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }), ...(messageId === undefined ? {} : { messageId }) }
     // Board writes and their journal entries are synchronous. Publish afterwards
     // so a journal's actor can fill the same event, preserving lifecycle order.
     queueMicrotask(() => this.send(event))
@@ -64,7 +64,7 @@ export class Milestones {
       if (message.to !== 'person' || message.ok === true || message.from !== this.self) continue
       const task = tasks.find(t => t.id === message.taskId)
       if (task !== undefined && task.ownerNode !== this.self) continue
-      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky')
+      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky', message.id)
     }
   }
   decision(task: Task, milestone: 'approved' | 'merged', at: number, by?: string, seed = false): void {

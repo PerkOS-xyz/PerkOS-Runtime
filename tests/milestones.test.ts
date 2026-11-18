@@ -151,6 +151,8 @@ it('sends questions once, including project questions, and preserves them on res
   await Promise.resolve()
   expect(events.map(e => e.milestone)).toEqual(['question', 'question'])
   expect(events[1]?.taskId).toBeUndefined()
+  // Each names its message, so two questions that are not a task's stay apart.
+  expect(events.map(e => e.messageId)).toEqual(['q', 'project'])
   expect(JSON.stringify(events)).not.toContain('PRIVATE')
 })
 

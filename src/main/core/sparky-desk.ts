@@ -92,8 +92,8 @@ function approved(task: Task | undefined): boolean {
   return task !== undefined && (task.status === 'Done' || task.approvedHead !== undefined || task.dispatchState === 'awaiting_merge')
 }
 
-/** The news of a task's milestone, before its line is written. */
-type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string }
+/** The news of a task's milestone, before its line is written; a question names its coordination message. */
+type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string }
 
 export class SparkyDesk extends Service {
   static readonly inject = ['chats', 'projects', 'bots', 'orgs']
@@ -296,9 +296,11 @@ export class SparkyDesk extends Service {
       what,
       ...(event.taskId === undefined ? {} : { taskId: event.taskId }),
       ...(event.code === undefined ? {} : { code: event.code }),
-      name: event.name ?? 'A task',
+      // A question that is not a task's is about a computer, as the status card names it.
+      name: event.taskId === undefined ? 'Computer health' : event.name ?? 'A task',
+      ...(event.messageId === undefined ? {} : { messageId: event.messageId }),
       ...(what === 'approved' && event.by === 'reviewer' ? { line: 'Approved by its reviewer.' } : {}),
-      key: `${event.taskId ?? ''}:${what}:${event.at}`,
+      key: `${event.taskId ?? event.messageId ?? ''}:${what}:${event.at}`,
     })
   }
 
@@ -323,8 +325,14 @@ export class SparkyDesk extends Service {
     this.pending.delete(projectId)
     const project = this.ctx.projects.project(projectId)
     if (project === undefined || queued.length === 0) return
-    const kept = queued.filter((item, index) => item.taskId === undefined || item.what === 'sparky' || queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index)
-    const items: NewsItem[] = kept.map(({ key: _key, ...item }) => ({ ...item, line: item.line ?? this.lineOf(project, item) }))
+    // A cancelled review is why its task needs the person, and both lines would read its notice: it is said once.
+    const cancelled = new Set(queued.filter(item => item.what === 'review-cancelled').map(item => item.taskId))
+    const kept = queued.filter((item, index) => item.taskId === undefined || item.what === 'sparky'
+      || (queued.findLastIndex(each => each.taskId === item.taskId && each.what === item.what) === index && !(item.what === 'needs-you' && cancelled.has(item.taskId))))
+    const items: NewsItem[] = kept.map(pending => {
+      const { key: _key, messageId: _messageId, ...item } = pending
+      return { ...item, line: item.line ?? this.lineOf(project, pending) }
+    })
     const sparky = sparkyOf(this.ctx.bots.list())
     this.ctx.chats.postOnce(sparkyChatId(projectId), {
       id: `news-${randomUUID()}`,
@@ -346,7 +354,11 @@ export class SparkyDesk extends Service {
     }
     if (item.what === 'approved') return 'Approved.'
     if (task?.reviewNotice !== undefined && task.reviewNotice !== '') return noticeLine(task.reviewNotice, project.selfRepair !== false, task.repair).slice(0, MOST_REASON)
-    const asked = this.messages(project.id).find(message => message.taskId === item.taskId && message.to === 'person' && message.ok !== true)
+    // The question that was asked, so two that are not a task's each keep their own line.
+    const messages = this.messages(project.id)
+    const asked = item.messageId === undefined
+      ? messages.find(message => message.taskId === item.taskId && message.to === 'person' && message.ok !== true)
+      : messages.find(message => message.id === item.messageId)
     if (asked !== undefined) return noticeParts(asked, task).headline.slice(0, MOST_REASON)
     return item.what === 'review-cancelled' ? 'Its review was cancelled.' : 'Needs you.'
   }
