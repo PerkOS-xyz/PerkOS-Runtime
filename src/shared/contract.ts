@@ -1517,8 +1517,8 @@ export interface PerkosApi {
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
-    /** Start or stop sending load events to this window. */
-    watchLoad(open: boolean): Promise<void>
+    /** Start or stop load events for this window. Returns false when the monitor is unavailable. */
+    watchLoad(open: boolean): Promise<void | false>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
     unlink(nodeId: string): Promise<void>

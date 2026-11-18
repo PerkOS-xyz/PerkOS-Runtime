@@ -62,7 +62,7 @@ if (!process.argv.includes('--worker')) {
   require('node:module').syncBuiltinESMExports()
   require('tsx/cjs')
   const { Context } = require('@deepseek-ai/cordis')
-  const { NodeLoadSampler } = require('../src/main/core/node-load.ts')
+  const { NodeLoadSampler } = require('../src/main/plugins/node-load/sampler.ts')
   app.whenReady().then(async () => {
     const ctx = new Context()
     const active = process.argv.includes('sampler')
