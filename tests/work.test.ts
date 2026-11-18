@@ -55,8 +55,7 @@ async function core(pullRequests?: PullRequests): Promise<Context> {
 }
 
 const until = async (check: () => boolean): Promise<void> => {
-  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5))
-  expect(check()).toBe(true)
+  await expect.poll(check, { timeout: 10_000 }).toBe(true)
 }
 
 function setup(ctx: Context): { scout: string; task: (name: string, prompt?: string) => Task } {
@@ -64,6 +63,32 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('finishes an interrupted run without accessing disposed services or starting queued work', async () => {
+  const ctx = await core()
+  const work = ctx.work
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let started = 0
+  reply = async function* () {
+    started++
+    await pending
+    throw new Error('Runtime stopped after disposal')
+  }
+  try {
+    const { task } = setup(ctx)
+    work.start(task('First').id)
+    work.start(task('Queued').id)
+    await until(() => started === 1)
+    await ctx.fiber.dispose()
+    release()
+    await until(() => work.states().every(run => run.state === 'queued'))
+    expect(started).toBe(1)
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
 
 it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
   let ctx = await core()
@@ -582,7 +607,7 @@ describe('agents working their tasks', () => {
   })
 
   // Real git against the clock: under a loaded run it can miss its time once, so it gets another try.
-  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { retry: 2 }, async () => {
+  it('recreates a task\'s worktree on its existing branch when the folder was deleted', { retry: 2, timeout: 30_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -598,7 +623,7 @@ describe('agents working their tasks', () => {
       const item = task('Fix the menu')
       ctx.projects.setFolder(item.projectId, repo)
       ctx.work.start(item.id)
-      await until(() => ctx.projects.task(item.id)?.status === 'Review')
+      await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
       const saved = ctx.projects.task(item.id)!
       expect(saved.branch).toBe(`perkos/fix-the-menu-${item.id.slice(0, 8)}`)
       rmSync(saved.worktree!, { recursive: true, force: true })

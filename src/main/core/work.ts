@@ -380,6 +380,8 @@ export class Work extends Service {
   taskFileSaveRefusal(task: Task): string | undefined {
     if (task.status === 'Done') return 'This task is Done.'
     if (this.shipping.has(task.id)) return 'This task is being approved.'
+    // A merge scan can pick up any owned task before it enters the per-task merge queue.
+    // Keep saves blocked across the scan so the checked files cannot change underneath it.
     if (this.checking !== undefined) return 'This computer is checking pull requests. Wait for its checks to finish before saving.'
     if (task.dispatchState === 'awaiting_merge' && task.pr !== undefined) return 'This task’s pull request is waiting to merge.'
     if (this.runs.has(task.id) || this.deferred.has(task.id) || this.reviewing.has(task.id)
@@ -1498,7 +1500,7 @@ export class Work extends Service {
   }
 
   private async startNext(agentId: string): Promise<void> {
-    if (this.braked() || await this.ctx.nodes.updater?.beforeWork(true) || this.braked()) return
+    if (this.disposed || this.braked() || await this.ctx.nodes.updater?.beforeWork(true) || this.disposed || this.braked()) return
     const runs = [...this.runs.values()].filter(run => run.state.agentId === agentId)
     if (runs.some(run => run.state.state === 'working')) return
     const run = runs.find(item => item.state.state === 'queued')
@@ -1515,6 +1517,10 @@ export class Work extends Service {
     const runStarted = performance.now()
     if (!review) this.ctx.get('log')?.write('info', 'task.started', logFields)
     void (review === undefined ? this.work(run) : this.runReview(run, review)).finally(() => {
+      if (this.disposed) {
+        this.runs.delete(run.state.taskId)
+        return
+      }
       if (!review) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { durationMs: Math.round(performance.now() - runStarted), reason: this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
       this.runs.delete(run.state.taskId)
@@ -1619,6 +1625,7 @@ export class Work extends Service {
       if (this.ctx.projects.task(taskId)?.status === 'Done') return
       this.ctx.projects.record(taskId, { status: 'Review', result: answer.trim(), error: null, dispatchState: null, failures: null, ...(proof === undefined ? {} : { proof }) }, { kind: 'agent', agentId: agent.id })
     } catch (error) {
+      if (this.disposed) return
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
       const now = this.ctx.projects.task(taskId)
