@@ -431,20 +431,21 @@ it('does not count looking for an update as updating', async () => {
   await f.git('reset', '--hard', f.target)
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
-  let fetched!: () => void
-  const fetching = new Promise<void>(resolve => { fetched = resolve })
+  let fetched!: (started: true) => void
+  const fetching = new Promise<true>(resolve => { fetched = resolve })
   const real = f.run.getMockImplementation()!
   f.run.mockImplementation(async (cwd: string, command: string, args: string[]) => {
     if (command === 'git' && args[0] === 'fetch') {
-      fetched()
+      fetched(true)
       await held
     }
     return real(cwd, command, args)
   })
   const check = f.updater.check(true)
-  await fetching
-  // The fetch is still in flight: the person can start or send back a task meanwhile.
   try {
+    // Fail immediately if the check finishes without reaching the held fetch.
+    expect(await Promise.race([fetching, check.then(() => false)])).toBe(true)
+    // The person can start or send back a task while the fetch is in flight.
     expect(f.updater.updating).toBe(false)
   } finally {
     release()
@@ -485,7 +486,8 @@ it('rejects npm stderr warnings even when install exits successfully', async () 
 })
 
 
-// Policy deadlines use Date.now(). Keep subprocess and filesystem timers real.
+// AutoUpdate evaluates policy deadlines on check/beforeWork calls using Date.now.
+// Recovery watchdog timers are controlled separately in the VM tests above.
 function advanceClock(ms: number): void {
   vi.mocked(Date.now).mockReturnValue(Date.now() + ms)
 }
