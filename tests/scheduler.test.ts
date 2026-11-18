@@ -360,6 +360,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'pinned', expected: undefined },
     { mode: 'fallback', expected: 'studio' },
     { mode: 'runtime', expected: 'linux' },
     { mode: 'merger-runtime', expected: 'studio' },
@@ -398,6 +399,7 @@ describe('waiting task rebalancing', () => {
         }
         throw new Error('Unexpected call ' + method)
       })
+      if (mode === 'pinned') ctx.projects.updateTask(task.id, { pin: true })
       if (mode === 'off') ctx.projects.setRebalanceWaiting(project.id, false)
       if (mode === 'started') {
         ctx.work.start(task.id)
@@ -546,4 +548,35 @@ it('reserves capacity across local reassignments without widening the busy-agent
     vi.restoreAllMocks()
     await ctx.fiber.dispose()
   }
+})
+
+
+it.each(['Backlog', 'In progress'] as const)('returns a crossed %s assignment to its pin even without auto run', async status => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Return' })
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Crossed', agentId: bot.id, status })
+    ctx.oplog.write('project:' + project.id, 'task', task.id, { pin: { nodeId: 'other', agentId: 'remote-agent' } })
+    const write = vi.spyOn(ctx.oplog, 'write')
+    const start = vi.spyOn(ctx.work, 'start')
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: 'other', agentId: 'remote-agent', pin: { nodeId: 'other' } })
+    expect(write.mock.calls.filter(call => call[2] === task.id)).toHaveLength(1)
+    expect(start).not.toHaveBeenCalled()
+  } finally { vi.restoreAllMocks(); await ctx.fiber.dispose() }
+})
+
+it('leaves a task with a local run alone when its pin crosses computers', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Running' })
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Running', agentId: bot.id })
+    ctx.work.start(task.id)
+    ctx.oplog.write('project:' + project.id, 'task', task.id, { pin: { nodeId: 'other' } })
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(task.id)?.ownerNode).toBe(ctx.nodes.self().id)
+  } finally { await ctx.fiber.dispose() }
 })

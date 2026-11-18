@@ -120,6 +120,17 @@ export type WorkRecord = Partial<{
 
 /** Who does a task: an agent and the computer it is on. */
 type Assignee = { agentId: string | null; agentName: string | null; ownerNode: string | null; ownerName: string | null }
+function pinFields(choice: boolean | undefined, changed: boolean, assignment: { ownerNode?: string | null; agentId?: string | null }, by?: Initiator): Record<string, unknown> {
+  if (choice === undefined && !changed) return {}
+  const person = by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
+  if (!(choice ?? person)) return { pin: null }
+  if (!assignment.ownerNode) {
+    if (choice === true) throw new Error('Give the task an agent or a computer before pinning it.')
+    return { pin: null }
+  }
+  return { pin: { nodeId: assignment.ownerNode, ...(assignment.agentId ? { agentId: assignment.agentId } : {}) } }
+}
+
 const NOBODY: Assignee = { agentId: null, agentName: null, ownerNode: null, ownerName: null }
 
 function cleanName(name: string, what: string): string {
@@ -710,6 +721,7 @@ export class Projects extends Service {
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan(draft),
       ...assignee,
+      ...pinFields(draft.pin, Object.keys(assignee).length > 0, assignee, by),
       createdAt: now,
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
@@ -763,7 +775,7 @@ export class Projects extends Service {
     const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
       ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
       : []
-    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), firstLineMs: progress.firstLineMs, state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 
@@ -780,7 +792,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
@@ -808,14 +820,16 @@ export class Projects extends Service {
     const agentId = patch.agentId ?? current.agentId ?? ''
     const ownerNode = patch.ownerNode ?? (patch.agentId === undefined || patch.agentId === current.agentId ? current.ownerNode : undefined)
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
+    const assignment = reassigned ? this.assign(project, agentId, ownerNode) : current
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
+      ...pinFields(patch.pin, reassigned, assignment, by),
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
       ...(patch.status === undefined || patch.status === current.status ? {} : { status: patch.status, statusAt: Date.now() }),
       ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan(patch),
-      ...(!reassigned ? {} : this.assign(project, agentId, ownerNode)),
+      ...(!reassigned ? {} : assignment),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
       ...(current.dispatchState === 'after_update' && (ownerNode !== current.ownerNode || (patch.status !== undefined && patch.status !== current.status)) ? { dispatchState: null } : {}),
@@ -912,6 +926,13 @@ export class Projects extends Service {
     return this.task(id) as Task
   }
 
+  /** Restore the assignment named by a pin in one shared-log write. */
+  returnToPin(id: string, to: { ownerNode: string; ownerName: string | null; agentId?: string; agentName?: string | null }): void {
+    const current = this.task(id)
+    if (current === undefined || !this.owns(current) || current.pin?.nodeId !== to.ownerNode) return
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, to)
+  }
+
   /**
    * Give a task to an agent on a computer, as the lead decided: the leader's
    * hand, from the agents every computer announced. The task starts fresh
@@ -920,7 +941,7 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string; pin?: null }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })

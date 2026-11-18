@@ -1,5 +1,5 @@
-import { localJournal, queryAll } from './core/logs-query'
-import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
+import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
+import { projectFile, projectFolder, taskFolder, taskFile, taskWriteFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -43,6 +43,8 @@ export interface ApiHost {
   saveAudit?(name: string, json: string): Promise<boolean>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
   saveReport?(name: string, json: string): Promise<boolean>
+  /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
+  saveLogs?(jsonl: AsyncIterable<string>): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -80,7 +82,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove',
+  'bots.create', 'bots.update', 'bots.remove', 'tasks.writeFile',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -93,7 +95,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -218,6 +220,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
   const status = field(value, 'status')
   const priority = field(value, 'priority')
   const agentId = field(value, 'agentId')
+  const pin = field(value, 'pin')
   const ownerNode = field(value, 'ownerNode')
   const parents = field(value, 'parents')
   const acceptance = field(value, 'acceptance')
@@ -226,6 +229,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     ...(typeof prompt === 'string' ? { prompt } : {}),
     ...(TASK_STATUSES.includes(status as TaskStatus) ? { status: status as TaskStatus } : {}),
     ...(TASK_PRIORITIES.includes(priority as TaskPriority) ? { priority: priority as TaskPriority } : {}),
+    ...(typeof pin === 'boolean' ? { pin } : {}),
     ...(typeof agentId === 'string' ? { agentId } : {}),
     ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
     ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
@@ -655,6 +659,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
       return taskFile(task.worktree, path)
     }),
+    'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => {
+      const task = ctx.projects.task(taskId)
+      if (!task?.worktree) throw new Error('The task’s folder no longer exists.')
+      const refusal = ctx.work.taskFileSaveRefusal(task)
+      if (refusal) throw new Error(refusal)
+      return taskWriteFile(task.worktree, path, hash, contents)
+    }),
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -808,6 +819,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'logs.query': filter => localJournal(ctx, filter),
     'logs.queryAll': (filter, computers) => queryAll(ctx, filter, computers, through()),
+    'logs.export': async (value, targets) => {
+      if (!host.local || !host.saveLogs) throw new Error(NOT_FROM_A_DEVICE)
+      const filter = journalFilter(value)
+      const computers = journalComputers(targets)
+      const asking = through()
+      async function* lines(): AsyncIterable<string> {
+        let cursor: string | null = null
+        let remaining = 20_000
+        do {
+          const page = await queryAll(ctx, { ...filter, cursor, limit: 2_000 }, computers, asking)
+          for (const entry of page.entries) {
+            yield JSON.stringify(entry) + '\n'
+            if (--remaining === 0) return
+          }
+          cursor = page.cursor
+        } while (cursor !== null)
+      }
+      return host.saveLogs(lines())
+    },
     'stats.get': range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId } = asked
@@ -905,6 +935,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.status': () => {
+      const status = ctx.get('router')?.status()
+      if (status === undefined) throw new Error('The router is off on this computer.')
+      return status
+    },
     'nodes.link': (address, code) => {
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))

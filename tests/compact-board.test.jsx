@@ -428,3 +428,18 @@ it('shows and refreshes the Backlog slot wait on full and compact cards', async 
   await render()
   expect(host.querySelector('.board-compact-task .board-card-waits')).toBeNull()
 })
+
+
+it('shows and clears the pin beside the agent in full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const assigned = { ...task, ownerNode: 'local', agentId: 'a', pin: { nodeId: 'local', agentId: 'a' } }
+  const render = value => root.render(<ProjectBoard project={project} tasks={[value]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />)
+  await act(async () => render(assigned))
+  expect(host.querySelector('.board-card').textContent).toContain('Pinned')
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task').textContent).toContain('Pinned')
+  await act(async () => render({ ...assigned, pin: undefined }))
+  expect(host.querySelector('.board-compact-task').textContent).not.toContain('Pinned')
+})

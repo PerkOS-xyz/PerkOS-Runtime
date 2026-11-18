@@ -138,6 +138,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
+      writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
@@ -187,6 +188,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     logs: {
       query: filter => call('logs.query', filter),
       queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
+      export: (filter, computers) => call('logs.export', filter, computers),
     },
     stats: {
       get: range => call('stats.get', range),
