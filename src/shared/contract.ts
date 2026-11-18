@@ -1,5 +1,6 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { StatFacts } from './stats'
 
 /**
  * The contract between the core (Electron main) and every client (the window
@@ -307,7 +308,9 @@ export interface Task {
   result?: string
   /** Why the last run stopped without a result. */
   error?: string
-  /** The note the work was sent back with, and who sent it: the person, the reviewer agent, or Sparky. */
+  /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
+  sendBackNotes?: string[]
+  /** The latest send-back note and its author. */
   feedback?: string
   feedbackBy?: FeedbackBy
   /**
@@ -531,6 +534,7 @@ export interface TaskRepair {
 export type CoordinationAction =
   | { kind: 'drop-wait'; label: string; parentId: string }
   | { kind: 'review-again'; label: string }
+  | { kind: 'accept-rule'; label: string; rule: string }
 
 export interface CoordinationMessage {
   id: string
@@ -905,6 +909,8 @@ export interface DeviceView {
   name: string
   /** What it may do; absent for a linked computer, which is not a device the person holds. */
   scope?: DeviceScope
+  /** For a device that coordinates: the person let it create agents and edit their name, role, model and limits. */
+  manageAgents?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -1370,6 +1376,10 @@ export interface PerkosApi {
   usage: {
     report(): Promise<UsageReport>
   }
+  stats: {
+    /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
+    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
@@ -1385,6 +1395,8 @@ export interface PerkosApi {
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
+    /** Let a device that coordinates create and edit agents, or stop it. Only this computer's own window can. */
+    setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
     me(): Promise<{ scope: DeviceScope } | undefined>
   }
