@@ -315,6 +315,7 @@ export class Work extends Service {
     })
     ctx.on('nodes/changed', reviewersChanged)
     ctx.on('nodes/version', () => {
+      this.deferQueued()
       this.resumeDeferred()
       this.next()
     })
@@ -621,6 +622,19 @@ export class Work extends Service {
   private logStartRefused(taskId: string, error: unknown, by?: Initiator): void {
     const task = this.ctx.projects.task(taskId)
     this.ctx.get('log')?.write('warn', 'task.start_refused', { taskId, taskCode: task?.code, projectId: task?.projectId, by, msg: error instanceof Error ? error.message : String(error) })
+  }
+
+  private deferQueued(): void {
+    if (!this.ctx.nodes.updater?.updating) return
+    for (const [id, run] of this.runs) {
+      if (run.state.state !== 'queued' || run.review) continue
+      const task = this.ctx.projects.task(id)
+      if (!task || !this.ctx.projects.owns(task)) continue
+      this.runs.delete(id)
+      this.deferred.add(id)
+      this.ctx.projects.record(id, { dispatchState: 'after_update' })
+    }
+    this.push(true)
   }
 
   private resumeDeferred(): void {
@@ -1501,7 +1515,7 @@ export class Work extends Service {
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large') || task.reviewNotice === OLD_LOOK_VERDICT) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       // A computer whose update waits goes after every other reviewer, so it is soon free to restart; the rules
       // above still order the reviewers within each group.
-      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined).map(node => node.id))
+      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined && !node.updatePending).map(node => node.id))
       if (this.ctx.nodes.updater?.updating === true) updateWaits.add(self.id)
       candidates.sort((a, b) => Number(updateWaits.has(a.node.nodeId)) - Number(updateWaits.has(b.node.nodeId)))
       if (uncounted) candidates.sort((a, b) => Number(a.node.nodeId === uncounted.nodeId && a.agent.id === uncounted.agentId) - Number(b.node.nodeId === uncounted.nodeId && b.agent.id === uncounted.agentId))
@@ -1910,11 +1924,11 @@ export class Work extends Service {
     clearTimeout(this.builderTimer)
     let updating: boolean | undefined
     try {
-      updating = await this.ctx.nodes.updater?.beforeWork(true)
+      updating = await this.ctx.nodes.updater?.beforeWork()
     } finally {
       this.dispatching = false
     }
-    if (updating || this.gone() || this.braked()) return
+    if (this.ctx.nodes.updater?.applying || this.gone() || this.braked()) return
 
     const busy = new Set<string>()
     let working = 0
@@ -1933,6 +1947,7 @@ export class Work extends Service {
         if (!reviews.has(agentId)) reviews.set(agentId, run)
         continue
       }
+      if (updating) continue
       const task = this.ctx.projects.task(id)
       if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || this.ctx.bots.get(agentId) === undefined) {
         this.runs.delete(id)
