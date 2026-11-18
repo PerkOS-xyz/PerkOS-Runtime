@@ -111,7 +111,7 @@ export function AnswerText({ text }: { text: string }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
+export function Conversation({ speaker, team, history, live, notice, placeholder, empty, lead, above, foot, dock, card, compact = false, startAtTop = false, liveTalk = false, onTalk, onSend, onStop, onAllowAll, onAnswer }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -130,6 +130,8 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
   foot?: ReactNode
   /** A panel between the conversation and the box to write in, such as a terminal. */
   dock?: ReactNode
+  /** What an answer the app drew shows in place of its words, such as Sparky's status cards; undefined for words. */
+  card?: (message: ChatMessage) => ReactNode | undefined
   /** Offered on approvals: let the agent reach the whole computer for the rest of the chat. */
   onAllowAll?: () => Promise<void>
   /** Where approvals are answered, when the agent runs on another computer. */
@@ -235,7 +237,7 @@ export function Conversation({ speaker, team, history, live, notice, placeholder
                 <div className="msg assistant">
                   <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
                   {message.tools !== undefined && <ToolTrail tools={message.tools} />}
-                  {message.content !== '' && <AnswerText text={message.content} />}
+                  {card?.(message) ?? (message.content !== '' && <AnswerText text={message.content} />)}
                   {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
                 </div>
               </div>

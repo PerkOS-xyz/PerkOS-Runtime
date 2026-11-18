@@ -85,6 +85,18 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         stop: (id, botId) => call('projects.chat.stop', id, botId),
         clear: (id, botId) => call('projects.chat.clear', id, botId),
       },
+      sparky: {
+        history: id => call('projects.sparky.history', id),
+        send: (id, text) => call('projects.sparky.send', id, text),
+        status: id => call('projects.sparky.status', id),
+        did: (id, action, taskIds, failed, note) => call('projects.sparky.did', id, action, taskIds, failed, note),
+        read: id => call('projects.sparky.read', id),
+        unread: () => call('projects.sparky.unread'),
+        stop: id => call('projects.sparky.stop', id),
+        clear: id => call('projects.sparky.clear', id),
+      },
+      folder: (id, path) => call('projects.folder', id, path),
+      file: (id, path) => call('projects.file', id, path),
     },
     plans: {
       get: projectId => call('plans.get', projectId),
@@ -164,6 +176,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     usage: {
       report: () => call('usage.report'),
+    },
+    logs: {
+      query: filter => call('logs.query', filter),
+      queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
     },
     stats: {
       get: range => call('stats.get', range),

@@ -23,7 +23,7 @@ import { canRepairTask, REPAIR_PER_TASK, mergeMainNote, resolveConflictsNote, RE
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
-import { ASKED } from '../../shared/sparky-notes'
+import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { projectScope, TASK } from './board'
 import type {} from './bots'
@@ -110,7 +110,7 @@ export class Repair extends Service {
     const version = this.version()
     const current = task.repair?.version === version ? task.repair : this.fresh(version)
     // The person's own ask is a new start: a task stopped after three rounds is read again.
-    const started = this.ctx.work.repairReview(task.id, { ...current, note: 'The person asked Sparky to review it again.' }, true)
+    const started = this.ctx.work.repairReview(task.id, { ...current, note: ASKED_AGAIN }, true)
     if (started) this.ctx.get('log')?.write('info', 'review.asked_again', { projectId: task.projectId, taskId: task.id, taskCode: task.code, by })
     return started
   }

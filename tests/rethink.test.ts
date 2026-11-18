@@ -86,10 +86,18 @@ it('rethinks a task at the second send-back, once, and rewrites what the tools c
   expect(consult).toHaveBeenCalledTimes(1)
 })
 
-it('splits a task without losing its work: it goes on as the first part and the rest wait for it', async () => {
+it.each([
+  { label: 'no extra needs', needs: undefined, waitsForSecond: false },
+  { label: 'invalid positions', needs: [0, 3, 4, 1.5, '2'], waitsForSecond: false },
+  { label: 'an explicit need for part two', needs: [1, 2, 2, 99], waitsForSecond: true },
+])('splits a task without losing its work, with $label', async ({ needs, waitsForSecond }) => {
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
-  vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"split","tasks":[{"name":"Part one","prompt":"First half","acceptance":"Tests pass"},{"name":"Part two","prompt":"Second half","acceptance":"Tests pass"},{"name":"Part three","prompt":"The rest","acceptance":"Tests pass"}],"note":"The reviewer says it is only half done."}')
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
+    { name: 'Part two', prompt: 'Second half', acceptance: 'Tests pass' },
+    { name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
+  ], note: 'The reviewer says it is only half done.' }))
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, worktree: '/work/1', branch: 'task-1' })
   expect(await ctx.coordinator.rethink(task.id, 'Only half done.')).toBe(true)
@@ -100,18 +108,22 @@ it('splits a task without losing its work: it goes on as the first part and the 
   expect(first.dispatchState).not.toBe('held')
   // A smaller task gets its three reviewer rounds again.
   expect(first.reviewRounds).toBeUndefined()
-  // The rest are new tasks, in order, after it.
+  // All later parts wait for the first part and any explicit dependencies.
   const rest = ctx.projects.board(project.id).filter(each => ['Part two', 'Part three'].includes(each.name))
   expect(rest.map(each => each.name)).toEqual(['Part two', 'Part three'])
   expect(rest[0]!.parents).toEqual([task.id])
-  expect(rest[1]!.parents).toEqual([rest[0]!.id])
-  // What waited for the whole task waits for its last part too.
-  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, rest[1]!.id])
+  expect(rest[1]!.parents).toEqual(waitsForSecond ? [task.id, rest[0]!.id] : [task.id])
+  expect(ctx.projects.task(later.id)?.parents).toEqual([task.id, rest[0]!.id, rest[1]!.id])
   // Its builder is told to keep what it did and do only this part.
   expect(sendBack).toHaveBeenCalledTimes(1)
   expect(sendBack.mock.calls[0]![1]).toContain('Do only this part now, in the same folder, keeping what you already did for it: First half')
   expect(sendBack.mock.calls[0]![1]).toContain(`The rest moved to ${rest[0]!.code}, ${rest[1]!.code}.`)
   expect(ctx.coordinator.messages(project.id).some(message => message.ok === true && message.answer?.includes('it goes on as "Part one" with the work already done'))).toBe(true)
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    answer: expect.stringContaining(waitsForSecond
+      ? `${rest[1]!.code} also waits for ${rest[0]!.code}.`
+      : `${rest[0]!.code} and ${rest[1]!.code} can run side by side after the first part.`),
+  }))
 })
 
 it('never splits a part again, and does not offer it to Sparky', async () => {

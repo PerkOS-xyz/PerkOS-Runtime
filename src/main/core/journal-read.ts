@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import { logLevels, logTimeBounds, type LogEntry, type LogPage, type LogQuery } from '../../shared/logs'
 
 const journalName = /^\d{4}-\d{2}-\d{2}\.jsonl$/
-const PAGE_BYTES = 1024 * 1024
+export const PAGE_BYTES = 1024 * 1024
 const journalDay = 86400_000
-function pageLimit(limit?: number): number {
+export function pageLimit(limit?: number): number {
   return Math.max(1, Math.min(2000, typeof limit === 'number' && Number.isFinite(limit) ? Math.trunc(limit) : 200))
 }
 
@@ -18,7 +18,7 @@ function parse(line: string): LogEntry | undefined {
 }
 
 /** Stream backwards in bounded chunks. Offsets are stable when new entries are appended. */
-async function* reverseLines(path: string, before?: number) {
+export async function* journalLines(path: string, before?: number, includeLarge = true) {
   const file = await open(path, 'r')
   try {
     let end = Math.min(before ?? Infinity, (await file.stat()).size)
@@ -33,7 +33,7 @@ async function* reverseLines(path: string, before?: number) {
       for (let i = bytesRead - 1; i >= 0; i--) {
         if (chunk[i] !== 10) continue
         size += boundary - i - 1
-        if (size > 0 && size < PAGE_BYTES) {
+        if (size > 0 && (includeLarge || size < PAGE_BYTES)) {
           yield { line: Buffer.concat([chunk.subarray(i + 1, boundary), ...fragments.reverse()]).toString(), end: lineEnd, before: start + i }
         }
         fragments = []
@@ -42,15 +42,18 @@ async function* reverseLines(path: string, before?: number) {
         lineEnd = start + i
       }
       size += boundary
-      if (size < PAGE_BYTES && boundary) fragments.push(chunk.subarray(0, boundary))
+      if ((includeLarge || size < PAGE_BYTES) && boundary) fragments.push(chunk.subarray(0, boundary))
       end = start
     }
-    if (size > 0 && size < PAGE_BYTES) yield { line: Buffer.concat(fragments.reverse()).toString(), end: lineEnd, before: 0 }
+    if (size > 0 && (includeLarge || size < PAGE_BYTES)) yield { line: Buffer.concat(fragments.reverse()).toString(), end: lineEnd, before: 0 }
   } finally { await file.close() }
 }
 
-export async function readJournal(dir: string, filter: LogQuery, protect: (entry: LogEntry) => LogEntry): Promise<LogPage> {
+export async function readJournal(dir: string, filter: LogQuery, protect: (entry: LogEntry) => LogEntry, positions = false): Promise<LogPage> {
   const entries: LogEntry[] = []
+  const offsets: string[] = []
+  let start: string | null = null
+  const page = (truncated: boolean, cursor: string | null): LogPage => ({ entries, truncated, cursor, ...(positions ? { positions: offsets, start } : {}) })
   let bytes = 0
   const limit = pageLimit(filter.limit)
   const { from, to } = logTimeBounds(filter)
@@ -65,7 +68,7 @@ export async function readJournal(dir: string, filter: LogQuery, protect: (entry
     return day <= to && day + journalDay > from
   }).sort().reverse()
   for (const [index, name] of files.entries()) {
-    for await (const { line, end, before } of reverseLines(join(dir, name), name === resumeFile ? Number(offset) : undefined)) {
+    for await (const { line, end, before } of journalLines(join(dir, name), name === resumeFile ? Number(offset) : undefined, false)) {
       const entry = parse(line)
       if (!entry) continue
       const at = Date.parse(entry.ts)
@@ -78,15 +81,21 @@ export async function readJournal(dir: string, filter: LogQuery, protect: (entry
       const size = Buffer.byteLength(JSON.stringify(clean)) + 1
       if (bytes + size > PAGE_BYTES) {
         if (!entries.length) continue
-        return { entries, truncated: true, cursor: name + ':' + end }
+        return page(true, name + ':' + end)
       }
+      start ??= name + ':' + end
+      offsets.push(name + ':' + before)
       entries.push(clean)
       bytes += size
       if (entries.length === limit) {
         const cursor = before > 0 ? name + ':' + before : files[index + 1] ? name + ':0' : null
-        return { entries, truncated: cursor !== null, cursor }
+        return page(cursor !== null, cursor)
       }
     }
   }
-  return { entries, truncated: false, cursor: null }
+  return page(false, null)
+}
+
+export async function journalFiles(dir: string): Promise<string[]> {
+  return (await readdir(dir)).filter(name => journalName.test(name)).sort()
 }
