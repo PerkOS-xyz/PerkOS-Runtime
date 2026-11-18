@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react'
+import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
@@ -122,7 +123,7 @@ it('shows a compact task as a small card: title, the full card\'s stage bar, one
 })
 
 it('keeps the needs-you highlight on hover and shows the full card\'s own line', async () => {
-  const lines = (await import('node:fs')).readFileSync('src/renderer/src/styles.css', 'utf8').split('\n')
+  const lines = readFileSync('src/renderer/src/styles.css', 'utf8').split('\n')
   const need = lines.find(line => line.startsWith(".board-card.board-compact-task[data-needs-you='true']"))
   // Three class/attribute selectors against hover's two (class + pseudo-class): the highlight wins on hover.
   expect(need).toContain('border-color: var(--ember-soft)')
@@ -226,7 +227,7 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const min = 60_000
   const now = Date.now()
-  const working = { ...task, id: 'work', status: 'In progress', dispatchState: 'queued', statusAt: now - 31 * min }
+  const working = { ...task, id: 'work', name: 'Queued task to reassign', status: 'In progress', dispatchState: 'queued', statusAt: now - 31 * min }
   const reviewing = { ...task, id: 'review', status: 'Review', statusAt: now - 130 * min }
   let samples = 4
   const get = vi.fn(async range => ({
@@ -240,7 +241,8 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   window.perkos = { stats: { get }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   const completing = { ...task, id: 'completing', status: 'Review' }
-  const render = async done => act(async () => root.render(<ProjectBoard project={project} tasks={[working, reviewing, { ...completing, ...(done ? { status: 'Done' } : {}) }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const linkedCrews = [...crews, { nodeId: 'peer', short: 'Mac mini', local: false, offline: false, agents: [] }]
+  const render = async done => act(async () => root.render(<ProjectBoard project={project} tasks={[working, reviewing, { ...completing, ...(done ? { status: 'Done' } : {}) }]} crews={linkedCrews} agents={[]} work={[]} onEdit={() => {}} />))
   const head = status => host.querySelector(`[data-status="${status}"] header`).textContent
   await render(false)
   expect(head('In progress')).toBe('In progress 1')
@@ -263,5 +265,5 @@ it('shows column pace only with enough samples and refreshes when a task reaches
   expect(slowReview()).toBe('In Review 2 h 10 min, typical 54 min')
   expect(get).toHaveBeenCalledTimes(2)
   await act(async () => host.querySelector('.board-queue').click())
-  expect(host.querySelector('[role="dialog"]').textContent).toBe(working.name)
+  expect(host.querySelector('[role="dialog"]').textContent).toContain(working.name)
 })

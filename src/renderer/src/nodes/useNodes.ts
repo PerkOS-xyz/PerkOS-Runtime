@@ -25,9 +25,12 @@ export function useNodes() {
   }, [])
   const online = useRef(new Map<string, boolean>())
 
+  const loadWork = useCallback((nodeId: string): void => {
+    void window.perkos.nodes?.call?.<WorkState[]>(nodeId, 'tasks.work')
+      ?.then(work => { if (Array.isArray(work)) rememberWork(nodeId, work) }, () => undefined)
+  }, [rememberWork])
+
   const loadTeam = useCallback((nodeId: string): void => {
-    void window.perkos.nodes.call<WorkState[]>(nodeId, 'tasks.work')
-      .then(work => { if (Array.isArray(work)) rememberWork(nodeId, work) }, () => undefined)
     void Promise.all([
       window.perkos.nodes.call<Bot[]>(nodeId, 'bots.list').catch(() => undefined),
       window.perkos.nodes.call<RuntimeStatus[]>(nodeId, 'runtimes.list').catch(() => undefined),
@@ -35,7 +38,7 @@ export function useNodes() {
       ...current,
       [nodeId]: { bots: bots ?? current[nodeId]?.bots ?? [], runtimes: runtimes ?? current[nodeId]?.runtimes ?? [] },
     })))
-  }, [rememberWork])
+  }, [])
 
   useEffect(() => {
     const take = (list: NodeView[]): void => {
@@ -46,6 +49,7 @@ export function useNodes() {
         online.current.set(node.id, now)
         // New here, or just back online: read its team again.
         if (was === undefined || (now && !was)) loadTeam(node.id)
+        if (now && !was) loadWork(node.id)
       }
     }
     void window.perkos.nodes.list().then(take).catch(() => undefined)
@@ -53,6 +57,7 @@ export function useNodes() {
       if (event.type === 'nodes') take(event.nodes)
       else if (event.type === 'node/reset') {
         loadTeam(event.nodeId)
+        if (online.current.get(event.nodeId)) loadWork(event.nodeId)
         void window.perkos.nodes.list().then(take).catch(() => undefined)
       }
       else if (event.type === 'node/event') {
@@ -70,7 +75,7 @@ export function useNodes() {
         else if (inner.type === 'runtimes') setTeams(current => ({ ...current, [event.nodeId]: { bots: current[event.nodeId]?.bots ?? [], runtimes: inner.runtimes } }))
       }
     })
-  }, [loadTeam, rememberWork])
+  }, [loadTeam, loadWork, rememberWork])
 
   const updateBot = (nodeId: string, previous: Bot, bot: Bot): void => {
     setTeams(current => {

@@ -243,14 +243,15 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   const [pace, setPace] = useState<{ projectId: string; typical: ReturnType<typeof boardPace> }>()
   useEffect(() => {
     const api = window.perkos
-    if (api.stats === undefined) return
+    if (api?.stats?.get === undefined) return
     let active = true
     const to = Date.now()
     const range = { projectId: project.id, from: to - 7 * 86_400_000, to }
-    const reads = [api.stats.get(range), ...statsPeers.current.filter(crew => !crew.local && !crew.offline).map(crew =>
+    const peers = api.nodes?.call === undefined ? [] : statsPeers.current.filter(crew => !crew.local && !crew.offline)
+    const reads = [(async () => api.stats.get(range))(), ...peers.map(async crew =>
       api.nodes.call<StatFacts>(crew.nodeId, 'stats.get', [range]))]
     void Promise.allSettled(reads).then(results => {
-      if (active) setPace({ projectId: project.id, typical: boardPace(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []), project.id) })
+      if (active) setPace({ projectId: project.id, typical: boardPace(results.flatMap(result => result.status === 'fulfilled' && result.value != null ? [result.value] : []), project.id) })
     })
     return () => { active = false }
   }, [project.id, doneRevision])

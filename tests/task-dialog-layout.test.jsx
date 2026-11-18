@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React, { act } from 'react'
+import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
@@ -194,7 +195,6 @@ it('header and footer are outside the scrolling body regardless of viewport', as
 
 it('a long reviewer notice is two lines high with its full text in the title, and the dialog has nothing before its Actions', async () => {
   const { WorkNotice } = await import('../src/renderer/src/work/WorkNotice')
-  const { readFileSync } = await import('node:fs')
   const long = 'The reviewer asks you to look: ' + Array.from({ length: 10 }, (_, i) => `line ${i} of the note`).join('\n')
   await mount({ id: 't1', code: 'TASK-86', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: long })
   expect(node.querySelector('.task-dialog-body').firstElementChild.className).toBe('task-dialog-actions')
