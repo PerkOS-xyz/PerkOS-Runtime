@@ -381,3 +381,24 @@ it('records statusAt only when a task enters a different column', async () => {
     await ctx.fiber.dispose()
   }
 })
+
+it.each([
+  [undefined, undefined, undefined],
+  ['Review', undefined, undefined],
+  [undefined, 'awaiting_merge', 'Person decided.'],
+  ['Backlog', undefined, 'Person decided.'],
+  ['Done', undefined, 'Person decided.'],
+] as const)('decides a Review task with status %s and dispatch %s', async (status, dispatchState, notice) => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Task', status: 'Review' })
+    const reviewRetry = { source: 'old', attempts: 3, version: 'old', reviewer: 'reader' }
+    ctx.projects.record(task.id, { dispatchState, reviewNotice: 'Person decided.', reviewRetry, reviewAttempt: 'old' })
+    const decided = ctx.projects.decide(task.id, { status })
+    expect(decided.reviewNotice).toBe(notice)
+    expect(decided.reviewRetry).toEqual(notice === undefined ? undefined : reviewRetry)
+    expect(decided.reviewAttempt).toBeUndefined()
+    expect(decided.status).toBe(status ?? 'Review')
+  } finally { await ctx.fiber.dispose() }
+})
