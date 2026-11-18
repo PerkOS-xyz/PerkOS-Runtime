@@ -14,7 +14,7 @@ import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, readPlan } from '../src/main/core/work'
+import { Work, readPlan, workContext } from '../src/main/core/work'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 
 let dataDir: string
@@ -64,6 +64,43 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('asks for focused builder tests when the app runs Tests', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Fix the release')
+    const input = {
+      project: ctx.projects.project(item.projectId)!,
+      business: 'Test',
+      task: { ...item, acceptance: 'Release checks pass.', feedback: 'Fix tests/release.test.ts.', feedbackBy: 'sparky' as const },
+      agent: ctx.bots.list().find(bot => bot.id === scout)!,
+      knowledge: 'Release procedure',
+    }
+    const folder = { ...input, folder: dataDir }
+    const original = workContext(folder)
+    const focused = workContext({ ...folder, checkLabels: ['Typecheck', 'Tests'] })
+    const instructions = focused.at(-1)!.text
+    expect(instructions).toContain('run the typecheck and only the test files for what you changed (tests for the files you edited and for the files that use them)')
+    expect(instructions).toContain('Do not run the whole test suite or the production build, and do not leave a test, build or watcher running when you reply.')
+    expect(instructions).toContain('You may still run the build when your change touches the build setup (package.json scripts, the bundler config or a tsconfig file).')
+    expect(instructions).toContain('After you finish, the app runs Typecheck and Tests on this folder, attaches their output as the proof and sends you any failure')
+    expect(instructions).not.toContain('build and run the tests')
+    expect(focused.slice(0, -1)).toEqual(original.slice(0, -1))
+    expect(focused.map(part => part.text)).toEqual(expect.arrayContaining([
+      'Done when: Release checks pass.',
+      'Sparky, who coordinates the project, sent your last attempt back with this note: Fix tests/release.test.ts.',
+      'Release procedure',
+    ]))
+    expect(original.at(-1)!.text).toContain('build and run the tests the project has to check your work')
+    expect(workContext({ ...folder, checkLabels: [] })).toEqual(original)
+    expect(workContext({ ...folder, checkLabels: ['Typecheck'] })).toEqual(original)
+    expect(workContext({ ...input, checkLabels: ['Tests'] })).toEqual(workContext(input))
+    expect(workContext({ ...folder, checkLabels: ['Lint', 'Tests'] }).at(-1)!.text).toContain('the app runs Lint and Tests on this folder')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
 
 it.each(['restart', 'failed update'] as const)('starts work saved during the update wait after a %s', async outcome => {
   let ctx = await core()

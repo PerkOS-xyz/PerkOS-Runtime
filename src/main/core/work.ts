@@ -88,8 +88,15 @@ export const SENT_BACK_BY: Readonly<Record<FeedbackBy, string>> = {
   sparky: 'Sparky, who coordinates the project,',
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean }): ContextPart[] {
-  const { project, business, task } = input
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; knowledge?: string; folder?: string; shots?: boolean; checkLabels?: readonly string[] }): ContextPart[] {
+  const { project, business, task, checkLabels = [] } = input
+  const hasTests = checkLabels.includes('Tests')
+  const workInstructions = hasTests
+    ? 'change the files, then run the typecheck and only the test files for what you changed (tests for the files you edited and for the files that use them). Do not run the whole test suite or the production build, and do not leave a test, build or watcher running when you reply. You may still run the build when your change touches the build setup (package.json scripts, the bundler config or a tsconfig file).'
+    : 'change the files, then build and run the tests the project has to check your work.'
+  const checkInstructions = hasTests
+    ? `the app runs ${new Intl.ListFormat('en').format(checkLabels)} on this folder, attaches their output as the proof and sends you any failure`
+    : "the app runs the project's checks itself and attaches their output as the proof"
   const notes = (task.notes ?? []).filter(note => note.state === 'queued').map(note => ({
     name: 'Notes from the person while you worked',
     priority: 1,
@@ -109,7 +116,7 @@ export function workContext(input: { project: Project; business: string; task: T
     input.shots ? 'For layout proof, write .perkos/proof/shots.json as an array of at most 8 objects, e.g. [{"size":"1280x800","view":"board","chat":"open"}]. The app runs npm run shot after checks in its desktop session; do not capture from the agent.' : '',
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
-      : `You work in the project's folder ${input.folder}. Do the task there now: change the files, then build and run the tests the project has to check your work. Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, the app runs the project's checks itself and attaches their output as the proof, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
+      : `You work in the project's folder ${input.folder}. Do the task there now: ${workInstructions} Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, ${checkInstructions}, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].map((text, i) => ({
     name: i === 7 ? 'Knowledge' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
     priority: i === 7 ? 4 : i === 6 ? 2 : i < 2 ? 3 : 1,
@@ -1530,7 +1537,7 @@ export class Work extends Service {
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
       const shots = folder !== undefined && await hasShotScript(folder)
       const promptTask = this.ctx.projects.task(taskId) ?? task
-      const context = workContext({ project, business, task: promptTask, agent, knowledge, shots, ...(folder === undefined ? {} : { folder }) })
+      const context = workContext({ project, business, task: promptTask, agent, knowledge, shots, checkLabels: checks.map(check => check.label), ...(folder === undefined ? {} : { folder }) })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
         run.state.text += delta
