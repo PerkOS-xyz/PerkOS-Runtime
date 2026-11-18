@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Log, type LogEntry } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUCK_MS } from '../src/main/core/repair'
@@ -163,6 +164,33 @@ it('asks the person when the same cause comes back a third time', async () => {
   // The question stands: looking again asks nothing new.
   await ctx.repair.pass()
   expect(questions(ctx, project.id)).toHaveLength(1)
+})
+
+it('journals each repair and each question with its reason and how long the work stood stuck', async () => {
+  const ctx = await machine(); const { project, task } = board(ctx)
+  await ctx.plugin(Log, { dataDir: machines.at(-1)!.dir })
+  const lines: LogEntry[] = []
+  ctx.on('log/entry', entry => { if (entry.event.startsWith('repair.')) lines.push(entry) })
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+  // Sent back alone.
+  stuck(ctx, task.id, 'Waiting for you: The pull request has conflicts', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.at(-1)).toMatchObject({ event: 'repair.sent_back', data: { reason: 'the pull request has conflicts', stuckMs: expect.any(Number) } })
+  expect((lines.at(-1)!.data as { stuckMs: number }).stuckMs).toBeGreaterThanOrEqual(STUCK_MS)
+  // Reviewed again alone.
+  const other = ctx.projects.createTask({ projectId: project.id, name: 'Other', prompt: 'x', agentId: task.agentId! })
+  stuck(ctx, other.id, 'Review cancelled because the task or project changed. The person needs to review.', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number) } })
+  // Handed to the person: a new question, then a reminder about the same one.
+  const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', prompt: 'x', agentId: task.agentId! })
+  stuck(ctx, third.id, 'Something new', STUCK_MS + 1_000)
+  await ctx.repair.pass()
+  expect(lines.filter(line => line.taskId === third.id)).toEqual([expect.objectContaining({ event: 'repair.asked', data: expect.objectContaining({ reason: 'unknown', stuckMs: expect.any(Number), asked: true }) })])
+  ctx.projects.record(third.id, { reviewNotice: 'Something else new' })
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * STUCK_MS)
+  await ctx.repair.pass()
+  expect(lines.filter(line => line.taskId === third.id).at(-1)).toMatchObject({ event: 'repair.asked', data: { asked: false } })
 })
 
 it('asks another reviewer after an invalid verdict, putting the last one last', async () => {
