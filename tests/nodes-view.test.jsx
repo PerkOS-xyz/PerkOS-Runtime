@@ -22,6 +22,8 @@ const teams = {
 let root, container, call
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  // These tests cover the list; the map has its own file.
+  localStorage.setItem('perkos.nodes.mode', 'list')
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
   call = vi.fn(async (_id, method, args) => {

@@ -1,5 +1,5 @@
 import { AppShell } from './AppShell'
-import { NodesView } from './nodes/NodesView'
+import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
 
 const noop = () => {}
@@ -24,6 +24,8 @@ function history(at: number, cpu: number, memory: number, agents: number): NodeL
 }
 
 if (new URLSearchParams(location.search).get('shot') === 'nodes') {
+  // This fixture proves the list and its load panels.
+  try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
   window.perkos = { nodes: { self: async () => ({ name: 'MacBook Pro', version: '0.0.1' }) }, onEvent: () => noop } as unknown as PerkosApi
 }
 

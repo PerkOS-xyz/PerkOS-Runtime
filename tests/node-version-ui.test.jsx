@@ -24,6 +24,7 @@ afterEach(() => {
 })
 async function mount() {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  localStorage.setItem('perkos.nodes.mode', 'list')
   listeners = new Set()
   window.perkos = {
     nodes: {
