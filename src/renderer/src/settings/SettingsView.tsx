@@ -2,13 +2,14 @@ import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticePrefs } from '../../../shared/notice-prefs'
-import { Activity, ChartColumn, Cpu, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
+import { Activity, ChartColumn, Cpu, List, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
+import { LogsSection } from './LogsSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
@@ -16,17 +17,30 @@ import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
 import { BuilderLimitSetting } from './BuilderLimitSetting'
 
-export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile' | 'themes'
+export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'logs' | 'devices' | 'profile' | 'themes'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
   { id: 'voice', label: 'Voice', Icon: Mic },
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'health', label: 'Health', Icon: Activity },
+  { id: 'logs', label: 'Logs', Icon: List },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
   { id: 'themes', label: 'Themes', Icon: Palette },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
+
+export function SettingsTabs({ tab, onTab }: { tab: SettingsTab; onTab: (tab: SettingsTab) => void }) {
+  return (
+    <nav className="settings-tabs" aria-label="Settings">
+      {TABS.filter(({ id }) => id !== 'voice' || hasVoice()).map(({ id, label, Icon }) => (
+        <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>
+          <Icon aria-hidden="true" />{label}
+        </button>
+      ))}
+    </nav>
+  )
+}
 
 /** Settings: the models agents think with (on this computer and free online), the voice, and the person's profile. */
 export function SettingsView({ tab, onTab, runtimes, cliComparison, connections, bots, profile, onProfile, onRunSetup }: {
@@ -41,6 +55,22 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   onRunSetup: () => void
 }) {
   const [noticeStatus, setNoticeStatus] = useState('')
+  const [dailyHour, setDailyHour] = useState<number | null>()
+  const [savingDailyHour, setSavingDailyHour] = useState(false)
+  useEffect(() => {
+    void Promise.resolve().then(() => window.perkos.reports.dailyHour()).then(setDailyHour, () => undefined)
+  }, [])
+  const saveDailyHour = async (hour: number | null): Promise<void> => {
+    setSavingDailyHour(true)
+    setNoticeStatus('')
+    try {
+      setDailyHour(await window.perkos.reports.setDailyHour(hour))
+    } catch (error) {
+      setNoticeStatus(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingDailyHour(false)
+    }
+  }
   const [sendingNotice, setSendingNotice] = useState(false)
   const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
   useEffect(() => { void Promise.resolve().then(() => window.perkos.notices.prefs()).then(setNoticePrefs, () => undefined) }, [])
@@ -72,6 +102,20 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       <div className="profile-actions" style={{ padding: '0 32px' }}>
         <span className="hint">Check desktop notification delivery.</span>
         <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test notice</button>
+        <label className="hint">
+          Daily summary
+          <select
+            value={dailyHour === undefined ? '' : dailyHour ?? 'off'}
+            disabled={dailyHour === undefined || savingDailyHour}
+            onChange={event => void saveDailyHour(event.target.value === 'off' ? null : Number(event.target.value))}
+          >
+            {dailyHour === undefined && <option value="">Unavailable</option>}
+            <option value="off">Off</option>
+            {Array.from({ length: 17 }, (_, index) => index + 6).map(hour => (
+              <option key={hour} value={hour}>{String(hour).padStart(2, '0')}:00</option>
+            ))}
+          </select>
+        </label>
         {noticeStatus !== '' && <span className="hint" role="status">{noticeStatus}</span>}
       </div>
       <div className="profile-actions" style={{ padding: '0 32px' }} role="group" aria-label="Notice kinds">
@@ -83,13 +127,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         ))}
       </div>
       <ComputerUpdateSetting />
-      <nav className="settings-tabs" aria-label="Settings">
-        {TABS.filter(({ id }) => id !== 'voice' || hasVoice()).map(({ id, label, Icon }) => (
-          <button key={id} type="button" className="settings-tab" aria-current={tab === id} onClick={() => onTab(id)}>
-            <Icon aria-hidden="true" />{label}
-          </button>
-        ))}
-      </nav>
+      <SettingsTabs tab={tab} onTab={onTab} />
       <div className="settings-body">
         {tab === 'models'
           ? (
@@ -106,7 +144,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'logs' ? <LogsSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )

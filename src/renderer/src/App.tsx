@@ -1,10 +1,11 @@
 import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
+import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
@@ -15,7 +16,8 @@ import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { useNodeAgentActivity } from './agents/useNodeAgentActivity'
 import { AgentOrb } from './avatars/AgentOrb'
-import { Conversation, type LiveTurn } from './chat/Conversation'
+import { Conversation } from './chat/Conversation'
+import { LiveStore, LiveStoreContext, useLiveTurn } from './chat/live-store'
 import { chooseFolder, FolderPathField } from './chat/FolderPath'
 import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
@@ -62,9 +64,6 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
-/** An answer streaming in some conversation, and the agent giving it. */
-type LiveAnswer = LiveTurn & { botId: string }
-
 type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -73,14 +72,18 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 const WELCOME_MS = 10000
 
 export function App() {
+  const [liveStore] = useState(() => new LiveStore())
+  return <LiveStoreContext.Provider value={liveStore}><WindowContent liveStore={liveStore} /></LiveStoreContext.Provider>
+}
+
+function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [bots, setBots] = useState<Bot[]>([])
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
   const [selectedId, setSelectedId] = useState<string | undefined>()
   const [history, setHistory] = useState<ChatMessage[]>([])
   // Whose messages `history` holds: an agent's conversation shows them only when they are its own.
   const [historyOf, setHistoryOf] = useState<string | undefined>()
-  // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
-  const [live, setLive] = useState<Record<string, LiveAnswer>>({})
+  const [answeringByChat, setAnsweringByChat] = useState(() => new Map<string, string>())
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
@@ -193,6 +196,8 @@ export function App() {
   useEffect(() => {
     let localProjects: Project[] = []
     let acceptInitialWork = true
+    let mounted = true
+    let chatsWithEvents: Set<string> | undefined = new Set()
     const updateWork = (runs: Parameters<typeof workStore.replace>[0]): void => {
       if (workStore.replace(runs)) setWork(workStore.assignments)
     }
@@ -212,20 +217,25 @@ export function App() {
       window.perkos.tasks.work().then(runs => { if (acceptInitialWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
-      window.perkos.chats.live().then(turns => setLive(current => {
-        const seeded: Record<string, LiveAnswer> = {}
+      window.perkos.chats.live().then(turns => {
+        if (!mounted) return
+        const seeded = new Map<string, string>()
         for (const turn of turns) {
-          seeded[turn.chatId] = { botId: turn.botId, turnId: turn.turnId, source: turn.source, text: turn.text, tools: turn.tools, approvals: turn.approvals, ...(turn.status === undefined ? {} : { status: turn.status }) }
+          if (chatsWithEvents?.has(turn.chatId) || liveStore.get(turn.chatId) !== undefined) continue
+          liveStore.set(turn.chatId, turn)
+          seeded.set(turn.chatId, turn.botId)
         }
-        return { ...seeded, ...current }
-      })).catch(() => undefined),
+        if (seeded.size > 0) setAnsweringByChat(current => new Map([...seeded, ...current]))
+      }).catch(() => undefined).finally(() => { chatsWithEvents = undefined }),
     ]).finally(async () => {
+      if (!mounted) return
       try {
         const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
         const last = localProjects.find(item => item.id === saved?.id)
         if (last !== undefined) {
           // Persist the restored business too; an unknown business can still show its local board.
           await window.perkos.orgs.setActive(last.orgId).catch(() => undefined)
+          if (!mounted) return
           setActiveOrgId(last.orgId)
           setProjectId(last.id)
           setView('project')
@@ -288,65 +298,41 @@ export function App() {
           setChecks(event.checks)
           return
         case 'turn/start':
-          // A new answer replaces an earlier turn's error in that conversation.
-          setNotice(current => (current?.chatId === event.chatId ? undefined : current))
-          setLive(turns => ({ ...turns, [event.chatId]: { botId: event.botId, turnId: event.turnId, source: event.source, text: '' } }))
-          return
         case 'turn/text':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, text: turn.text + event.delta } }
-          })
-          return
         case 'turn/status':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            return turn === undefined ? turns : { ...turns, [event.chatId]: { ...turn, status: event.text } }
-          })
-          return
         case 'turn/tool':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            if (turn === undefined) return turns
-            const tools = turn.tools ?? []
-            const known = tools.some(tool => tool.id === event.tool.id)
-            return { ...turns, [event.chatId]: { ...turn, tools: known ? tools.map(tool => (tool.id === event.tool.id ? event.tool : tool)) : [...tools, event.tool] } }
-          })
-          return
         case 'turn/approval':
-          setLive(turns => {
-            const turn = turns[event.chatId]
-            if (turn === undefined) return turns
-            const approvals = turn.approvals ?? []
-            const known = approvals.some(approval => approval.id === event.approval.id)
-            return { ...turns, [event.chatId]: { ...turn, approvals: known ? approvals.map(approval => (approval.id === event.approval.id ? event.approval : approval)) : [...approvals, event.approval] } }
-          })
-          return
         case 'turn/done':
-          if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
-          if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
-          // A card the app drew in a Sparky chat never ends the answer streaming there.
-          if (event.message.card !== undefined) return
-          setLive(turns => {
-            const { [event.chatId]: _finished, ...rest } = turns
-            return rest
+        case 'turn/error': {
+          chatsWithEvents?.add(event.chatId)
+          const hadTurn = event.type === 'turn/error' && liveStore.get(event.chatId) !== undefined
+          const changed = liveStore.handle(event)
+          if (event.type === 'turn/done') {
+            if (event.chatId === selectedRef.current) setHistory(messages => [...messages, event.message])
+            if (event.chatId === projectChatRef.current) setProjectHistory(messages => [...messages, event.message])
+          }
+          // Preflight can fail before the core emits turn/start.
+          if (event.type === 'turn/error' && (changed || !hadTurn)) setNotice({ chatId: event.chatId, text: event.error })
+          if (!changed) return
+          setAnsweringByChat(current => {
+            if (event.type === 'turn/start' && current.get(event.chatId) === event.botId) return current
+            const next = new Map(current)
+            if (event.type === 'turn/start') next.set(event.chatId, event.botId)
+            else next.delete(event.chatId)
+            return next
           })
+          if (event.type === 'turn/start') setNotice(current => current?.chatId === event.chatId ? undefined : current)
           return
-        case 'turn/error':
-          setNotice({ chatId: event.chatId, text: event.error })
-          setLive(turns => {
-            const { [event.chatId]: _failed, ...rest } = turns
-            return rest
-          })
-          return
+        }
       }
     })
     return () => {
+      mounted = false
       acceptInitialWork = false
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [])
+  }, [liveStore])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.
@@ -414,14 +400,15 @@ export function App() {
 
   // The agents of the open business, and Sparky, who works for all of them.
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
-  const localAgentActivity = { loads: summary?.agents ?? [], work, live: new Set(Object.values(live).map(turn => turn.botId)) }
+  const answeringAgents = useMemo(() => new Set(answeringByChat.values()), [answeringByChat])
+  const localAgentActivity = { loads: summary?.agents ?? [], work, live: answeringAgents }
   const brakes = useEmergencyStop()
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
   const crews: Crew[] = [
-    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest ? computer.updatingTo : undefined },
+    { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
       nodeId: chip.nodeId,
       orgId: chip.orgId,
@@ -429,7 +416,7 @@ export function App() {
       name: chip.name,
       local: false,
       offline: chip.offline,
-      updatingTo: nodes.find(node => node.id === chip.nodeId)?.updatingTo,
+      updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       agents: (teams[chip.nodeId]?.bots ?? []).filter(bot => bot.orgId === undefined || bot.orgId === chip.orgId),
     }])),
   ]
@@ -571,7 +558,7 @@ export function App() {
 
   const bot = agents.find(item => item.id === selectedId)
   // Every agent to talk to, in one list that does not depend on the open business.
-  const chatList = useMemo(() => chatGroups({ bots, orgs, recent: summary?.chats ?? [], answering: new Set(Object.values(live).map(turn => turn.botId)), nodes, teams }), [bots, orgs, summary, live, nodes, teams])
+  const chatList = useMemo(() => chatGroups({ bots, orgs, recent: summary?.chats ?? [], answering: answeringAgents, nodes, teams }), [bots, orgs, summary, answeringAgents, nodes, teams])
   const chatRow = findChat(chatList, chatKey)
   const pickChat = (row: ChatRow): void => {
     setChatKey(row.key)
@@ -590,17 +577,18 @@ export function App() {
   }, [view, chatRow?.key, chatList, selectedId, nodes])
   /** An agent's own conversation on this computer. */
   const stageOf = (item: Bot): ReactNode => (
-    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} live={live[item.id]} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
+    <Stage key={item.id} bot={item} runtime={runtimeOf(item)} history={historyOf === item.id ? history : []} notice={notice?.chatId === item.id ? notice.text : undefined} onEdit={() => setDialog({ bot: item })} onCleared={() => setHistory([])} onNotice={text => setNotice({ chatId: item.id, text })} onSent={message => setHistory(messages => [...messages, message])} />
   )
   const activeOrg = orgs.find(item => item.id === activeOrgId)
   // The remote-project-chat view uses the Projects crumb on top, since it is about a project, just on another computer.
+  setCurrentView(view)
   const tab = view === 'chat' ? 'agents' : view === 'project' ? 'projects' : view === 'node-chat' ? 'nodes' : view === 'remote-project-chat' ? 'projects' : view
   const chatNode = nodes.find(item => item.id === nodeChat?.nodeId)
   const chatNodeBot = nodeChat === undefined ? undefined : teams[nodeChat.nodeId]?.bots.find(item => item.id === nodeChat.botId)
   const remoteChatNode = nodes.find(item => item.id === remoteChat?.nodeId)
   const remoteChatBot = remoteChat?.botId === undefined || remoteChat === undefined ? undefined : teams[remoteChat.nodeId]?.bots.find(item => item.id === remoteChat.botId)
   const remoteChatProjectName = remoteChat === undefined ? '' : allProjects.find(project => project.projectId === remoteChat.projectId)?.name ?? 'Project'
-  const answering = (botId: string): boolean => Object.values(live).some(turn => turn.botId === botId)
+  const answering = (botId: string): boolean => answeringAgents.has(botId)
   const sendInProject = (text: string): void => {
     if (project === undefined) return
     const chatId = projectChatId(project.id, projectSpeaker)
@@ -844,9 +832,11 @@ export function App() {
           }}
         />
 
+      {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
+      <ViewBoundary key={view} view={view}>
       {view === 'home'
         ? (
-          <HomeView
+          <LiveHome
             key={homeVisit}
             profile={profile}
             sparky={sparky}
@@ -861,7 +851,6 @@ export function App() {
               window.perkos.bots.update(sparky.id, { runtime, model }).catch((error: unknown) => setNotice({ chatId: sparky.id, text: reason(error) }))
             }}
             history={sparky !== undefined && historyOf === sparky.id ? history : []}
-            live={sparky === undefined ? undefined : live[sparky.id]}
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
@@ -925,6 +914,8 @@ export function App() {
             tasks={tasks}
             agents={agents}
             crews={crews}
+            localId={localId}
+            linkedNodes={nodes}
             work={work.filter(run => run.projectId === project.id)}
             liveWork
             onEdit={() => setProjectDialog({ project })}
@@ -941,14 +932,13 @@ export function App() {
               ...(deskAsk === undefined ? {} : { ask: deskAsk }),
               unread: sparkyUnread[project.id] ?? 0,
               sparky: collapse => (
-                <SparkyPanel
+                <LiveSparkyPanel
                   key={project.id}
                   project={project}
                   sparky={sparky}
                   runtime={sparky === undefined ? undefined : runtimeOf(sparky)}
                   tasks={tasks}
                   computers={crews.filter(crew => !crew.offline).length}
-                  live={live[sparkyChatId(project.id)]}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
                   onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}
                   onRead={() => markSparkyRead(project.id)}
@@ -957,7 +947,7 @@ export function App() {
               ),
             }}
             chat={(
-              <ProjectChat
+              <LiveProjectChat
                 project={project}
                 sparky={sparky}
                 team={agents.filter(item => item.id !== sparky?.id)}
@@ -966,7 +956,6 @@ export function App() {
                 speaker={projectSpeaker}
                 answering={answering}
                 history={projectHistory}
-                live={live[projectChatId(project.id, projectSpeaker)]}
                 notice={notice?.chatId === projectChatId(project.id, projectSpeaker) ? notice.text : undefined}
                 onSpeaker={talkInProject}
                 onSend={sendInProject}
@@ -976,19 +965,19 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView
-            nodes={nodes}
-            teams={teams}
-            activity={nodeAgentActivity}
-            loads={nodeLoads}
-            local={{ team: { bots: agents, runtimes }, activity: localAgentActivity, onEdit: bot => setDialog({ bot }) }}
+        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads}
+            local={{ id: localId, name: localName, bots, runtimes, activity: localAgentActivity }}
+            projects={projects}
             onChat={(nodeId, botId) => {
-              if (nodeId === undefined) openChat(botId)
-              else {
-                setNodeChat({ nodeId, botId })
-                setView('node-chat')
+              // An agent here opens in its own business; one on a linked computer in that computer's chat.
+              if (nodeId === undefined) {
+                openChat(botId, bots.find(item => item.id === botId)?.orgId)
+                return
               }
+              setNodeChat({ nodeId, botId })
+              setView('node-chat')
             }}
+            onEditLocal={bot => setDialog({ bot })}
           />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined
@@ -1023,21 +1012,37 @@ export function App() {
         : bot === undefined
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
+      </ViewBoundary>
     </AppShell>
   )
 }
 
-function Stage({ bot, runtime, history, live, notice, onEdit, onCleared, onNotice, onSent }: {
+function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live'>) {
+  const live = useLiveTurn(props.sparky?.id)
+  return <HomeView {...props} live={live} />
+}
+
+function LiveProjectChat(props: Omit<ComponentProps<typeof ProjectChat>, 'live'>) {
+  const live = useLiveTurn(projectChatId(props.project.id, props.speaker))
+  return <ProjectChat {...props} live={live} />
+}
+
+function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live'>) {
+  const live = useLiveTurn(sparkyChatId(props.project.id))
+  return <SparkyPanel {...props} live={live} />
+}
+
+function Stage({ bot, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {
   bot: Bot
   runtime: RuntimeStatus | undefined
   history: ChatMessage[]
-  live: LiveTurn | undefined
   notice: string | undefined
   onEdit: () => void
   onCleared: () => void
   onNotice: (text: string) => void
   onSent: (message: ChatMessage) => void
 }) {
+  const live = useLiveTurn(bot.id)
   const model = agentModel(bot)
   const face = bot.avatar === undefined ? {} : { avatar: bot.avatar }
   const [folder, setFolder] = useState<string | undefined>()

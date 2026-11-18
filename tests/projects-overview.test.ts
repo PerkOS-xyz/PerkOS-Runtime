@@ -105,7 +105,8 @@ describe('projects at a glance', () => {
     // Taking it on again changes nothing.
     ctx.projects.setFolder('shared-project-1', dataDir)
     expect(ctx.projects.adopt({ id: 'shared-project-1', name: 'Renamed' })).toMatchObject({ name: 'PerkOS-App', folder: dataDir })
-    expect(ctx.projects.adopt({ id: 'other', name: 'Elsewhere', business: 'No such business' }).orgId).toBe(ctx.orgs.defaultOrg().id)
+    const other = ctx.projects.adopt({ id: 'other', name: 'Elsewhere', business: 'No such business' })
+    expect(ctx.orgs.list().find(org => org.id === other.orgId)?.name).toBe('No such business')
     expect(() => ctx.projects.adopt({ id: 'not an id!', name: 'Bad' })).toThrow('Invalid project id.')
   })
 })

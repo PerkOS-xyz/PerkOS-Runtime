@@ -29,3 +29,9 @@ export function pendingMerges<T extends Pick<Task, 'mergeRequest'> & OwnerMergeT
   return tasks.filter(task => { const state = mergeCardState(project, task); return state !== undefined && state !== 'merged' && manualMergeLine(task) === undefined })
     .sort((a, b) => rank(mergeCardState(project, a)) - rank(mergeCardState(project, b)))
 }
+
+/** The owner may have its own check output. A shared merge can supply it for a task owned elsewhere. */
+export function mergeFailureOutput(task: Pick<Task, 'status' | 'mergeRequest' | 'mergeCheckOutput'>): string | undefined {
+  if (task.status !== 'Review' || task.mergeRequest?.state === 'merged') return undefined
+  return task.mergeCheckOutput || task.mergeRequest?.mergeCheckOutput || undefined
+}

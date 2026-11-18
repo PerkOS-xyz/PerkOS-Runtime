@@ -1,3 +1,4 @@
+import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
@@ -13,6 +14,7 @@ import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
 import { Desks } from '../plugins/desks'
 import * as nodeLoad from '../plugins/node-load'
+import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
 import { Bots } from './bots'
@@ -50,6 +52,7 @@ import { Account } from './account'
 import { Log } from './log'
 import { Scheduler } from './scheduler'
 import { recoverUpdate } from './update-restore'
+import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
 export interface CoreOptions {
   /** Folder for bots, chats and settings. */
@@ -57,6 +60,8 @@ export interface CoreOptions {
   appLoad?: () => nodeLoad.AppLoad
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
+  /** Enable the built-in router. Defaults to true. */
+  router?: boolean
   /** Encrypts keys with the system keychain. */
   box: SecretBox
   /** The person's name until they set one, such as the computer account's name. */
@@ -66,6 +71,42 @@ export interface CoreOptions {
   /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */
   knowledgeDir?: string
   remote: Omit<RemoteOptions, 'dataDir'>
+  /** The build that runs, said in the start line. */
+  build?: { version: string; commit: string }
+  /** The clock, for tests. */
+  now?: () => number
+}
+
+const runs = new WeakMap<Context, { dataDir: string; bootId: string; startedAt: number; now: () => number }>()
+
+/**
+ * Once at the start: `app.started` with the build that runs and how the last run ended. A running marker is
+ * written now and removed at a clean stop, so a marker found here means the last run did not stop cleanly.
+ */
+export function noteStarted(ctx: Context, options: Pick<CoreOptions, 'dataDir' | 'build' | 'now'>): void {
+  const now = options.now ?? Date.now
+  const startedAt = now()
+  const run = startRun(options.dataDir, startedAt)
+  runs.set(ctx, { dataDir: options.dataDir, bootId: run.bootId, startedAt, now })
+  ctx.get('log')?.write('info', 'app.started', { data: { version: options.build?.version ?? 'unknown', commit: options.build?.commit ?? 'unknown', pid: process.pid, bootId: run.bootId, previousExit: run.previousExit, previousUptimeMs: run.previousUptimeMs } })
+  ctx.get('log')?.flush()
+  const beat = setInterval(() => beatRun(options.dataDir, run.bootId, startedAt), BEAT_MS)
+  beat.unref()
+  ctx.effect(() => () => clearInterval(beat))
+}
+
+/**
+ * Say, before any exit, why the app stops: `app.stopping`, flushed to disk, and the running marker removed so the
+ * next start reads a clean stop. Call it before the exit, and again is harmless.
+ * @param reason - quit, update (the restart after an update) or window-closed.
+ */
+export function noteStopping(ctx: Context, reason: 'quit' | 'update' | 'window-closed'): void {
+  try {
+    const run = runs.get(ctx)
+    ctx.get('log')?.write('info', 'app.stopping', { data: { reason, bootId: run?.bootId ?? null, uptimeMs: run === undefined ? null : Math.max(0, run.now() - run.startedAt) } })
+    ctx.get('log')?.flush()
+    if (run !== undefined) endRun(run.dataDir, run.startedAt, run.now())
+  } catch { /* Stopping goes on. */ }
 }
 
 /**
@@ -89,6 +130,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // The host's own git folders go in the app's data, not in the temporary folder every program of the person shares.
   setHostFolder(join(options.dataDir, 'host-git'))
   ctx.log.write('info', 'node.online')
+  noteStarted(ctx, options)
   // Said once, by name: when a command of a project misses a variable it used to find, this is where to look.
   const withheld = withheldNote()
   if (withheld !== undefined) ctx.log.write('info', 'agents.environment', { msg: withheld.msg, data: { names: withheld.names } })
@@ -115,6 +157,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
   await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
   watchMilestones(ctx, options.dataDir)
+  watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.health.ready
@@ -131,6 +174,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(Desks)
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { appLoad: options.appLoad })
+  if (options.router !== false) await ctx.plugin(router)
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
   // The checks run while the welcome screen is up; the app does not wait for them.

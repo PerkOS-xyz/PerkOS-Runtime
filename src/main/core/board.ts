@@ -89,7 +89,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(fields['proof'])
   const optional: Partial<Task> = {}
-  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
+  const pin = fields['pin']
+  if (typeof pin === 'object' && pin !== null && 'nodeId' in pin && typeof pin.nodeId === 'string' && pin.nodeId !== '') {
+    optional.pin = { nodeId: pin.nodeId, ...('agentId' in pin && typeof pin.agentId === 'string' && pin.agentId !== '' ? { agentId: pin.agentId } : {}) }
+  }
+  for (const key of ['cycleId', 'code', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'acceptance', 'result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'approvalBy', 'createdBy', 'startedBy', 'rebalanceNotice', 'waitNotice', 'reviewRoundsResetAfter', 'reviewRoundLimitNote', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewTree', 'reviewDiffSize'] as const) {
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
@@ -102,6 +106,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note.author === 'string' && typeof note.at === 'number' &&
       ['queued', 'delivered'].includes(note.state))
   }
+  if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   const identity = readRuntimeIdentity(fields['observedRuntime'])
@@ -111,12 +116,21 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
   const repair = fields['repair']
   if (isRepair(repair)) optional.repair = repair
-  for (const key of ['reviewRounds', 'reviewedAt'] as const) {
+  if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
+  const checksWithout = fields['checksWithout'] as Record<string, unknown> | null | undefined
+  if (checksWithout && typeof checksWithout.key === 'string' && typeof checksWithout.base === 'string'
+    && typeof checksWithout.firstError === 'string' && typeof checksWithout.at === 'number'
+    && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
+    optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
+  }
+  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
   const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
   if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
+  const sizeRepair = fields['sizeRepair']
+  if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))
@@ -189,5 +203,7 @@ function isRepair(value: unknown): value is TaskRepair {
   return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
     && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
     && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['secretFiles'] === undefined || (Array.isArray(each['secretFiles']) && each['secretFiles'].every(item => typeof item === 'string')))
+    && (each['prefer'] === undefined || typeof each['prefer'] === 'string')
     && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

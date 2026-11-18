@@ -166,6 +166,7 @@ export class Nodes extends Service {
   version: ComputerVersion = {}
 
   publishVersion(): void {
+    this.version.pressure = this.ctx.get('nodeLoad')?.pressure === true
     this.ctx.emit('nodes/changed', this.list())
     this.ctx.emit('nodes/version', this.version)
   }
@@ -177,13 +178,28 @@ export class Nodes extends Service {
       if (origin === this.updateOrigin) await this.updater.check(true, true)
     } catch { /* The project may have been removed. */ }
   }
+  async updateNow(): Promise<void> {
+    if (this.ctx.get('brakes')?.stopped === true) return
+    await this.updater?.updateNow()
+  }
   updateOrigin = ''
+
+  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number }): void {
+    const file = join(this.config.dataDir, 'auto-update.json')
+    writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
+  }
+
+  updateEvenWhenBusy(enabled: boolean): void {
+    if (!this.updater) throw new Error('Updates require a source checkout.')
+    this.saveUpdateSettings({ updateEvenWhenBusy: enabled })
+    this.updater.status.updateEvenWhenBusy = enabled
+    this.publishVersion()
+  }
 
   keepLatest(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
-    writeJson(join(this.config.dataDir, 'auto-update.json'), { enabled })
-    this.version.keepLatest = enabled
-    if (!enabled && !this.updater.applying) delete this.version.updatingTo
+    this.saveUpdateSettings({ enabled })
+    this.updater.setEnabled(enabled)
     this.publishVersion()
     if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
   }
@@ -476,7 +492,7 @@ export class Nodes extends Service {
   async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // Load is live and never stored in the linked-computer cache.
-    if (method === 'nodes.load') {
+    if (method === 'nodes.load' || method === 'nodes.builderStatus') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -693,6 +709,7 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      failed: error => this.ctx.get('log')?.error('link.socket', 'node-link.ts socket', error, { expected: true }),
       reset: () => this.ctx.emit('nodes/reset', nodeId),
       unpaired: () => {
         this.links.delete(nodeId)

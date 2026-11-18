@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Bot, CoreEvent, NodeView, RuntimeStatus } from '../../../shared/contract'
+import type { NodeTeam } from './nodeLine'
 
-/** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
-export interface NodeTeam {
-  bots: Bot[]
-  runtimes: RuntimeStatus[]
-}
+export { ago, type NodeTeam } from './nodeLine'
 
 /**
  * The linked computers, each with its agents and models, kept current from
@@ -51,7 +48,7 @@ export function useNodes() {
           setNodes(current => current.map(node => {
             if (node.id !== event.nodeId) return node
             // Version reports are snapshots: discard update status left by the old process.
-            const { version, updatesSupported, keepLatest, updatingTo, updateError, ...identity } = node
+            const { version, updatesSupported, keepLatest, updateEvenWhenBusy, updateDraining, updatePending, updatingTo, updateError, ...identity } = node
             return { ...identity, ...inner.computer }
           }))
         }
@@ -70,17 +67,4 @@ export function useNodes() {
   }
 
   return { nodes, teams, updateBot }
-}
-
-/**
- * @param at - when something last happened.
- * @returns how long ago, in a few words.
- */
-export function ago(at: number | undefined): string {
-  if (at === undefined) return 'not yet'
-  const minutes = Math.round((Date.now() - at) / 60000)
-  if (minutes < 1) return 'just now'
-  if (minutes < 60) return `${minutes} min ago`
-  const hours = Math.round(minutes / 60)
-  return hours < 24 ? `${hours} h ago` : new Date(at).toLocaleDateString()
 }

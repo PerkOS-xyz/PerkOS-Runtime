@@ -30,10 +30,16 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner'])('Approve through the window respects merge gates: %s', async scenario => {
-  const remoteOwner = scenario === 'automatic remote owner'
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure'])('Approve through the window respects merge gates: %s', async scenario => {
+  const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
-  const failedChecks = scenario === 'automatic failed checks'
+  const baseFailure = scenario === 'automatic base failure'
+  const error = 'error TS2688: Cannot find type definition file'
+  const failedChecks = scenario.endsWith('failed checks')
+  const isolatedRetry = scenario === 'automatic isolated retry'
+  const tail = 'x'.repeat(4_100) + ' final assertion'
+  const ownFile = 'feature.test.js'
+  const untouchedFile = 'existing.test.js'
   const sensitive = scenario === 'automatic sensitive'
   const latePush = scenario === 'late push' || scenario === 'automatic late push'
   const mergedElsewhere = scenario === 'merged elsewhere'
@@ -47,13 +53,30 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(dir, 'clone', '-q', origin, repo)
   git(repo, 'config', 'user.name', 'Test')
   git(repo, 'config', 'user.email', 'test@example.com')
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [failedChecks ? 'node -e "process.exit(1)"' : 'node -e "process.exit(0)"'] }))
+  const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
+    : baseFailure ? { label: 'Typecheck', command: `node -e "console.error('${error}'); process.exitCode = 1"` }
+    : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
+  if (failedChecks) writeFileSync(join(repo, untouchedFile), '')
+  if (isolatedRetry) {
+    writeFileSync(join(dir, 'vitest'), `#!${process.execPath}
+import fs from 'node:fs';
+const marker = ${JSON.stringify(join(dir, 'first-suite-run'))};
+if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
+  fs.writeFileSync(marker, 'failed');
+  console.log('FAIL ${ownFile}');
+  process.exitCode = 1;
+}
+`)
+    chmodSync(join(dir, 'vitest'), 0o755)
+  }
   git(repo, 'add', '.')
   git(repo, 'commit', '-qm', 'Initial')
   git(repo, 'push', '-qu', 'origin', 'main')
   const base = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
+  if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
@@ -145,19 +168,35 @@ console.log(JSON.stringify(value));
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
-    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
-    expect((await ctx.log.query({ eventPrefix: 'check.started' })).entries.reverse().some(line => line.taskId === task.id)).toBe(true)
-    expect((await ctx.log.query({ eventPrefix: 'merge.blocked' })).entries.reverse()).toEqual([])
-    // The owner observes the merge and completes the task on its next poll.
-    const self = ctx.nodes.self()
-    const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
-    try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe(failedChecks ? 'blocked' : 'merged')
+    expect((await ctx.log.query({ eventPrefix: 'check.started' })).entries.some(line => line.taskId === task.id)).toBe(true)
+    if (!failedChecks) expect((await ctx.log.query({ eventPrefix: 'merge.blocked' })).entries).toEqual([])
+    if (!failedChecks) {
+      // The owner observes the merge and completes the task on its next poll.
+      const self = ctx.nodes.self()
+      const identity = vi.spyOn(ctx.nodes, 'self').mockReturnValue({ ...self, id: 'other-computer' })
+      try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
+    }
   } else await ctx.work.checkMerges()
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (failedChecks) {
     expect(card.state).toBe('blocked')
     expect(card.reason).toMatch(/^checks:/)
+    expect(card.mergeCheckOutput).toBe((tail + '\n').slice(-4_000))
+    if (remoteOwner) expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBeUndefined()
+    else if (typeof check !== 'string') expect(ctx.projects.task(task.id)?.mergeCheckOutput).toBe(`Tests (${check.command})\n${tail.slice(-2_000)}`)
+    const { entries: failures } = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    expect(failures.length).toBeGreaterThan(0)
+    for (const failure of failures) expect(failure.data).toEqual({
+      ownFailedFiles: [ownFile], untouchedFailedFiles: [untouchedFile], output: (tail + '\n').slice(-900),
+    })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
+  } else if (baseFailure) {
+    expect(card).toMatchObject({ state: 'blocked', head: approvedHead, reason: `Checks fail without this change: Typecheck: ${error}` })
+    const before = await ctx.log.query({ eventPrefix: 'merge.checks_failed' })
+    await ctx.work.checkMerges()
+    expect(ctx.projects.task(task.id)?.mergeRequest).toEqual(card)
+    expect((await ctx.log.query({ eventPrefix: 'merge.checks_failed' })).entries).toEqual(before.entries)
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
@@ -177,6 +216,10 @@ console.log(JSON.stringify(value));
       expect.objectContaining({ source: 'Sparky', content: `${code} merged: ${card.summary || 'Add feature'} https://github.com/a/b/pull/1 Look at: Open the board and read the new line. Screenshots: 0.` }),
     ])
   } else if (automatic) {
+    if (isolatedRetry) expect((await ctx.log.query({ eventPrefix: 'merge.retried' })).entries).toEqual([
+      expect.objectContaining({ data: { attempt: 1 } }),
+      expect.objectContaining({ data: { files: [ownFile], passed: true } }),
+    ])
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')
     if (scenario === 'automatic disabled during merge') expect(ctx.projects.project(project.id)!.mergeAfterApproval).toBe(false)
@@ -194,6 +237,6 @@ console.log(JSON.stringify(value));
   }
   const requests: string[][] = readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(requests.every(args => args[0] === 'api')).toBe(true)
-  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
-  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks)
+  expect(requests.filter(args => args.includes('PUT'))).toEqual(latePush || mergedElsewhere || sensitive || failedChecks || baseFailure ? [] : [['api', '--method', 'PUT', 'repos/a/b/pulls/1/merge', '-f', 'merge_method=merge', '-f', `sha=${approvedHead}`]])
+  expect(existsSync(merged)).toBe(!latePush && !sensitive && !failedChecks && !baseFailure)
 }, 60_000)
