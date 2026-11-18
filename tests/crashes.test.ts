@@ -1,0 +1,98 @@
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import { createApi } from '../src/main/api'
+import { CrashKeeper, guardProcess, guardWindow, reloadLimit, startCrashReporter } from '../src/main/crashes'
+
+const dirs: string[] = []
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+function journal() {
+  const lines: Array<{ level: string; event: string; fields: { msg?: string; data?: unknown } }> = []
+  return { lines, write: (level: string, event: string, fields = {}) => { lines.push({ level, event, fields }) }, flush: vi.fn() }
+}
+
+function fakeWindow() {
+  const window = Object.assign(new EventEmitter(), { webContents: Object.assign(new EventEmitter(), { loadURL: vi.fn(async (_url: string) => undefined) }), isDestroyed: () => false })
+  return window
+}
+
+const build = { version: '0.0.1-abc1234', commit: 'abc1234def' }
+
+it('starts the crash reporter with its dumps in the data folder and uploads off', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-crashes-')); dirs.push(dir)
+  const setPath = vi.fn(); const start = vi.fn()
+  expect(startCrashReporter({ setPath }, { start }, dir)).toBe(join(dir, 'crashes'))
+  expect(existsSync(join(dir, 'crashes'))).toBe(true)
+  expect(setPath).toHaveBeenCalledWith('crashDumps', join(dir, 'crashes'))
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ uploadToServer: false }))
+  // Nowhere to send to: nothing leaves the computer.
+  expect(start.mock.calls[0]![0]).not.toHaveProperty('submitURL')
+})
+
+it('reloads a window whose process went, with a journal line, and shows the Reload page the fourth time in a minute', () => {
+  const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
+  const window = fakeWindow()
+  let now = 1_000_000
+  guardWindow(keeper, window, 'file:///app/index.html#old', () => allow(now))
+  const allow = reloadLimit()
+  for (let n = 0; n < 4; n++) { window.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 }); now += 5_000 }
+  expect(window.webContents.loadURL.mock.calls.map(call => call[0])).toEqual([
+    'file:///app/index.html#reloaded', 'file:///app/index.html#reloaded', 'file:///app/index.html#reloaded', 'file:///app/index.html#crashed',
+  ])
+  expect(log.lines.map(line => [line.event, (line.fields.data as { action: string }).action])).toEqual([
+    ['crash.window_gone', 'reloaded'], ['crash.window_gone', 'reloaded'], ['crash.window_gone', 'reloaded'], ['crash.window_gone', 'reload_page'],
+  ])
+  expect(log.lines[0]!.fields.data).toEqual(expect.objectContaining({ kind: 'window_gone', reason: 'killed', version: build.version, commit: build.commit }))
+  expect(log.flush).toHaveBeenCalled()
+  // A minute later it reloads by itself again.
+  now += 60_000
+  window.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+  expect(window.webContents.loadURL).toHaveBeenLastCalledWith('file:///app/index.html#reloaded')
+})
+
+it('leaves a window that closed on purpose alone, and journals one that stops answering', () => {
+  const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
+  const window = fakeWindow()
+  guardWindow(keeper, window, 'file:///app/index.html')
+  window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit', exitCode: 0 })
+  window.emit('unresponsive')
+  window.emit('responsive')
+  expect(window.webContents.loadURL).not.toHaveBeenCalled()
+  expect(log.lines.map(line => line.event)).toEqual(['window.unresponsive', 'window.responsive'])
+})
+
+it('journals helper processes that went and the main process errors, also those from before the journal was there', () => {
+  const keeper = new CrashKeeper(build)
+  const proc = new EventEmitter(); const app = new EventEmitter()
+  guardProcess(keeper, proc as never, app as never)
+  proc.emit('uncaughtException', new Error('boom at startup'))
+  const log = journal(); keeper.attach(log)
+  proc.emit('unhandledRejection', 'no reason')
+  app.emit('child-process-gone', {}, { type: 'GPU', reason: 'crashed', exitCode: 5 })
+  app.emit('child-process-gone', {}, { type: 'Utility', reason: 'clean-exit', exitCode: 0, name: 'Audio' })
+  expect(log.lines.map(line => line.event)).toEqual(['crash.main_error', 'crash.main_error', 'crash.child_gone'])
+  expect(log.lines[0]!.fields.data).toEqual(expect.objectContaining({ kind: 'main_error', message: 'boom at startup', commit: build.commit }))
+  expect(log.lines[2]!.fields.data).toEqual(expect.objectContaining({ process: 'GPU', reason: 'crashed', exitCode: 5 }))
+})
+
+it('saves the report only from this computer\'s own window, through its save dialog', async () => {
+  const crashFile = vi.fn(() => '{"crashes":[]}')
+  const ctx = { get: (name: string) => (name === 'health' ? { crashFile } : undefined) } as unknown as Context
+  const saveReport = vi.fn(async () => true)
+  const paired = createApi(ctx, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveReport })
+  await expect(Promise.resolve().then(() => paired.handlers['health.saveReport']!())).rejects.toThrow('Do this in PerkOS Runtime')
+  expect(crashFile).not.toHaveBeenCalled()
+  const local = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {}, saveReport })
+  await expect(local.handlers['health.saveReport']!()).resolves.toBe(true)
+  expect(crashFile).toHaveBeenCalledWith(expect.objectContaining({ node: process.versions.node, platform: expect.stringContaining(process.platform) }))
+  expect(saveReport).toHaveBeenCalledWith(expect.stringMatching(/^perkos-report-\d{4}-\d{2}-\d{2}\.json$/), '{"crashes":[]}')
+})
+
+it('allows three reloads a minute', () => {
+  const allow = reloadLimit()
+  expect([allow(0), allow(1), allow(2), allow(3), allow(59_999), allow(60_000)]).toEqual([true, true, true, false, false, true])
+})

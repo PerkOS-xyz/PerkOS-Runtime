@@ -12,7 +12,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 const task = (id, extra = {}) => ({ id, name: `Task ${id}`, status: 'Review', result: 'Ready', ...extra })
-async function mount(tasks, desktop = true) {
+async function mount(tasks, desktop = true, message = () => ({})) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   localStorage.clear()
   if (desktop) window.runtimeLifecycle = {}
@@ -23,10 +23,19 @@ async function mount(tasks, desktop = true) {
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root.render(<SparkyNotes projectId="p" questions={tasks.map(t => ({ id: `notice-${t.id}`, taskId: t.id, text: 'Needs review' }))} handled={[]} tasks={tasks} onOpen={vi.fn()} onError={vi.fn()} />))
+  await act(async () => root.render(<SparkyNotes projectId="p" questions={tasks.map(t => ({ id: `notice-${t.id}`, taskId: t.id, text: 'Needs review', ...message(t) }))} handled={[]} tasks={tasks} onOpen={vi.fn()} onError={vi.fn()} />))
 }
 const button = label => [...container.querySelectorAll('button')].find(element => element.textContent === label)
 const click = async element => { await act(async () => element.click()) }
+
+it('tags the send-back notice with the primary reason at the time of the notice', async () => {
+  await mount([task('one', { reviews: [
+    { state: 'sent back', finishedAt: 1, reasons: ['evidence', 'defect'] },
+    { state: 'sent back', finishedAt: 3, reasons: ['other'] },
+  ] })], true, () => ({ text: 'Stopped after 3 reviewer rounds', ts: 2 }))
+  expect(container.querySelector('.sparky-note-headline .option-tag').textContent).toBe('evidence')
+})
+
 async function type(value) {
   const input = container.querySelector('input:not([type="checkbox"])')
   await act(async () => {

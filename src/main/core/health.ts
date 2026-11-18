@@ -10,12 +10,15 @@
  * task with the evidence, so the agents fix the app and every computer gets
  * the fix with its next update. Every report is also kept on this computer
  * under `health/reports.jsonl`, without secrets or file contents.
+ *
+ * It also keeps this computer's crashes, journaled as `crash.*`, under
+ * `health/crashes.jsonl`, for the crash list of the Health view.
  */
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { HealthComputer, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
+import type { HealthComputer, HealthCrash, HealthDay, HealthProblem, HealthReport, Project } from '../../shared/contract'
 import { projectScope } from './board'
 import type { LogEntry } from './log'
 import type {} from './coordinator'
@@ -23,6 +26,7 @@ import type {} from './nodes'
 import type {} from './oplog'
 import type {} from './projects'
 import type {} from './roster'
+import { UPDATE_RESTORED } from './update-restore'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -42,6 +46,16 @@ const RECORD = 'health'
 /** How often a cause that keeps happening after it was told is noted again. */
 const STILL_MS = 10 * 60_000
 const DAY_MS = 24 * 60 * 60_000
+/** This computer's crashes, one line each, under `health/`. */
+const CRASHES = 'crashes.jsonl'
+const CRASHES_KEPT = 2000
+const CRASH_DAYS = 30
+const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_gone', 'main_error']
+/** How much of the journal a saved report holds. */
+const REPORT_DAYS = 7
+const REPORT_LINES = 20_000
+
+interface CrashRecord { id: string; at: string; kind: HealthCrash['kind']; cause: string; text: string; version: string; commit: string }
 
 /** One kind of repeated failure and when it is worth a word. */
 interface Rule {
@@ -119,10 +133,12 @@ export class Health extends Service {
   private readonly seen = new Map<string, Array<{ at: number; taskId?: string }>>()
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
+  private readonly restored?: LogEntry
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
     try { this.remember() } catch { /* Watching must never interrupt work. */ }
+    this.restored = ctx.get('log')?.query({ eventPrefix: UPDATE_RESTORED, level: 'warn' }).at(-1)
     ctx.on('log/entry', entry => { try { this.note(entry) } catch { /* Watching must never interrupt work. */ } })
     const every = config.everyMs ?? 5 * 60_000
     if (every > 0) {
@@ -232,7 +248,13 @@ export class Health extends Service {
       }
     }
     // What still happens first, then the latest: the view shows what needs the person at the top.
-    return { computers, problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30), day: this.day(now) }
+    return {
+      computers,
+      problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
+      day: this.day(now),
+      crashes: this.crashes(now),
+      ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
+    }
   }
 
   /**
@@ -266,8 +288,76 @@ export class Health extends Service {
     return day
   }
 
+  /**
+   * This computer's crashes from `health/crashes.jsonl`, one line per cause: the same crash in another version,
+   * such as after an update, is the same cause, shown with the latest time, version and commit.
+   */
+  crashes(now = Date.now()): HealthCrash[] {
+    let lines: string[]
+    try { lines = readFileSync(join(this.config.dataDir, 'health', CRASHES), 'utf8').split('\n').slice(-CRASHES_KEPT) } catch { return [] }
+    const found = new Map<string, HealthCrash & { seen: Set<string> }>()
+    for (const line of lines) {
+      let record: CrashRecord
+      try { record = JSON.parse(line) as CrashRecord } catch { continue }
+      const at = Date.parse(record.at)
+      if (!Number.isFinite(at) || now - at >= CRASH_DAYS * DAY_MS || typeof record.cause !== 'string' || !CRASH_KINDS.includes(record.kind)) continue
+      const before = found.get(record.cause)
+      if (before === undefined) {
+        found.set(record.cause, { id: record.id, kind: record.kind, text: record.text, at, version: record.version, commit: record.commit, times: 1, versions: 1, seen: new Set([record.version]) })
+        continue
+      }
+      before.times += 1
+      before.seen.add(record.version)
+      before.versions = before.seen.size
+      if (at >= before.at) Object.assign(before, { id: record.id, text: record.text, at, version: record.version, commit: record.commit })
+    }
+    return [...found.values()].map(({ seen: _seen, ...crash }) => crash).sort((a, b) => b.at - a.at).slice(0, 30)
+  }
+
+  /**
+   * The one file the person saves to share by hand: this computer's journal (redacted when it was written), its
+   * crash list and its versions. Crash dumps are left out, since they can hold memory contents.
+   * @param versions - what the app runs on, such as Electron's and Node's versions.
+   */
+  crashFile(versions: Record<string, string>, now = Date.now()): string {
+    const self = this.ctx.nodes.self()
+    const journal = (this.ctx.get('log')?.query({ from: new Date(now - REPORT_DAYS * DAY_MS).toISOString().slice(0, 10) }) ?? []).slice(-REPORT_LINES)
+    return JSON.stringify({
+      savedAt: new Date(now).toISOString(),
+      computer: self.name,
+      versions: { app: self.version ?? 'unknown', commit: self.versionCommit ?? 'unknown', ...(self.versionDate === undefined ? {} : { date: self.versionDate }), ...versions },
+      crashes: this.crashes(now),
+      journal,
+    }, null, 2)
+  }
+
+  /** Keep a crash the journal just told of. Only as it happens: a restart does not count it again. */
+  private keepCrash(entry: LogEntry): void {
+    const data = (entry.data ?? {}) as Record<string, unknown>
+    const kind = entry.event.slice('crash.'.length) as HealthCrash['kind']
+    if (!CRASH_KINDS.includes(kind)) return
+    const said = (name: string): string | undefined => typeof data[name] === 'string' && data[name] !== '' ? data[name] : undefined
+    const text = kind === 'main_error'
+      ? `The app hit an error it did not expect: ${said('message') ?? 'no message'}`
+      : kind === 'window_gone'
+        ? `The window stopped (${said('reason') ?? 'unknown'})${data['action'] === 'reload_page' ? ' and showed the Reload page' : ' and was reloaded'}.`
+        : `A helper process (${said('process') ?? 'unknown'}${said('name') === undefined ? '' : `, ${said('name')}`}) stopped (${said('reason') ?? 'unknown'}).`
+    // Without the version, the commit or what the window did next: the same crash in a newer build is one cause.
+    const cause = causeOf(kind === 'main_error' ? `${kind} ${said('message') ?? ''}` : `${kind} ${said('process') ?? ''} ${said('name') ?? ''} ${said('reason') ?? ''}`)
+    const record: CrashRecord = {
+      id: createHash('sha256').update(`${entry.ts}\0${cause}`).digest('hex').slice(0, 16),
+      at: entry.ts, kind, cause, text: text.slice(0, 300), version: said('version') ?? this.ctx.nodes.self().version ?? 'unknown', commit: said('commit') ?? 'unknown',
+    }
+    try {
+      const dir = join(this.config.dataDir, 'health')
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      appendFileSync(join(dir, CRASHES), JSON.stringify(record) + '\n', { mode: 0o600 })
+    } catch { /* The crash is still in the journal. */ }
+  }
+
   private note(entry: LogEntry, tell = true): void {
     if (entry.event.startsWith('health.')) return
+    if (tell && entry.event.startsWith('crash.')) this.keepCrash(entry)
     const now = Date.parse(entry.ts)
     const window = this.config.windowMs ?? 60 * 60_000
     for (const rule of RULES) {

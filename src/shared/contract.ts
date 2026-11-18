@@ -1,13 +1,16 @@
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
+import type { StatFacts } from './stats'
+
+export type BuilderLimit = 'auto' | number
 
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
  */
 
-/** Identity reported by the runtime, never inferred from a configured alias. */
-export interface RuntimeIdentity { model: string; cliVersion?: string }
+/** The model used or expected for a turn, with the evidence for that name. */
+export interface RuntimeIdentity { model: string; modelSource?: 'reported' | 'flag' | 'default'; effort?: string; effortUnavailable?: boolean; cliVersion?: string }
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
@@ -32,6 +35,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Preferred reasoning level; applied only when the selected model advertises levels. */
+  effort?: string
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string
@@ -97,6 +102,9 @@ export interface Project {
 /** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
 export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 
+/** The decisions a reviewer may hand to the person. */
+export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+
 export interface ReviewRecord {
   observedRuntime?: RuntimeIdentity
   id: string
@@ -110,10 +118,16 @@ export interface ReviewRecord {
   nodeId: string
   nodeName: string
   /** Progress and verdict, written only by the reviewing computer. */
-  /** `asked the person`: the change reads right, and what is left only a person can confirm by looking at the running app. */
+  /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
+  /** On a send-back: reason categories, main reason first. Absent on older records. */
+  reasons?: string[]
+  /** On an approval: what the person may look at after the merge, at most 600 characters. */
+  look?: string
+  /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
+  decision?: ReviewDecision
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
@@ -301,6 +315,8 @@ export interface Task {
   reviewedOn?: string
   /** Approval time in Unix milliseconds. */
   reviewedAt?: number
+  /** What the approving reviewer said to look at after the merge: a report for the person, never a question. */
+  lookAfterMerge?: { note: string; reviewer: string; at: number }
   /** Fields changed on two computers at once, waiting for the person. */
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
@@ -744,6 +760,7 @@ export interface RuntimeModel {
   slug: string
   displayName: string
   contextWindow: number
+  effortLevels?: string[]
 }
 
 /** What the screen shows about a runtime. Every runtime names itself. */
@@ -767,6 +784,8 @@ export interface RuntimeStatus {
   detail: string
   models: string[]
   cliVersion?: string
+  /** Levels accepted by the installed CLI for explicit and alias model ids. */
+  effortLevels?: string[]
   aliasModels?: Record<string, string>
   modelCatalog?: RuntimeModel[]
   /** The runtime’s advertised default model. */
@@ -875,11 +894,32 @@ export interface HealthDay {
   causes: Array<{ text: string; count: number; tasks: number }>
 }
 
+/**
+ * A crash of this computer's app: a window or helper process that went, or an error the main process did not
+ * expect. The same crash in other versions is one cause, shown with the latest time it happened.
+ */
+export interface HealthCrash {
+  id: string
+  kind: 'window_gone' | 'child_gone' | 'main_error'
+  /** What happened, in one sentence. */
+  text: string
+  /** The latest time, and the app version and commit it happened in. */
+  at: number
+  version: string
+  commit: string
+  times: number
+  /** How many app versions it happened in. */
+  versions: number
+}
+
 /** Settings, Health: every computer, what kept failing on them lately, and this computer's last day. */
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
   day?: HealthDay
+  /** This computer's crashes, the latest first. A computer from before it kept them sends none. */
+  crashes?: HealthCrash[]
+  updateRollback?: { text: string; at: number }
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -929,6 +969,19 @@ export interface QueuedMessage {
   error?: string
   /** Who wrote it, said to the other computer when it goes. A message that waited since before this was kept has none. */
   asking?: Asking
+}
+
+/** "Checks at once on this computer": Auto, or a fixed number of slots. */
+export type CheckSlotSetting = 'auto' | 1 | 2 | 3 | 4
+
+/** The setting and what it means on this computer now. */
+export interface CheckSlots {
+  setting: CheckSlotSetting
+  /** The slots now; Auto follows the cores and the load. */
+  slots: number
+  cores: number
+  /** The test workers each check is given. */
+  workers: number
 }
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
@@ -1127,7 +1180,7 @@ export interface NodeLoad {
 
 export type CoreEvent =
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question'; at: number; by?: string }
-  | { type: 'work/notice'; projectId: string; text?: string | undefined; announce: boolean }
+  | { type: 'work/notice'; projectId: string; text?: string | undefined; reason?: string | undefined; announce: boolean }
   | { type: 'bots'; bots: Bot[] }
   // Someone signed in to PerkOS or out of it on this computer.
   | { type: 'account'; account?: AccountView }
@@ -1350,6 +1403,10 @@ export interface PerkosApi {
   /** The checks the app runs as it starts. */
   checks: {
     list(): Promise<StartupCheck[]>
+    /** How many tasks' checks this computer runs at once. */
+    slots(): Promise<CheckSlots>
+    /** Change it, at the computer itself. */
+    setSlots(setting: CheckSlotSetting): Promise<CheckSlots>
   }
   profile: {
     get(): Promise<Profile>
@@ -1402,9 +1459,19 @@ export interface PerkosApi {
   usage: {
     report(): Promise<UsageReport>
   }
+  stats: {
+    /** This computer's own numbers for a range of at most 31 days, in milliseconds; the table is built from the answers of the computers. */
+    get(range: { from: number; to: number; projectId?: string }): Promise<StatFacts>
+  }
   health: {
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
+    /**
+     * Save one file with this computer's journal, its crash list and its versions, where the person picks, to
+     * share by hand. Crash dumps stay out: they can hold memory contents. Only this computer's own window can.
+     * @returns false when the person cancelled.
+     */
+    saveReport(): Promise<boolean>
   }
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
@@ -1429,6 +1496,8 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
+    builderLimit(): Promise<BuilderLimit>
+    setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
@@ -1468,11 +1537,13 @@ export interface PerkosApi {
   folders: {
     info(): Promise<FolderInfo>
   }
-  /** A real terminal on this computer, for the person, in the agent's or project's folder (or the home folder). */
+  /** A real terminal on this computer for the person. */
   terminal: {
     open(botId: string, cols: number, rows: number): Promise<string>
     /** In the project's folder, or the home folder while it has none. */
     openProject(projectId: string, cols: number, rows: number): Promise<string>
+    /** In an existing task worktree on the computer that owns it. */
+    openTask(taskId: string, cols: number, rows: number): Promise<string>
     write(terminalId: string, data: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): Promise<void>
     close(terminalId: string): Promise<void>

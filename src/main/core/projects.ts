@@ -8,6 +8,7 @@ import type {} from './log'
  * business.
  */
 import { cycleId } from '../../shared/cycles'
+import { readRuntimeIdentity } from '../../shared/model'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
@@ -15,6 +16,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { waitingForReviewer } from '../../shared/review'
+import { isReviewReason } from '../../shared/review-reasons'
+import { isReviewDecision } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { fit, PROJECT, projectScope, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES } from './board'
 import type {} from './db'
@@ -80,6 +83,7 @@ export type WorkRecord = Partial<{
   reviewedBy: string | null
   reviewedOn: string | null
   reviewedAt: number | null
+  lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
   result: string | null
   error: string | null
@@ -649,7 +653,10 @@ export class Projects extends Service {
     const request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
     if (request.taskId !== taskId || typeof request.nodeId !== 'string') return { taskId, owner }
     const progress = request.nodeId === owner ? request : this.ctx.oplog.authored(scope, 'review', id, request.nodeId, 'summary')
-    const summary = { ...request, observedRuntime: progress.observedRuntime, state: progress.state ?? 'queued', note: progress.note ?? '', startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
+    const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
+      ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
+      : []
+    const summary = { ...request, ...(reasons.length > 0 ? { reasons } : {}), observedRuntime: readRuntimeIdentity(progress.observedRuntime), state: progress.state ?? 'queued', note: progress.note ?? '', ...(typeof progress.look === 'string' ? { look: progress.look } : {}), ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}), startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId } as unknown as TaskReview
     return { taskId, owner, summary }
   }
 
@@ -657,7 +664,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
-    const { state: _state, note: _note, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
+    const { state: _state, note: _note, reasons: _reasons, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, request)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId }, record.id, record.agentId)
   }
@@ -666,7 +673,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime'>>, by?: Initiator): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
@@ -755,7 +762,7 @@ export class Projects extends Service {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
     }
-    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'reviewRounds', 'reviewRetry', 'repair', 'splitFrom', 'splitInto', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)

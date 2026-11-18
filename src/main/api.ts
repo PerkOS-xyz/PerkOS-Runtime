@@ -10,12 +10,14 @@ import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import { beyondAnAgent } from '../shared/auto-run-check'
 import { isAgentAvatar } from '../shared/avatars'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
-import type { Bot, BotDraft, DeviceScope, Project, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/knowledge-sync'
@@ -33,6 +35,8 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
+  saveReport?(name: string, json: string): Promise<boolean>
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -79,7 +83,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 ])
 
 /** A terminal is the person's own shell, with nothing between it and the computer: only its own window has one. */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'terminal.open', 'terminal.openProject', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.exportAudit', 'health.saveReport', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -136,11 +140,11 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
-  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report',
+  'bots.list', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.get',
   'projects.list', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list',
+  'tasks.list', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.call', 'remote.me', 'openExternal',
@@ -151,6 +155,9 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
 
 /** What a device that may only look is told when it asks for anything else. */
 export const VIEW_ONLY = 'This device can only look. To act from it, change what it may do in PerkOS Runtime on the computer, in Settings, under Devices.'
+
+/** The longest range one statistics call covers. */
+const STATS_MAX_RANGE_MS = 31 * 86_400_000
 
 function text(value: unknown, label: string): string {
   if (typeof value !== 'string') throw new Error(`${label} must be text.`)
@@ -172,6 +179,7 @@ function draft(value: unknown): BotDraft {
     ...(isAgentAvatar(fields['avatar']) ? { avatar: fields['avatar'] } : {}),
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
+    ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }
@@ -231,6 +239,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const taskWithWarning = (task: Task): Task & { warning?: string } => {
+    if (!coordinate) return task
+    const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
+    return warning === undefined ? task : { ...task, warning: warning.instead }
+  }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
   // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
   const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
@@ -490,14 +503,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
-    'tasks.create': value => ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by),
+    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
     'tasks.update': (id, patch) => {
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
       if (coordinate && update.status !== undefined && update.status !== ctx.projects.task(taskId)?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return ctx.projects.updateTask(taskId, update, by)
+      return taskWithWarning(ctx.projects.updateTask(taskId, update, by))
     },
     'tasks.remove': async id => {
       // Stopping its run where it runs is worth a try; the task goes either way.
@@ -621,6 +634,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
     'checks.list': () => ctx.checks.list(),
+    'checks.slots': () => checkLine.status(),
+    'checks.setSlots': setting => {
+      if (!host.local || !isCheckSlotSetting(setting)) throw new Error('Change this setting on this computer.')
+      return saveCheckSlots(ctx.db.dataDir, setting)
+    },
     'home.summary': () => ctx.home.summary(),
     // Who is signed in is for anyone who can look. Signing in and out is done at the computer: it opens that
     // computer's browser, and it says whose computer this is.
@@ -686,6 +704,19 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (project === undefined) throw new Error('That project no longer exists.')
       return openTerminal(project.folder, cols, rows)
     },
+    'terminal.openTask': (id, cols, rows) => {
+      const task = ctx.projects.task(text(id, 'task'))
+      if (task === undefined) throw new Error('That task no longer exists.')
+      if (!ctx.projects.owns(task)) {
+        const name = ctx.nodes.list().find(node => node.id === task.ownerNode)?.name ?? task.ownerName ?? 'Another computer'
+        throw new Error(`Open this task’s terminal on ${name}.`)
+      }
+      if (!task.worktree) throw new Error('This task has no working folder yet.')
+      if (statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        throw new Error('This task no longer has a working folder on this computer.')
+      }
+      return openTerminal(task.worktree, cols, rows)
+    },
     'terminal.write': (id, data) => ctx.terminals.write(text(id, 'terminal'), typeof data === 'string' ? data : ''),
     'terminal.resize': (id, cols, rows) => ctx.terminals.resize(text(id, 'terminal'), Number(cols), Number(rows)),
     'terminal.close': id => {
@@ -695,6 +726,21 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // The last known statuses: asking the person's CLIs again takes seconds.
     'usage.report': () => ctx.usage.report(ctx.bots.list(), ctx.runtimes.known().flatMap(status => status.cooling ?? [])),
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.
+    'health.saveReport': async () => {
+      const health = ctx.get('health')
+      if (!host.local || !host.saveReport || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
+      const versions = Object.fromEntries(['electron', 'chrome', 'node'].flatMap(name => process.versions[name] === undefined ? [] : [[name, process.versions[name]!]]))
+      const file = health.crashFile({ ...versions, platform: `${process.platform} ${release()} ${process.arch}` })
+      return host.saveReport(`perkos-report-${new Date().toISOString().slice(0, 10)}.json`, file)
+    },
+    'stats.get': range => {
+      const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
+      const { from, to, projectId } = asked
+      if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
+      if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
+      return ctx.stats.facts({ from, to, ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+    },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
     'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),
@@ -755,6 +801,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'nodes.keepLatest': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.keepLatest(enabled)
+    },
+    'nodes.builderLimit': () => {
+      if (!host.local) throw new Error('Read this setting on this computer.')
+      return ctx.work.getBuilderLimit()
+    },
+    'nodes.setBuilderLimit': limit => {
+      if (!host.local) throw new Error('Change this setting on this computer.')
+      if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 8)) {
+        throw new Error('Choose Auto or 1 to 8 builder runs.')
+      }
+      return ctx.work.setBuilderLimit(limit)
     },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.rename': name => {

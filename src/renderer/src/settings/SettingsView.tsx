@@ -1,8 +1,8 @@
 import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { Activity, ChartColumn, Cpu, Mic, Settings, Smartphone, UserRound } from 'lucide-react'
-import type { Bot, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { Activity, ChartColumn, Cpu, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
+import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -10,10 +10,12 @@ import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
+import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { BuilderLimitSetting } from './BuilderLimitSetting'
 
-export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile'
+export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile' | 'themes'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
@@ -21,6 +23,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> 
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'health', label: 'Health', Icon: Activity },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
+  { id: 'themes', label: 'Themes', Icon: Palette },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
 
@@ -85,6 +88,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
           ? (
             <>
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
+              <BuilderLimitSetting />
               <RuntimeSection
                 id="subscriptions"
                 cliComparison={cliComparison}
@@ -95,7 +99,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )
@@ -148,6 +152,38 @@ function ComputerNameForm() {
   )
 }
 
+const CHECK_SLOT_CHOICES: CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
+
+/** How many tasks' checks this computer runs at once. Changed at the computer; a paired phone only reads it. */
+function CheckSlotsSetting() {
+  const onDevice = useOnDevice()
+  const [slots, setSlots] = useState<CheckSlots>()
+  const [error, setError] = useState<string | undefined>()
+  // A window from before this setting, or a test without it, shows nothing.
+  useEffect(() => { void window.perkos.checks?.slots?.()?.then(setSlots, () => {}) }, [])
+  if (slots === undefined) return null
+  const choose = (value: string): void => {
+    setError(undefined)
+    const setting: CheckSlotSetting = value === 'auto' ? 'auto' : Number(value) as CheckSlotSetting
+    window.perkos.checks.setSlots(setting).then(setSlots, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+  return (
+    <div className="profile-form">
+      <div className="field">
+        <label htmlFor="check-slots">Checks at once on this computer</label>
+        <select id="check-slots" value={String(slots.setting)} disabled={onDevice} onChange={event => choose(event.target.value)}>
+          {CHECK_SLOT_CHOICES.map(choice => <option key={choice} value={String(choice)}>{choice === 'auto' ? 'Auto' : choice}</option>)}
+        </select>
+        <span className="field-hint">
+          {slots.setting === 'auto' ? `Auto runs ${slots.slots} now on ${slots.cores} cores, one less while the computer is busy. ` : ''}
+          Merge checks of approved work go first. Each check&apos;s tests use up to {slots.workers} {slots.workers === 1 ? 'worker' : 'workers'}.
+        </span>
+      </div>
+      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    </div>
+  )
+}
+
 function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onProfile: (profile: Profile) => void; onRunSetup: () => void }) {
   const [name, setName] = useState(profile.name)
   const [error, setError] = useState<string | undefined>()
@@ -181,6 +217,7 @@ function ProfileForm({ profile, onProfile, onRunSetup }: { profile: Profile; onP
         </div>
       </form>
       <ComputerNameForm />
+      <CheckSlotsSetting />
       <AccountSection />
       <div className="conn-section-head profile-setup">
         <h3>Setup</h3>

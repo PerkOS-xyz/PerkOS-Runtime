@@ -1,3 +1,6 @@
+import { callTool } from '../src/coordinator/tools'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, REVIEW_MERGE_DIFF_CAP } from '../src/shared/review'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,9 +13,10 @@ import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { A_LOOK_IS_THE_PERSONS, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
+import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, readVerdict, reviewDiffWasCut, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Log } from '../src/main/core/log'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
@@ -50,7 +54,7 @@ async function machine(existing = false): Promise<Context> {
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   for (const id of ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
@@ -183,6 +187,7 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
   expect(asked[0]?.bot.id).toBe(remote.id)
+  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other')
   a.oplog.apply(scope, b.oplog.since(scope, {}))
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
@@ -237,7 +242,7 @@ it('relays a review and verdict A → B → C with no A–C link', async () => {
 it('send back reruns the author and counts rounds', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   let rounds = 0
-  answer = async () => ++rounds === 1 ? 'Add the missing test.\nVERDICT: send back' : 'Checked the diff and tests.\nVERDICT: approve'
+  answer = async () => ++rounds === 1 ? 'Add the missing test.\nREASON: evidence, own-tests\nVERDICT: send back' : 'Checked the diff and tests.\nREASON: defect\nVERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
   expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
@@ -247,6 +252,82 @@ it('send back reruns the author and counts rounds', async () => {
   // The builder is told it was the reviewer, not the person.
   expect(asked.find(request => request.bot.id === author.id)?.messages[0]?.content).toContain('The reviewer agent sent your last attempt back with this note: Add the missing test.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('reviewer')
+  const reviews = ctx.projects.reviews(t.projectId)
+  expect(reviews[0]).toMatchObject({ state: 'sent back', note: 'Add the missing test.', reasons: ['evidence', 'own-tests'] })
+  expect(reviews[1]).not.toHaveProperty('reasons')
+})
+
+it.each(['No pull request was opened.', 'Commit the change and open a PR.', 'The change is not in a pull request yet.'])('retries a Git-only verdict without a send-back: %s', async note => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  const diff = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-export const count = 0\n+export const count = 1'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  const acceptance = 'Done means: the change is in a pull request'
+  ctx.projects.updateTask(t.id, { acceptance })
+  let reviews = 0
+  answer = async request => {
+    const prompt = request.messages[0]!.content
+    expect(prompt).toContain(acceptance)
+    expect(prompt).toContain('"status":"passed"')
+    expect(prompt).toContain('+export const count = 1')
+    return ++reviews === 1 ? note + '\nVERDICT: send back' : 'The diff meets the task and tests pass.\nVERDICT: approve'
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Set count to 1', worktree: machines.at(-1)!.dir, proof: [{ status: 'passed', label: 'Tests', at: 1 }] })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  const reviewRequests = asked.filter(request => request.reviewOnly)
+  expect(reviewRequests).toHaveLength(2)
+  const [initial, retry] = reviewRequests
+  expect(initial?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.messages[0]?.content).toContain(APP_OWNS_GIT)
+  expect(retry?.bot.instructions).toContain(APP_OWNS_GIT)
+  expect(ctx.projects.reviews(t.projectId)).toEqual([
+    expect.objectContaining({ round: 1, state: 'failed' }),
+    expect.objectContaining({ round: 1, state: 'approved' }),
+  ])
+})
+
+it('stops repeated Git-only verdicts without sending work back to the builder', async () => {
+  const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
+  answer = async () => 'Open a PR.\nVERDICT: send back'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('Stopped after 3 review attempts')
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review' })
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(ctx.projects.task(t.id)?.reviewRounds ?? 0).toBe(0)
+  expect(ctx.projects.task(t.id)?.feedback).toBeUndefined()
+  expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
+  expect(asked.filter(request => request.reviewOnly)).toHaveLength(3)
+  expect(ctx.projects.reviews(t.projectId).map(({ round, state }) => ({ round, state }))).toEqual(
+    Array.from({ length: 3 }, () => ({ round: 1, state: 'failed' })),
+  )
+})
+
+it('keeps a send-back that also identifies a real defect', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  let reviews = 0
+  answer = async () => ++reviews === 1 ? 'No pull request was opened. Add the missing test.\nVERDICT: send back' : 'Checked the diff and test.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBe(1)
+  expect(ctx.projects.task(t.id)?.feedback).toBe('Add the missing test.')
+})
+
+it('returns Git requirement warnings from coordinator task_create and task_update', async () => {
+  const ctx = await machine(); const { project, author } = task(ctx)
+  const api = createApi(ctx, { local: false, scope: 'coordinate', pickFolder: async () => undefined, openExternal: async () => {} })
+  const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
+  try {
+    const made = await callTool(client, 'task_create', {
+      project: project.id, name: 'Change', prompt: 'Set count to 1', agent: author.id, computer: ctx.nodes.self().id,
+      acceptance: 'Done means: the change is in a pull request',
+    }) as { id: string; warning?: string }
+    expect(made.warning).toBe(APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Commit the change' })).toHaveProperty('warning', APP_OWNS_GIT)
+    expect(await callTool(client, 'task_update', { project: project.id, task: made.id, acceptance: 'Tests pass' })).not.toHaveProperty('warning')
+  } finally { api.dispose() }
 })
 
 it('tells the builder what the task is done when', async () => {
@@ -256,6 +337,7 @@ it('tells the builder what the task is done when', async () => {
   const without = workPrompt({ project, business: 'Cafe', task: bare, agent: author })
   // The same line the reviewer and Sparky read, right after what to do.
   const told = prompt('Every drink on the menu has a price.')
+  expect(told).toContain(APP_OWNS_GIT)
   expect(told).toContain('Done when: Every drink on the menu has a price.')
   expect(told.indexOf('Done when:')).toBeGreaterThan(told.indexOf('Your task:'))
   expect(told.indexOf('Done when:')).toBeLessThan(told.indexOf('Do the task now.'))
@@ -313,6 +395,10 @@ it('bad verdict leaves the task for the person', async () => {
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('invalid verdict')
+  const prompts = asked.map(request => request.messages[0]?.content)
+  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other'
+  expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
+  expect(prompts.find(prompt => prompt?.includes('Restate your review'))).toContain(reasonRule)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
@@ -1143,6 +1229,24 @@ it('merge gates do not block reconciliation and reviewer approval preserves the 
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
 })
 
+it('handles a shipping failure after the review owner shuts down', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  let rejectShipping!: (reason: Error) => void
+  const shipping = new Promise<Awaited<ReturnType<Work['approve']>>>((_, reject) => {
+    rejectShipping = reject
+  })
+  const approve = vi.spyOn(ctx.work, 'approve').mockReturnValue(shipping)
+  ctx.projects.record(t.id, { worktree: machines.at(-1)!.dir, pushRepo: 'a/b', branch: 'task' })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+  await ctx.work.reviewTasks()
+  expect(approve).toHaveBeenCalledWith(t.id, true)
+  await ctx.fiber.dispose()
+  rejectShipping(new Error('Shipping stopped during shutdown.'))
+  // Let the background approval finish so Vitest can detect an unhandled rejection.
+  await new Promise(resolve => setImmediate(resolve))
+})
+
 it('records the owner captured tree in the review request', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('diff')
@@ -1199,6 +1303,7 @@ it('prevents a second merge while the first owner merge is pending', async () =>
   await new Promise(resolve => setTimeout(resolve, 50))
   expect(merge).toHaveBeenCalledTimes(1)
   release('Waiting for you: test')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: test')
 })
 it.each(['approve', 'send back'])('revokes automatic merge when the person chooses %s during gates', async decision => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
@@ -1220,6 +1325,7 @@ it.each(['approve', 'send back'])('revokes automatic merge when the person choos
   else ctx.work.sendBack(t.id, 'Person correction')
   expect(valid()).toBe(false)
   release('Waiting for you: task or project changed during checks')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: task or project changed during checks')
 })
 
 it.each([[8192, 4096], [131072, 65536], [undefined, 30000]])('diff budget for %s tokens is %s chars', (window, expected) => {
@@ -1310,7 +1416,10 @@ it.each([false, true])('reviewer computer trims evidence and blocks only an over
   await expect.poll(() => b.projects.reviews(project.id)[0]?.finishedAt).toBeDefined()
   expect(asked).toHaveLength(oversized ? 0 : 1)
   if (oversized) expect(b.projects.reviews(project.id)[0]?.note).toContain('diff too large for every reviewer')
-  else expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+  else {
+    expect(asked[0]?.messages[0]?.content).toContain('The diff was not cut.')
+    expect(asked[0]?.messages[0]?.content).toContain('Check that tests would fail without the change. Missing evidence means send back.')
+  }
 })
 
 
@@ -1525,17 +1634,29 @@ it('saves the reported review identity independently of later agent changes', as
   const { task: t } = task(ctx)
   const reader = reviewer(ctx)
   vi.spyOn(ctx.runtimes.get('builtin')!, 'chat').mockImplementation(async function* () {
-    yield { type: 'identity', identity: { model: 'default model', cliVersion: 'Claude Code 2.1.126' } }
+    yield { type: 'identity', identity: { model: '', cliVersion: 'Claude Code 2.1.126' } }
     yield { type: 'identity', identity: { model: 'claude-sonnet-4-5' } }
     yield { type: 'text', delta: 'Checked the diff.\nVERDICT: approve' }
   })
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const saved = ctx.projects.task(t.id)!
-  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', cliVersion: 'Claude Code 2.1.126' })
+  expect(saved.reviews?.[0]?.observedRuntime).toEqual({ model: 'claude-sonnet-4-5', modelSource: 'reported', cliVersion: 'Claude Code 2.1.126' })
   ctx.bots.update(reader.id, { model: 'opus' })
   expect(reviewCardLine('reviewer', saved)).toContain('claude-sonnet-4-5 · Claude Code 2.1.126')
   expect(ctx.bots.get(reader.id)?.observedRuntime).toBeUndefined()
+})
+
+it('keeps a new review model unknown when the runtime has no default and names no model', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const runtime = ctx.runtimes.get('builtin')!
+  const status = await runtime.status()
+  vi.spyOn(runtime, 'status').mockResolvedValue({ ...status, defaultModel: '', models: [] })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviews?.[0]?.observedRuntime).toEqual({ model: '' })
 })
 
 it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VERDICT: approve__', '*VERDICT: approve*', '  VERDICT: approve  ', 'VERDICT: approve  \n \n'])('reads a final approval: %s', line => {
@@ -1543,7 +1664,7 @@ it.each(['VERDICT: approve', '**VERDICT: approve**', '`VERDICT: approve`', '__VE
 })
 
 it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back  \n\n'])('reads a final send back: %s', line => {
-  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.' })
+  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
 })
 
 it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
@@ -1556,7 +1677,7 @@ it('ends only ollama review prompts with answer examples', async () => {
     const prompt = reviewPrompt(t, 'diff', undefined, runtime)
     expect(prompt.includes('Correct approve answer:')).toBe(runtime === 'ollama')
     expect(prompt.includes('Correct send back answer:')).toBe(runtime === 'ollama')
-    if (runtime === 'ollama') expect(prompt.endsWith('Add evidence for the missing test.\nVERDICT: send back')).toBe(true)
+    if (runtime === 'ollama') expect(prompt.endsWith('Add evidence for the missing test.\nREASON: evidence\nVERDICT: send back')).toBe(true)
   }
 })
 
@@ -1657,42 +1778,147 @@ it('tells builders where proof goes and how to bring in main', async () => {
   expect(review).toContain('go by the proof and do not send back for that alone')
 })
 
-it('hands a look at the running app to the person without running the builder again', async () => {
+it('stops the task for a decision only a person makes, without running the builder again', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx); reviewer(ctx)
   await ctx.plugin(Coordinator)
-  answer = async () => 'The code and tests are right. Check that the header keeps one line at 800 px.\nVERDICT: ask the person'
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-review-log-'))
+  await ctx.plugin(Log, { dataDir: dir })
+  answer = async () => 'The change is right, but it lets a linked phone read the API key. Should it?\nDECISION: security\nVERDICT: ask the person'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   const now = ctx.projects.task(t.id)!
   expect(now.status).toBe('Review')
-  expect(now.reviewNotice).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px.')
+  expect(now.reviewNotice).toBe('The reviewer asks you to decide (security): The change is right, but it lets a linked phone read the API key. Should it?')
   // Not a send back: no round is used and the builder does not run.
   expect(now.reviewRounds).toBeUndefined()
-  expect(now.reviews?.[0]?.state).toBe('asked the person')
+  expect(now.reviews?.[0]).toMatchObject({ state: 'asked the person', decision: 'security', note: 'The change is right, but it lets a linked phone read the API key. Should it?' })
   expect(asked.filter(request => request.bot.id === author.id)).toHaveLength(0)
   // It waits for the person: another pass does not review it again.
   await ctx.work.reviewTasks()
   expect(asked).toHaveLength(1)
-  // The person hears about it at once, with what to look at, and the card says what to do.
+  // The person hears about it at once, with the question, and the card says what to do.
   const [question] = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.ok !== true)
-  expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to look at it', detail: 'The code and tests are right. Check that the header keeps one line at 800 px.' })
-  expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to look' })
-  expect(noticeLine(now.reviewNotice!)).toBe('The reviewer asks you to look: The code and tests are right. Check that the header keeps one line at 800 px. Look at it in the running app, then approve it or send it back with your note.')
+  expect(question).toMatchObject({ taskId: t.id, text: 'The reviewer asks you to decide', detail: 'The change is right, but it lets a linked phone read the API key. Should it?' })
+  expect(reviewExit(now.reviewNotice)).toEqual({ kind: 'person', reason: 'the reviewer asks you to decide' })
+  expect(noticeLine(now.reviewNotice!)).toBe("The reviewer asks you to decide (security): The change is right, but it lets a linked phone read the API key. Should it? Read the reviewer's question, then approve it or send it back with your note.")
+  expect(ctx.log.query({ eventPrefix: 'review.asked_person' }).map(line => line.data)).toEqual([{ decision: 'security' }])
+  rmSync(dir, { recursive: true, force: true })
 })
 
-it('reads the third verdict, and offers it only to a reviewer with room for it', () => {
-  expect(readVerdict('Look at the header at 800 px.\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Look at the header at 800 px.' })
-  expect(readVerdict('Look at the header.\n**VERDICT: ask the person**')).toEqual({ kind: 'ask the person', note: 'Look at the header.' })
-  expect(readVerdict(`${'x'.repeat(900)}\nVERDICT: ask the person`)?.note).toHaveLength(600)
+it('approves a change that only needs a look, keeps the look for after the merge, and asks the person nothing', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); const r = reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-review-log-'))
+  await ctx.plugin(Log, { dataDir: dir })
+  answer = async () => 'Checked the diff and the new test.\n**LOOK:** Open the board at 800 px.\nThe header keeps one line.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  const now = ctx.projects.task(t.id)!
+  expect(now.reviewNotice).toBeUndefined()
+  expect(now.reviews?.[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and the new test.', look: 'Open the board at 800 px.\nThe header keeps one line.' })
+  expect(now.lookAfterMerge).toEqual({ note: 'Open the board at 800 px.\nThe header keeps one line.', reviewer: r.name, at: now.reviewedAt })
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+  expect(ctx.log.query({ eventPrefix: 'review.asked_person' })).toEqual([])
+  expect(ctx.log.query({ eventPrefix: 'review.look_approved' }).map(line => line.data)).toEqual([{ reviewId: now.reviews![0]!.id, look: 'Open the board at 800 px.\nThe header keeps one line.' }])
+  // Writing the look is no change to the work: a review or a merge under way is not cancelled by it.
+  expect(reviewSource({ ...now, lookAfterMerge: undefined })).toBe(reviewSource(now))
+  rmSync(dir, { recursive: true, force: true })
+})
+
+it('reviews again, and never stops for the person, when a computer not updated yet asks for a look', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); const r = reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  let reviews = 0
+  answer = async () => ++reviews === 1 ? 'Looks right. Check the header at 800 px.\nVERDICT: ask the person' : 'Checked the diff and tests.\nVERDICT: approve'
+  // The first answer comes from a computer that wrote no decision: its record has none.
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy, { timeout: 10_000 }).toBe(r.name)
+  // The restate turn asked once more, and the reply without a decision is not a verdict.
+  const records = ctx.projects.task(t.id)!.reviews!
+  expect(records.some(record => record.state === 'asked the person')).toBe(false)
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+  expect(reviewExit(OLD_LOOK_VERDICT)).toMatchObject({ kind: 'another reviewer' })
+})
+
+it('reviews a task stopped under the old rules again instead of approving it from its look', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const r = reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: 'The reviewer asks you to look: The code is right. Check the header after a resta…' })
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  expect(ctx.projects.task(t.id)!.lookAfterMerge).toBeUndefined()
+  // The person's own decision still ends it.
+  const { task: other } = task(ctx)
+  ctx.projects.record(other.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(other.id)!.reviewAttempt).toBeUndefined()
+})
+
+it('treats an ask the person record without a decision as no verdict for the person', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  // The first verdict is written as an older computer writes it: ask the person, with no decision.
+  const write = ctx.projects.recordReview.bind(ctx.projects)
+  let first = true
+  vi.spyOn(ctx.projects, 'recordReview').mockImplementation((record, patch, by) => {
+    if (first && patch.state === 'approved') { first = false; return write(record, { state: 'asked the person', note: 'Check the header at 800 px.', finishedAt: patch.finishedAt }, by) }
+    return write(record, patch, by)
+  })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(async () => { await ctx.work.reviewTasks(); return ctx.projects.task(t.id)?.reviewedBy }, { timeout: 10_000 }).not.toBeUndefined()
+  // Another review ran after the record without a decision, and no one asked the person.
+  expect(ctx.projects.task(t.id)!.reviews!.map(each => each.state)).toEqual(['asked the person', 'approved'])
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+})
+
+it('reads the third verdict only with a decision, and offers it only to a reviewer with room for it', () => {
+  expect(readVerdict('Should it charge the card?\nDECISION: money\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Should it charge the card?', decision: 'money' })
+  expect(readVerdict('Which order?\n**DECISION:** Direction \n**VERDICT: ask the person**')).toEqual({ kind: 'ask the person', note: 'Which order?', decision: 'direction' })
+  expect(readVerdict('Delete the old rows?\n`DECISION: data`\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Delete the old rows?', decision: 'data' })
+  expect(readVerdict(`${'x'.repeat(900)}\nDECISION: security\nVERDICT: ask the person`)?.note).toHaveLength(600)
+  // A look is not a decision, and neither is an unknown kind or a missing question: the restate turn asks again.
+  expect(readVerdict('Look at the header at 800 px.\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('Look at the header.\nDECISION: look\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('DECISION: money\nVERDICT: ask the person')).toBeUndefined()
+  expect(readVerdict('DECISION: money\nShould it?\nVERDICT: ask the person')).toBeUndefined()
   expect(readVerdict('VERDICT: ask the person')).toBeUndefined()
+  // A DECISION line counts as no extra verdict, and stays in an approval's or a send back's note.
+  expect(readVerdict('Checked it.\nDECISION: money\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.\nDECISION: money' })
+  expect(readVerdict('Fix it.\nDECISION: data\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.\nDECISION: data', reasons: ['other'] })
   const t = { id: 't', projectId: 'p', name: 'Change', prompt: 'Do the change', status: 'Review' as const, priority: 'Medium' as const, result: 'Result', createdAt: 1, updatedAt: 1 }
   const roomy = reviewPrompt(t, 'diff')
-  expect(roomy).toContain(A_LOOK_IS_THE_PERSONS)
+  expect(roomy).toContain(DECISIONS_ARE_THE_PERSONS)
   expect(roomy).toContain('VERDICT: approve, VERDICT: send back or VERDICT: ask the person')
+  expect(roomy).toContain('DECISION: money, DECISION: security, DECISION: direction or DECISION: data')
+  expect(roomy).toContain('a LOOK: block')
+  expect(roomy).not.toContain('only a look at the running app is missing')
   // A very small window keeps its words for the diff.
   const small = reviewPrompt(t, 'diff', 2048)
   expect(small).not.toContain('ask the person')
+  expect(small).not.toContain('LOOK:')
+  expect(small).not.toContain('DECISION:')
   expect(small).toContain('VERDICT: approve or VERDICT: send back')
+})
+
+it('reads the look apart from the approval note, so a long note never cuts it', () => {
+  expect(readVerdict('Checked it.\nLOOK: Open the board.\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.', look: 'Open the board.' })
+  expect(readVerdict('Checked it.\n**LOOK: Open the board.**\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.', look: 'Open the board.' })
+  const long = readVerdict(`${'n'.repeat(900)}\nLOOK: Open the board at 800 px.\nVERDICT: approve`)
+  expect(long).toMatchObject({ kind: 'approve', look: 'Open the board at 800 px.' })
+  expect(long?.note).toHaveLength(600)
+  const longLook = readVerdict(`Checked it.\nLOOK: ${'l'.repeat(900)}\nVERDICT: approve`)
+  expect(longLook).toMatchObject({ kind: 'approve', note: 'Checked it.' })
+  expect(longLook?.kind === 'approve' && longLook.look).toHaveLength(600)
+  expect(longLook?.kind === 'approve' && longLook.look?.endsWith('…')).toBe(true)
+  // The note above the look must still say what was checked.
+  expect(readVerdict('LOOK: Open the board.\nVERDICT: approve')).toBeUndefined()
+  // An approval without a look has none.
+  expect(readVerdict('Checked it.\nVERDICT: approve')).toEqual({ kind: 'approve', note: 'Checked it.' })
+  // A LOOK block on another verdict stays part of its note.
+  expect(readVerdict('Fix the header.\nLOOK: Open the board.\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix the header.\nLOOK: Open the board.', reasons: ['other'] })
+  expect(readVerdict('Pay for it?\nLOOK: Open the board.\nDECISION: money\nVERDICT: ask the person')).toEqual({ kind: 'ask the person', note: 'Pay for it?\nLOOK: Open the board.', decision: 'money' })
+  // A LOOK line is never an extra verdict; another verdict line still is.
+  expect(readVerdict('Checked it.\nLOOK: VERDICT: approve is shown.\nVERDICT: approve')).toMatchObject({ kind: 'approve' })
+  expect(readVerdict('Checked it.\nVERDICT: send back\nVERDICT: approve')).toBeUndefined()
 })
 
 
@@ -1947,4 +2173,19 @@ it.each([[100 * 1024, 64], [2 * 1024 * 1024 + 1, 2048]])('keeps the storage noti
   ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: '/fake' })
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(`diff is larger than ${limit} KB.`)
   expect(ctx.projects.reviews(project.id)).toHaveLength(0)
+})
+
+it.each(['defect', 'own-tests', 'evidence', 'untouched-tests', 'commit-pr', 'no-work', 'other'])('parses a send-back reason: %s', reason => {
+  expect(readVerdict(`Fix it.\nREASON: ${reason}\nVERDICT: send back`)).toEqual({ kind: 'send back', note: 'Fix it.', reasons: [reason] })
+})
+
+it('strips the reason before checking the note length and preserves valid categories in order', () => {
+  const note = 'x'.repeat(3000)
+  expect(readVerdict(`${note}\nREASON:  Own-Tests , VERDICT: approve, DEFECT  \nVERDICT: send back`)).toEqual({
+    kind: 'send back', note, reasons: ['own-tests', 'defect'],
+  })
+  expect(readVerdict('Fix it.\nREASON: unrecognized\nVERDICT: send back')).toEqual({ kind: 'send back', note: 'Fix it.', reasons: ['other'] })
+  expect(readVerdict('Decide whether to pay.\nDECISION: money\nREASON: other\nVERDICT: ask the person')).toEqual({
+    kind: 'ask the person', note: 'Decide whether to pay.', decision: 'money',
+  })
 })

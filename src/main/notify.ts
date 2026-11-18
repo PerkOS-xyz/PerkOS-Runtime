@@ -68,12 +68,12 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const holds = new Set<string>()
   const known = new Set<string>()
   const waiting = new Map<string, ReturnType<typeof waitingNotice>>()
-  const sent = new Map<string, { text: string | undefined; announce: boolean }>()
-  const send = (id: string, text: string | undefined, announce: boolean): void => {
+  const sent = new Map<string, { text: string | undefined; reason: string | undefined; announce: boolean }>()
+  const send = (id: string, text: string | undefined, announce: boolean, reason: string | undefined): void => {
     const previous = sent.get(id)
-    if (previous !== undefined && previous.text === text && previous.announce === announce) return
-    sent.set(id, { text, announce })
-    window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, text, announce })
+    if (previous !== undefined && previous.text === text && previous.reason === reason && previous.announce === announce) return
+    sent.set(id, { text, reason, announce })
+    window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, text, reason, announce })
   }
   const remind = (id: string, value: ReturnType<typeof waitingNotice>, startup = false): void => {
     const { notice, count, held } = value
@@ -83,9 +83,9 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     else holds.delete(id)
     if (reminder.state === undefined) clocks.delete(id)
     else clocks.set(id, reminder.state)
-    send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold)
+    send(id, notice === undefined ? undefined : `${notice.title}. ${notice.body}`, reminder.due || newHold, notice?.reason)
     if (notice === undefined || (!reminder.due && !newHold)) return
-    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.body)
+    if ((startup || !window.isFocused()) && Notification.isSupported()) showNotice(window, notice.title, notice.reason === undefined ? notice.body : `[${notice.reason}] ${notice.body}`)
   }
   let pending: ReturnType<typeof setTimeout> | undefined
   const look = (startup = false): void => {

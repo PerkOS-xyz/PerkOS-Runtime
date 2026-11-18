@@ -1,4 +1,5 @@
 import { validProofImage } from '../../shared/proof'
+import { readRuntimeIdentity } from '../../shared/model'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -96,8 +97,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   }
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
-  const identity = fields['observedRuntime']
-  if (identity && typeof identity === 'object' && typeof (identity as Record<string, unknown>).model === 'string') optional.observedRuntime = identity as Task['observedRuntime']
+  const identity = readRuntimeIdentity(fields['observedRuntime'])
+  if (identity !== undefined) optional.observedRuntime = identity
   const retry = fields['reviewRetry']
   if (retry !== null && typeof retry === 'object' && typeof (retry as Record<string, unknown>).source === 'string' && typeof (retry as Record<string, unknown>).attempts === 'number' && typeof (retry as Record<string, unknown>).version === 'string' && typeof (retry as Record<string, unknown>).reviewer === 'string') optional.reviewRetry = retry as Task['reviewRetry']
   const repair = fields['repair']
@@ -106,6 +107,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
+  const look = fields['lookAfterMerge'] as Record<string, unknown> | null | undefined
+  if (look !== null && typeof look === 'object' && typeof look.note === 'string' && typeof look.reviewer === 'string' && typeof look.at === 'number') optional.lookAfterMerge = { note: look.note, reviewer: look.reviewer, at: look.at }
   const splitFrom = fields['splitFrom']
   if (splitFrom !== null && typeof splitFrom === 'object' && typeof (splitFrom as Record<string, unknown>).name === 'string' && typeof (splitFrom as Record<string, unknown>).prompt === 'string') optional.splitFrom = splitFrom as Task['splitFrom']
   const mine: TaskConflict[] = conflicts.filter(each => each.entity === TASK && each.entityId === id).map(each => ({ id: each.id, field: each.field, kept: each.kept.value, other: each.other.value }))

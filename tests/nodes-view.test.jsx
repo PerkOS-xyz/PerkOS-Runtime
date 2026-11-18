@@ -267,3 +267,18 @@ it('an idle Mac with normal memory reads Room for work', async () => {
   await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: { studio: { latest, series: [latest] } } }} onChat={() => {}} />))
   expect(container.querySelector('[aria-label="Studio Mac"] .node-load').textContent).toContain('Room for work')
 })
+
+it('offers advertised effort levels from the linked computer and saves its own setting', async () => {
+  const remote = { ...runtime, id: 'codex', defaultModel: 'thinking', models: ['thinking', 'plain'],
+    modelCatalog: [{ slug: 'thinking', displayName: 'Thinking', contextWindow: 1000, effortLevels: ['low', 'high'] },
+      { slug: 'plain', displayName: 'Plain', contextWindow: 1000 }] }
+  call.mockImplementation(async (_id, method, args) => method === 'runtimes.list' ? [remote] : { id: 'new', ...args[0] })
+  await act(async () => root.render(<BotDialog computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  await change('#bot-name', 'Thinker')
+  expect([...container.querySelector('#bot-effort').options].map(each => each.value)).toEqual(['', 'low', 'high'])
+  await change('#bot-effort', 'high')
+  await click('Create agent')
+  expect(call).toHaveBeenCalledWith('studio', 'bots.create', [expect.objectContaining({ effort: 'high' })])
+  await change('#bot-model', 'plain')
+  expect(container.querySelector('#bot-effort')).toBeNull()
+})

@@ -119,7 +119,11 @@ console.log(JSON.stringify(value));
     git(worktree, 'commit', '-qm', 'Late change')
     git(worktree, 'push', '-q', 'origin', 'task')
   }
-  if (mergedElsewhere) writeFileSync(merged, approvedHead)
+  if (mergedElsewhere) {
+    writeFileSync(merged, approvedHead)
+    // The reviewer left a look for after the merge.
+    ctx.projects.record(task.id, { lookAfterMerge: { note: 'Open the board and read the new line.', reviewer: 'Reviewer', at: 1 } })
+  }
   if (scenario === 'automatic disabled during merge') {
     Object.assign(ctx.work, { github: async (args: string[]) => {
       if (ctx!.projects.task(task.id)?.mergeRequest?.state === 'merging') ctx!.projects.setMergeAfterApproval(project.id, false)
@@ -131,11 +135,13 @@ console.log(JSON.stringify(value));
     ctx.oplog.write(projectScope(project.id), TASK, task.id, { ownerNode: 'other-computer', ownerName: 'Other' })
     const record = vi.spyOn(ctx.projects, 'record')
     let release!: () => void
+    // One slot, held by another task, so the merge has to wait for it.
+    checkLine.setting = 1
     const busy = checkLine.run({ code: 'OTHER' }, () => new Promise<void>(resolve => { release = resolve }))
     const merging = ctx.work.checkMerges()
     try {
       await expect.poll(() => ctx!.log.query({ eventPrefix: 'check.waiting' }).filter(line => line.taskId === task.id).length, { timeout: 15_000 }).toBe(1)
-    } finally { release(); await busy }
+    } finally { release(); await busy; checkLine.setting = 'auto' }
     await merging
     expect(record.mock.calls.filter(([id]) => id === task.id)).toEqual([])
     record.mockRestore()
@@ -164,6 +170,10 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'merged', reason: '' })
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
     expect(existsSync(worktree)).toBe(false)
+    // Once Done, the person reads what to look at in the project chat, once.
+    await ctx.work.checkMerges()
+    const code = ctx.projects.task(task.id)!.code
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${code} merged. When you have a moment`)).map(message => message.content)).toEqual([`${code} merged. When you have a moment, look at: Open the board and read the new line.`])
   } else if (automatic) {
     expect(card).toMatchObject({ state: 'merged', head: approvedHead, mergedBy: 'Merged by Test merger after your approval' })
     expect(ctx.projects.task(task.id)!.status).toBe('Done')

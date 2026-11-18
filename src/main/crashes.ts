@@ -1,0 +1,145 @@
+/**
+ * Crashes are kept on this computer: Electron's crash reporter writes its dumps
+ * under the data folder and never uploads them, and every window or helper
+ * process that goes, every window that stops answering and every error the
+ * main process did not expect gets a line in the journal. The health service
+ * reads those lines into the crash list of Settings, Health.
+ *
+ * A window whose process went is reloaded, at most three times a minute; a
+ * fourth time shows a page with a Reload button instead of a loop.
+ *
+ * Electron itself is passed in, so the rules here run in tests without it.
+ */
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import type { LogFields, LogLevel } from './core/log'
+
+/** Where the crash reporter keeps its dumps, under the data folder. They can hold memory contents: they stay here. */
+export const CRASH_DUMPS = 'crashes'
+/** How many times a window is reloaded in a minute before it shows the Reload page. */
+export const RELOADS_PER_MINUTE = 3
+/** The hash the window opens with after it was reloaded, and the one of the Reload page. */
+export const RELOADED_HASH = 'reloaded'
+export const CRASHED_HASH = 'crashed'
+
+export interface CrashJournal {
+  write(level: LogLevel, event: string, fields?: LogFields): void
+  flush(): void
+}
+
+/** The build that crashed, said with every crash so a crash that repeats after an update is seen as one cause. */
+export interface CrashBuild { version: string; commit: string }
+
+/**
+ * Journals crashes. Before the core is up there is no journal yet: what
+ * happens then waits, and is written when the journal is attached.
+ */
+export class CrashKeeper {
+  private journal: CrashJournal | undefined
+  private readonly waiting: Array<[LogLevel, string, LogFields]> = []
+
+  constructor(private readonly build: CrashBuild) {}
+
+  attach(journal: CrashJournal): void {
+    this.journal = journal
+    for (const [level, event, fields] of this.waiting.splice(0)) journal.write(level, event, fields)
+    journal.flush()
+  }
+
+  /**
+   * One journal line, flushed at once: the process may not live to the next flush.
+   * @param event - `crash.*` for a crash the Health view lists, anything else for the journal only.
+   */
+  record(level: LogLevel, event: string, msg: string, data: Record<string, unknown>): void {
+    const fields: LogFields = { msg, data: { ...data, version: this.build.version, commit: this.build.commit } }
+    if (this.journal === undefined) {
+      if (this.waiting.length < 50) this.waiting.push([level, event, fields])
+      return
+    }
+    try {
+      this.journal.write(level, event, fields)
+      this.journal.flush()
+    } catch { /* Keeping a crash must never cause another. */ }
+  }
+}
+
+/**
+ * Allows a reload while fewer than `limit` happened in the last `windowMs`.
+ * @returns whether this one may reload, counting it when it may.
+ */
+export function reloadLimit(limit = RELOADS_PER_MINUTE, windowMs = 60_000): (now?: number) => boolean {
+  const times: number[] = []
+  return (now = Date.now()) => {
+    while (times.length > 0 && now - times[0]! >= windowMs) times.shift()
+    if (times.length >= limit) return false
+    times.push(now)
+    return true
+  }
+}
+
+interface ReporterApp { setPath(name: 'crashDumps', path: string): void }
+interface Reporter { start(options: { uploadToServer: boolean; submitURL?: string; compress?: boolean }): void }
+
+/**
+ * Start the crash reporter with its dumps in the data folder and uploads off.
+ * Call it before the app is ready.
+ * @returns the folder of the dumps.
+ */
+export function startCrashReporter(app: ReporterApp, reporter: Reporter, dataDir: string): string {
+  const dir = join(dataDir, CRASH_DUMPS)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  app.setPath('crashDumps', dir)
+  // No submitURL: nothing leaves this computer.
+  reporter.start({ uploadToServer: false, compress: true })
+  return dir
+}
+
+function errorText(error: unknown): { message: string; stack?: string } {
+  if (error instanceof Error) return { message: error.message || error.name, ...(error.stack === undefined ? {} : { stack: error.stack.split('\n').slice(0, 6).join('\n') }) }
+  return { message: String(error) }
+}
+
+interface ProcessLike { on(event: 'uncaughtException' | 'unhandledRejection', listener: (error: unknown) => void): unknown }
+interface ChildGone { type: string; reason: string; exitCode: number; name?: string; serviceName?: string }
+interface AppLike { on(event: 'child-process-gone', listener: (event: unknown, details: ChildGone) => void): unknown }
+
+/** The main process's uncaught errors and helper processes that went. A helper that ended by itself is no crash. */
+export function guardProcess(keeper: CrashKeeper, proc: ProcessLike, app: AppLike): void {
+  proc.on('uncaughtException', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
+  proc.on('unhandledRejection', error => keeper.record('error', 'crash.main_error', 'The app hit an error it did not expect', { kind: 'main_error', ...errorText(error) }))
+  app.on('child-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return
+    const name = details.name ?? details.serviceName
+    keeper.record('error', 'crash.child_gone', `A helper process (${details.type}) stopped: ${details.reason}`, {
+      kind: 'child_gone', reason: details.reason, exitCode: details.exitCode, process: details.type, ...(name === undefined ? {} : { name }),
+    })
+  })
+}
+
+interface GoneDetails { reason: string; exitCode: number }
+export interface WindowLike {
+  isDestroyed(): boolean
+  on(event: 'unresponsive' | 'responsive', listener: () => void): unknown
+  webContents: {
+    on(event: 'render-process-gone', listener: (event: unknown, details: GoneDetails) => void): unknown
+    loadURL(url: string): Promise<void>
+  }
+}
+
+/**
+ * Keep a window going: journal when its process goes or it stops answering,
+ * and reload it with a plain notice, or show the Reload page once it went too often.
+ * @param appUrl - the window's own page, without a hash.
+ */
+export function guardWindow(keeper: CrashKeeper, window: WindowLike, appUrl: string, allow = reloadLimit()): void {
+  const page = appUrl.split('#')[0]!
+  window.webContents.on('render-process-gone', (_event, details) => {
+    // The window closing on purpose is no crash.
+    if (details.reason === 'clean-exit' || window.isDestroyed()) return
+    const reload = allow()
+    keeper.record('error', 'crash.window_gone', `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
+    void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* A window that cannot load stays as it is. */ })
+  })
+  window.on('unresponsive', () => keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {}))
+  window.on('responsive', () => keeper.record('info', 'window.responsive', 'The window answers again', {}))
+}
