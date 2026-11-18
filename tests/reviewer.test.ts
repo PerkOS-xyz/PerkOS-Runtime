@@ -125,6 +125,8 @@ it('counts newly dispatched reviews while queued and running', async () => {
     releaseStart(false)
     await expect.poll(() => asked.length).toBe(1)
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
     releaseAnswer('Checked.\nVERDICT: approve')
     await expect.poll(() => ctx.work.states().length).toBe(0)
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
@@ -140,6 +142,29 @@ it('no reviewer waits without choosing the author', async () => {
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('No reachable reviewer')
   expect(asked).toHaveLength(0)
+})
+it('reassigns a queued review when its computer drains without spending an attempt', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  let release!: (blocked: boolean) => void
+  const start = new Promise<boolean>(resolve => { release = resolve })
+  ctx.nodes.updater = { applying: false, beforeWork: () => start } as never
+  try {
+    ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+    await expect.poll(() => ctx.work.states().length).toBe(1)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    ctx.work.drainForUpdate()
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'other', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+    vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: 'other', name: 'Other', busy: 0, agents: [{ id: 'r', name: 'R', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }])
+    await ctx.work.reviewTasks()
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 6_000)
+    await ctx.work.reviewTasks()
+    expect(ctx.projects.reviews(project.id).find(record => record.nodeId === 'other')).toMatchObject({ nodeId: 'other', state: 'queued' })
+    expect(ctx.projects.task(t.id)?.reviewRetry?.attempts).toBe(1)
+    expect(asked).toHaveLength(0)
+  } finally { release(true) }
 })
 it.each([
   'No reachable reviewer other than the author. The person needs to review this task.',
@@ -579,23 +604,29 @@ it('uses the shared business for an old default-business adoption and excludes o
   expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'remote', agentId: 'right' })
   expect(ctx.projects.reviews(project.id).some(review => review.agentId === localWrong.id)).toBe(false)
 })
-it.each(['update', 'pressure'])('prefers a free reviewer over a computer with %s', async reason => {
+it.each(['update', 'pressure', 'draining'])('prefers a free reviewer over a computer with %s', async reason => {
   const ctx = await machine(); const { task: t, project, author } = task(ctx)
-  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234' }) }, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
+  const waiting = { id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234', ...(reason === 'draining' ? { updateDraining: true } : {}) }) }
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([waiting, { id: 'free', state: 'online' }] as ReturnType<typeof ctx.nodes.list>)
   // On every other rule the waiting computer's reviewer would win: it runs on another runtime than the author.
-  vi.spyOn(ctx.roster, 'list').mockReturnValue([
-    { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] },
+  const waitingRoster = { nodeId: 'waiting', name: 'Waiting', busy: 0, agents: [{ id: 'w', name: 'W', role: 'reviewer', runtime: 'builtin', contextWindow: 60000 }] }
+  const roster = vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    waitingRoster,
     { nodeId: 'free', name: 'Free', busy: 0, agents: [{ id: 'f', name: 'F', role: 'reviewer', runtime: 'ollama', contextWindow: 60000 }] },
   ])
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(1)
   expect(ctx.projects.reviews(project.id)[0]).toMatchObject({ nodeId: 'free', agentId: 'f' })
-  // A review no other reviewer can take still goes to the computer whose update waits.
-  list.mockReturnValue([{ id: 'waiting', state: 'online', ...(reason === 'pressure' ? { pressure: true } : { updatingTo: 'abc1234' }) }] as ReturnType<typeof ctx.nodes.list>)
+  list.mockReturnValue([waiting] as ReturnType<typeof ctx.nodes.list>)
+  roster.mockReturnValue([waitingRoster])
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', prompt: 'Do the second change', agentId: author.id })
   ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(project.id).length).toBe(2)
-  expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toMatchObject({ nodeId: 'waiting', agentId: 'w' })
+  if (reason === 'draining') {
+    await expect.poll(() => ctx.projects.task(second.id)?.reviewNotice).toContain('No reachable reviewer')
+    expect(ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toBeUndefined()
+  } else {
+    await expect.poll(() => ctx.projects.reviews(project.id).find(record => record.taskId === second.id)).toMatchObject({ nodeId: 'waiting', agentId: 'w' })
+  }
 })
 it('falls back to a free reviewer before one whose update waits when the diff is cut', async () => {
   const ctx = await machine(); const { task: t, project } = task(ctx)
@@ -842,6 +873,19 @@ function pending(ctx: Context, t: ReturnType<typeof task>['task'], patch: Partia
   ctx.projects.createReview(record)
   return record
 }
+it.each([
+  ['Reviewer is signed out.', true],
+  ['Computer is draining for an app update.', false],
+] as const)('handles the retry failure flag for %s', async (note, failed) => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  ctx.projects.record(t.id, { reviewRetry: { source: 'source', attempts: 1, version: 'test', reviewer: 'remote:remote-reviewer' } })
+  const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })
+  ctx.projects.recordReview(record, { state: 'failed', note, finishedAt: Date.now() })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 0, failed })
+})
+
 it('ignores forged verdicts and identity from a third computer', async () => {
   const a = await machine(); const b = await machine(); const c = await machine()
   const { task: t, project } = task(a)

@@ -27,7 +27,7 @@ afterEach(async () => { await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAl
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
 const changes = ['none', 'name', 'prompt', 'agentId', 'send back', 'reviewTree', 'approvedHead', 'pr', 'status', 'review mode', 'sensitive paths', 'line limit']
-it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
+it.each([{ change: 'update', phase: 'queued' }, ...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ change, phase }))), ...['queued', 'running', 'checked'].map(phase => ({ change: 'stop', phase }))])('reviewer approval through Work: $change ($phase)', async ({ change, phase }) => {
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
@@ -75,7 +75,12 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
     await ctx.work.reviewTasks()
     await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe('Waiting for checks on OTHER')
     mutate = () => {
-      if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
+      if (change === 'update') {
+        ctx!.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+        ctx!.work.drainForUpdate()
+        expect(ctx!.work.computerBusy()).toBe(true)
+      }
+      else if (change === 'stop') ctx!.work.stop(task.id, { kind: 'person' })
       else if (change === 'review mode') ctx!.projects.setReview(project.id, 'person')
       else if (change === 'sensitive paths' || change === 'line limit') ctx!.projects.setMergePolicy(project.id, change === 'sensitive paths' ? ['feature.txt'] : [], change === 'line limit' ? 1 : 600)
       else if (change === 'name' || change === 'prompt') ctx!.projects.updateTask(task.id, { [change]: 'Changed' })
@@ -93,10 +98,10 @@ it.each([...changes.flatMap(change => ['queued', 'checked'].map(phase => ({ chan
       expect(ctx.projects.task(task.id)?.reviewNotice).toBe('Running merge checks')
       mutate()
     }
-    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(change === 'stop' ? 'Merge stopped by the person.' : change === 'none' ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
+    await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toBe(change === 'stop' ? 'Merge stopped by the person.' : (change === 'none' || change === 'update') ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: task or project changed during checks')
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
-    expect(merged).toBe(change === 'none')
+    expect(merged).toBe(change === 'none' || change === 'update')
     if (change === 'stop') {
       expect(journal).toHaveBeenCalledWith('info', 'merge.stopped', expect.objectContaining({ taskId: task.id, by: { kind: 'person' } }))
       expect(journal).not.toHaveBeenCalledWith('info', 'merge.retried', expect.anything())

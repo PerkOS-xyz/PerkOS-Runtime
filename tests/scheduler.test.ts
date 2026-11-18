@@ -412,6 +412,21 @@ describe('a board that runs on its own', () => {
   })
 })
 
+it('leaves automatic dispatch for after a forced update turn', async () => {
+  const ctx = await core()
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update turn' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for restart', agentId: bot.id })
+    ctx.projects.setAutoRun(project.id, true)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(await ctx.scheduler.look()).toEqual([])
+    ctx.work.start(task.id)
+    expect(ctx.projects.task(task.id)?.dispatchState).toBe('after_update')
+    expect(took).toEqual([])
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('waiting task rebalancing', () => {
   it('hands a waiting task to a free builder on the same computer and starts it', async () => {
     const ctx = await core()

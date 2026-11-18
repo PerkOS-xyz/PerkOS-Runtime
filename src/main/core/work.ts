@@ -96,6 +96,7 @@ interface Run {
   /** Who had the task started, kept from the moment it was queued until its run begins. */
   by?: Initiator
   review?: true
+  pausedForUpdate?: boolean
   manual?: boolean
 }
 
@@ -248,6 +249,7 @@ export interface WorkConfig {
 export const REVIEW_RESUMED = 'Resumed after a restart.'
 /** A review older than this is not resumed: its owner gives up on it at 30 minutes anyway. */
 const REVIEW_RESUME_MS = 20 * 60_000
+const REVIEW_UPDATE_DRAINING = 'Computer is draining for an app update.'
 const MAX_REVIEW_ATTEMPTS = 3
 const REVIEW_ATTEMPTS_EXHAUSTED = 'Stopped after 3 review attempts. The person needs to review this task.'
 /** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
@@ -324,6 +326,7 @@ export class Work extends Service {
     })
     ctx.on('nodes/changed', reviewersChanged)
     ctx.on('nodes/version', () => {
+      if (!this.ctx.nodes.updater?.updating) checkLine.holdForUpdate(false)
       this.deferQueued()
       this.resumeDeferred()
       this.next()
@@ -334,6 +337,7 @@ export class Work extends Service {
     ctx.on('oplog/changed', scope => { if (scope === 'global') reviewersChanged() })
     ctx.effect(() => () => {
       this.disposed = true
+      checkLine.holdForUpdate(false)
       for (const run of this.runs.values()) run.controller.abort()
     })
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
@@ -490,6 +494,34 @@ export class Work extends Service {
     this.note()
     return moved
   }
+
+  /** Reserve this computer, then pause builders after their grace period. */
+  drainForUpdate(pause = false): string[] {
+    checkLine.holdForUpdate(true)
+    this.deferQueued()
+    for (const [id, run] of this.runs) {
+      if (!run.review || run.state.state !== 'queued') continue
+      const review = this.ctx.projects.reviewRecord(run.state.projectId, id)
+      if (review) this.ctx.projects.recordReview(review, { state: 'failed', note: REVIEW_UPDATE_DRAINING, finishedAt: Date.now() })
+      this.runs.delete(id)
+    }
+    const codes: string[] = []
+    if (pause) for (const [id, run] of this.runs) {
+      if (run.review || run.state.state !== 'working' || run.pausedForUpdate || this.checkingForUpdate.has(id)) continue
+      const task = this.ctx.projects.task(id)
+      if (!task || !this.ctx.projects.owns(task)) continue
+      run.pausedForUpdate = true
+      this.deferred.add(id)
+      this.ctx.projects.record(id, { dispatchState: 'after_update', error: 'Paused for an app update' })
+      run.controller.abort()
+      const code = task.code ?? task.id
+      codes.push(code)
+      this.ctx.get('projectChat')?.note(task.projectId, `${this.ctx.nodes.self().name} paused ${code} for an app update and will resume it after restart.`)
+    }
+    return codes
+  }
+
+  private checkingForUpdate = new Set<string>()
 
   private readonly shipping = new Map<string, number>()
 
@@ -917,7 +949,7 @@ export class Work extends Service {
    * @returns how many tasks became Done.
    */
   async checkMerges(): Promise<number> {
-    if (this.gone() || this.ctx.nodes.updater?.applying) return 0
+    if (this.gone() || this.ctx.nodes.updater?.applying || this.ctx.nodes.updater?.draining) return 0
     // One look at a time; a look asked for during one shares it.
     this.checking ??= this.lookAtMerges().finally(async () => {
       this.checking = undefined
@@ -945,6 +977,7 @@ export class Work extends Service {
   private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: Initiator | undefined = automatic ? { kind: 'sparky' } : undefined): Promise<void> {
     if (accept && this.braked()) return
     if (this.gone()) return
+    if (this.ctx.nodes.updater?.draining) return
     this.available()
     const task = this.ctx.projects.task(taskId)
     if (!task || this.mergeBusy.has(taskId)) return
@@ -1001,6 +1034,7 @@ export class Work extends Service {
   }
 
   private async prepareMerge(project: Project, task: Task): Promise<void> {
+    if (this.ctx.nodes.updater?.draining) return
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || ownerMergeLine(project, task) !== undefined) return
     this.mergeBusy.add(task.id)
     try {
@@ -1389,6 +1423,7 @@ export class Work extends Service {
         } else if (record.finishedAt === undefined && (Date.now() - (record.startedAt !== undefined && record.startedAt <= Date.now() ? record.startedAt : record.createdAt) > 16 * 60_000 || Date.now() - record.createdAt > 30 * 60_000)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Reviewer did not finish before the deadline. The person needs to review this task.' })
         } else if (record.state === 'approved' && record.finishedAt !== undefined) {
+          if (this.ctx.nodes.updater?.draining) continue
           const look = record.look === undefined || record.look.trim() === '' ? undefined : { note: record.look, reviewer: record.agentName, at: record.finishedAt ?? Date.now() }
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewedBy: record.agentName, reviewedOn: record.nodeName, reviewedAt: record.finishedAt ?? Date.now(), reviewNotice: null, ...(look === undefined ? {} : { lookAfterMerge: look }) })
           // A look is a report for after the merge, not a question: the person is not asked and the merge goes on.
@@ -1473,6 +1508,7 @@ export class Work extends Service {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: OLD_LOOK_VERDICT, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: true } }) })
           this.ctx.get('log')?.write('info', 'review.failed', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: OLD_LOOK_VERDICT })
         } else if (record.state === 'failed' && record.finishedAt !== undefined) {
+          const updateDraining = record.note === REVIEW_UPDATE_DRAINING
           const timedOut = /timed out|before the deadline/i.test(record.note)
           const retry = task.reviewRetry
           const timeoutReviewers = [...(retry?.source === retrySource(task) ? retry.timeoutReviewers ?? [] : []), ...(timedOut ? [`${record.nodeId}:${record.agentId}`] : [])]
@@ -1482,7 +1518,7 @@ export class Work extends Service {
           const notice = timedOut && (bothRuntimes || new Set(timeoutReviewers).size < timeoutReviewers.length)
             ? `${bothRuntimes ? 'Both reviewers ran out of time' : 'The reviewer ran out of time twice'} (${record.changedLines ?? 0} changed lines). The person needs to review this task.`
             : record.note
-          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - (reviewSignedOut(record.note) ? 1 : 0)), failed: record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - ((reviewSignedOut(record.note) || updateDraining) ? 1 : 0)), failed: !updateDraining && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
         }
       }
       const coordinator = this.ctx.get('coordinator')
@@ -1511,6 +1547,10 @@ export class Work extends Service {
       }
       for (const record of this.ctx.projects.reviewSummaries(project.id)) {
         if (record.nodeId !== this.ctx.nodes.self().id || record.state !== 'queued' || this.runs.has(record.id)) continue
+        if (this.ctx.nodes.updater?.draining) {
+          this.ctx.projects.recordReview(record, { state: 'failed', note: REVIEW_UPDATE_DRAINING, finishedAt: Date.now() })
+          continue
+        }
         const task = this.ctx.projects.task(record.taskId)
         if (task?.reviewAttempt !== record.id || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
         this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController(), review: true })
@@ -1545,7 +1585,7 @@ export class Work extends Service {
     }
     if (/^(Both reviewers ran out of time|The reviewer ran out of time twice)/.test(task.reviewNotice ?? '')) return false
     if (/stopped|cancelled|Person decided|^Sparky is rethinking/i.test(task.reviewNotice ?? '')) return false
-    if (reviewSignedOut(task.reviewNotice ?? '')) {
+    if (reviewSignedOut(task.reviewNotice ?? '') || task.reviewNotice === REVIEW_UPDATE_DRAINING) {
       const last = this.ctx.projects.reviewSummaries(task.projectId).filter(record => record.taskId === task.id && record.state === 'failed').at(-1)
       return last?.finishedAt !== undefined && Date.now() - last.finishedAt >= 5_000
     }
@@ -1652,12 +1692,15 @@ export class Work extends Service {
         return id === task.repair?.prefer ? 0 : counted.has(id) ? 2 : 1
       }
       candidates.sort((a, b) => group(a) - group(b))
-      let eligible = candidates.filter(candidate => supportsReview(candidate.agent.runtime ?? ''))
+      const draining = new Set(this.ctx.nodes.list().filter(node => node.updateDraining).map(node => node.id))
+      if (this.ctx.nodes.updater?.draining) draining.add(self.id)
+      const available = candidates.filter(candidate => !draining.has(candidate.node.nodeId))
+      let eligible = available.filter(candidate => supportsReview(candidate.agent.runtime ?? ''))
       let chosen = eligible[0]
       if (chosen === undefined && localReviewNotice !== undefined) throw new Error(localReviewNotice)
       if (chosen === undefined) this.waitForReviewer(task)
       else this.reviewerWait.delete(task.id)
-      if (chosen === undefined) throw new Error(candidates.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
+      if (chosen === undefined) throw new Error(available.length === 0 ? 'No reachable reviewer other than the author. The person needs to review this task.' : 'Available reviewers cannot guarantee a review without commands or writes. The person needs to review this task.')
       // A task whose pull request is open is reviewed against the latest main: bring its branch up to date first, so
       // the diff is only its own work and the merge will not conflict; conflicts go back to the builder, not to a reviewer.
       if (task.worktree !== undefined && task.pr !== undefined && task.pushRepo !== undefined && task.branch !== undefined) {
@@ -2335,6 +2378,7 @@ export class Work extends Service {
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
       if (stopped) {
+        if (run.pausedForUpdate) return
         this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
         return
       }
@@ -2351,40 +2395,42 @@ export class Work extends Service {
   private async check(run: Run, worktree: string, project: Project): Promise<TaskProof[]> {
     const task = this.ctx.projects.task(run.state.taskId)
     const onFinished = checkJournal(this.ctx.get('log'), { taskId: run.state.taskId, taskCode: task?.code })
-    return checkLine.run({
-      code: task?.code ?? run.state.taskId, kind: 'build', signal: run.controller.signal,
-      log: this.ctx.get('log'), fields: { taskId: run.state.taskId, taskCode: task?.code },
-      waiting: code => { this.movement(run, `Waiting for checks on ${code}`); this.push(true) },
-      ready: () => { this.movement(run, 'Checking work'); this.push(true) },
-    }, async ({ workers }) => {
-      let proof: TaskProof[]
-      const tree = await reviewedTree(worktree).catch(() => undefined)
-      let suiteFailed = false
-      try {
-        proof = await runChecks({
-          folder: worktree,
-          workers,
-          onFinished: (check, duration, output, files) => {
-            // A failed suite can still produce passing work proof after an isolated retry.
-            if (files) suiteFailed = true
-            onFinished(check, duration, output, files)
-          },
-          ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
-          full: (project.access ?? 'ask') === 'full',
-          signal: run.controller.signal,
-          onCheck: check => {
-            this.movement(run, describeActivity({ name: 'check', title: check.command, state: 'running' }))
-            this.push(true)
-          },
-        })
-      } catch (error) {
-        if (run.controller.signal.aborted) throw error
-        proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
-      }
-      const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
-        && await reviewedTree(worktree).catch(() => undefined) === tree
-      return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
-    })
+    try {
+      return await checkLine.run({
+        code: task?.code ?? run.state.taskId, kind: 'build', signal: run.controller.signal,
+        log: this.ctx.get('log'), fields: { taskId: run.state.taskId, taskCode: task?.code },
+        waiting: code => { this.movement(run, `Waiting for checks on ${code}`); this.push(true) },
+        ready: () => { this.checkingForUpdate.add(run.state.taskId); this.movement(run, 'Checking work'); this.push(true) },
+      }, async ({ workers }) => {
+        let proof: TaskProof[]
+        const tree = await reviewedTree(worktree).catch(() => undefined)
+        let suiteFailed = false
+        try {
+          proof = await runChecks({
+            folder: worktree,
+            workers,
+            onFinished: (check, duration, output, files) => {
+              // A failed suite can still produce passing work proof after an isolated retry.
+              if (files) suiteFailed = true
+              onFinished(check, duration, output, files)
+            },
+            ...(project.folder === undefined ? {} : { projectRoot: project.folder }),
+            full: (project.access ?? 'ask') === 'full',
+            signal: run.controller.signal,
+            onCheck: check => {
+              this.movement(run, describeActivity({ name: 'check', title: check.command, state: 'running' }))
+              this.push(true)
+            },
+          })
+        } catch (error) {
+          if (run.controller.signal.aborted) throw error
+          proof = [{ status: 'failed', label: 'Checks', note: error instanceof Error ? error.message : String(error), at: Date.now() }]
+        }
+        const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
+          && await reviewedTree(worktree).catch(() => undefined) === tree
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
+      })
+    } finally { this.checkingForUpdate.delete(run.state.taskId) }
   }
 
   /**
@@ -2785,7 +2831,7 @@ export function reviewPrompt(task: Omit<Task, 'proof'> & { proof?: TaskProof[] |
   return fitted[1]!
 }
 
-/** Authentication availability is not a review verdict or a spent attempt. */
+/** Reviewer availability does not spend an attempt. */
 function reviewSignedOut(note: string): boolean {
   return /sign in to |is signed out|not authenticated|not signed in/i.test(note)
 }

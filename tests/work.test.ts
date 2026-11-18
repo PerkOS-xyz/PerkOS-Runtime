@@ -10,6 +10,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
 import { sharedData } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -1242,6 +1243,71 @@ it.each([true, false])('resumes a queued run after draining (owned: %s)', async 
     await ctx.fiber.dispose()
     vi.restoreAllMocks()
   }
+})
+
+it('pauses a builder for an update and recovers its saved turn after restart', async () => {
+  let ctx = await core()
+  let started = false
+  reply = async function* (request) {
+    started = true
+    await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    throw new Error('Aborted')
+  }
+  try {
+    const fixture = setup(ctx)
+    const item = fixture.task('Interrupted builder')
+    const queued = fixture.task('Queued builder')
+    ctx.work.start(item.id)
+    await until(() => started)
+    ctx.work.start(queued.id)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
+    expect(ctx.work.drainForUpdate()).toEqual([])
+    expect(ctx.projects.task(queued.id)?.dispatchState).toBe('after_update')
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    // Model a check already running at the grace deadline, then returning to the builder.
+    const checks = (ctx.work as unknown as { checkingForUpdate: Set<string> }).checkingForUpdate
+    checks.add(item.id)
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    expect(ctx.work.states().find(state => state.taskId === item.id)?.state).toBe('working')
+    checks.delete(item.id)
+    expect(ctx.work.drainForUpdate(true)).toEqual([item.code ?? item.id])
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    await until(() => !ctx.work.computerBusy())
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update', error: 'Paused for an app update' })
+    expect(JSON.parse(readFileSync(join(dataDir, 'work.json'), 'utf8')).tasks).toContain(item.id)
+    await ctx.fiber.dispose()
+    reply = async function* () { yield 'Resumed from the existing folder.' }
+    ctx = await core()
+    ctx.work.recover()
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.projects.task(queued.id)?.status === 'Review')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('posts one project chat line for each paused task in the same project', async () => {
+  const ctx = await core()
+  await ctx.plugin(ProjectChat)
+  let started = 0
+  reply = async function* (request) {
+    started++
+    if (!request.signal.aborted) await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    throw new Error('Aborted')
+  }
+  try {
+    const { task } = setup(ctx)
+    const first = task('First builder')
+    const secondAgent = ctx.bots.create({ name: 'Second builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const second = ctx.projects.createTask({ projectId: first.projectId, name: 'Second builder', prompt: 'Second change', agentId: secondAgent.id })
+    ctx.work.start(first.id)
+    ctx.work.start(second.id)
+    await until(() => started === 2)
+    ctx.nodes.updater = { updating: true, draining: true, applying: false } as never
+    const codes = [first.code ?? first.id, second.code ?? second.id]
+    expect(ctx.work.drainForUpdate(true)).toEqual(codes)
+    expect(ctx.work.drainForUpdate(true)).toEqual([])
+    const lines = ctx.projectChat.history(first.projectId).map(message => message.content).filter(line => line.includes('paused'))
+    expect(lines.sort()).toEqual(codes.map(code => `${ctx.nodes.self().name} paused ${code} for an app update and will resume it after restart.`).sort())
+    await until(() => !ctx.work.computerBusy())
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('offers no builder place under memory pressure for automatic or fixed limits', () => {
