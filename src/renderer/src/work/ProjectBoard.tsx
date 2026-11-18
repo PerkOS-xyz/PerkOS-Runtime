@@ -585,7 +585,7 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 }
 
 const CARD_TASK_FIELDS = [
-  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
+  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
   'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
   'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
@@ -638,6 +638,7 @@ const TaskCard = memo(function TaskCard({
       <span className="priority" data-priority={task.priority}>{task.priority}</span>
       {/* With other computers on the project, or a task one of them does, the card says which computer. */}
       {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
+      {task.pin !== undefined && <small className="muted">Pinned</small>}
       {agentName === undefined
         ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
         : (

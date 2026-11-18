@@ -617,6 +617,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )}
                   </select>
                 </div>
+                {task?.pin !== undefined && <p className="field-hint">
+                  Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
+                  {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>
+                </p>}
                 {sparkyPicks
                   ? <p className="field-hint">Sparky picks the agent whose role fits{crew === undefined || crew.local ? '' : ` on ${crew.short}`} when the task starts.</p>
                   : crew !== undefined && !crew.local && <p className="field-hint">{crew.short} runs this task with its own agent{crew.offline ? '; it is offline now' : ''}.</p>}

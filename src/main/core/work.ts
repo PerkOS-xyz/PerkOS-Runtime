@@ -607,7 +607,7 @@ export class Work extends Service {
   }
 
   canRebalance(task: Task): boolean {
-    return task.status === 'Backlog' && task.firstStartedAt === undefined && (task.statusAt === undefined || task.statusAt <= task.createdAt) && task.startedBy === undefined && task.branch === undefined
+    return task.pin === undefined && task.status === 'Backlog' && task.firstStartedAt === undefined && (task.statusAt === undefined || task.statusAt <= task.createdAt) && task.startedBy === undefined && task.branch === undefined
       && task.worktree === undefined && task.result === undefined && task.failures === undefined
       && !this.runs.has(task.id) && !existsSync(join(this.dataDir, 'worktrees', task.projectId, task.id))
   }

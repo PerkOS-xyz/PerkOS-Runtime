@@ -138,7 +138,7 @@ describe('the lead of a project', () => {
 
     // This computer leads now (as when it plans): the next failure goes to the lead, whose Sparky hands it to Codex.
     expect(ctx.coordinator.take(project.id).holder).toBe(ctx.nodes.self().id)
-    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Send the confirmation email', agentId: claude.id, pin: true })
     await expect.poll(() => ctx.projects.task(second.id)?.agentId, { timeout: 8000 }).toBe(codex.id)
     const escalation = ctx.coordinator.messages(project.id).find(each => each.taskId === second.id)
     expect(escalation).toMatchObject({ to: 'lead', ok: true })
@@ -148,6 +148,7 @@ describe('the lead of a project', () => {
     await expect.poll(() => ctx.projects.task(second.id)?.status, { timeout: 5000 }).toBe('Review')
     expect(ctx.projects.task(second.id)).toMatchObject({ agentName: 'Codex', result: 'Booking API added.' })
     expect(ctx.projects.task(second.id)?.failures).toBeUndefined()
+    expect(ctx.projects.task(second.id)?.pin).toBeUndefined()
   })
 
   it('asks the person when only they can unblock a task, and the person settles it', async () => {
