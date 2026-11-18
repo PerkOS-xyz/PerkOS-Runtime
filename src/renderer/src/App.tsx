@@ -6,7 +6,7 @@ import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
-import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId } from '../../shared/chats'
 import { hasModel, lacking, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
@@ -47,6 +47,18 @@ import { RemoteProjectChat } from './work/RemoteProjectChat'
 import { useProjectsAcrossNodes } from './work/useProjectsAcrossNodes'
 import { type JoinedProject, shortNodeName } from '../../shared/projects-across-nodes'
 import type { Crew } from './work/crews'
+import { sameSnapshot } from './snapshots'
+import { workStore } from './work/work-store'
+import type { RunAssignment } from '../../shared/work-assignments'
+
+function retainTasks(previous: Task[], next: Task[]): Task[] {
+  const byId = new Map(previous.map(task => [task.id, task]))
+  const retained = next.map(task => {
+    const before = byId.get(task.id)
+    return before !== undefined && sameSnapshot(before, task) ? before : task
+  })
+  return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
+}
 
 /** An answer streaming in some conversation, and the agent giving it. */
 type LiveAnswer = LiveTurn & { botId: string }
@@ -68,6 +80,7 @@ export function App() {
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  const openRequestVersion = useRef(0)
   /** A clicked system notice: the project and tasks it is about. */
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
@@ -98,7 +111,7 @@ export function App() {
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
   const [chatHidden, setChatHidden] = useState(readChatHidden)
-  const [work, setWork] = useState<WorkState[]>([])
+  const [work, setWork] = useState<RunAssignment[]>(() => workStore.assignments)
   const [checks, setChecks] = useState<StartupCheck[]>([])
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
@@ -144,7 +157,7 @@ export function App() {
     const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
     if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
     boardRef.current = board
-    setTasks(board.tasks)
+    setTasks(previous => retainTasks(previous, board.tasks))
   }
   const loadBoard = (id: string): void => {
     void window.perkos.tasks.snapshot(id).then(showBoard, () => {
@@ -174,6 +187,10 @@ export function App() {
 
   useEffect(() => {
     let localProjects: Project[] = []
+    let acceptInitialWork = true
+    const updateWork = (runs: Parameters<typeof workStore.replace>[0]): void => {
+      if (workStore.replace(runs)) setWork(workStore.assignments)
+    }
     void Promise.all([
       window.perkos.bots.list().then(list => {
         setBots(list)
@@ -187,7 +204,7 @@ export function App() {
         setActiveOrgId(result.activeOrgId)
       }),
       window.perkos.projects.list().then(list => { localProjects = list; setProjects(list) }),
-      window.perkos.tasks.work().then(setWork),
+      window.perkos.tasks.work().then(runs => { if (acceptInitialWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
       window.perkos.chats.live().then(turns => setLive(current => {
@@ -218,7 +235,7 @@ export function App() {
       activityStore.handle(event)
       switch (event.type) {
         case 'work/open':
-          setOpenRequest(previous => ({ projectId: event.projectId, taskIds: event.taskIds, version: (previous?.version ?? 0) + 1 }))
+          setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
           openCurrentProject.current(event.projectId)
           break
         case 'work/notice':
@@ -259,7 +276,8 @@ export function App() {
           return
         }
         case 'work':
-          setWork(event.work)
+          acceptInitialWork = false
+          updateWork(event.work)
           return
         case 'checks':
           setChecks(event.checks)
@@ -317,6 +335,7 @@ export function App() {
       }
     })
     return () => {
+      acceptInitialWork = false
       off()
       window.removeEventListener('focus', refresh)
     }
@@ -890,6 +909,7 @@ export function App() {
             agents={agents}
             crews={crews}
             work={work.filter(run => run.projectId === project.id)}
+            liveWork
             onEdit={() => setProjectDialog({ project })}
             maximized={boardMaximized}
             onMaximized={setBoardMaximized}

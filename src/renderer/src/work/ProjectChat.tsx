@@ -1,8 +1,9 @@
+import type { RunAssignment } from '../../../shared/work-assignments'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Activity, Users } from 'lucide-react'
 import { isActivity } from '../../../shared/chats'
-import type { Bot, ChatMessage, Project, Task, WorkState } from '../../../shared/contract'
+import type { Bot, ChatMessage, Project, Task } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 
@@ -21,7 +22,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   /** The business's agents, Sparky aside. */
   team: Bot[]
   tasks: Task[]
-  work: WorkState[]
+  work: RunAssignment[]
   /** The agent whose chat is open, or none for the project chat. */
   speaker: string | undefined
   answering: (botId: string) => boolean
