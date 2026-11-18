@@ -46,6 +46,25 @@ it('opens the task once the project’s tasks replace the previous project’s',
   expect(host.querySelector('[role="dialog"]')?.getAttribute('data-task')).toBe('b1')
 })
 
+it('acts on a notice click once, even when the board is mounted again', async () => {
+  const { useState } = await import('react')
+  const tasks = [task('b1', 'B'), task('b2', 'B')]
+  const used = []
+  // Like App: the request is cleared once the board reports it used.
+  function Host({ shown }) {
+    const [request, setRequest] = useState(open)
+    return shown
+      ? <ProjectBoard project={project} {...(request === undefined ? {} : { open: request })} onOpened={version => { used.push(version); setRequest(undefined) }} tasks={tasks} agents={[]} crews={[]} work={[]} onEdit={noop} />
+      : <div />
+  }
+  await act(async () => root.render(<Host shown />))
+  expect(host.querySelector('[role="dialog"]')?.getAttribute('data-task')).toBe('b1')
+  expect(used).toEqual([1])
+  await act(async () => root.render(<Host shown={false} />))
+  await act(async () => root.render(<Host shown />))
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+})
+
 it('opens the task when the tasks arrive after an empty board', async () => {
   await render([])
   expect(host.querySelector('[role="dialog"]')).toBeNull()

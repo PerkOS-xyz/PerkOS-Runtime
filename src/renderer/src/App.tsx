@@ -881,6 +881,7 @@ export function App() {
             key={project.id}
             project={project}
             {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
+            onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
             tasks={tasks}
             agents={agents}
             crews={crews}

@@ -68,10 +68,12 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
+  /** Told once the board acted on the request, so it is not acted on again. */
+  onOpened?: (version: number) => void
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
@@ -218,11 +220,12 @@ export function ProjectBoard({ project, open, tasks, agents, crews, work, chat, 
     const found = open.taskIds.flatMap(id => own.find(task => task.id === id) ?? [])
     if (open.taskIds.length === 1 ? found.length === 0 : own.length === 0) return
     opened.current = open.version
+    onOpened?.(open.version)
     setSelected(undefined)
     if (open.taskIds.length === 1 && found[0] !== undefined) { setMarked(new Set()); setDialog({ task: found[0] }) }
     else { setDialog(undefined); setMarked(new Set(open.taskIds)) }
-  }, [open, tasks, project.id])
-  const current =project.currentCycleId ?? cycleId(project.id, 1)
+  }, [open, tasks, project.id, onOpened])
+  const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
   const visible = cycleTasks(project, tasks, shown)
