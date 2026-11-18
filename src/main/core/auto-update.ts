@@ -3,11 +3,16 @@ import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { projectEnvironment } from './project-env'
 import type { DatabaseBackup } from './update-backup'
 import type { ComputerVersion } from '../../shared/contract'
 
+/**
+ * What an update's commands start with. Not the build mode of the app that runs them: an install that takes it
+ * for a production one leaves out Electron and the build tools the next step needs.
+ */
 export const updateEnvironment = (): NodeJS.ProcessEnv => Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !/^npm_/i.test(key) && key !== 'ELECTRON_RUN_AS_NODE'),
+  Object.entries(projectEnvironment()).filter(([key]) => !/^npm_/i.test(key) && key !== 'ELECTRON_RUN_AS_NODE'),
 )
 export const assertInstallScripts = (output: string): void => {
   if (/npm warn install-scripts|(?:scripts?.*(?:skipped|blocked|not allowed))|(?:skipped.*scripts?)/i.test(output)) {
