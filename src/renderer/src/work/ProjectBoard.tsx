@@ -15,6 +15,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { mergeCardState } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -381,6 +382,7 @@ export function ProjectBoard({ project, tasks, agents, crews, work, chat, chatHi
                         const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
                           : afterUpdate ? <span className="board-card-live" role="status">Starts after the update</span>
                           : boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
+                          : task.reviewNotice === REVIEW_AGAIN ? <span className="board-card-review">{reviewText}</span>
                           : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
                           : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
                           : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
