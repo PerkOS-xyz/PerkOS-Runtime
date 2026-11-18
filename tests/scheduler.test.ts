@@ -336,3 +336,27 @@ describe('a board that runs on its own', () => {
     expect(pickByName('ana', team)?.name).toBe('Ana')
   })
 })
+
+it('holds new tasks under memory pressure and starts when it passes', async () => {
+  const ctx = await core()
+  const load = { pressure: true }
+  ctx.provide('nodeLoad', load)
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Codex' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Memory' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    expect(took).toEqual([])
+    load.pressure = false
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    await expect.poll(() => took).toContain('Next task')
+    load.pressure = true
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(task.id)?.status).toBe('In progress')
+    expect(ctx.work.states()).toHaveLength(1)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

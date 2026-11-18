@@ -359,7 +359,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy'
+        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure'
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.

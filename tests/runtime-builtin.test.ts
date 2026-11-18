@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreEvent, RuntimeStatus } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
@@ -15,7 +15,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as builtin from '../src/main/plugins/runtime-builtin'
 import { SMALLEST_MODEL } from '../src/main/plugins/runtime-builtin/catalog'
-import { unsupportedReason } from '../src/main/plugins/runtime-builtin/engine'
+import { BuiltinEngine, unsupportedReason } from '../src/main/plugins/runtime-builtin/engine'
 import { sse } from '../src/main/core/sse'
 
 let dir: string
@@ -157,4 +157,30 @@ describe('local fallback', () => {
     expect(done?.type === 'turn/done' && done.message.content).toBe('from ollama')
     await ctx.fiber.dispose()
   })
+})
+
+it('sweeps every ten minutes and on pressure, and clears the sweep timer on disposal', async () => {
+  vi.useFakeTimers()
+  const sweep = vi.spyOn(BuiltinEngine.prototype, 'sweep').mockReturnValue(2)
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(builtin, { dataDir: dir })
+    expect(sweep).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(599999)
+    expect(sweep).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sweep).toHaveBeenCalledTimes(2)
+    const done = vi.fn()
+    ctx.emit('node-load/sweep', done)
+    expect(done).toHaveBeenCalledWith(2)
+    expect(sweep).toHaveBeenCalledTimes(3)
+    await ctx.fiber.dispose()
+    await vi.advanceTimersByTimeAsync(600000)
+    expect(sweep).toHaveBeenCalledTimes(3)
+  } finally {
+    await ctx.fiber.dispose()
+    sweep.mockRestore()
+    vi.useRealTimers()
+  }
 })
