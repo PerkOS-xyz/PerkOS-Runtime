@@ -7,7 +7,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { canReviewAgain, taskSummary } from '../../../shared/review'
+import { reviewAgainAt, taskSummary } from '../../../shared/review'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -393,8 +393,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
   const startLabel = waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
+  const reviewAt = task === undefined ? undefined : reviewAgainAt(task)
+  const [, setReviewClock] = useState(0)
+  const offerReviewAgain = reviewAt !== undefined && Date.now() >= reviewAt
+  useEffect(() => {
+    if (reviewAt === undefined || offerReviewAgain) return
+    const timer = window.setTimeout(() => setReviewClock(clock => clock + 1), Math.max(0, reviewAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [reviewAt, offerReviewAgain])
   const hasButton = (inReview || merging !== undefined) && note === undefined
-    || canStart || (!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined) || (task !== undefined && canReviewAgain(task)) || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
+    || canStart || (!onDevice && task !== undefined && !terminalAway && task.worktree !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   return (
     <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
       onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
@@ -432,7 +440,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <SquareTerminal aria-hidden="true" />Terminal
                 </button>
               )}
-              {task !== undefined && canReviewAgain(task) && (
+              {task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
               {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>}
