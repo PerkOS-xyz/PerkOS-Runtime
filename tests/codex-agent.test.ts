@@ -45,3 +45,10 @@ describe('Codex agent args (CLI 0.164)', () => {
     expect(CODEX.agent!({ ...input, model: '', access: 'full' }).args).not.toContain('-m')
   })
 })
+
+it('passes the selected effort as a Codex override in chat and folder runs', () => {
+  for (const args of [CODEX.chat({ ...input, effort: 'high' }).args, CODEX.agent!({ ...input, effort: 'high' }).args]) {
+    expect(args).toEqual(expect.arrayContaining(['-c', 'model_reasoning_effort="high"']))
+  }
+  expect(CODEX.chat(input).args.join(' ')).not.toContain('model_reasoning_effort')
+})
