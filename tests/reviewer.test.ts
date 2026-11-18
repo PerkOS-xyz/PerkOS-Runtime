@@ -1632,7 +1632,7 @@ it.each([40_000, 100 * 1024])('schedules a remote review with a %i-character dif
   expect(reviewDiffWasCut(record.prompt)).toBe(false)
   expect(record.diff).toBe('d'.repeat(size))
   expect(record.covers).toEqual({ chars: size, sha: createHash('sha256').update('d'.repeat(size)).digest('hex') })
-  expect(record.diffLimit).toBe(262_144)
+  expect(record.diffLimit).toBe(200_000)
   expect(a.projects.task(t.id)?.reviewDiffCut).toBe(false)
   const scope = `project:${project.id}`
   const recordReview = vi.spyOn(b.projects, 'recordReview')

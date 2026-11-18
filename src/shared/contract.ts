@@ -159,7 +159,7 @@ export interface ReviewRecord {
   prompt: string
   /** Added and deleted lines in the reviewed diff; used to size the deadline. */
   changedLines?: number
-  /** Owner-selected reader budget; retained for the host merge gate. */
+  /** Owner-selected reader budget, kept only for review records without covers. */
   diffLimit?: number
   /** Owner’s digest of the requested diff. Null represents an invalid stored value. */
   covers?: { chars: number; sha: string } | null

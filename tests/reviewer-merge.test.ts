@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -286,11 +287,80 @@ it.each([
   expect(merged).toBe(expected === 'merge')
 })
 
+function proveDiff(chars: number) {
+  write('large', 'x\n')
+  commit()
+  const overhead = sh(repo, 'diff', base, head).length
+  write('large', 'x'.repeat(chars - overhead) + '\n')
+  commit()
+  const diff = sh(repo, 'diff', base, head) + '\n'
+  expect(diff).toHaveLength(chars)
+  review.covers = review.read = { chars, sha: createHash('sha256').update(diff).digest('hex') }
+}
+
+it.each([89_000, 150_000])('allows a proved %i-character diff up to the project ceiling', async chars => {
+  project.mergeMaxDiff = 200_000
+  review.diffLimit = 60_000
+  proveDiff(chars)
+  expect(await run()).toContain('Merged by')
+  expect(merged).toBe(true)
+})
+
+it('keeps the default project limit for a proved diff', async () => {
+  proveDiff(89_000)
+  expect(await run()).toBe('Waiting for you: the diff has 89000 characters, over the 60000-character limit for automatic merge')
+  expect(merged).toBe(false)
+})
+
+it.each([
+  { read: undefined, counts: '0 of 89000' },
+  { read: { chars: 89_000, sha: '0'.repeat(64) }, counts: '89000 of 89000' },
+  { chars: 88_999, counts: '88999 of 89000' },
+  { covers: null, counts: '89000 of 0' },
+  ...[1e9, -1, NaN, '60000', 1.5, Infinity].map(chars => ({ chars, counts: `${chars} of ${chars}`, invalid: true })),
+])('requires proof of the whole diff ($counts)', async ({ counts, ...evidence }) => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
+  if ('read' in evidence) review.read = evidence.read
+  if ('covers' in evidence) review.covers = evidence.covers
+  if ('chars' in evidence) {
+    review.read = { ...review.read!, chars: evidence.chars as number }
+    if ('invalid' in evidence) review.covers = review.read
+  }
+  expect(await run()).toBe(`Waiting for you: the reviewer did not confirm reading the whole diff (${counts} characters)`)
+  expect(merged).toBe(false)
+})
+
+it.each([
+  { chars: 89_000, covered: 87_000, passes: true },
+  { chars: 89_000, covered: 86_999, passes: false },
+  { chars: 153_000, covered: 150_000, passes: true },
+  { chars: 153_001, covered: 150_000, passes: false },
+])('checks the growth allowance for $chars characters with $covered covered', async ({ chars, covered, passes }) => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(chars)
+  review.covers = review.read = { ...review.read!, chars: covered }
+  const result = await run()
+  if (passes) expect(result).toContain('Merged by')
+  else expect(result).toBe(`Waiting for you: the change is larger than what the reviewer read (${chars} of ${covered} characters)`)
+  expect(merged).toBe(passes)
+})
+
+it('rejects a proved record for another tree', async () => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD~1^{tree}')
+  expect(await run()).toBe('Waiting for you: changed after review')
+  expect(merged).toBe(false)
+})
+
 it('rejects one long line the reviewer could not see', async () => {
   write('long', 'x'.repeat(40_000)); commit()
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
 })
-it('rejects owner recorded truncated evidence even with a short diff', async () => {
+it('rejects owner recorded truncated evidence even with a proved record', async () => {
+  project.mergeMaxDiff = 200_000
+  proveDiff(89_000)
   task.reviewDiffCut = true
   expect(await run()).toContain('diff too large for the reviewer'); expect(merged).toBe(false)
 })
@@ -307,7 +377,7 @@ it('prunes stale worktree registrations before adding validation worktree', asyn
   expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
 })
 
-it.each([1_000_001, 0, -1, NaN, '60000', undefined, 1.5, Infinity, 60_000])('bounds untrusted review diffLimit %s on the host', async limit => {
+it.each([200_001, 0, -1, NaN, '60000', undefined, 1.5, Infinity, 60_000])('bounds untrusted review diffLimit %s on the host', async limit => {
   project.mergeMaxDiff = 100_000
   review.diffLimit = limit as number
   write('large', 'x'.repeat(40000) + '\n'); commit()
