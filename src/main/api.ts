@@ -359,7 +359,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.git.status': id => gitStatus(folderOf(id)),
     'projects.git.diff': (id, path) => gitDiff(folderOf(id), optionalText(path, 'file')),
     'projects.git.branch': (id, name) => gitBranch(folderOf(id), text(name, 'branch')),
-    'projects.git.commit': (id, message) => gitCommit(folderOf(id), text(message, 'message')),
+    'projects.git.commit': (id, message, paths) => {
+      if (paths !== undefined && !Array.isArray(paths)) throw new Error('Commit paths must be a list.')
+      return gitCommit(folderOf(id), text(message, 'message'), paths?.map(path => text(path, 'path')))
+    },
     'projects.git.push': id => gitPush(folderOf(id)),
     'projects.git.pull': id => gitPull(folderOf(id)),
     'projects.git.pullRequest': id => gitPullRequest(folderOf(id)),

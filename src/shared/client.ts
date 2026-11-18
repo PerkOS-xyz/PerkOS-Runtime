@@ -71,7 +71,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
         branch: (id, name) => call('projects.git.branch', id, name),
-        commit: (id, message) => call('projects.git.commit', id, message),
+        commit: (id, message, paths) => paths === undefined
+          ? call('projects.git.commit', id, message)
+          : call('projects.git.commit', id, message, paths),
         push: id => call('projects.git.push', id),
         pull: id => call('projects.git.pull', id),
         pullRequest: id => call('projects.git.pullRequest', id),

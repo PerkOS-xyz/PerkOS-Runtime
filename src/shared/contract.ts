@@ -390,6 +390,8 @@ export interface KnowledgeDraft {
 /** A file that changed in a project's repository. */
 export interface GitFile {
   path: string
+  /** Original path of a rename. */
+  oldPath?: string
   status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflict'
   /** Already staged for the next commit. */
   staged: boolean
@@ -1223,8 +1225,8 @@ export interface PerkosApi {
       /** The diff against the last commit, new files included; one file, or all. */
       diff(id: string, path?: string): Promise<string>
       branch(id: string, name: string): Promise<GitStatus>
-      /** Commit every change with this message. */
-      commit(id: string, message: string): Promise<GitStatus>
+      /** Commit the listed paths with this message, or every change when no list is given. */
+      commit(id: string, message: string, paths?: string[]): Promise<GitStatus>
       push(id: string): Promise<GitStatus>
       /** Bring the branch up to date from origin, when it can move forward without a merge. */
       pull(id: string): Promise<GitStatus>
