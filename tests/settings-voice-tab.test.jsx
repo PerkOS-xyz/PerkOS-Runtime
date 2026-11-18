@@ -17,6 +17,7 @@ const { UserMenu } = await import('../src/renderer/src/settings/UserMenu')
 let container
 let root
 const onTab = vi.fn()
+const setBuilderLimit = vi.fn(async value => value)
 const settle = async () => { await act(async () => { await Promise.resolve(); await Promise.resolve() }) }
 const settings = async tab => {
   await act(async () => { root.render(<SettingsView tab={tab} onTab={onTab} runtimes={[]} connections={[]} bots={[]} profile={{ name: 'Ana', introduced: true }} onProfile={() => {}} onRunSetup={() => {}} />) })
@@ -28,7 +29,11 @@ const headings = () => [...container.querySelectorAll('h3')].map(heading => head
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   onTab.mockClear()
-  window.perkos = { runtimes: { refresh: vi.fn(async () => {}) } }
+  setBuilderLimit.mockClear()
+  vi.stubGlobal('perkos', {
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit },
+    runtimes: { refresh: vi.fn(async () => {}) },
+  })
   window.runtimeSpeech = { status: async () => ({ installed: true, bytes: 1, model: 'small', chosen: true, fits: 'small', models: [{ id: 'small', label: 'Small', about: 'For a computer with little memory.', credit: 'Made by one', bytes: 104_253_757, installed: true }] }) }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
@@ -38,7 +43,7 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 it('gives the voice its own tab in Settings, beside Models, and keeps it out of the models', async () => {
   await settings('models')
   expect(window.perkos.runtimes.refresh).toHaveBeenCalledOnce()
-  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Profile'])
+  expect(tabs()).toEqual(['Models', 'Voice', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
   expect(headings()).toEqual(['On this computer', 'Your subscriptions'])
   await act(async () => { [...container.querySelectorAll('.settings-tab')].find(tab => tab.textContent === 'Voice').click() })
   expect(onTab).toHaveBeenCalledExactlyOnceWith('voice')
@@ -52,10 +57,24 @@ it('gives the voice its own tab in Settings, beside Models, and keeps it out of 
   expect(container.textContent).toContain('Ready. Made by one')
 })
 
+it('shows Auto and the eight computer-wide builder limits and saves the selected value', async () => {
+  await settings('models')
+  const select = container.querySelector('label select')
+  expect(select.labels[0].textContent).toContain('Builder runs at once on this computer')
+  expect([...select.options].map(option => option.text)).toEqual(['Auto', '1', '2', '3', '4', '5', '6', '7', '8'])
+  expect(select.value).toBe('auto')
+  await act(async () => {
+    select.value = '3'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(3)
+  expect(select.value).toBe('3')
+})
+
 it('has no Voice tab where the window cannot hear, such as a paired phone', async () => {
   delete window.runtimeSpeech
   await settings('models')
-  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Profile'])
+  expect(tabs()).toEqual(['Models', 'Usage', 'Health', 'Devices', 'Themes', 'Profile'])
   // Were it ever opened on that tab, nothing of the voice would show there.
   await settings('voice')
   expect(headings()).not.toContain('Voice model')

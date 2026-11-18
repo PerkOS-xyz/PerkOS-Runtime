@@ -1,0 +1,86 @@
+import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
+import { canRepairTask, reviewExit } from './review-exits'
+import { ownerMergeLine } from './merges'
+import { manualMergeLine, waitingForReviewer } from './review'
+import { waitingFor } from './tasks'
+
+export interface NeedsYouItem {
+  taskId?: string
+  questionId?: string
+  code?: string
+  name: string
+  projectId: string
+  reason: string
+  ownerNode?: string
+  since: number
+  action: 'open' | 'open-pull-request'
+}
+
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger'>, task: Task, waiting: boolean): string | undefined {
+  if (task.conflicts?.length) return 'Changed on two computers'
+  if (task.dispatchState === 'failed') return task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
+  if (task.status === 'Done') return undefined
+  // The owner's computer merges it: a stale merge card there waits for no one.
+  if (ownerMergeLine(project, task) !== undefined) return undefined
+  const merge = task.mergeRequest
+  if (merge?.state === 'ready') return 'Ready to merge'
+  if (merge?.state === 'blocked') return merge.reason || 'Merge blocked'
+  if (merge?.state === 'dismissed') return merge.reason || 'Merge dismissed'
+  if (task.status !== 'Review' || waiting || task.dispatchState === 'working' || task.dispatchState === 'queued' || merge?.state === 'merging' || merge?.state === 'merged' || merge?.state === 'retry') return undefined
+  if (task.reviewAttempt !== undefined) {
+    const state = task.reviews?.find(review => review.id === task.reviewAttempt)?.state
+    if (state === undefined || state === 'queued' || state === 'reviewing') return undefined
+  }
+  const notice = task.reviewNotice
+  if (waitingForReviewer(notice)) return undefined
+  const exit = reviewExit(notice)
+  if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair)))) return undefined
+  if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined
+  if (exit.reason === 'diff too large for every reviewer') return 'Diff too large for every reviewer'
+  return notice?.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '').replace(/\.$/, '') || 'Ready for your review'
+}
+
+/** One item per task or standalone question, oldest first. */
+export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
+  owner?: string | undefined
+  waitingIds?: ReadonlySet<string>
+  activeIds?: ReadonlySet<string>
+} = {}): NeedsYouItem[] {
+  const { owner, activeIds } = options
+  const byId = new Map(tasks.map(task => [task.id, task]))
+  const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+  const questions = new Map<string, CoordinationMessage>()
+  const items: NeedsYouItem[] = []
+  for (const message of messages) {
+    if (message.to !== 'person' || message.ok === true) continue
+    const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
+    if (task?.status === 'Done') continue
+    if (task !== undefined) {
+      const previous = questions.get(task.id)
+      if (previous === undefined || previous.ts < message.ts) questions.set(task.id, message)
+    } else if (owner === undefined || message.from === owner) {
+      items.push({ questionId: message.id, projectId: project.id, name: 'Coordinator question', reason: message.text, ownerNode: message.from, since: message.ts, action: 'open' })
+    }
+  }
+  for (const task of tasks) {
+    const question = questions.get(task.id)
+    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true)
+    // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
+    const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
+    if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue
+    const reason = boardReason ?? question?.text
+    if (reason === undefined) continue
+    const latestReview = task.reviews?.reduce<TaskReview | undefined>((latest, review) => latest === undefined || review.round >= latest.round ? review : latest, undefined)
+    const since = Math.max(task.statusAt ?? -Infinity, latestReview?.finishedAt ?? -Infinity, question?.ts ?? -Infinity)
+    items.push({
+      taskId: task.id, name: task.name, projectId: project.id,
+      ...(task.code === undefined ? {} : { code: task.code }),
+      ...(taskOwner === undefined ? {} : { ownerNode: taskOwner }),
+      ...(question === undefined ? {} : { questionId: question.id }),
+      reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
+      since: Number.isFinite(since) ? since : task.updatedAt,
+      action: boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false) !== undefined ? 'open-pull-request' : 'open',
+    })
+  }
+  return items.sort((a, b) => a.since - b.since)
+}

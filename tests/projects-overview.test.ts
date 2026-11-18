@@ -72,11 +72,30 @@ describe('projects at a glance', () => {
     const [first, second] = ctx.home.projects()
     expect(first).toMatchObject({ projectId: busy.id, name: 'Cafe site', working: 0, waiting: 2 })
     expect(first?.threads).toEqual([{ chatId, botId: builder.id, title: 'Builder', at: expect.any(Number) as number, state: 'waiting' }])
+    const statusAt = ctx.projects.board(busy.id).find(task => task.id === review.id)!.statusAt!
+    expect(first?.waitingSince).toBe(Math.min(statusAt, first!.threads[0]!.at))
     expect(second).toMatchObject({ projectId: quiet.id, working: 0, waiting: 0, threads: [] })
 
     ctx.emit('turn/event', { type: 'turn/approval', botId: builder.id, chatId, turnId: 't1', approval: { id: 'a1', tool: 'bash', reason: 'Run npm publish', state: 'allowed' } })
-    expect(ctx.home.projects()[0]).toMatchObject({ working: 1, waiting: 1 })
+    expect(ctx.home.projects()[0]).toMatchObject({ working: 1, waiting: 1, waitingSince: statusAt })
     expect(ctx.home.projects()[0]?.threads[0]?.state).toBe('working')
+  })
+
+  it('reuses overview and summary reads until their inputs change', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cached' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+    const overview = ctx.home.projects()
+    const summary = await ctx.home.summary()
+    expect(ctx.home.projects()).toBe(overview)
+    expect(await ctx.home.summary()).toBe(summary)
+    ctx.projects.record(task.id, { status: 'Review', result: 'Five dishes.' })
+    expect(ctx.home.projects()[0]?.waiting).toBe(1)
+    expect((await ctx.home.summary()).projects[0]?.review).toBe(1)
+    const chat = projectChatId(project.id)
+    ctx.chats.post(chat, 'sparky', 'The menu is ready.')
+    expect(ctx.home.projects()[0]?.threads).toHaveLength(1)
+    ctx.chats.clear(chat)
+    expect(ctx.home.projects()[0]?.threads).toEqual([])
   })
 
   it('takes on a project another computer works on, under the same id, in the business of the same name', () => {

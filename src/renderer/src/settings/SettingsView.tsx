@@ -1,7 +1,7 @@
 import { SpeechSetting, hasVoice } from './SpeechSetting'
 import { ComputerUpdateSetting, useComputer } from '../nodes/useComputer'
 import { useEffect, useState } from 'react'
-import { Activity, ChartColumn, Cpu, Mic, Settings, Smartphone, UserRound } from 'lucide-react'
+import { Activity, ChartColumn, Cpu, Mic, Palette, Settings, Smartphone, UserRound } from 'lucide-react'
 import type { Bot, CheckSlotSetting, CheckSlots, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
@@ -10,10 +10,12 @@ import { DevicesSection } from './DevicesSection'
 import { HealthSection } from './HealthSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
+import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { BuilderLimitSetting } from './BuilderLimitSetting'
 
-export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile'
+export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile' | 'themes'
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> = [
   { id: 'models', label: 'Models', Icon: Cpu },
@@ -21,6 +23,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string; Icon: typeof Cpu }> 
   { id: 'usage', label: 'Usage', Icon: ChartColumn },
   { id: 'health', label: 'Health', Icon: Activity },
   { id: 'devices', label: 'Devices', Icon: Smartphone },
+  { id: 'themes', label: 'Themes', Icon: Palette },
   { id: 'profile', label: 'Profile', Icon: UserRound },
 ]
 
@@ -81,6 +84,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
           ? (
             <>
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
+              <BuilderLimitSetting />
               <RuntimeSection
                 id="subscriptions"
                 cliComparison={cliComparison}
@@ -91,7 +95,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
               <FreeProviders connections={connections} />
             </>
           )
-          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
+          : tab === 'voice' ? <><SpeechSetting /><MicrophoneTest /><VoiceSample /></> : tab === 'usage' ? <UsageSection bots={bots} /> : tab === 'health' ? <HealthSection /> : tab === 'devices' ? <DevicesSection /> : tab === 'themes' ? <ThemesSection /> : <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} />}
       </div>
     </main>
   )

@@ -38,7 +38,7 @@ export function forOthers(event: CoreEvent): CoreEvent | undefined {
  * @param send - delivers an event to the client.
  * @returns a disposer that stops sending.
  */
-export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): () => void {
+export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: CoreEvent) => void): () => void {
   const disposers = [
     ctx.on('task/milestone', event => send(event)),
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
@@ -48,7 +48,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('connections/changed', connections => send({ type: 'connections', connections })),
     ctx.on('orgs/changed', (orgs, activeOrgId) => send({ type: 'orgs', orgs, activeOrgId })),
     ctx.on('projects/changed', projects => send({ type: 'projects', projects })),
-    ctx.on('tasks/changed', (projectId, tasks) => send({ type: 'tasks', projectId, tasks })),
+    ctx.on('tasks/published', (delta, snapshot) => send(delta, snapshot)),
     ctx.on('work/activity', (taskId, text, ageMs) => send({ type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })),
     ctx.on('work/changed', work => send({ type: 'work', work })),
     ctx.on('checks/changed', checks => send({ type: 'checks', checks })),
@@ -59,7 +59,8 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent) => void): (
     ctx.on('nodes/version', computer => send({ type: 'computer', computer })),
     ctx.on('nodes/renamed', name => send({ type: 'computer-name', name })),
     ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
-    ctx.on('nodes/event', (nodeId, event) => send({ type: 'node/event', nodeId, event })),
+    // NodeLink reconstructs linked boards for consumers of the node/event envelope.
+    ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event: snapshot ?? event })),
     ctx.on('nodes/reset', nodeId => send({ type: 'node/reset', nodeId })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),

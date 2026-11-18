@@ -1,6 +1,8 @@
+import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { useComputer } from './nodes/useComputer'
 import { activityStore } from './work/activity-store'
+import { WorkNotice } from './work/WorkNotice'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
@@ -64,7 +66,7 @@ export function App() {
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   // Answers streaming now and the last error, by conversation: an agent's id, or a project's chat.
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
-  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; version: number }>>({})
+  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -131,6 +133,20 @@ export function App() {
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
+  const boardRef = useRef<BoardSnapshot | undefined>(undefined)
+  const showBoard = (board: BoardSnapshot): void => {
+    if (projectRef.current !== board.projectId) return
+    const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
+    if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
+    boardRef.current = board
+    setTasks(board.tasks)
+  }
+  const loadBoard = (id: string): void => {
+    void window.perkos.tasks.snapshot(id).then(showBoard, () => {
+      // Before revisioned snapshots, the host's regular board call is the full board.
+      void window.perkos.tasks.list(id).then(tasks => showBoard({ type: 'tasks', projectId: id, tasks }), () => undefined)
+    })
+  }
   // The conversation shown beside the board, so its answers land there.
   const projectChatRef = useRef<string | undefined>(undefined)
   projectChatRef.current = projectId === undefined ? undefined : projectChatId(projectId, projectSpeaker)
@@ -198,10 +214,10 @@ export function App() {
       switch (event.type) {
         case 'work/notice':
           setWorkNotices(previous => {
-            if (previous[event.projectId]?.text === event.text && !event.announce) return previous
+            if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
             const next = { ...previous }
             if (event.text === undefined) delete next[event.projectId]
-            else next[event.projectId] = { text: event.text, version: (previous[event.projectId]?.version ?? 0) + 1 }
+            else next[event.projectId] = { text: event.text, reason: event.reason, version: (previous[event.projectId]?.version ?? 0) + 1 }
             return next
           })
           break
@@ -222,8 +238,17 @@ export function App() {
           setProjects(event.projects)
           return
         case 'tasks':
-          if (event.projectId === projectRef.current) setTasks(event.tasks)
+          showBoard(event)
           return
+        case 'tasks/delta': {
+          if (event.projectId !== projectRef.current) return
+          const previous = boardRef.current
+          if (previous?.projectId === event.projectId && previous.epoch === event.epoch && (previous.revision ?? 0) >= event.revision) return
+          const board = applyBoardEvent(previous, event)
+          if (board === undefined) loadBoard(event.projectId)
+          else showBoard(board)
+          return
+        }
         case 'work':
           setWork(event.work)
           return
@@ -316,11 +341,11 @@ export function App() {
     // Opening a project from a thread can carry the agent whose chat to open beside the board.
     setProjectSpeaker(pendingSpeakerRef.current)
     pendingSpeakerRef.current = undefined
-    if (projectId === undefined) {
+    if (boardRef.current?.projectId !== projectId) {
+      boardRef.current = undefined
       setTasks([])
-      return
     }
-    void window.perkos.tasks.list(projectId).then(setTasks)
+    if (projectId !== undefined) loadBoard(projectId)
   }, [projectId])
 
   const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
@@ -396,7 +421,7 @@ export function App() {
     }
     load()
     const off = window.perkos.onEvent(event => {
-      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'turn/done' || event.type === 'runtimes') load()
+      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'turn/done' || event.type === 'runtimes') load()
     })
     return () => {
       alive = false
@@ -746,7 +771,7 @@ export function App() {
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <div key={`${id}:${notice.version}`} className="notice" role="status">{notice.text}</div>)}
+        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
@@ -833,7 +858,7 @@ export function App() {
             bots={bots}
             elsewhere={projectsElsewhere(allProjects)}
             onOpen={id => openProject(id, activeOrgId)}
-            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, working: item.working }]))}
+            states={Object.fromEntries(allProjects.map(item => [item.projectId, { waiting: item.waiting, waitingSince: item.waitingSince, working: item.working }]))}
             waitingElsewhere={allProjects.filter(item => item.waiting && item.orgId !== activeOrgId && projects.some(each => each.id === item.projectId)).map(item => ({ projectId: item.projectId, orgId: item.orgId, name: item.name, business: orgs.find(org => org.id === item.orgId)?.name ?? 'another business' }))}
             onOpenIn={openProject}
             onOpenElsewhere={item => {

@@ -48,3 +48,15 @@ it('gives each session its own temporary environment and grants only its folder;
     rmSync(dir, { recursive: true, force: true })
   }
 }, 60_000)
+
+it('registers provider effort levels with the engine adapter', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-effort-profile-')))
+  const kernel = await DshKernel.start(dir)
+  try {
+    const route = { id: 'free-openrouter', label: 'OpenRouter', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'thinking', contextWindow: 32768, maxTokens: 4096, effortLevels: ['none', 'low', 'high'] }
+    await expect(kernel.open(undefined, dir, route)).resolves.toBeDefined()
+  } finally {
+    await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
