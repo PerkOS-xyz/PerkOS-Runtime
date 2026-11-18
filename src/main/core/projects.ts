@@ -1058,10 +1058,10 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId: string; agentName: string; rebalanceNotice?: string; pin?: null }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...to, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: null, failures: null, error: null })
     return this.task(id) as Task
   }
 

@@ -106,6 +106,8 @@ export const journalEvents = {
   'reviewer.added': ['nodeId', 'agentId', 'runtime', 'name', 'updated'],
   'reviewer.chosen': ['reviewerNode', 'chosenWaiting', 'chosenExpectedWaitMs', 'skipped'],
   'reviewer.none_reachable': ['pauseMs'],
+  'router.handed_over': ['task', 'from', 'to', 'rule', 'reason'],
+  'router.handover_refused': ['task', 'from', 'to', 'rule', 'reason'],
   'router.picked': ['rule'],
   'scheduler.held': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'scheduler.released': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
