@@ -23,8 +23,12 @@ it.each([
   expect(computerProblems({ ...self, ...status }, [node], [], {}, now)).toEqual([expect.objectContaining({ kind: 'behind', cause })])
 })
 
-it('stays quiet for an update pending for sixty minutes', () => {
-  expect(computerProblems({ ...self, updatingTo: 'new' }, [node], [], {}, now)).toEqual([])
+it('stays quiet until an update has been pending for ninety minutes', () => {
+  const pending = { ...self, updatingTo: 'new' }
+  expect(computerProblems(pending, [node], [], {}, now)).toEqual([])
+  expect(computerProblems(pending, [node], [], {}, now + 30 * 60_000)).toEqual([
+    expect.objectContaining({ kind: 'behind', cause: 'overdue' }),
+  ])
 })
 
 it('requires ten continuous minutes above eighty percent', () => {

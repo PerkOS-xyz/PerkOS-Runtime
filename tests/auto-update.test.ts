@@ -116,9 +116,10 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   })
   const log = vi.fn()
   const relaunch = vi.fn()
-  const updater = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, ...timing, relaunched, busy, changed: vi.fn(), relaunch, run, log })
+  const published = vi.fn()
+  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { updater, run, log, relaunch, newer: () => { target = 'newer-commit'; return target } }
+  return { updater, run, log, relaunch, published, newer: () => { target = 'newer-commit'; return target } }
 }
 
 describe('idle source updates', () => {
@@ -132,12 +133,16 @@ describe('idle source updates', () => {
       return run(cwd, command, args)
     })
     await f.updater.check(true, true)
+    expect(f.published).toHaveBeenLastCalledWith(expect.objectContaining({ updateBlocked: reason }))
     await f.updater.check(true, true)
     expect(f.updater.status.updateBlocked).toBe(reason)
     expect(f.log.mock.calls.filter(([event]) => event === 'update.blocked')).toEqual([['update.blocked', { reason }]])
     blocked = false
+    f.published.mockClear()
     await f.updater.check(true, true)
     expect(f.updater.status.updateBlocked).toBeUndefined()
+    expect(f.published).toHaveBeenCalled()
+    expect(f.published.mock.lastCall?.[0]).not.toHaveProperty('updateBlocked')
   })
   it('holds automatic checks after relaunch, with a bypass for a person requesting an update', async () => {
     const f = await policySetup('old', true)

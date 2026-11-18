@@ -307,6 +307,7 @@ export class AutoUpdate {
         this.drainingAt = undefined
       }
       this.installing = this.running = ready
+      // Publish checkout blocks and their clearance even if the check returns early.
       this.options.changed()
     }
     if (ready) {
