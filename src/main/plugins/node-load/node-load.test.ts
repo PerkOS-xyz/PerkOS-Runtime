@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { freemem, totalmem } from 'node:os'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
-import { cpuBusy, NodeLoadSampler } from './sampler'
+import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
 import { nodeLoadEvents } from './events'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
@@ -114,7 +114,8 @@ it('reads the macOS memory level at most once every 10 seconds', async () => {
   const ctx = await macSampler('58')
   try {
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(execFile).toHaveBeenCalledTimes(4)
+    expect(vi.mocked(execFile).mock.calls.filter(call => call[1]?.[1] === 'kern.memorystatus_level')).toHaveLength(4)
+    expect(vi.mocked(execFile).mock.calls.filter(call => call[1]?.[1] === 'vm.swapusage')).toHaveLength(2)
     expect(ctx.nodeLoad.read().series).toHaveLength(15)
     expect(ctx.nodeLoad.read().series.every(sample => sample.memoryFreePercent === 58)).toBe(true)
   } finally { await ctx.fiber.dispose() }
@@ -125,5 +126,105 @@ it.each([['', true], ['invalid', false], ['101', false], ['-1', false], ['', fal
   try {
     await vi.advanceTimersByTimeAsync(2000)
     expect(ctx.nodeLoad.read().latest?.memoryFreePercent).toBe(100 * freemem() / totalmem())
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('parses swap from macOS and Linux and leaves absent swap undefined', () => {
+  expect(swapUsedPercent('total = 20.00G used = 18.00G free = 2.00G (encrypted)', 'darwin')).toBe(90)
+  expect(swapUsedPercent('total = 1024.00M used = 0.50G', 'darwin')).toBe(50)
+  expect(swapUsedPercent('SwapTotal:       1000 kB\nSwapFree:         100 kB\n', 'linux')).toBe(90)
+  expect(swapUsedPercent('SwapTotal: 0 kB\nSwapFree: 0 kB', 'linux')).toBeUndefined()
+  expect(swapUsedPercent('total = 0.00M used = 0.00M', 'darwin')).toBeUndefined()
+  expect(swapUsedPercent('', 'linux')).toBeUndefined()
+  expect(swapUsedPercent('total = 10G', 'darwin')).toBeUndefined()
+  expect(swapUsedPercent('', 'win32')).toBeUndefined()
+})
+
+it('requires full three-minute windows for pressure and recovery with strict bounds', () => {
+  const samples = (memoryFreePercent: number, swap: number | undefined, start = 0) =>
+    Array.from({ length: 91 }, (_, i) => ({
+      at: start + i * 2000, cpuBusy: 0, cores: 1, loadAverage: [0, 0, 0] as [number, number, number],
+      memoryUsedBytes: 0, memoryFreePercent, ...(swap === undefined ? {} : { swapUsedPercent: swap }),
+      work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 },
+    }))
+  const high = samples(7, 0)
+  expect(pressureOf(high.slice(0, -1))).toBe('none')
+  expect(pressureOf(high)).toBe('high')
+  expect(pressureOf(samples(50, 86))).toBe('high')
+  expect(pressureOf(samples(8, 85))).toBe('none')
+  expect(pressureOf(samples(16, 69).slice(0, -1), 'high')).toBe('high')
+  expect(pressureOf(samples(16, 69), 'high')).toBe('none')
+  expect(pressureOf(samples(15, 69), 'high')).toBe('high')
+  expect(pressureOf(samples(16, 70), 'high')).toBe('high')
+  expect(pressureOf(samples(7, undefined))).toBe('high')
+  expect(pressureOf(samples(16, undefined), 'high')).toBe('none')
+  expect(pressureOf([...high, ...samples(16, 69, 182000)])).toBe('none')
+  expect(pressureOf([high[0]!, high.at(-1)!])).toBe('none')
+})
+
+it.each([['total = 10G used = 1G', 'swap 10% used'], ['', 'swap not measured']])('sweeps, holds, tells once with process names and resumes after recovery (%s)', async (swap, swapText) => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
+  let memory = '7'
+  vi.mocked(execFile).mockImplementation(((_file: string, args: string[], _options: unknown, done: Function) => {
+    if (args.includes('kern.memorystatus_level')) done(null, memory)
+    else if (args.includes('vm.swapusage')) done(null, swap)
+    else done(null, '10 /bin/six\n80 /bin/first\n70 /bin/second\n60 /bin/third\n50 /bin/fourth\n40 /bin/fifth')
+    return {} as ReturnType<typeof execFile>
+  }) as typeof execFile)
+  const ctx = new Context()
+  const entries: string[] = []
+  const tellOnce = vi.fn(() => { entries.push('tell') })
+  const over = vi.fn()
+  const publishVersion = vi.fn()
+  ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
+  ctx.provide('health', { tellOnce, over })
+  ctx.provide('log', { write: (_level: string, event: string) => { entries.push(event) } })
+  const sweep = vi.fn((done: (n: number) => void) => {
+    expect(ctx.nodeLoad.pressure).toBe(false)
+    done(4)
+  })
+  ctx.on('node-load/sweep', sweep)
+  await ctx.plugin(NodeLoadSampler, { appLoad: undefined })
+  try {
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(ctx.nodeLoad.pressure).toBe(false)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ctx.nodeLoad.pressure).toBe(true)
+    expect(entries).toEqual(['pressure.high', 'pressure.sweep', 'pressure.held', 'tell', 'pressure.told'])
+    expect(tellOnce).toHaveBeenCalledWith('pressure', 'memory pressure', `Studio is short of memory: 7% free, ${swapText}. The app stopped 4 leftover model servers and starts no new task there until it passes. Largest processes: first, second, third, fourth, fifth.`)
+    await vi.advanceTimersByTimeAsync(600000)
+    expect(sweep).toHaveBeenCalledTimes(1)
+    expect(tellOnce).toHaveBeenCalledTimes(1)
+    memory = '20'
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(ctx.nodeLoad.pressure).toBe(true)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(ctx.nodeLoad.pressure).toBe(false)
+    expect(over).toHaveBeenCalledWith('pressure', 'memory pressure')
+    expect(entries.at(-1)).toBe('pressure.passed')
+    expect(publishVersion).toHaveBeenCalledTimes(2)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('closes a pressure notice from an earlier run after the first clean window', async () => {
+  const ctx = await macSampler('20')
+  const notices = new Set(['pressure:memory pressure'])
+  const over = vi.fn((rule: string, cause: string) => { notices.delete(`${rule}:${cause}`) })
+  const write = vi.fn()
+  ctx.provide('health', { over })
+  ctx.provide('log', { write })
+  try {
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(notices.size).toBe(1)
+    expect(over).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ctx.nodeLoad.pressure).toBe(false)
+    expect(notices.size).toBe(0)
+    expect(over).toHaveBeenCalledExactlyOnceWith('pressure', 'memory pressure')
+    expect(write).toHaveBeenCalledExactlyOnceWith('info', 'pressure.passed', { data: { recoveredAfterRestart: true } })
+    await vi.advanceTimersByTimeAsync(180000)
+    expect(over).toHaveBeenCalledTimes(1)
   } finally { await ctx.fiber.dispose() }
 })

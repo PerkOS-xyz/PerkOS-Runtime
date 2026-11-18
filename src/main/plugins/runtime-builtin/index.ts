@@ -327,6 +327,16 @@ function freeDisk(folder: string): number | undefined {
 export function apply(ctx: Context, config: Config): void {
   const root = join(config.dataDir, 'local')
   const engine = new BuiltinEngine(root)
+  ctx.on('node-load/sweep', done => done(engine.sweep()))
+  const sweepTimer = setInterval(() => {
+    try {
+      const stopped = engine.sweep()
+      ctx.get('log')?.write('info', 'pressure.sweep', { data: { stopped } })
+    } catch (error) {
+      ctx.get('log')?.write('warn', 'pressure.sweep_failed', { msg: String(error) })
+    }
+  }, 10 * 60_000).unref()
+  ctx.effect(() => () => clearInterval(sweepTimer))
   const computer = config.computer ?? ((): Computer => {
     const free = freeDisk(config.dataDir)
     const chip = cpus()[0]?.model.trim()

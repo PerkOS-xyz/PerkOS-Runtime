@@ -23,6 +23,7 @@ export interface Check {
 }
 
 interface FailedFiles { own: string[]; untouched: string[] }
+export type CheckRetried = (files: string[], passed: boolean) => void
 export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
@@ -270,7 +271,7 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; retryUntouchedInPlace?: boolean; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onFinished?: CheckFinished }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; retryUntouchedInPlace?: boolean; full: boolean; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const proof: TaskProof[] = []
   for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
@@ -284,9 +285,16 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const tests = check.label.toLowerCase() === 'tests'
     // The output kept is only its end, so the failures are heard from every line while the tests run.
     const found: FailedNames = { files: new Set(), frames: new Set() }
+    const onLine = tests || options.onLine ? (line: string) => {
+      if (tests) hearFailure(found, line)
+      options.onLine?.(line)
+    } : undefined
     let result: Awaited<ReturnType<typeof runShell>>
     try {
-      result = await runShell({ command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(tests ? { onLine: (line: string) => hearFailure(found, line) } : {}), ...(signal === undefined ? {} : { signal }) })
+      result = await runShell({
+        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' },
+        ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
+      })
     } catch (error) {
       options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started))
       throw error
@@ -307,7 +315,9 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         if (!failedFiles.own.length && !result.timedOut && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
-          prefix += result.code === 0 && !result.timedOut
+          const passed = result.code === 0 && !result.timedOut
+          options.onRetried?.(failedFiles.untouched, passed)
+          prefix += passed
             ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
             : 'Untouched files still failed when run alone.\n'
         }
@@ -325,6 +335,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
           if (command) {
             const quoted = `'./${file.replace(/'/g, "'\\''")}'`
             const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs: CHECK_MS, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+            if (failedFiles?.own.includes(file)) options.onRetried?.([file], isolated.code === 0 && !isolated.timedOut)
             output = isolated.output
           }
           results.push(`${file} (${ownFileResult(file, output, command !== undefined)})`)

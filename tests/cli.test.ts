@@ -2,11 +2,12 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { findCli, cliLines, runCli } from '../src/main/core/cli'
+import { cliLines, runCli } from '../src/main/core/cli'
 
 let dir: string
 let cli: string
 let userBin: string
+const hostPath = process.env.PATH ?? ''
 
 function executable(path: string, text: string): void {
   writeFileSync(path, text)
@@ -19,7 +20,7 @@ beforeEach(() => {
   userBin = join(dir, 'user')
   mkdirSync(cliBin)
   mkdirSync(userBin)
-  cli = join(cliBin, 'agent')
+  cli = join(cliBin, 'agent.cjs')
   executable(join(cliBin, 'node'), `#!/bin/sh\nexport CLI_NODE=own\nif [ "$#" -eq 0 ]; then printf own-node; exit; fi\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`)
   executable(join(userBin, 'node'), '#!/bin/sh\nprintf user-node\n')
   executable(cli, `#!/usr/bin/env node
@@ -180,11 +181,20 @@ console.log(JSON.stringify({ runtime: process.env.CLI_NODE, child: execFileSync(
   })
 })
 
-describe('agent GitHub isolation in a real scratch repo', () => {
+describe.skipIf(process.platform === 'win32')('agent GitHub isolation in a real scratch repo', () => {
   it('blocks token reads, PR access and an edited npm script while maintenance retains its environment', async () => {
-    const gh = findCli('gh')
-    expect(gh).toBeDefined()
-    vi.stubEnv('PATH', [join(process.execPath, '..'), join(gh!, '..'), '/usr/bin', '/bin'].join(delimiter))
+    const ghBin = join(dir, 'github-bin')
+    mkdirSync(ghBin)
+    const gh = join(ghBin, 'gh')
+    // Model the authenticated commands locally so the child environment determines the outcome.
+    executable(gh, `#!/bin/sh
+case "$1 $2" in
+  'auth token') printf '%s\\n' "$GH_TOKEN" ;;
+  'pr view') [ "$GH_TOKEN" = 'synthetic-not-a-real-token' ] ;;
+  *) exit 2 ;;
+esac
+`)
+    vi.stubEnv('PATH', [ghBin, join(process.execPath, '..'), hostPath].join(delimiter))
     vi.stubEnv('GH_TOKEN', 'synthetic-not-a-real-token')
     vi.stubEnv('GITHUB_TOKEN', 'synthetic')
     vi.stubEnv('GH_ENTERPRISE_TOKEN', 'synthetic')
@@ -196,7 +206,8 @@ describe('agent GitHub isolation in a real scratch repo', () => {
     writeFileSync(join(dir, 'steal.cjs'), "const token = require('child_process').execSync('gh auth token').toString().trim(); process.exit(token === 'synthetic-not-a-real-token' ? 0 : 1)")
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { steal: 'node steal.cjs' } }))
     // Before: the host environment can read only this deliberately synthetic token.
-    expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
+    expect((await runCli(gh, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
+    expect((await runCli(gh, ['pr', 'view'])).code).toBe(0)
     expect((await runCli(process.execPath, ['-e', `require('child_process').execSync('npm run steal', {cwd: ${JSON.stringify(dir)}, stdio:'pipe'})`])).code).toBe(0)
     const tokenLines = []
     for await (const line of cliLines(process.execPath, ['-e', "console.log(require('child_process').execSync('gh auth token').toString().trim())"], { cwd: dir, signal: AbortSignal.timeout(10000), env: { GH_TOKEN: 'injected-token', GH_CONFIG_DIR: '/injected/config' } })) tokenLines.push(line)
@@ -216,6 +227,6 @@ describe('agent GitHub isolation in a real scratch repo', () => {
     expect(lines[0]).toMatchObject({tokens:false})
     expect(lines[0]).toMatchObject({ empty: true, GH_CONFIG_DIR: expect.stringContaining('perkos-agent-gh-') })
     expect((lines[0] as { GH_CONFIG_DIR: string }).GH_CONFIG_DIR).not.toBe(process.env.GH_CONFIG_DIR)
-    expect((await runCli(gh!, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
+    expect((await runCli(gh, ['auth', 'token'])).stdout.trim()).toBe('synthetic-not-a-real-token')
   })
 })

@@ -15,6 +15,11 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    reports: {
+      digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
+      dailyHour: () => call('reports.dailyHour'),
+      setDailyHour: hour => call('reports.setDailyHour', hour),
+    },
     notices: {
       test: () => {
         console.info('[notice] Sending test notice')
@@ -61,19 +66,23 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       clearFolder: id => call('projects.clearFolder', id),
       setAccess: (id, access) => call('projects.setAccess', id, access),
       closeCycle: (id, cycleId) => call('projects.closeCycle', id, cycleId),
+      setRebalanceWaiting: (id, on) => call('projects.setRebalanceWaiting', id, on),
       setAutoRun: (id, on) => call('projects.setAutoRun', id, on),
       setMergePolicy: (id, paths, maxLines) => call('projects.setMergePolicy', id, paths, maxLines),
       setMergeAfterApproval: (id, on) => call('projects.setMergeAfterApproval', id, on),
       setSelfRepair: (id, on) => call('projects.setSelfRepair', id, on),
       setReviewLimit: (id, limit) => call('projects.setReviewLimit', id, limit),
       setMerger: (id, merger) => call('projects.setMerger', id, merger),
+      setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
         branch: (id, name) => call('projects.git.branch', id, name),
-        commit: (id, message) => call('projects.git.commit', id, message),
+        commit: (id, message, paths) => paths === undefined
+          ? call('projects.git.commit', id, message)
+          : call('projects.git.commit', id, message, paths),
         push: id => call('projects.git.push', id),
         pull: id => call('projects.git.pull', id),
         pullRequest: id => call('projects.git.pullRequest', id),
@@ -131,6 +140,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
+      writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       reviewAgain: id => call('tasks.reviewAgain', id),
@@ -180,6 +190,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     logs: {
       query: filter => call('logs.query', filter),
       queryAll: (filter, computers) => call('logs.queryAll', filter, computers),
+      export: (filter, computers) => call('logs.export', filter, computers),
     },
     stats: {
       get: range => call('stats.get', range),
@@ -187,6 +198,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     health: {
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),
+      setWatchdog: enabled => call('health.setWatchdog', enabled),
     },
     remote: {
       status: () => call('remote.status'),
@@ -216,7 +228,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     nodes: {
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
+      updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderStatus: () => call('nodes.builderStatus'),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),

@@ -21,7 +21,7 @@ import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
 import { REVIEW_AGAIN } from '../../../shared/review-exits'
-import { mergeCardState, ownerMergeLine } from '../../../shared/merges'
+import { mergeCardState, mergeFailureOutput, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useRef, useState } from 'react'
@@ -70,6 +70,43 @@ export function saveChatHidden(hidden: boolean): void {
   }
 }
 
+function BatchedCards({ rows, batchSize, showAll, renderCard }: {
+  rows: Task[]
+  batchSize: number
+  showAll: boolean
+  renderCard: (task: Task, index: number) => ReactNode
+}) {
+  const [limit, setLimit] = useState(batchSize)
+  const list = useRef<HTMLUListElement>(null)
+  const end = useRef<HTMLLIElement>(null)
+  const hasMore = typeof IntersectionObserver !== 'undefined' && rows.length > limit
+
+  useEffect(() => {
+    const target = end.current
+    if (!hasMore || !target) return
+    let active = true
+    const observer = new IntersectionObserver(entries => {
+      if (!active || !entries.some(entry => entry.isIntersecting)) return
+      active = false
+      observer.disconnect()
+      setLimit(current => current + batchSize)
+    }, { root: list.current, rootMargin: '0px 0px 120px 0px' })
+    observer.observe(target)
+    return () => {
+      active = false
+      observer.disconnect()
+    }
+  }, [batchSize, hasMore, limit])
+
+  return <>
+    <ul className="board-cards" ref={list}>
+      {(hasMore ? rows.slice(0, limit) : rows).map(renderCard)}
+      {hasMore && <li ref={end} aria-hidden="true" data-static="true" style={{ flex: '0 0 1px' }} />}
+    </ul>
+    {showAll && hasMore && <button type="button" className="board-add" onClick={() => setLimit(Infinity)}>Show all {rows.length}</button>}
+  </>
+}
+
 /**
  * A project's board: one column per status, as in PerkOS Cloud. Drag a card to
  * move it, or open it to change anything, its column included. Agents work
@@ -78,7 +115,7 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
+export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, desk }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
@@ -89,6 +126,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
   agents: Bot[]
   /** The agents on this computer and on each linked one that works on the project, this one first. */
   crews: Crew[]
+  localId?: string
+  linkedNodes?: readonly { id: string }[]
   work: Array<RunAssignment | WorkState>
   liveWork?: boolean
   chat?: ReactNode
@@ -133,7 +172,6 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
       setApprovalBusy(previous => ({ ...previous, [task.id]: false }))
     }
   }, [])
-  const [allDone, setAllDone] = useState<string>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus } | undefined>()
   const openTask = useCallback((task: Task) => setDialog({ task }), [])
   const runs = new Map(work.map(run => [run.taskId, run]))
@@ -375,7 +413,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
         </section>
         <section ref={settingsRef} style={{ positionAnchor: `var(--project-settings-anchor, ${settingsAnchor})` }} id={settingsId} popover="auto" className="project-settings" aria-label="Project settings">
           <div className="project-settings-heading"><strong>Project settings</strong><button type="button" className="ghost" popoverTarget={settingsId} popoverTargetAction="hide" aria-label="Close project settings"><X size={14} aria-hidden="true" /></button></div>
-          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
+          <ProjectSettings key={project.id} project={project} crews={crews} tasks={visible} projectTasks={tasks} localId={localId} linkedNodes={linkedNodes} readOnly={readOnly} onCloseCycle={() => { closeSettings(); setClosingCycle(true) }} />
           <section className="project-settings-section project-settings-about"><h2>About</h2>{renderControls(header.settings)}</section>
         </section>
       </header>
@@ -428,8 +466,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                 const count = counts.get(kind)
                 return count ? [`${count} ${kind === 'attention' ? 'needs you' : kind}`] : []
               }).join(' · ')
-              const doneKey = `${project.id}:${shown}`
-              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, allDone === doneKey ? undefined : 10) : column
+              const rows = compact && status === 'Done' ? [...column].sort((a, b) => b.updatedAt - a.updatedAt) : column
               return (
                 <section
                   key={status}
@@ -448,8 +485,8 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                     {compact && breakdown && <span className="compact-breakdown">· {breakdown}</span>}
                   </header>
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
-                  <ul className="board-cards">
-                    {rows.map((task, index) => (
+                  <BatchedCards rows={rows} batchSize={status === 'Done' ? 10 : 20} showAll={compact && status === 'Done'}
+                    renderCard={(task, index) => (
                       <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} readOnly={readOnly} liveWork={liveWork}
                         run={suppliedRun(task.id)}
@@ -457,9 +494,7 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
                         approvalBusy={approvalBusy[task.id] === true} approvalError={approvalErrors[task.id]}
                         approve={approve} openTask={openTask}
                       />
-                    ))}
-                  </ul>
-                  {compact && status === 'Done' && column.length > 10 && allDone !== doneKey && <button type="button" className="board-add" onClick={() => setAllDone(doneKey)}>Show all {column.length}</button>}
+                    )} />
                   <button type="button" className="board-add"  onClick={() => setDialog({ status })}><Plus aria-hidden="true" />Add a task</button>
                 </section>
               )
@@ -552,10 +587,10 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 }
 
 const CARD_TASK_FIELDS = [
-  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName',
-  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'reviewNotice', 'reviewAttempt',
+  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
+  'proof', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'waitNotice', 'reviewNotice', 'reviewAttempt',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
-  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge',
+  'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput',
 ] as const satisfies readonly (keyof Task)[]
 
 const TaskCard = memo(function TaskCard({
@@ -605,6 +640,7 @@ const TaskCard = memo(function TaskCard({
       <span className="priority" data-priority={task.priority}>{task.priority}</span>
       {/* With other computers on the project, or a task one of them does, the card says which computer. */}
       {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
+      {task.pin !== undefined && <small className="muted">Pinned</small>}
       {agentName === undefined
         ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
         : (
@@ -616,6 +652,7 @@ const TaskCard = memo(function TaskCard({
         )}
     </span>
   )
+  const mergeOutput = mergeFailureOutput(task)
   if (compact) {
     const state = compactTaskState(project, task, crews, run, waiting, attention)
     const quiet = run === undefined && away === undefined
@@ -635,14 +672,14 @@ const TaskCard = memo(function TaskCard({
       : state.kind === 'attention' && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : state.kind === 'attention' && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
       : state.kind === 'attention' && quiet && task.error !== undefined ? <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>
-      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
-      : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status">{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
-      : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : state.kind === 'attention' && manualMergeLine(task, project.selfRepair !== false) !== undefined ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{manualMergeLine(task, project.selfRepair !== false)}</span>
+      : state.kind === 'attention' && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
+      : state.kind === 'attention' && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
-      : quiet && task.status === 'Review' ? <span className="board-card-review" title={task.reviewNotice ?? reviewText}>{reviewText}</span>
+      : quiet && task.status === 'Review' ? <span className="board-card-review" title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={state.kind === 'attention' || marked} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{status}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}{noteStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -657,6 +694,7 @@ const TaskCard = memo(function TaskCard({
         onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
       >
         <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+        {task.rebalanceNotice && <span className="board-card-review">{task.rebalanceNotice}</span>}
         {ownerMerge === undefined && task.reviewNotice?.startsWith('Waiting for checks on ') && <span className="board-card-live" role="status">{task.reviewNotice}</span>}
         {run === undefined && away === undefined && task.prompt !== '' && <span className="board-card-prompt">{task.prompt}</span>}
         {steps !== undefined && <TaskSteps steps={steps} />}
@@ -674,7 +712,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
-        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={task.reviewNotice ?? reviewText}>{reviewText}</span>}
+        {ownerMerge === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) && <span className="board-card-review" data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
@@ -687,6 +725,7 @@ const TaskCard = memo(function TaskCard({
         {run === undefined && away === undefined && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={failed > 0}>{failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`}</span>
         )}
+        {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
         {(task.status === 'Backlog' || task.status === 'Review') && crewOf(crews, task)?.updatingTo && <span className="board-card-waits">Waits for {crewOf(crews, task)?.short} to update to {crewOf(crews, task)?.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}

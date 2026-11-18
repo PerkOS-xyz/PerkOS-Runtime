@@ -44,7 +44,7 @@ function Setting({ label, hint, children }: { label: string; hint: string; child
   </div>
 }
 
-export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; readOnly: boolean; onCloseCycle: () => void }) {
+export function ProjectSettings({ project, crews, tasks = [], projectTasks = tasks, localId = '', linkedNodes = [], readOnly, onCloseCycle }: { project: Project; crews: Crew[]; /** The tasks of the cycle the board shows, for how it is going. */ tasks?: readonly Task[]; projectTasks?: readonly Task[]; localId?: string; linkedNodes?: readonly { id: string }[]; readOnly: boolean; onCloseCycle: () => void }) {
   const [auditMessage, setAuditMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
@@ -54,6 +54,17 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
   const merger = candidates.find(item => item.nodeId === project.merger?.nodeId && item.agentId === project.merger?.agentId)
   const mergerName = merger?.name ?? project.merger?.name?.split(' · ')[0]
+  const routingHere = project.router?.nodeId === localId
+  const unlinkedOwners = new Map<string, string>()
+  if (routingHere) {
+    const linkedIds = new Set(linkedNodes.map(node => node.id))
+    for (const task of projectTasks) {
+      const owner = task.ownerNode
+      if (task.projectId === project.id && owner !== undefined && owner !== localId && !linkedIds.has(owner)) {
+        unlinkedOwners.set(owner, task.ownerName ?? unlinkedOwners.get(owner) ?? owner)
+      }
+    }
+  }
   const paths = (project.mergeSensitivePaths ?? ['.github/**']).join('\n')
   const currentCycle = project.cycles?.find(cycle => cycle.id === project.currentCycleId)
   return <>
@@ -81,6 +92,17 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
     <section className="project-settings-section"><h2>Review and merge</h2>
       <Setting label="Review" hint="Choose who reviews completed tasks.">{(save, id) => <select id={id} aria-label="Who reviews tasks" value={project.review ?? 'person'} onChange={event => { const value = event.target.value as 'person' | 'reviewer'; save(() => window.perkos.projects.setReview(project.id, value)) }}><option value="person">Person</option><option value="reviewer">Reviewer agent</option></select>}</Setting>
       <Setting label="Who merges" hint="Choose an agent and computer, or merge yourself on GitHub.">{(save, id) => <select id={id} value={project.merger ? `${project.merger.nodeId}:${project.merger.agentId}` : ''} onChange={event => { const picked = candidates.find(item => `${item.nodeId}:${item.agentId}` === event.target.value); save(() => window.perkos.projects.setMerger(project.id, picked)) }}><option value="">You, on GitHub</option>{project.merger && !merger && <option value={`${project.merger.nodeId}:${project.merger.agentId}`}>{mergerName}</option>}{candidates.map(item => <option key={`${item.nodeId}:${item.agentId}`} value={`${item.nodeId}:${item.agentId}`}>{item.name}</option>)}</select>}</Setting>
+      <Setting label="Who routes" hint="The routing computer looks at every computer's free builders. Choose the computer you control the others from.">{(save, id) => <>
+        <select id={id} aria-describedby={`${id}-hint`} value={project.router === undefined ? 'nobody' : routingHere ? 'here' : 'elsewhere'} disabled={onDevice} onChange={event => {
+          const value = event.target.value === 'here' ? true : null
+          save(() => window.perkos.projects.setRouter(project.id, value))
+        }}>
+          <option value="nobody">Nobody</option>
+          <option value="here">This computer</option>
+          {project.router && !routingHere && <option value="elsewhere" disabled>{project.router.name}</option>}
+        </select>
+        {Array.from(unlinkedOwners, ([owner, name]) => <p key={owner}>{name} is not linked to this computer, so its tasks are not routed.</p>)}
+      </>}</Setting>
       <Setting label="After you approve" hint="Automatic merging still follows your merge limits.">{(save, id) => <select id={id} value={project.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => { const automatic = event.target.value === 'auto'; save(() => window.perkos.projects.setMergeAfterApproval(project.id, automatic)) }}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
       <p className="project-merge-summary">{reviewMergeSummary(project.review, project.mergeAfterApproval === true, mergerName)}</p>
       <Setting label="Stuck work" hint="Choose whether Sparky moves stuck work or asks you first.">{(save, id) => <select id={id} value={project.selfRepair === false ? 'ask' : 'sparky'} onChange={event => { const enabled = event.target.value === 'sparky'; save(() => window.perkos.projects.setSelfRepair(project.id, enabled)) }}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
@@ -90,6 +112,7 @@ export function ProjectSettings({ project, crews, tasks = [], readOnly, onCloseC
       </details>
     </section>
     <section className="project-settings-section"><h2>Board</h2>
+      <Setting label="Move waiting tasks to free agents" hint="Move ready tasks when their assigned agent is busy.">{(save, id) => <input id={id} type="checkbox" checked={project.rebalanceWaiting !== false} onChange={event => { const enabled = event.target.checked; save(() => window.perkos.projects.setRebalanceWaiting(project.id, enabled)) }} />}</Setting>
       <Setting label="Review limit" hint="New tasks pause when this many tasks need review or twice as many await merge. 0 disables both limits.">{(save, id) => <input id={id} type="number" min="0" max={REVIEW_LIMIT_MAX} key={project.reviewLimit} defaultValue={project.reviewLimit ?? REVIEW_LIMIT} onBlur={event => { const value = Number(event.target.value); if (value !== (project.reviewLimit ?? REVIEW_LIMIT)) save(() => window.perkos.projects.setReviewLimit(project.id, value)) }} />}</Setting>
       <Setting label="Task code prefix" hint={`Cards show ${project.key ?? 'TASK'}-12`}>{(save, id) => <input id={id} key={project.key} defaultValue={project.key} maxLength={4} onBlur={event => { const value = event.target.value; if (value !== project.key) save(() => window.perkos.projects.update(project.id, { key: value })) }} />}</Setting>
       <Setting label="Cycles" hint="Closing archives this cycle and starts the next. You will confirm first.">{() => <div className="project-cycle"><span>Cycle {currentCycle?.number ?? 1}</span><button type="button" className="ghost setting-danger" disabled={readOnly} onClick={onCloseCycle}>Close cycle</button></div>}</Setting>

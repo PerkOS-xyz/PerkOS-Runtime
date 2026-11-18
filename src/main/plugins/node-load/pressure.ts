@@ -1,0 +1,43 @@
+import type { NodeLoadSample } from '../../../shared/contract'
+
+export type Pressure = 'none' | 'high'
+const WINDOW = 3 * 60_000
+
+/** Missing swap means the computer has no measured swap pressure. */
+export function pressureOf(samples: readonly NodeLoadSample[], previous: Pressure = 'none'): Pressure {
+  let pressure = previous
+  let since: number | undefined
+  let last: number | undefined
+  for (const sample of samples) {
+    const qualifies = pressure === 'none'
+      ? sample.memoryFreePercent < 8 || (sample.swapUsedPercent ?? 0) > 85
+      : sample.memoryFreePercent > 15 && (sample.swapUsedPercent ?? 0) < 70
+    if (!qualifies || (last !== undefined && sample.at - last > 4_000)) since = undefined
+    if (qualifies) {
+      since ??= sample.at
+      if (sample.at - since >= WINDOW) {
+        pressure = pressure === 'none' ? 'high' : 'none'
+        since = undefined
+      }
+    }
+    last = sample.at
+  }
+  return pressure
+}
+
+export function swapUsedPercent(source: string, platform: string): number | undefined {
+  let total: number
+  let used: number
+  if (platform === 'darwin') {
+    const value = (key: string): number => {
+      const match = new RegExp(key + String.raw`\s*=\s*([\d.]+)([KMGT])`, 'i').exec(source)
+      return match ? Number(match[1]) * 1024 ** ('KMGT'.indexOf(match[2]!.toUpperCase()) + 1) : NaN
+    }
+    total = value('total')
+    used = value('used')
+  } else if (platform === 'linux') {
+    total = Number(/^SwapTotal:\s+(\d+)\s+kB$/m.exec(source)?.[1])
+    used = total - Number(/^SwapFree:\s+(\d+)\s+kB$/m.exec(source)?.[1])
+  } else return undefined
+  return total > 0 && Number.isFinite(used) && used >= 0 && used <= total ? 100 * used / total : undefined
+}

@@ -9,6 +9,7 @@
  */
 
 import { REVIEW_REASON_LABELS } from './review-reasons'
+import type { RepairStep } from './self-repair'
 
 /** The journal events a step can come from. */
 export type StatStepName =
@@ -66,11 +67,14 @@ export interface StatFacts {
   nodeName: string
   from: number
   to: number
-  projects: Array<{ id: string; name: string }>
+  /** `review` says who reviews the project's work, for the self-repair score. */
+  projects: Array<{ id: string; name: string; review?: string }>
   agents: Array<{ id: string; name: string }>
   steps: StatStep[]
   reviews: StatReview[]
   tasks: StatTaskState[]
+  /** The lines the self-repair score reads (`src/shared/self-repair.ts`), in the range. Missing from an older computer. */
+  repairs?: RepairStep[]
   /** How long this computer took to read its journal for this answer, in milliseconds. */
   readMs?: number
   /** How long the biggest journal file read for this answer took, in milliseconds; 0 when every file was already kept. */
