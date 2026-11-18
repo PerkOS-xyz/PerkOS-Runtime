@@ -196,3 +196,20 @@ it.each([undefined, 'builder'])('shows a pin and lets the person unpin it (%s)',
   await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === 'Unpin').click())
   expect(update).toHaveBeenCalledWith(task.id, { pin: false })
 })
+
+
+it('lists resolved conflict files first in the task changes', async () => {
+  const task = { ...board[0], status: 'Review', conflictFiles: ['src/resolved.ts'] }
+  const { node } = await mount(task)
+  window.perkos.tasks.diff = vi.fn(async () => ({
+    computer: { name: 'Owner' }, readAt: 0,
+    files: ['src/other.ts', 'src/resolved.ts'].map(path => ({ path, state: 'changed', diff: '' })),
+  }))
+  const changes = node.querySelector('[aria-label="Task changes"]')
+  expect(changes.firstElementChild.getAttribute('aria-label')).toBe('Resolved after a conflict with main')
+  expect(changes.firstElementChild.querySelector('li').textContent).toBe('src/resolved.ts')
+  await act(async () => [...changes.querySelectorAll('button')].find(button => button.textContent === 'Show the changes').click())
+  const files = changes.querySelector('[aria-label="Changed files"]')
+  expect([...files.querySelectorAll('button span')].map(file => file.textContent)).toEqual(['src/resolved.ts', 'src/other.ts'])
+  expect(files.firstElementChild.getAttribute('aria-pressed')).toBe('true')
+})

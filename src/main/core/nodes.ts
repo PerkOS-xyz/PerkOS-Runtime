@@ -739,10 +739,10 @@ export class Nodes extends Service {
     link.start()
   }
 
-  /** Ask the running peer, since stored version information can survive a restart or downgrade. */
+  /** Ask a direct peer live; relayed reviews use the running roster's announcements. */
   async supportsLargeReviewDiffs(nodeId: string): Promise<boolean> {
     const link = this.links.get(nodeId)
-    if (link?.open !== true) return false
+    if (link?.open !== true) return this.ctx.get('roster')?.supportsLargeReviewDiffs(nodeId) === true
     // Silent: a computer that cannot say its version is treated as an older one, the safe answer.
     const computer = await link.call<ComputerVersion>('nodes.self', [], BY_ITSELF).catch(() => undefined)
     return computer?.largeReviewDiffs === true

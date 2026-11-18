@@ -4,6 +4,7 @@ import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { checkLine } from '../src/main/core/check-line'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
@@ -199,6 +200,14 @@ it('runs a check that failed once more, and reports what it printed', async () =
   expect(retries[0]).toMatch(/^checks: /)
   expect(failures).toHaveLength(1)
   expect(failures[0]![0]).toContain('boom: 1 test failed')
+})
+it.each([true, false])('takes its first check turn only when the line is idle if asked to (idle: %s)', async idle => {
+  const turns: Array<boolean | undefined> = []
+  const real = checkLine.run.bind(checkLine)
+  vi.spyOn(checkLine, 'run').mockImplementation(((turn: any, job: any) => { turns.push(turn.whenIdle); return real(turn, job) }) as typeof checkLine.run)
+  task.reviewTree ??= sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, ...(idle ? { idle } : {}) })).toContain('Merged by')
+  expect(turns[0]).toBe(idle)
 })
 it('sends a check failure back when it fails twice on the merged tree and passes on the base', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "if (require(\'node:fs\').existsSync(\'feature\')) { console.error(\'still broken\'); process.exit(1) }"'] }))

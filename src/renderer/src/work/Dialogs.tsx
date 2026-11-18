@@ -207,7 +207,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: string; working?: boolean; editBlocked?: string }) {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles }: { taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[] }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
@@ -225,17 +225,22 @@ export function TaskChanges({ taskId, working = false, editBlocked }: { taskId: 
       const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
       setVersionIndex(initialIndex)
       const files = value.versions?.[initialIndex]?.files ?? value.files
-      setSelected(previous => files.some(file => file.path === previous) ? previous : files[0]?.path ?? '')
+      setSelected(previous => files.some(file => file.path === previous) ? previous : '')
     }, (failure: unknown) => setFailed('Reading the changes failed. ' + reason(failure))).finally(() => setLoading(false))
   }
   const version = diff?.versions?.[versionIndex]
-  const files = version?.files ?? diff?.files ?? []
+  const resolved = new Set(conflictFiles)
+  const files = (version?.files ?? diff?.files ?? []).toSorted((a, b) => Number(resolved.has(b.path)) - Number(resolved.has(a.path)))
   const file = files.find(each => each.path === selected) ?? files[0]
   // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
   const isCurrent = version === undefined || version.name === 'Now in the folder'
   const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
   const rows = file ? diffRowLines(file.diff) : []
   return <section className="task-changes" aria-label="Task changes">
+    {!working && resolved.size > 0 && <section aria-label="Resolved after a conflict with main">
+      <h3>Resolved after a conflict with main</h3>
+      <ul>{[...resolved].map(path => <li key={path}>{path}</li>)}</ul>
+    </section>}
     <button type="button" className="ghost" aria-pressed={!allFiles} onClick={() => setAllFiles(false)}>Changes</button>
     <button type="button" className="ghost" aria-pressed={allFiles} onClick={() => setAllFiles(true)}>All files</button>
     {allFiles ? <TaskFiles taskId={taskId} editBlocked={editBlocked} jump={jump} /> : <>
@@ -601,7 +606,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'

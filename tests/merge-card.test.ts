@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Log, type LogEntry } from '../src/main/core/log'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -26,14 +27,16 @@ it('places merge approval below the PR inside the card and suppresses the review
   expect(card).toContain("!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined)")
 })
 
-it.each([false, true])('prepares the same head after a line limit raise (sensitive path block: %s)', async sensitive => {
+it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head'] as const)('prepares a person-approved merge card: %s', async scenario => {
+  const sensitive = scenario === 'sensitive path'
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-merge-card-'))
   const ctx = new Context()
+  let head = 'head'
   const repo = { full_name: 'test/repo' }
   const github = vi.fn(async (args: string[]) => {
     switch (args[1]) {
       case 'repos/test/repo/pulls/1':
-        return JSON.stringify({ number: 1, state: 'open', mergeable: true, title: 'Change', additions: 1000, deletions: 315, head: { ref: 'task', sha: 'head', repo }, base: { ref: 'main', repo } })
+        return JSON.stringify({ number: 1, state: 'open', mergeable: true, title: 'Change', additions: 1000, deletions: 315, head: { ref: 'task', sha: head, repo }, base: { ref: 'main', repo } })
       case 'repos/test/repo': return JSON.stringify({ default_branch: 'main' })
       case 'repos/test/repo/commits/head/check-runs?per_page=100': return JSON.stringify({ check_runs: [] })
       case 'repos/test/repo/commits/head/status': return JSON.stringify({ total_count: 0 })
@@ -56,6 +59,53 @@ it.each([false, true])('prepares the same head after a line limit raise (sensiti
     ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', branch: 'task' })
     const work = ctx.work as unknown as { prepareMerge(project: Project, task: Task): Promise<void> }
     const prepare = () => work.prepareMerge(ctx.projects.project(project.id)!, ctx.projects.task(task.id)!)
+    if (scenario === 'untouched failures' || scenario === 'unapproved head') {
+      await ctx.plugin(Log, { dataDir })
+      const events: LogEntry[] = []
+      ctx.on('log/entry', entry => { if (entry.event === 'merge.again') events.push(entry) })
+      ctx.projects.setMergePolicy(project.id, [], 2000)
+      const reason = 'Merge checks failed in tests this task did not change: tests/other.test.ts'
+      const approved = ctx.projects.task(task.id)!
+      let now = Date.now()
+      ctx.projects.recordMerge(approved, { id: 'card', pr: approved.pr!, head, state: 'blocked', reason, summary: '', blockedAt: now })
+      const clock = vi.spyOn(Date, 'now')
+      try {
+        if (scenario === 'unapproved head') {
+          head = 'different-head'
+          clock.mockReturnValue(now + 60 * 60_000)
+          await prepare()
+          expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', head, reason: expect.stringContaining('changed after you approved it') })
+          expect(events).toEqual([])
+          return
+        }
+        for (const [index, minutes] of [15, 30, 60].entries()) {
+          const due = now + minutes * 60_000
+          clock.mockReturnValue(due - 1)
+          github.mockClear()
+          await prepare()
+          expect(github).toHaveBeenCalledTimes(1)
+          expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('blocked')
+
+          clock.mockReturnValue(due)
+          await prepare()
+          const current = ctx.projects.task(task.id)!
+          expect(current.mergeRequest).toMatchObject({ id: 'card', state: 'ready', head, tries: index + 1 })
+          expect(current.approvedHead).toBe(head)
+          expect(github.mock.calls.map(([args]) => args[1])).toContain('repos/test/repo/pulls/1/files?per_page=100')
+          expect(events.at(-1)?.data).toMatchObject({ card: true, attempt: index + 1 })
+
+          now = due
+          ctx.projects.recordMerge(current, { ...current.mergeRequest!, state: 'blocked', reason, blockedAt: now })
+        }
+        clock.mockReturnValue(now + 24 * 60 * 60_000)
+        github.mockClear()
+        await prepare()
+        expect(github).toHaveBeenCalledTimes(1)
+        expect(events).toHaveLength(3)
+        expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', tries: 3, reason })
+      } finally { clock.mockRestore() }
+      return
+    }
     await prepare()
     const blocked = ctx.projects.task(task.id)?.mergeRequest
     expect(blocked).toMatchObject({
