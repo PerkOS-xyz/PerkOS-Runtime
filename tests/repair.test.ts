@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -17,10 +18,11 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import type { GitPullRequest } from '../src/shared/contract'
 import { OLD_LOOK_VERDICT, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
+import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { decideNotice, reviewExit } from '../src/shared/review-exits'
+import { decideNotice, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -78,6 +80,67 @@ function stuck(ctx: Context, taskId: string, notice: string, after: number) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it.each(['tests', 'source', 'mixed', 'across added lines'] as const)('routes a refused task commit containing matches in %s', async scenario => {
+  const ctx = await machine()
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  const { project, task } = board(ctx)
+  if (scenario === 'source') ctx.projects.setReview(project.id, 'person')
+  const folder = join(machines.at(-1)!.dir, 'worktree')
+  mkdirSync(folder)
+  const sh = (...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+  sh('init', '-q', '-b', 'task')
+  sh('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'Base')
+  const head = sh('rev-parse', 'HEAD')
+  const fake = ['sk', '-', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('')
+  const testFile = 'tests/fixture.test.ts'
+  const sourceFile = 'src/settings.ts'
+  const acrossLines = scenario === 'across added lines'
+  const multiline = '// synthetic credential marker\n// synthetic credential value'
+  if (acrossLines) {
+    // Exercise a matcher that needs the joined input without adding a production pattern.
+    vi.spyOn(knowledgeNote, 'looksSecret').mockImplementation(text => text === multiline)
+  }
+  const files = scenario === 'mixed' ? [testFile, sourceFile] : [scenario === 'source' ? sourceFile : testFile]
+  for (const file of files) {
+    mkdirSync(join(folder, file.split('/')[0]!), { recursive: true })
+    writeFileSync(join(folder, file), acrossLines ? `${multiline}\n` : `// fixture\nconst value = "${fake}"\nconst another = "${fake}"\n`)
+  }
+  ctx.projects.record(task.id, { status: 'Review', worktree: folder, branch: 'task', reviewRounds: 1 })
+  const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+  const approved = await ctx.work.approve(task.id, scenario !== 'source')
+  expect(sh('rev-parse', 'HEAD')).toBe(head)
+  expect(approved.reviewNotice).not.toContain(fake)
+  await ctx.repair.pass()
+  if (scenario !== 'tests') {
+    const location = acrossLines ? `${testFile}:?` : `${sourceFile}:2,3`
+    expect(reviewExit(approved.reviewNotice).kind).toBe('person')
+    expect(noticeLine(approved.reviewNotice!)).toContain(location)
+    expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(location) })])
+    if (acrossLines) expect(questions(ctx, project.id)[0]?.detail).not.toContain('synthetic credential')
+    expect(start).not.toHaveBeenCalled()
+    expect(ctx.projects.task(task.id)?.repair?.count).toBe(0)
+    return
+  }
+  expect(start).toHaveBeenCalledOnce()
+  expect(questions(ctx, project.id)).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({
+    feedbackBy: 'sparky', feedback: expect.stringContaining(`${testFile}:2,3`), repair: { count: 1 }, reviewRounds: 1,
+  })
+  const feedback = ctx.projects.task(task.id)!.feedback
+  expect(feedback).toContain('build it at run time')
+  expect(feedback).toContain('Unchanged lines are not checked.')
+  expect(feedback).not.toContain(fake)
+
+  writeFileSync(join(folder, testFile), `// moved to line two\n// fixture\nconst value = "${fake}"\n`)
+  const refusedAgain = await ctx.work.approve(task.id, true)
+  expect(reviewExit(refusedAgain.reviewNotice).kind).toBe('person')
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toEqual([expect.objectContaining({ detail: expect.stringContaining(`${testFile}:3`) })])
+  expect(questions(ctx, project.id)[0]?.detail).not.toContain(fake)
+  expect(start).toHaveBeenCalledOnce()
+  expect(ctx.projects.task(task.id)).toMatchObject({ repair: { count: 1 }, reviewRounds: 1 })
+})
 
 it('applies a carried keep-latest request only on its named computer and once', async () => {
   const ctx = await machine()

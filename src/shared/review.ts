@@ -1,5 +1,5 @@
 import { identityLabel } from './model'
-import { noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
+import { commitSecretDetails, noticeLine, REVIEW_AGAIN, reviewExit } from './review-exits'
 import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
@@ -12,7 +12,13 @@ export function diffBudget(contextWindow?: number, fallback = 30_000): number {
 }
 
 export const REVIEW_DIFF_LIMIT = diffBudget()
-export const REVIEW_MERGE_DIFF_CAP = 60_000
+export const DEFAULT_MERGE_MAX_DIFF = 60_000
+export const MIN_MERGE_MAX_DIFF = 1_000
+export const MAX_MERGE_MAX_DIFF = 1_000_000
+
+export function isMergeMaxDiff(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= MIN_MERGE_MAX_DIFF && value <= MAX_MERGE_MAX_DIFF
+}
 
 type ReviewProject = Pick<Project, 'orgId' | 'sharedBusiness'>
 type ReviewOrg = Pick<Org, 'id' | 'name'>
@@ -41,6 +47,7 @@ export function waitingForReviewer(notice: string | undefined): boolean {
  *   this task, the line asks the person instead of promising a retry.
  */
 export function reviewCardLine(mode: Project['review'], task: Task, pending?: TaskReview, sparky = true): string {
+  if (task.reviewNotice !== undefined && commitSecretDetails(task.reviewNotice) !== undefined) return noticeLine(task.reviewNotice, sparky, task.repair)
   if (mode === 'person') return task.result !== undefined ? 'Ready for your review' : ''
   if (task.reviewNotice === REVIEW_AGAIN) return 'Edited · a new review follows'
   if (task.reviewRetry !== undefined && pending !== undefined) return `Review attempt ${task.reviewRetry.attempts} of 3`
@@ -180,7 +187,13 @@ export function taskSummary(task: Pick<Task, 'status' | 'pr' | 'mergeRequest' | 
   }
 }
 
-type ReviewAgainTask = Pick<Task, 'status' | 'statusAt' | 'dispatchState' | 'reviewNotice' | 'reviewAttempt' | 'reviews' | 'mergeRequest'> & Partial<Pick<Task, 'updatedAt'>>
+type ReviewAgainTask = Pick<Task, 'status' | 'statusAt' | 'dispatchState' | 'reviewNotice' | 'reviewAttempt' | 'reviews' | 'mergeRequest'> & Partial<Pick<Task, 'updatedAt' | 'editedAt' | 'reviewedAt'>>
+
+export function editedSinceReview(task: Pick<ReviewAgainTask, 'status' | 'statusAt' | 'editedAt' | 'reviewedAt' | 'reviews'>): boolean {
+  if (task.status !== 'Review' || task.editedAt === undefined || task.editedAt < (task.statusAt ?? 0)) return false
+  const lastReview = (task.reviews ?? []).reduce((latest, review) => Math.max(latest, review.finishedAt ?? 0), task.reviewedAt ?? 0)
+  return task.editedAt > lastReview
+}
 
 /** When a review can be requested again. Zero means it can be requested immediately. */
 export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
@@ -192,7 +205,7 @@ export function reviewAgainAt(task: ReviewAgainTask): number | undefined {
     const attempt = task.reviews?.find(review => review.id === task.reviewAttempt)
     return attempt?.state === 'failed' || attempt?.finishedAt !== undefined ? 0 : undefined
   }
-  if (task.reviewNotice !== undefined) return 0
+  if (task.reviewNotice !== undefined || editedSinceReview(task)) return 0
 
   const idleSince = (task.reviews ?? []).reduce((since, review) =>
     Math.max(since, review.finishedAt ?? review.createdAt), task.statusAt ?? task.updatedAt ?? -Infinity)

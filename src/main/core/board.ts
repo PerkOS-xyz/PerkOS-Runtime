@@ -106,6 +106,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note.author === 'string' && typeof note.at === 'number' &&
       ['queued', 'delivered'].includes(note.state))
   }
+  if (Array.isArray(fields['editedFiles'])) optional.editedFiles = fields['editedFiles'].filter((path): path is string => typeof path === 'string')
   if (Array.isArray(fields['sendBackNotes'])) optional.sendBackNotes = fields['sendBackNotes'].filter((note): note is string => typeof note === 'string')
   if (fields['feedbackBy'] === 'person' || fields['feedbackBy'] === 'reviewer' || fields['feedbackBy'] === 'sparky') optional.feedbackBy = fields['feedbackBy']
   const identity = readRuntimeIdentity(fields['observedRuntime'])
@@ -122,7 +123,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     && Array.isArray(checksWithout.checks) && checksWithout.checks.every(check => typeof check === 'string')) {
     optional.checksWithout = { key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at }
   }
-  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'firstStartedAt'] as const) {
+  for (const key of ['reviewRounds', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
     if (typeof fields[key] === 'number') optional[key] = fields[key]
   }
   if (typeof fields['reviewDiffCut'] === 'boolean') optional.reviewDiffCut = fields['reviewDiffCut']
@@ -200,6 +201,7 @@ function isRepair(value: unknown): value is TaskRepair {
   return typeof each['version'] === 'string' && typeof each['count'] === 'number' && typeof each['note'] === 'string'
     && Array.isArray(each['done']) && each['done'].every(item => typeof item === 'string')
     && Array.isArray(each['times']) && each['times'].every(item => typeof item === 'number')
+    && (each['secretFiles'] === undefined || (Array.isArray(each['secretFiles']) && each['secretFiles'].every(item => typeof item === 'string')))
     && (each['prefer'] === undefined || typeof each['prefer'] === 'string')
     && (each['avoid'] === undefined || typeof each['avoid'] === 'string')
 }

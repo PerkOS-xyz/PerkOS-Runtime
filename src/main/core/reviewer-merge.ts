@@ -1,5 +1,5 @@
 import { checkLine, type CheckTurn } from './check-line'
-import { REVIEW_DIFF_LIMIT, REVIEW_MERGE_DIFF_CAP } from '../../shared/review'
+import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -184,9 +184,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (reviewDiff.code !== 0) wait('could not read the reviewed diff')
     // Oplog records are untrusted; out-of-range budgets retain the legacy limit.
     const requested = review.diffLimit
-    const diffLimit = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= REVIEW_MERGE_DIFF_CAP
-      ? Math.min(requested, REVIEW_MERGE_DIFF_CAP) : REVIEW_DIFF_LIMIT
-    if (!acceptedHead && reviewDiff.stdout.length > diffLimit) wait('diff too large for the reviewer')
+    const reviewerBudget = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= MAX_MERGE_MAX_DIFF
+      ? requested : REVIEW_DIFF_LIMIT
+    const mergeMaxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
+    const diffLength = reviewDiff.stdout.length
+    if (!acceptedHead && diffLength > reviewerBudget) wait('diff too large for the reviewer')
+    if (!acceptedHead && diffLength > mergeMaxDiff) wait(`the diff has ${diffLength} characters, over the ${mergeMaxDiff}-character limit for automatic merge`)
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
     const stats = await command(['diff', '--numstat', ancestor, head])

@@ -53,7 +53,7 @@ export async function projectAudit(ctx: Context, projectId: string) {
       const starts = r.starts ?? (r.startedAt === undefined ? [] : [r.startedAt])
       entries.push({ at: new Date(r.createdAt).toISOString(), event: 'review attempt', source: 'review record', computer: r.nodeId, id: r.id, reviewer: r.agentName, starts, end: r.finishedAt ?? null, seconds: r.finishedAt !== undefined && starts.length ? (r.finishedAt - starts[starts.length - 1]!) / 1000 : null, result: r.state, reason: r.note, tree: r.tree ?? null, deadline: r.deadlineMs ?? null })
     }
-    const events: Record<string, string> = { 'task.created': 'created', 'task.started': 'started', 'task.finished': 'finished', 'task.approved': 'approved', 'task.pr_merged': 'merged', 'task.sent_back': 'sent back', 'task.stopped': 'stopped', 'task.done': 'done' }
+    const events: Record<string, string> = { 'task.created': 'created', 'task.started': 'started', 'task.finished': 'finished', 'task.approved': 'approved', 'task.pr_merged': 'merged', 'task.sent_back': 'sent back', 'task.stopped': 'stopped', 'task.done': 'done', 'task.edited': 'edited' }
     for (const line of journal.filter(line => line.projectId === projectId && line.taskId === task.id)) {
       const event = events[line.event]
       if (!event) continue
@@ -63,6 +63,7 @@ export async function projectAudit(ctx: Context, projectId: string) {
       if (event === 'sent back') {
         entry.note = typeof data['note'] === 'string' ? data['note'].slice(0, 200) : null
       }
+      if (event === 'edited') entry.files = Array.isArray(data['files']) ? data['files'].filter(path => typeof path === 'string') : []
       entries.push(entry)
     }
     entries.sort((a, b) => a.at.localeCompare(b.at))

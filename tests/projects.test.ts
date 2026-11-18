@@ -168,18 +168,26 @@ it('seeds merge limits and keeps edited policy in shared project settings', asyn
   try {
     const plain = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Plain', goal: '' })
     const runtime = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'PerkOS Runtime', goal: '' })
-    expect(plain).toMatchObject({ mergeAfterApproval: false, mergeSensitivePaths: ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'], mergeMaxLines: 600 })
+    expect(plain).toMatchObject({ mergeAfterApproval: false, mergeSensitivePaths: ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'], mergeMaxLines: 600, mergeMaxDiff: 60_000 })
     expect(runtime.mergeSensitivePaths).toEqual(['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum', 'src/main/core/git.ts', 'src/main/core/ship.ts', 'src/main/core/agent-env.ts', 'src/main/core/secrets.ts', 'src/main/plugins/runtime-subscriptions/vendors.ts', 'src/main/plugins/runtime-subscriptions/github.ts'])
     let changed = 0
     ctx.on('projects/changed', () => { changed++ })
+    ctx.projects.setMergePolicy(plain.id, ['private/**'], 120, 90_000)
+    expect(ctx.projects.project(plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
     ctx.projects.setMergePolicy(plain.id, ['private/**'], 120)
-    expect(ctx.projects.project(plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120 })
     ctx.projects.setMergeAfterApproval(plain.id, true)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(true)
     expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)?.mergeAfterApproval).toBe(true)
     ctx.projects.setMergeAfterApproval(plain.id, false)
     expect(ctx.projects.project(plain.id)?.mergeAfterApproval).toBe(false)
-    expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120 })
+    expect(ctx.oplog.get(`project:${plain.id}`, 'project', plain.id)).toMatchObject({ mergeSensitivePaths: ['private/**'], mergeMaxLines: 120, mergeMaxDiff: 90_000 })
+    for (const invalid of [999, 1_000_001, 1_000.5]) {
+      expect(() => ctx.projects.setMergePolicy(plain.id, [], 120, invalid)).toThrow('Diff size must be a whole number')
+    }
+    for (const invalid of [null, '80000', 999, 1_000_001, 1_000.5]) {
+      ctx.oplog.write(`project:${plain.id}`, 'project', plain.id, { mergeMaxDiff: invalid })
+      expect(ctx.projects.project(plain.id)?.mergeMaxDiff).toBe(60_000)
+    }
     expect(changed).toBeGreaterThan(0)
     expect(() => ctx.projects.setMergePolicy(plain.id, [], -1)).toThrow('nonnegative integer')
   } finally { await ctx.fiber.dispose() }

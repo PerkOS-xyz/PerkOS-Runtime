@@ -8,13 +8,20 @@ import { createApi } from '../src/main/api'
 import type { Task, TaskDiff, TaskFileRead } from '../src/shared/contract'
 import { gitTaskComparisonPoints, gitTaskDiff, gitTaskVersions } from '../src/main/core/git'
 import { Chats } from '../src/main/core/chats'
+import { Log } from '../src/main/core/log'
+import { projectAudit } from '../src/main/core/project-audit'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work } from '../src/main/core/work'
+import { Work, workPrompt } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
 import { sharedData } from './shared-data'
 import type { TaskFolderEntry } from '../src/shared/contract'
+
+// These integration tests create real repositories and read several saved
+// versions through dozens of Git subprocesses. The default five-second test
+// budget (and ten-second hook budget) can expire when other checks are running.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
 
 const cli = vi.hoisted(() => ({ gh: '' }))
 vi.mock('../src/main/core/cli', async (importOriginal) => {
@@ -116,18 +123,22 @@ it('routes folder and file reads through the owner for a paired viewer', async (
 
 describe('saving a task file', () => {
   beforeEach(async () => {
+    git(repo, 'switch', '-qc', 'task')
+    await ctx.plugin(Log, { dataDir: dir })
     await ctx.plugin(Runtimes)
     await ctx.plugin(Chats, { dataDir: dir })
     await ctx.plugin(Work, { dataDir: dir, tidyMs: 0 })
   })
 
+  const editable = () => ctx.projects.record(task().id, { branch: 'task' })
+  const finish = (id: string) => handlers()['tasks.finishEditing']!(id)
   const readFile = async (id: string): Promise<TaskFileRead> => await handlers()['tasks.file']!(id, 'changed') as TaskFileRead
   const save = (id: string, path: string, hash: string | undefined, contents = 'edited\n') =>
     handlers()['tasks.writeFile']!(id, path, hash, contents)
   const contents = () => readFileSync(join(repo, 'changed'), 'utf8')
 
   it('replaces an existing file with its current hash and preserves executable permissions', async () => {
-    const value = task()
+    const value = editable()
     chmodSync(join(repo, 'changed'), 0o755)
     const { hash } = await readFile(value.id)
     expect(hash).toMatch(/^[a-f0-9]{64}$/)
@@ -138,8 +149,82 @@ describe('saving a task file', () => {
     expect(saved.hash).not.toBe(hash)
   })
 
+  it('records agent work before a save and attributes only the literal saved path to the person', async () => {
+    const value = editable()
+    write('file[1].txt', 'agent work\n')
+    write('file1.txt', 'another file\n')
+    const { hash } = await handlers()['tasks.file']!(value.id, 'file[1].txt') as TaskFileRead
+    const linked = createApi(ctx, {
+      local: false, peer: 'studio', asking: { for: { kind: 'person' } },
+      pickFolder: async () => undefined, openExternal: async () => undefined,
+    }).handlers
+    await linked['tasks.writeFile']!(value.id, 'file[1].txt', hash, 'person work\n')
+    expect(git(repo, 'show', 'HEAD:file[1].txt')).toBe('agent work')
+    write('file1.txt', 'unrelated staged work\n')
+    git(repo, 'add', 'file1.txt')
+    await finish(value.id)
+
+    expect(git(repo, 'log', '-2', '--format=%s')).toBe('Edited by the person\nRecord unfinished task work before editing')
+    expect(git(repo, 'show', '--format=', '--name-only', 'HEAD')).toBe('file[1].txt')
+    expect(git(repo, 'show', 'HEAD:file[1].txt')).toBe('person work')
+    expect(git(repo, 'diff', '--cached', '--name-only')).toBe('file1.txt')
+    const audit = await projectAudit(ctx, value.projectId)
+    expect(audit.tasks[0]?.entries).toContainEqual(expect.objectContaining({
+      event: 'edited', source: 'journal', by: 'computer:studio/person:window', files: ['file[1].txt'],
+    }))
+    const task = ctx.projects.task(value.id)!
+    const project = ctx.projects.project(value.projectId)!
+    expect(workPrompt({ task, project, business: 'Demo', agent: {} as never })).toContain('Keep the person\'s edits in these files when working on the task:\n"file[1].txt"')
+  })
+
+  it('records neither a commit nor an event when a session restores the committed contents', async () => {
+    const value = editable()
+    const head = git(repo, 'rev-parse', 'HEAD')
+    const { hash, text } = await readFile(value.id)
+    const saved = await save(value.id, 'changed', hash) as TaskFileRead
+    await save(value.id, 'changed', saved.hash, text)
+    await finish(value.id)
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head)
+    expect(ctx.projects.task(value.id)?.editedAt).toBeUndefined()
+    expect((await projectAudit(ctx, value.projectId)).tasks[0]?.entries.map(entry => entry.event)).not.toContain('edited')
+  })
+
+  it('keeps the edit pending when it contains a secret and allows correcting it before approval', async () => {
+    const value = editable()
+    const { hash } = await readFile(value.id)
+    const saved = await save(value.id, 'changed', hash, '+++ -----BEGIN ' + 'PRIVATE KEY-----\n') as TaskFileRead
+    await expect(handlers()['tasks.approve']!(value.id)).rejects.toThrow('look like they carry a key')
+    expect(git(repo, 'log', '-1', '--format=%s')).toBe('base')
+    await save(value.id, 'changed', saved.hash, 'corrected\n')
+    await handlers()['tasks.approve']!(value.id)
+    expect(git(repo, 'log', '-1', '--format=%s')).toBe('Edited by the person')
+  })
+
+  it.each(['start', 'sendBack'])('records saved files before the person asks to %s', async action => {
+    const value = editable()
+    await save(value.id, 'changed', (await readFile(value.id)).hash)
+    const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {
+      expect(git(repo, 'log', '-1', '--format=%s')).toBe('Edited by the person')
+      expect(ctx.projects.task(value.id)?.editedFiles).toEqual(['changed'])
+    })
+    await handlers()[`tasks.${action}`]!(value.id, 'Keep the edits')
+    expect(start).toHaveBeenCalledOnce()
+  })
+
+  it('refuses to attribute a later on-disk change to the person without a fresh save', async () => {
+    const value = editable()
+    await save(value.id, 'changed', (await readFile(value.id)).hash)
+    write('changed', 'external work\n')
+    await expect(finish(value.id)).rejects.toThrow('changed on disk')
+    expect(git(repo, 'log', '-1', '--format=%s')).toBe('base')
+    const { hash, text } = await readFile(value.id)
+    await save(value.id, 'changed', hash, text)
+    await finish(value.id)
+    expect(git(repo, 'show', 'HEAD:changed')).toBe('external work')
+  })
+
   it('accepts one of two saves from the same snapshot', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     const first = save(value.id, 'changed', hash, 'first')
     const second = save(value.id, 'changed', hash, 'second')
@@ -149,7 +234,7 @@ describe('saving a task file', () => {
   })
 
   it('refuses a stale hash and leaves the file, inode and directory intact', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     write('changed', 'external edit\n')
     const before = statSync(join(repo, 'changed'))
@@ -161,7 +246,7 @@ describe('saving a task file', () => {
   })
 
   it('refuses escapes, protected paths, symlinks, absent files and invalid text', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     write('.env', 'changed\n')
     symlinkSync(join(repo, 'changed'), join(repo, 'alias'))
@@ -180,7 +265,7 @@ describe('saving a task file', () => {
   })
 
   it('refuses queued, working, reviewing, awaiting-merge, folderless and Done tasks', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     const lookup = vi.spyOn(ctx.projects, 'task')
     const states: [Partial<Task>, string][] = [
@@ -199,7 +284,7 @@ describe('saving a task file', () => {
   })
 
   it('refuses saves until the owner finishes checking pull requests', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     let finish!: (count: number) => void
     const pending = new Promise<number>(resolve => { finish = resolve })
@@ -220,7 +305,7 @@ describe('saving a task file', () => {
   })
 
   it('forwards the window’s save to the owner and refuses paired devices and agents', async () => {
-    const value = task()
+    const value = editable()
     const { hash } = await readFile(value.id)
     vi.spyOn(ctx.projects, 'task').mockReturnValue({ ...value, ownerNode: 'away' })
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'away', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]])
