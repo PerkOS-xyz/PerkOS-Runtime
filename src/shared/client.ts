@@ -116,6 +116,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       list: projectId => call('tasks.list', projectId),
+      snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: id => call('tasks.remove', id),
@@ -179,6 +180,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     health: {
       report: () => call('health.report'),
+      saveReport: () => call('health.saveReport'),
     },
     remote: {
       status: () => call('remote.status'),
@@ -209,6 +211,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
+      builderLimit: () => call('nodes.builderLimit'),
+      setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
       list: () => call('nodes.list'),
       link: (address, code) => call('nodes.link', address, code),
       unlink: nodeId => call('nodes.unlink', nodeId),

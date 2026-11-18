@@ -13,6 +13,7 @@ import { RuntimeSection, type CliComparison } from './RuntimeSection'
 import { ThemesSection } from './ThemesSection'
 import { UsageSection } from './UsageSection'
 import { MicrophoneTest, VoiceSample } from './VoiceTests'
+import { BuilderLimitSetting } from './BuilderLimitSetting'
 
 export type SettingsTab = 'models' | 'voice' | 'usage' | 'health' | 'devices' | 'profile' | 'themes'
 
@@ -87,6 +88,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
           ? (
             <>
               <RuntimeSection id="local" title="On this computer" lead="Answers never leave this computer, and nothing here needs an account." runtimes={runtimes.filter(runtime => runtime.local)} />
+              <BuilderLimitSetting />
               <RuntimeSection
                 id="subscriptions"
                 cliComparison={cliComparison}

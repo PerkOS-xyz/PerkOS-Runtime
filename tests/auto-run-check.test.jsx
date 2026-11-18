@@ -102,3 +102,11 @@ it('warns under the task text while it is written', () => {
   expect(markup).toContain('role="status"')
 })
 
+
+it.each([
+  "Fix the login bug and open a pull request.",
+  "Update the parser and commit the change.",
+  "Done means: npm run typecheck and the whole test suite pass, the change is committed on the task's branch, and the result says what changed",
+])('warns about a Git clause within other work (%s)', text => {
+  expect(beyondAnAgent(text).map(problem => problem.what)).toContain('git commands')
+})

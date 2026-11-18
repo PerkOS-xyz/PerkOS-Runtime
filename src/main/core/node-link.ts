@@ -4,6 +4,7 @@
  * networks. It reconnects with growing pauses, asks for the events it missed,
  * and treats a silent socket as a dead one.
  */
+import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
@@ -21,7 +22,7 @@ export interface LinkEvents {
   /** The link opened or closed. */
   state(open: boolean): void
   /** An event from the other computer, once, in order. */
-  event(event: CoreEvent): void
+  event(event: CoreEvent, snapshot?: BoardSnapshot): void
   /** The other computer could not replay what was missed (too much, or it restarted): reload what shows from it. */
   reset(): void
   /** The other computer no longer knows this one. The link stops. */
@@ -57,6 +58,7 @@ interface Message {
 
 export class NodeLink {
   private socket: WebSocket | undefined
+  private readonly boards = new Map<string, BoardSnapshot>()
   private lastSeq = 0
   private boot: string | undefined
   private heard = 0
@@ -101,6 +103,10 @@ export class NodeLink {
   /** @returns whether calls can go now. */
   get open(): boolean {
     return this.socket?.readyState === WebSocket.OPEN
+  }
+
+  boardSnapshots(): Iterable<BoardSnapshot> {
+    return this.boards.values()
   }
 
   /** Connect, and stay connected until `stop`. */
@@ -170,6 +176,7 @@ export class NodeLink {
    */
   private target(key: { ticket: string } | { token: string }): string {
     const target = new URL('/ws', this.url)
+    target.searchParams.set('boardVersion', String(BOARD_VERSION))
     target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
     if ('ticket' in key) target.searchParams.set('ticket', key.ticket)
     else target.searchParams.set('token', key.token)
@@ -281,6 +288,7 @@ export class NodeLink {
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot
+      this.boards.clear()
       this.on.reset()
       this.savePosition()
       return
@@ -296,7 +304,13 @@ export class NodeLink {
         if (data.seq <= this.lastSeq) return
         this.lastSeq = data.seq
       }
-      this.on.event(data.event)
+      const event = data.event
+      if (event.type === 'tasks/delta' || event.type === 'tasks') {
+        const board = applyBoardEvent(this.boards.get(event.projectId), event)
+        if (board === undefined) return
+        this.boards.set(event.projectId, board)
+        this.on.event(event, event.type === 'tasks/delta' ? board : undefined)
+      } else this.on.event(event)
       if (data.seq !== undefined) {
         const event = data.event
         if (event.type === 'task/milestone' || event.type === 'node/reset'

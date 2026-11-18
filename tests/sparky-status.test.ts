@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { CoordinationMessage, Project, Task, TaskReview } from '../src/shared/contract'
 import { REVIEW_EXITS, noticeLine } from '../src/shared/review-exits'
-import { actionLine, actionsFor, canDo, decisionForExit, DECISIONS, forDesk, newsText, type SparkyStatus, sparkyStatus, statusText, waitingCount } from '../src/shared/sparky-status'
+import { actionLine, actionsFor, canDo, decisionForExit, DECISIONS, forDesk, newsText, type SparkyStatus, sparkyStatus, statusText } from '../src/shared/sparky-status'
 
 const NOW = 1_800_000_000_000
 const HOUR = 60 * 60_000
@@ -66,7 +66,6 @@ describe("a project's status for its Sparky chat", () => {
     expect(conflicts.pr).toBe('https://github.com/shop/site/pull/14')
     expect(group(status, 'decide')!.items[1]!.reason).toBe('Stopped trying: the runtime crashed.')
     expect(group(status, 'running')!.items[0]!.reason).toBe('Reviewer is reviewing, round 1 of 3')
-    expect(waitingCount(status)).toBe(10)
   })
 
   it('joins Sparky\'s questions to their task, so a task shows once', () => {

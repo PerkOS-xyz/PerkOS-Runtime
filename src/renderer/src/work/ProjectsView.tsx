@@ -1,3 +1,4 @@
+import { took } from '../../../shared/board-stats'
 import { ArrowRight, MonitorSmartphone, Plus, SquareKanban } from 'lucide-react'
 import type { Bot, Org, Project, ProjectProgress } from '../../../shared/contract'
 import type { JoinedProject } from '../../../shared/projects-across-nodes'
@@ -20,6 +21,10 @@ const FACES = 4
  * The Projects tab: every project of the business with how far along it is
  * and who works on it. Opening one shows its chat beside its board.
  */
+function NeedsYouChip({ waiting, waitingSince }: { waiting: number; waitingSince?: number | undefined }) {
+  return waiting > 0 ? <span className="needs-you">{waiting} need you{waitingSince !== undefined && <span className="needs-you-age"> · {took(Date.now() - waitingSince)}</span>}</span> : null
+}
+
 export function ProjectsView({ projects, progress, org, bots, elsewhere = [], states = {}, waitingElsewhere = [], sparkyUnread = {}, onOpen, onOpenIn, onOpenElsewhere, onNew }: {
   projects: Project[]
   progress: ProjectProgress[] | undefined
@@ -28,7 +33,7 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
   /** Projects that live only on linked computers: this one has no board for them, only their chat there. */
   elsewhere?: JoinedProject[]
   /** What happens now in each project, on any computer it lives on: an agent waits for the person, or one works. */
-  states?: Record<string, { waiting: boolean; working: boolean }>
+  states?: Record<string, { waiting: number; waitingSince?: number | undefined; working: boolean }>
   /** Projects of the person's other businesses that wait for them. */
   waitingElsewhere?: Array<{ projectId: string; orgId: string; name: string; business: string }>
   /** Sparky's messages each project's own chat with him has that the person did not read. */
@@ -80,11 +85,11 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
                     <i style={{ width: `${total === 0 ? 0 : Math.round((done / total) * 100)}%` }} />
                   </span>
                   <span className="project-card-stats">
-                    <span>{total === 0 ? 'No tasks yet' : `${done} of ${total} done`}</span>
+                    <span>{total === 0 ? 'No tasks yet' : `${done} of ${total} done`}{(item?.doneToday ?? 0) > 0 && <span className="done-today"> +{item?.doneToday} today</span>}</span>
                     {(item?.working ?? 0) > 0 && <span data-stage="working">{item?.working} in progress</span>}
                     {(item?.review ?? 0) > 0 && <span data-stage="review">{item?.review} to review</span>}
                     {/* On any computer it lives on: an agent asks for something, or one is at work beyond the board here. */}
-                    {states[project.id]?.waiting === true && <span data-stage="waiting">Waits for you</span>}
+                    <NeedsYouChip waiting={states[project.id]?.waiting ?? 0} waitingSince={states[project.id]?.waitingSince} />
                     {states[project.id]?.working === true && (item?.working ?? 0) === 0 && <span data-stage="working">Working now</span>}
                     {(sparkyUnread[project.id] ?? 0) > 0 && <span data-stage="sparky">Sparky · {sparkyUnread[project.id]} new</span>}
                   </span>
@@ -127,7 +132,7 @@ export function ProjectsView({ projects, progress, org, bots, elsewhere = [], st
                       <span className="project-card-where"><MonitorSmartphone aria-hidden="true" />{where}{away ? ' · offline' : ''}</span>
                       <span className="project-card-stats">
                         {project.working && <span data-stage="working">Working now</span>}
-                        {project.waiting && <span data-stage="review">Waits for you</span>}
+                        <NeedsYouChip waiting={project.waiting} waitingSince={project.waitingSince} />
                         {!project.working && !project.waiting && <span>Nothing running</span>}
                       </span>
                     </button>

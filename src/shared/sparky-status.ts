@@ -292,11 +292,6 @@ export function forDesk(status: SparkyStatus, groups?: readonly Decision[]): Spa
   }
 }
 
-/** @returns how many things wait on the person: every group but the one that runs by itself. */
-export function waitingCount(status: SparkyStatus): number {
-  return status.groups.filter(group => group.decision !== 'running').reduce((sum, group) => sum + group.items.length + group.more, 0)
-}
-
 const label = (item: { code?: string; name: string }): string => taskLabel(item)
 const pullOf = (pr: string | undefined): string => {
   const pull = pullLabel(pr)

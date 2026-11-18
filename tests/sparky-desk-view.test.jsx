@@ -81,7 +81,8 @@ async function type(element, value) {
 it('draws where the project stands as cards with their buttons, and the presence above them', async () => {
   await mount({ desktop: false })
   expect([...container.querySelectorAll('.sparky-group h3')].map(heading => heading.firstChild.textContent.trim())).toEqual(['Look and approve', 'Conflicts with main', 'Stopped after review rounds', 'Checks failed', 'Review cancelled', 'Waiting on another task'])
-  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 10 need you')
+  // The count is the board's own rule: what Sparky repairs by itself, or a plain wait, is not the person's.
+  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 6 need you')
   expect(container.querySelector('.sparky-chip-model').textContent).toBe('Echo · m1')
   expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Listening')
   // Away from the computer's own window there is no Approve, only what that device may do.

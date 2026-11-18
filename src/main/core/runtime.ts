@@ -4,7 +4,7 @@
  * turns its native stream into the same small set of chunks.
  */
 import type { AccessMode, ApprovalView, Bot, ChatMessage, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
-import { readRuntimeIdentity } from '../../shared/model'
+import { modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
@@ -65,6 +65,10 @@ export interface EngineRoute {
   model: string
   contextWindow: number
   maxTokens: number
+  /** Applied effort; omitted when the provider does not accept it. */
+  effort?: string
+  /** Explicit provider-supported levels, from least to greatest. */
+  effortLevels?: string[]
   headers?: Record<string, string>
 }
 
@@ -106,7 +110,7 @@ const sourcePriority = { default: 0, flag: 1, reported: 2 }
 
 /** Resolve identity from the explicit model argument, runtime default, and stream updates. */
 export function resolveRuntimeIdentity(
-  selection: { model: string; status?: RuntimeStatus },
+  selection: { model: string; status?: RuntimeStatus; effort?: string },
   current?: RuntimeIdentity,
   update?: RuntimeIdentity,
 ): RuntimeIdentity {
@@ -124,5 +128,6 @@ export function resolveRuntimeIdentity(
     ? { model: observed.model, modelSource: source }
     : { model: prior.model, ...(prior.modelSource ? { modelSource: prior.modelSource } : {}) }
   const cliVersion = observed?.cliVersion ?? current?.cliVersion ?? status?.cliVersion
-  return { ...resolved, ...(cliVersion ? { cliVersion } : {}) }
+  const effort = observed?.effortUnavailable ? undefined : observed?.effort ?? (prior.effortUnavailable ? undefined : prior.effort ?? modelEffort(status, flag, selection.effort))
+  return { ...resolved, ...(effort ? { effort } : selection.effort ? { effortUnavailable: true } : {}), ...(cliVersion ? { cliVersion } : {}) }
 }
