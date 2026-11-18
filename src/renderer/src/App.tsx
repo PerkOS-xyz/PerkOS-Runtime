@@ -68,6 +68,8 @@ export function App() {
   const [live, setLive] = useState<Record<string, LiveAnswer>>({})
   const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
   /** A clicked system notice: the project and tasks it is about. */
+  const [nodeFocus, setNodeFocus] = useState<{ nodeId: string; version: number }>()
+  const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit'; version: number }>()
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; version: number } | undefined>()
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
@@ -827,7 +829,8 @@ export function App() {
             onOpenChat={openChat}
             onOpenProject={openProject}
             onOpenProjectKnowledge={(id, orgId) => openProject(id, orgId, true)}
-            onOpenNodes={() => setView('nodes')}
+            onOpenNodes={nodeId => { setNodeFocus(current => ({ nodeId, version: (current?.version ?? 0) + 1 })); setView('nodes') }}
+            onOpenProjectSettings={(id, orgId) => { openProject(id, orgId); setSettingFocus(current => ({ projectId: id, field: 'reviewLimit', version: (current?.version ?? 0) + 1 })) }}
             onPickNode={pickNode}
             onSend={text => {
               if (sparky === undefined) return
@@ -883,6 +886,8 @@ export function App() {
             project={project}
             {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
             onOpened={version => setOpenRequest(request => request?.version === version ? undefined : request)}
+            {...(settingFocus?.projectId === project.id ? { focusSetting: { field: settingFocus.field, version: settingFocus.version } } : {})}
+            onFocused={version => setSettingFocus(current => current?.version === version ? undefined : current)}
             tasks={tasks}
             agents={agents}
             crews={crews}
@@ -917,7 +922,7 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} onChat={(nodeId, botId) => {
+        ? <NodesView {...(nodeFocus === undefined ? {} : { focus: nodeFocus })} nodes={nodes} teams={teams} activity={nodeAgentActivity} onChat={(nodeId, botId) => {
           setNodeChat({ nodeId, botId })
           setView('node-chat')
         }} />

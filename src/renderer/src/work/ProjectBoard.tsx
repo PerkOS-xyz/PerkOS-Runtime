@@ -68,12 +68,15 @@ export function saveChatHidden(hidden: boolean): void {
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, tasks, agents, crews, work, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit }: {
   project: Project
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
   onOpened?: (version: number) => void
+  /** Open Project settings at one setting (from the Home recap). */
+  focusSetting?: { field: 'reviewLimit'; version: number }
+  onFocused?: (version: number) => void
   tasks: Task[]
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
@@ -171,6 +174,13 @@ export function ProjectBoard({ project, open, onOpened, tasks, agents, crews, wo
     settingsRef.current?.hidePopover?.()
     moreRef.current?.hidePopover?.()
   }
+  useEffect(() => {
+    if (focusSetting === undefined) return
+    moreRef.current?.hidePopover?.()
+    settingsRef.current?.showPopover?.()
+    settingsRef.current?.querySelector<HTMLElement>(`[data-setting="${focusSetting.field}"]`)?.focus()
+    onFocused?.(focusSetting.version)
+  }, [focusSetting, onFocused])
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
   useEffect(() => {

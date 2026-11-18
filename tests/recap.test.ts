@@ -107,4 +107,9 @@ describe('the 7 days', () => {
     expect(view.rows.map(item => item.label)).toContain('Agent busy time')
     expect(view.rows).toHaveLength(11)
   })
+  it('has the metrics the card reads by name', () => {
+    const table = statsTable([{ nodeId: 'a', nodeName: 'a', from: 0, to: 1000, projects: [], agents: [], steps: [], reviews: [], tasks: [] }], { by: 'computer', now: 1000 })
+    const names = table.rows.map(row => row.metric)
+    for (const metric of ['tasksReviewed', 'timedOut', 'startToDone', 'failed', 'reviewedTwice', 'busyMs', 'mergedByApp', 'mergedByHand']) expect(names, metric).toContain(metric)
+  })
 })

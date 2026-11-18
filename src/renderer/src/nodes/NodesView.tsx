@@ -31,7 +31,9 @@ export function nodeLine(node: NodeView): string {
  * own agents with its own subscriptions and folders; they are used from here,
  * and keep working there while this computer is offline.
  */
-export function NodesView({ nodes, teams, activity, onChat }: {
+export function NodesView({ nodes, teams, activity, onChat, focus }: {
+  /** A computer to scroll to and focus, from the Home recap. */
+  focus?: { nodeId: string; version: number }
   nodes: NodeView[]
   teams: Record<string, NodeTeam>
   activity?: Record<string, AgentActivity>
@@ -55,6 +57,12 @@ export function NodesView({ nodes, teams, activity, onChat }: {
     })
   }, [teams, saved])
   const online = nodes.filter(node => node.state === 'online').length
+  useEffect(() => {
+    if (focus === undefined) return
+    const section = document.getElementById(`node-${focus.nodeId}`)
+    section?.scrollIntoView?.({ block: 'start' })
+    section?.focus?.({ preventScroll: true })
+  }, [focus])
   return (
     <main className="stage overview nodes">
       <header className="stage-head">
@@ -83,7 +91,7 @@ export function NodesView({ nodes, teams, activity, onChat }: {
         </section>
         {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
         {nodes.map((node, index) => (
-          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name}>
+          <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
               <span className="devices-dot" data-online={node.state === 'online'} aria-hidden="true" />
               <div>
