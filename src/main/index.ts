@@ -184,7 +184,7 @@ async function main(): Promise<void> {
         const timer = setInterval(check, 5 * 60_000)
         const initial = setTimeout(check, 120_000)
         const waiting = setInterval(() => {
-          if (updater.updating && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
+          if (updater.status.updatingTo !== undefined && !updater.applying && ctx.brakes.stopped !== true) void updater.check(true)
         }, 1_000)
         ctx.effect(() => () => { clearInterval(timer); clearTimeout(initial); clearInterval(waiting) })
       }

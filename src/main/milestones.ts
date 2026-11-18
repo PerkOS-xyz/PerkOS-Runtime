@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
 import { taskReport } from '../shared/reports'
 import { needsYou } from '../shared/needs-you'
+import { reviewExit } from '../shared/review-exits'
 import { readJson, writeJson } from './core/store'
 import type {} from './core/log'
 import type {} from './core/project-chat'
@@ -13,6 +14,9 @@ export type TaskMilestone = Extract<CoreEvent, { type: 'task/milestone' }>
 declare module '@deepseek-ai/cordis' {
   interface Events { 'task/milestone'(event: TaskMilestone): void }
 }
+
+/** The causes that count as a review cancelled: it stopped before its verdict, and runs again. */
+const CANCELLED = ['the review was cancelled', 'the review was interrupted']
 
 /** Persist only hashes; no results, notice bodies or question text. */
 export class Milestones {
@@ -28,9 +32,8 @@ export class Milestones {
     writeJson(this.file, this.state)
     return !seed
   }
-  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, reason?: string): TaskMilestone {
-    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) }
-    if (reason !== undefined) event.reason = reason.slice(0, 160)
+  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, details?: Pick<TaskMilestone, 'reason' | 'messageId'>): TaskMilestone {
+    const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }), ...details }
     if (task !== undefined && (milestone === 'merged' || milestone === 'done')) {
       const report = taskReport(task)
       if (milestone === 'merged' || report.pr === undefined) {
@@ -57,11 +60,12 @@ export class Milestones {
         'needs-you': reason !== undefined,
         'sent-back': task.status === 'Backlog' && task.feedback !== undefined,
         failed: task.error !== undefined || task.dispatchState === 'failed',
+        'review-cancelled': task.reviewNotice !== undefined && CANCELLED.includes(reviewExit(task.reviewNotice).reason),
       }
       for (const [milestone, active] of Object.entries(flags)) {
         const detail = milestone === 'needs-you' ? reason : undefined
         if (this.change(task.id + ':' + milestone, detail ?? active, seed) && active) {
-          this.emit(project.id, task, milestone as TaskMilestone['milestone'], task.updatedAt, milestone === 'started' ? task.startedBy : undefined, detail)
+          this.emit(project.id, task, milestone as TaskMilestone['milestone'], task.updatedAt, milestone === 'started' ? task.startedBy : undefined, detail === undefined ? undefined : { reason: detail.slice(0, 160) })
         }
       }
       // Shared board fields cover decisions made by reviewers and mergers on other computers.
@@ -75,7 +79,7 @@ export class Milestones {
       if (message.to !== 'person' || message.ok === true || message.from !== this.self) continue
       const task = tasks.find(t => t.id === message.taskId)
       if (task !== undefined && task.ownerNode !== this.self) continue
-      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky')
+      if (this.change('question:' + message.id, true, seed)) this.emit(projectId, task, 'question', message.ts, 'sparky', { messageId: message.id })
     }
   }
   decision(task: Task, milestone: 'approved' | 'merged', at: number, by?: string, seed = false): void {
