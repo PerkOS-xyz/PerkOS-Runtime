@@ -1,3 +1,4 @@
+import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
@@ -309,8 +310,9 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical }: {
   sparky?: boolean
+  reviewTypical?: number
   onOpen?: (task: Task) => void
   task?: Task
   /** The project's board, for the tasks this one waits for. */
@@ -408,6 +410,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky)
+  const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now()) : undefined
+  const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
@@ -431,7 +435,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
         <div className="task-dialog-header">
           <div className="task-dialog-title-block">
             <h2 id="work-dialog-title" title={heading}>{heading}</h2>
-            {summary !== undefined && <p className="task-summary-line" role="status" title={summary.line}>{summary.line}</p>}
+            {summaryLine && <p className="task-summary-line" data-review-pace={pace !== undefined} role="status" title={summaryLine}>{summaryLine}</p>}
           </div>
         </div>
 
@@ -556,7 +560,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <h3>Review rounds</h3>
                   {task?.reviews?.map((review, index) => {
                     const isLatest = index === (task.reviews?.length ?? 1) - 1
-                    const headline = `${review.state === 'failed' ? 'Failed attempt' : `Round ${review.round}`} · ${review.agentName} on ${review.nodeName} · ${review.state} · ${new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`
+                    const headline = reviewRoundLine(review)
+                    const date = new Date(review.finishedAt ?? review.startedAt ?? review.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
                     const reason = review.state === 'sent back' ? reviewReasonLabel(review.reasons?.[0]) : undefined
                     const heading = <>{headline}{review.state === 'sent back' && task.uncountedReviews?.includes(review.id) && <> · not counted</>}{reason !== undefined && <> <span className="option-tag">{reason}</span></>}</>
                     const body = (
@@ -570,12 +575,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )
                     return isLatest ? (
                       <div key={review.id} className="review-round">
-                        <p title={identityLabel(review.observedRuntime)}>{heading}</p>
+                        <p title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</p>
                         {body}
                       </div>
                     ) : (
                       <details key={review.id} className="review-round-folded">
-                        <summary title={identityLabel(review.observedRuntime)}>{heading}</summary>
+                        <summary title={`${identityLabel(review.observedRuntime)} · ${date}`}>{heading}</summary>
                         {body}
                       </details>
                     )

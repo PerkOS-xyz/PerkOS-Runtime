@@ -2,9 +2,11 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Reac
 import { Check, Code, Laptop, MessageSquare, Monitor, Server, Sparkles, SquareTerminal, type LucideIcon } from 'lucide-react'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import { AgentWeekLine } from '../agents/AgentTaskCounts'
-import type { Bot } from '../../../shared/contract'
+import type { Bot, NodeView } from '../../../shared/contract'
+import { networkFlows } from '../../../shared/stats'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { networkLayout, ORB } from './networkLayout'
+import { useNetworkStats, type NetworkStatsRange } from './useNetworkStats'
 import { countsText, stateCounts, type AgentState, type DeviceKind, type NetworkAgent, type NetworkComputer, type NetworkModel, type RoleKind } from './networkModel'
 
 const DEVICE_ICON: Record<DeviceKind, LucideIcon> = { linux: SquareTerminal, desktop: Monitor, 'small-desktop': Server, laptop: Laptop }
@@ -45,12 +47,82 @@ function RoleBadge({ role }: { role: RoleKind }) {
   return <span className="netmap-role" data-role={role} title={ROLE_NAME[role]}><Icon size={10} strokeWidth={3} aria-hidden="true" /></span>
 }
 
+const RANGE_KEY = 'perkos.nodes.statsRange'
+const RANGES = [
+  { value: 'today', label: 'Today' },
+  { value: '7d', label: '7 days' },
+  { value: '30d', label: '30 days' },
+] as const
+
+function readRange(): NetworkStatsRange {
+  try {
+    const value = window.localStorage.getItem(RANGE_KEY)
+    return RANGES.find(range => range.value === value)?.value ?? '7d'
+  } catch {
+    return '7d'
+  }
+}
+
+function NetworkStatsToolbar({ model, nodes, working, agents }: {
+  model: NetworkModel
+  nodes: readonly NodeView[]
+  working: number
+  agents: number
+}) {
+  const [range, setRange] = useState(readRange)
+  const stats = useNetworkStats(range, nodes, true)
+  const choose = (next: NetworkStatsRange) => {
+    setRange(next)
+    try { window.localStorage.setItem(RANGE_KEY, next) } catch { /* The choice then lasts while the map is open. */ }
+  }
+
+  // The shared counters use the first answer's bounds.
+  const facts = [...stats.facts].sort((a, b) => b.to - a.to)
+  const flows = facts.length === 0 ? undefined : networkFlows(facts, { mergerId: model.mergerId })
+  const done = flows?.nodes.reduce((sum, node) => sum + node.done, 0)
+  const reviews = flows?.pairs.reduce((sum, pair) => sum + pair.count, 0)
+  const merged = flows?.nodes.reduce((sum, node) => sum + node.merged, 0)
+  const name = (id: string) => model.computers.find(computer => id === '' ? computer.here : computer.id === id)?.name
+
+  return (
+    <div className="netmap-toolbar">
+      <div className="segmented" role="radiogroup" aria-label="Statistics range">
+        {RANGES.map(({ value, label }, index) => (
+          <button key={value} type="button" role="radio" aria-checked={range === value} tabIndex={range === value ? 0 : -1}
+            onClick={() => choose(value)}
+            onKeyDown={event => {
+              const offset = ['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : ['ArrowRight', 'ArrowDown'].includes(event.key) ? 1 : 0
+              if (offset === 0) return
+              event.preventDefault()
+              const next = (index + offset + RANGES.length) % RANGES.length
+              choose(RANGES[next]!.value)
+              event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus()
+            }}>{label}</button>
+        ))}
+      </div>
+      <div className="netmap-totals" aria-label="Network totals">
+        <span><strong>{done ?? '—'}</strong> {done === 1 ? 'task' : 'tasks'} done</span>
+        <span><strong>{reviews ?? '—'}</strong> {reviews === 1 ? 'review' : 'reviews'} across computers</span>
+        <span><strong>{merged ?? '—'}</strong> merged into main</span>
+        <span><strong>{working}/{agents}</strong> working now</span>
+      </div>
+      <div className="netmap-stats-status" role="status">
+        {Array.from(stats.saved, ([id, at]) => <span key={id}>{name(id)} · saved {clock(at)}</span>)}
+        {stats.loading
+          ? facts.length === 0 && <span>Loading numbers…</span>
+          : stats.unavailable.map(id => <span key={id}>{name(id)} · Numbers not available</span>)}
+      </div>
+    </div>
+  )
+}
+
 /**
- * Every computer and its agents as one map, with what each agent does now. Drawn from its props only.
+ * Every computer and its agents as one map, with what each agent does now.
  * The computers are a native radio group: choosing one shows it in the panel beside the map.
  */
-export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
+export function NetworkMap({ model, selectedId, onSelect, updatedAt, nodes }: {
   model: NetworkModel
+  nodes?: readonly NodeView[]
   selectedId: string
   onSelect: (computerId: string, botId?: string) => void
   updatedAt?: number | undefined
@@ -79,6 +151,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
         <p className="netmap-total">{agents.length} {agents.length === 1 ? 'agent' : 'agents'} on {model.computers.length} {model.computers.length === 1 ? 'computer' : 'computers'} · {working} working now</p>
         <p className="netmap-live"><i aria-hidden="true" />Live{updatedAt === undefined ? '' : ` · updated ${clock(updatedAt)}`}</p>
       </header>
+      {nodes !== undefined && <NetworkStatsToolbar model={model} nodes={nodes} working={working} agents={agents.length} />}
       <ul className="netmap-key" aria-label="Key">
         {(['working', 'review', 'free', 'offline'] as const).map(state => <li key={state}><i className="netmap-mark" data-state={state} aria-hidden="true" />{STATE_NAME[state]}</li>)}
         {(['builder', 'reviewer', 'coordinator'] as const).map(role => <li key={role}><RoleBadge role={role} />{ROLE_NAME[role]}</li>)}

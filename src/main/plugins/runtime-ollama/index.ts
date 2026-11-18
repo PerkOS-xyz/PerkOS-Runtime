@@ -60,7 +60,7 @@ class OllamaRuntime implements BotRuntime {
   }
 
   private async models(): Promise<string[] | undefined> {
-    // A refused connection means the server is not running.
+    // Silent: a refused connection means the server is not running, which the models screen shows.
     const tags = await this.get('/api/tags').catch(() => undefined)
     if (tags === undefined) return undefined
     const list = field(tags, 'models')
@@ -215,6 +215,7 @@ class OllamaRuntime implements BotRuntime {
       throw new Error('Ollama is not answering. Start it in Settings, under Models.')
     })
     if (!response.ok || response.body === null) {
+      // Silent: an unreadable body leaves only the status, which the error still says.
       const detail = await response.text().catch(() => '')
       throw new Error(`Ollama could not answer with ${request.model} (HTTP ${response.status}). ${detail}`.trim())
     }

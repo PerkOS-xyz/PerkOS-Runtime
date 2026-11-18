@@ -1,5 +1,5 @@
 import { MonitorSmartphone } from 'lucide-react'
-import type { Bot, Task } from '../../../shared/contract'
+import type { Bot, RuntimeStatus, Task } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 
 /** The agents of one computer that works on a project, who can take its tasks. */
@@ -15,6 +15,8 @@ export interface Crew {
   offline: boolean
   updatingTo?: string
   agents: Bot[]
+  busyAgents?: ReadonlySet<string>
+  runtimes?: readonly Pick<RuntimeStatus, 'id' | 'state'>[]
 }
 
 /**

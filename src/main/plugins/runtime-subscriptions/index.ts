@@ -324,10 +324,12 @@ class SubscriptionRuntime implements BotRuntime {
         this.effortLevels = []
         this.cliVersion = undefined
         if (binary !== undefined) {
+          // Silent: a CLI that cannot say its version or help is shown without them; running it says its own error.
           const version = await runCli(binary, ["--version"], 10_000, this.env()).catch(() => undefined)
           if (this.switched !== round || this.stopped) return
           this.cliVersion = version?.code === 0 ? /\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version.stdout)?.[0] : undefined
           if (this.vendor.id === CLAUDE_CODE.id) {
+            // Silent: a CLI whose help cannot be read is offered without effort levels.
             const help = await runCli(binary, ['--help'], 10_000, this.env()).catch(() => undefined)
             const line = help?.code === 0 ? help.stdout.split('\n').find(line => /--effort\b/.test(line)) : undefined
             this.effortLevels = line ? ['low', 'medium', 'high', 'max'].filter(level => new RegExp('\\b' + level + '\\b').test(line)) : []

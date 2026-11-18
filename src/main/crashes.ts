@@ -165,7 +165,7 @@ export function guardWindow(keeper: CrashKeeper, window: WindowLike, appUrl: str
     if (details.reason === 'clean-exit' || window.isDestroyed()) return
     const reload = allow()
     keeper.record('error', 'crash.window_gone', `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
-    void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* A window that cannot load stays as it is. */ })
+    void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* Silent: a window that cannot load stays as it is; the crash is already recorded above. */ })
   })
   window.on('unresponsive', () => keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {}))
   window.on('responsive', () => keeper.record('info', 'window.responsive', 'The window answers again', {}))
