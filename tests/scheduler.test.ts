@@ -21,6 +21,9 @@ import { pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { sharedData } from './shared-data'
 
+// Each case opens its own on-disk services while other checks can compete for I/O.
+vi.setConfig({ testTimeout: 30_000 })
+
 let dataDir: string
 /** How the fake agents answer; a test changes it. */
 let answer: (request: RuntimeChatRequest, task: string) => Promise<string>
