@@ -1,19 +1,13 @@
 import { agentModel, modelEffort } from '../../../shared/model'
 import { useState } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
-import type { AgentLoad, Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
 import type { NodeTeam } from '../nodes/useNodes'
 import { agentActivity, type AgentActivity } from './agentActivity'
-
-const STAGES: Array<{ key: keyof Omit<AgentLoad, 'botId' | 'current'>; label: string }> = [
-  { key: 'backlog', label: 'Backlog' },
-  { key: 'working', label: 'Working' },
-  { key: 'review', label: 'Review' },
-  { key: 'done', label: 'Done' },
-]
+import { AgentTaskCounts } from './AgentTaskCounts'
 
 interface AgentSection {
   node?: NodeView
@@ -91,14 +85,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                           </span>
                         </button>
                         <p className="agent-card-doing" data-busy={busy}>{doing}</p>
-                        {!offline && (node === undefined || activity[node.id] !== undefined) && <dl className="agent-card-load">
-                          {STAGES.map(stage => (
-                            <div key={stage.key} data-stage={stage.key}>
-                              <dt>{stage.label}</dt>
-                              <dd>{load?.[stage.key] ?? 0}</dd>
-                            </div>
-                          ))}
-                        </dl>}
+                        {!offline && (node === undefined || activity[node.id] !== undefined) && <AgentTaskCounts load={load} />}
                         <footer className="agent-card-foot">
                           <button type="button" className="ghost icon-label" onClick={() => onChat(agent.id, node)}><MessageSquare aria-hidden="true" />Chat</button>
                           {!onDevice && <button type="button" className="ghost" disabled={offline} onClick={() => onEdit(agent, node)}>Edit</button>}

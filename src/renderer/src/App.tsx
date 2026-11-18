@@ -118,7 +118,7 @@ export function App() {
   /** In the setup: every way to think as a list, instead of Sparky's one recommendation. */
   const [everyWay, setEveryWay] = useState(false)
   const { nodes, teams, updateBot } = useNodes()
-  const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && view === 'agents')
+  const nodeAgentActivity = useNodeAgentActivity(nodes, screen === 'app' && (view === 'agents' || view === 'nodes'))
   const nodeLoads = useNodeLoad(view === 'nodes')
   /** The other computer's agent whose chat is open. */
   const [nodeChat, setNodeChat] = useState<{ nodeId: string; botId: string } | undefined>()
@@ -388,6 +388,7 @@ export function App() {
 
   // The agents of the open business, and Sparky, who works for all of them.
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
+  const localAgentActivity = { loads: summary?.agents ?? [], work, live: new Set(Object.values(live).map(turn => turn.botId)) }
   const brakes = useEmergencyStop()
   const orgProjects = projects.filter(item => item.orgId === activeOrgId)
   const project = orgProjects.find(item => item.id === projectId)
@@ -844,7 +845,7 @@ export function App() {
         )
         : view === 'agents'
         ? <AgentsView
-            local={{ agents, runtimes, activity: { loads: summary?.agents ?? [], work, live: new Set(Object.values(live).map(turn => turn.botId)) } }}
+            local={{ agents, runtimes, activity: localAgentActivity }}
             nodes={nodes}
             teams={teams}
             activity={nodeAgentActivity}
@@ -919,10 +920,20 @@ export function App() {
           />
         )
         : view === 'nodes'
-        ? <NodesView nodes={nodes} teams={teams} activity={nodeAgentActivity} loads={nodeLoads} onChat={(nodeId, botId) => {
-          setNodeChat({ nodeId, botId })
-          setView('node-chat')
-        }} />
+        ? <NodesView
+            nodes={nodes}
+            teams={teams}
+            activity={nodeAgentActivity}
+            loads={nodeLoads}
+            local={{ team: { bots: agents, runtimes }, activity: localAgentActivity, onEdit: bot => setDialog({ bot }) }}
+            onChat={(nodeId, botId) => {
+              if (nodeId === undefined) openChat(botId)
+              else {
+                setNodeChat({ nodeId, botId })
+                setView('node-chat')
+              }
+            }}
+          />
         : view === 'node-chat'
         ? (chatNode !== undefined && chatNodeBot !== undefined
           ? <NodeChat key={`${chatNode.id}:${chatNodeBot.id}`} node={chatNode} bot={chatNodeBot} runtime={teams[chatNode.id]?.runtimes.find(item => item.id === chatNodeBot.runtime)} />
