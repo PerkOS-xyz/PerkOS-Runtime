@@ -76,7 +76,7 @@ it('counts an approval by hand only where a reviewer reviews', () => {
 })
 
 it('counts routine merges as nothing', () => {
-  expect(score([step('task.merged_main'), step('merge.retried')])).toBeUndefined()
+  expect(score([step('task.merged_main'), step('merge.retried', { reason: 'merge limits changed' })])).toBeUndefined()
 })
 
 it('gives a share of 0 with nothing to count, not an error', () => {

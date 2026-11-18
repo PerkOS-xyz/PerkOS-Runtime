@@ -1209,9 +1209,11 @@ export class Work extends Service {
       if (this.ctx.nodes.updater?.applying) return
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
+      const blockedLines = /^Needs a manual merge on GitHub: (\d+) changed lines/.exec(old?.reason ?? '')?.[1]
       const permanentBlock = old?.state === 'blocked' && (
-        old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
-        || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Needs a manual merge on GitHub: \d+ changed lines|Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
+        (blockedLines !== undefined && Number(blockedLines) > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
+        || old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+        || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
         || / does this task, so only it records the work\.$/.test(old.reason)
       )
       if (sameHead && old.state !== 'retry' && (old.state !== 'blocked' || permanentBlock) && task.approvedHead === pr.head.sha) return
