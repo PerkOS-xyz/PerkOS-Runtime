@@ -5,7 +5,7 @@ import { supportsReview } from '../src/shared/review'
 it('keeps one list of what can review, for the work service and for the check before the board runs on its own', () => {
   // The same function: the check in the window and the work service never disagree about which runtimes can review.
   expect(inTheWorkService).toBe(supportsReview)
-  expect(['builtin', 'free', 'ollama', 'claude-code', 'codex', 'grok'].every(supportsReview)).toBe(true)
+  expect(['builtin', 'free', 'ollama', 'claude-code', 'grok'].every(supportsReview)).toBe(true)
   // Unknown runtimes cannot guarantee read-only review.
-  expect(['hermes', 'openclaw', '', 'Claude-Code'].some(supportsReview)).toBe(false)
+  expect(['codex', 'hermes', 'openclaw', '', 'Claude-Code'].some(supportsReview)).toBe(false)
 })

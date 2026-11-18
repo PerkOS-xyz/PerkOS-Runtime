@@ -47,7 +47,7 @@ export function diffSize(diff: string): string {
 /**
  * Review runtimes supply either a tools-disabled turn or a read-only folder sandbox.
  */
-export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'codex', 'grok'].includes(runtime)
+export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)
 
 /**
  * What the form of an agent says when its role is reviewer and what it runs on cannot review: the choice is the

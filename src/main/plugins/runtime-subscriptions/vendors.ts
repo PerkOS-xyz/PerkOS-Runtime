@@ -812,12 +812,8 @@ export function readLogin(output: string, hosts: readonly string[]): LoginPrompt
 }
 
 /** Folder reviews use the vendor's read-only tools. */
-export function reviewArgs(vendor: Vendor, input: ChatInput): { args: string[]; stdin?: string } {
-  if (vendor.id === 'codex') {
-    const request = vendor.chat(input)
-    request.args.push('-c', 'approval_policy="never"')
-    return request
-  }
+export function reviewArgs(vendor: Vendor, input: ChatInput, folderReview = false): { args: string[]; stdin?: string } {
+  if (vendor.id === 'claude-code' && !folderReview) return vendor.chat(input)
   if (vendor.id === 'claude-code') {
     const request = vendor.chat(input)
     request.args[request.args.indexOf('--tools') + 1] = 'Read,Glob,Grep'

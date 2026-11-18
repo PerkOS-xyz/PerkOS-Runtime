@@ -45,12 +45,12 @@ describe('what the wizard starts with', () => {
     // sits in no seat until the person picks it, so every seat it could take offers it.
     expect(names('builder')).toEqual(['ada', 'free'])
     expect(names('second-builder')).toEqual(['free'])
-    // The reviewer's seat offers both read-only coding runtimes.
-    expect(names('reviewer')).toEqual(['rev', 'rev-codex'])
+    // The reviewer's seat offers runtimes that support review.
+    expect(names('reviewer')).toEqual(['rev'])
     // A reviewer builds nothing: it is offered no other seat, and nobody else is offered the reviewer's.
     const open = { ...state, seats: { builder: { kind: 'empty' }, reviewer: { kind: 'empty' }, 'second-builder': { kind: 'empty' } } }
     expect(seatCandidates(desk.seats[0], team, 'o1', open).map(each => each.id)).toEqual(['ada', 'free'])
-    expect(seatCandidates(desk.seats[1], team, 'o1', open).map(each => each.id)).toEqual(['rev', 'rev-codex'])
+    expect(seatCandidates(desk.seats[1], team, 'o1', open).map(each => each.id)).toEqual(['rev'])
   })
 
   it('proposes the name from the repository until the person types their own', () => {
@@ -195,7 +195,7 @@ describe('the wizard in the window', () => {
     expect([...container.querySelectorAll('.desk-seat header b')].map(each => each.textContent)).toEqual(['Builder', 'Reviewer', 'Second builder'])
     expect([...container.querySelector('#seat-model-builder').options].map(option => option.textContent)).toEqual(['Default (m1)', 'Codex Model One', 'm2'])
     await type('select[aria-label="Who sits as Reviewer"]', 'new')
-    expect([...container.querySelectorAll('#seat-runtime-reviewer option')].map(each => each.value)).toEqual(['codex', 'claude-code', 'ollama'])
+    expect([...container.querySelectorAll('#seat-runtime-reviewer option')].map(each => each.value)).toEqual(['claude-code', 'ollama'])
     // Every new agent's instructions are shown, the reviewer's too: nothing a desk tells an agent goes unseen.
     expect(container.querySelector('#seat-instructions-reviewer').value).toBe('')
     await click('Next')
@@ -228,7 +228,7 @@ describe('the wizard in the window', () => {
       orgId: 'o1',
       answers: {
         values: { folder: '/Users/me/cafe', name: 'cafe-site', goal: 'Guests can book a table.' },
-        seats: { builder: { create: { name: 'Builder', runtime: 'codex' } }, reviewer: { create: { name: 'Reviewer', runtime: 'codex' } } },
+        seats: { builder: { create: { name: 'Builder', runtime: 'codex' } }, reviewer: { create: { name: 'Reviewer', runtime: 'claude-code' } } },
         power: { 'project.review': 'reviewer' },
       },
     })
@@ -272,7 +272,7 @@ describe('the wizard in the window', () => {
     await read()
     await click('Create project')
     await act(async () => {})
-    expect(create.mock.calls[0][0].answers.seats.reviewer).toEqual({ create: { name: 'Reviewer', runtime: 'codex', instructions: 'Be brief.' } })
+    expect(create.mock.calls[0][0].answers.seats.reviewer).toEqual({ create: { name: 'Reviewer', runtime: 'claude-code', instructions: 'Be brief.' } })
   })
 
   it('gives the merge back to the person when the seat chosen for it is emptied', async () => {

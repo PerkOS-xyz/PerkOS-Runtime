@@ -69,8 +69,8 @@ it('notices a reviewer that cannot review where it runs', () => {
   // A computer that is off with a reviewer that cannot review either is no remedy.
   expect(check([{ ...laptop, agents: [unsupported] }, { ...studio, agents: [builder, { ...able, runtime: 'hermes' }], offline: true }], [task('TASK-1', { ownerNode: 'laptop' })]).map(problem => problem.text)).toEqual(['Reviewer is the only reviewer this computer can see, and what it runs on cannot review.'])
   // Every runtime the work service gives a review to, and one this window knows nothing of.
-  for (const runtime of ['builtin', 'free', 'ollama', 'claude-code', 'codex', 'grok', undefined]) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toEqual([])
-  for (const runtime of ['hermes', '']) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toHaveLength(1)
+  for (const runtime of ['builtin', 'free', 'ollama', 'claude-code', 'grok', undefined]) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toEqual([])
+  for (const runtime of ['codex', 'hermes', '']) expect(check([{ ...laptop, agents: [{ ...unsupported, runtime }] }, studio])).toHaveLength(1)
   // The reviewer that can review built the task: the one that cannot does not cover for it.
   const own = check([{ ...laptop, agents: [unsupported, able] }, studio], [task('TASK-1', { ownerNode: 'laptop', agentId: 'rev2' })])
   expect(own.map(problem => problem.text)).toEqual(['The only reviewer is also the builder of a task.'])

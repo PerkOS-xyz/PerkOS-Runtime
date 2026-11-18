@@ -71,4 +71,4 @@ it('warns for an agent that is already a reviewer on it, and never for a new age
   expect(warning()).toBeUndefined()
 })
 
-it('permits Codex read-only reviewers', () => { expect(reviewerModelWarning('reviewer', 'codex', 'Codex')).toBeUndefined() })
+it('warns that Codex cannot review', () => { expect(reviewerModelWarning('reviewer', 'codex', 'Codex')).toBeDefined() })
