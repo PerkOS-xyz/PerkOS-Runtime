@@ -36,6 +36,7 @@ import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
+import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
 /** What a transport can do on the computer it runs on. */
@@ -978,6 +979,33 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const status = ctx.get('router')?.status()
       if (status === undefined) throw new Error('The router is off on this computer.')
       return status
+    },
+    'router.handover': (taskId, target, why) => {
+      if (typeof taskId !== 'string') return { moved: false, reason: 'invalid handover' }
+      const task = ctx.projects.task(taskId)
+      const to = target as Record<string, unknown> | null | undefined
+      const explanation = why as Record<string, unknown> | null | undefined
+      const refuse = (reason: string) => {
+        journalHandover(ctx, taskId, task, typeof to?.ownerNode === 'string' ? to.ownerNode : undefined,
+          typeof explanation?.rule === 'string' ? explanation.rule : undefined, reason, false)
+        return { moved: false, reason }
+      }
+      if (host.local || host.peer === undefined || behind?.for.kind !== 'sparky'
+        || (task !== undefined && ctx.projects.router(task.projectId)?.nodeId !== host.peer)) {
+        const refusal = refuse('only the project router may ask by itself')
+        if (paired && coordinate) throw new Error(refusal.reason)
+        return refusal
+      }
+      if (task === undefined) return refuse('task missing')
+      if (typeof to?.ownerNode !== 'string' || to.ownerNode === '' || typeof to.ownerName !== 'string'
+        || (to.agentId !== undefined && typeof to.agentId !== 'string')
+        || (to.agentName !== undefined && typeof to.agentName !== 'string')
+        || typeof explanation?.rule !== 'string' || typeof explanation.text !== 'string') return refuse('invalid handover')
+      const router = ctx.get('router')
+      if (router === undefined) return refuse('router is off')
+      return router.handover(taskId, {
+        ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName: to.agentName,
+      }, { rule: explanation.rule, text: explanation.text })
     },
     'nodes.link': (address, code) => {
       linksHere()

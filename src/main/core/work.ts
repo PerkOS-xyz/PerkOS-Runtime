@@ -1825,7 +1825,7 @@ export class Work extends Service {
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
       task = current
-      if (task.agentId === undefined && task.ownerNode !== undefined) await this.pickAgent(taskId)
+      if (task.ownerNode !== undefined && this.assignedAgent(task) === undefined) await this.pickAgent(taskId)
     } catch (error) {
       this.logStartRefused(taskId, error, by)
       throw error
@@ -1835,6 +1835,13 @@ export class Work extends Service {
     this.start(taskId, by)
     // The person started it again: reviewer rounds counted on an earlier attempt do not stop the next review.
     if (((task.reviewRounds ?? 0) > 0 || (task.catchUps ?? 0) > 0 || task.catchUp !== undefined || task.reviewRoundLimit !== undefined || (task.uncountedReviews?.length ?? 0) > 0 || task.reviews?.length) && this.ctx.projects.owns(task)) this.ctx.projects.record(taskId, { reviewRounds: null, catchUps: null, catchUp: null, uncountedReviews: null })
+  }
+
+  assignedAgent(task: Task): string | undefined {
+    const { agentId } = task
+    if (agentId !== undefined && task.pin?.agentId === undefined && this.ctx.projects.owns(task)
+      && this.ctx.bots.get(agentId) === undefined) return undefined
+    return agentId
   }
 
   /**
@@ -1847,14 +1854,14 @@ export class Work extends Service {
   async pickAgent(taskId: string, freeOnly = false): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
-    if (task.agentId !== undefined) return task
+    if (this.assignedAgent(task) !== undefined) return task
     if (task.ownerNode === undefined || !this.ctx.projects.owns(task)) throw new Error('Choose the computer or the agent that does it first.')
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const router = this.ctx.get('router')
     if (router !== undefined) {
       const picked = router.pick(task)
-      if (freeOnly && picked?.builder.free !== true) return task
+      if (freeOnly && picked?.builder.free !== true) return { ...task, agentId: undefined, agentName: undefined }
       if (picked === undefined) throw new Error(NO_BUILDER)
       const { builder, rule } = picked
       const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name })

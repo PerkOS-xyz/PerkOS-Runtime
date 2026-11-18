@@ -3,6 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Task } from '../../../shared/contract'
 import { reviewHold } from '../../../shared/review-limit'
 import { pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { waitingFor } from '../../../shared/tasks'
 import { buildersFor } from '../../core/work'
 import type { RouterLook } from './look'
 
@@ -10,6 +11,27 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     router: RouterHand
   }
+}
+
+interface HandoverTarget {
+  ownerNode: string
+  ownerName: string
+  agentId?: string
+  agentName?: string
+}
+
+interface HandoverWhy {
+  rule: string
+  text: string
+}
+
+type HandoverResult = { moved: true } | { moved: false; reason: string }
+
+export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
+  ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
+    taskId, taskCode: task?.code, projectId: task?.projectId,
+    data: { task: taskId, from: task?.ownerNode ?? ctx.nodes.self().id, to, rule, reason },
+  })
 }
 
 function hasFolder(folder: string | undefined): boolean {
@@ -50,6 +72,47 @@ export class RouterHand extends Service {
     if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id) return undefined
     const { candidates } = buildersFor(this.ctx.bots.list(), project.orgId)
     return pickBuilder(candidates.map(bot => this.builder(bot)))
+  }
+
+  handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult {
+    const { brakes, bots, nodes, projects, work } = this.ctx
+    const self = nodes.self()
+    const task = projects.task(taskId)
+    const project = task === undefined ? undefined : projects.project(task.projectId)
+    const refuse = (reason: string): HandoverResult => {
+      journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, reason, false)
+      return { moved: false, reason }
+    }
+    if (brakes.stopped) return refuse('emergency stop')
+    if (task === undefined) return refuse('task missing')
+    if (task.ownerNode !== self.id) return refuse('not the owner')
+    if (project?.autoRun !== true) return refuse('board does not run on its own')
+    if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
+    if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+    if ((waitingFor(projects.board(project.id)).get(taskId)?.length ?? 0) > 0) return refuse('waiting for a parent')
+    if (task.pin !== undefined) return refuse('pinned')
+    if (!work.canRebalance(task)) return refuse('started before')
+    const at = Date.now()
+    const route = task.route
+    if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
+    if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    if (to.ownerNode === self.id) return refuse('same computer')
+
+    const runtime = route === undefined
+      ? (task.agentId === undefined ? undefined : bots.get(task.agentId)?.runtime)
+      : route.runtime
+    const agentName = to.agentId === undefined ? undefined : to.agentName
+    const move = {
+      at, from: self.id, fromName: self.name, to: to.ownerNode, toName: to.ownerName,
+      ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
+    }
+    projects.reassign(taskId, {
+      ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
+      rebalanceNotice: `Moved from ${self.name} to ${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}: ${why.text}`,
+      route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
+    })
+    journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
+    return { moved: true }
   }
 
   overview() {
