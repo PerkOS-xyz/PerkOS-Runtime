@@ -1,5 +1,5 @@
 import { checkLine, type CheckTurn } from './check-line'
-import { DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
+import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
@@ -41,6 +41,18 @@ export async function reviewedTree(folder: string): Promise<string> {
     await run(['add', '-A'])
     return await run(['write-tree'])
   } finally { isolated.dispose(); await rm(temporary, { recursive: true, force: true }) }
+}
+
+/** Git numstat counts additions and deletions, with dashes for binary files. */
+export function countNumstat(stats: string): { lines: number; binary: boolean } {
+  let lines = 0
+  let binary = false
+  for (const line of stats.split('\n').filter(Boolean)) {
+    const [added, removed] = line.split('\t')
+    if (added === '-' || removed === '-') binary = true
+    else lines += Number(added) + Number(removed)
+  }
+  return { lines, binary }
 }
 
 export const CHECKS_WITHOUT_CHANGE = 'Checks fail without this change:'
@@ -187,19 +199,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const reviewerBudget = typeof requested === 'number' && Number.isInteger(requested) && requested > 0 && requested <= MAX_MERGE_MAX_DIFF
       ? requested : REVIEW_DIFF_LIMIT
     const mergeMaxDiff = project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF
-    const diffLength = reviewDiff.stdout.length
+    const diffLength = diffCharacters(reviewDiff.stdout)
     if (!acceptedHead && diffLength > reviewerBudget) wait('diff too large for the reviewer')
     if (!acceptedHead && diffLength > mergeMaxDiff) wait(`the diff has ${diffLength} characters, over the ${mergeMaxDiff}-character limit for automatic merge`)
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
     for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
     const stats = await command(['diff', '--numstat', ancestor, head])
-    let lines = 0
-    for (const line of stats.split('\n').filter(Boolean)) {
-      const [added, removed] = line.split('\t')
-      if (added === '-' || removed === '-') manual('the size of a binary change cannot be counted')
-      lines += Number(added) + Number(removed)
-    }
-    if (lines > (project.mergeMaxLines ?? 600)) manual(`${lines} changed lines, over the ${project.mergeMaxLines ?? 600}-line limit`)
+    const { lines, binary } = countNumstat(stats)
+    if (binary) manual('the size of a binary change cannot be counted')
+    if (lines > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES)) manual(`${lines} changed lines, over the ${project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES}-line limit`)
     const diff = await command(['diff', '--unified=0', ancestor, head])
     if (looksSecret(diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++')).map(l => l.slice(1)).join('\n'))) wait('secret scan: added lines contain a possible secret')
     const checksToRun = await readChecks(folder, undefined, async name => {

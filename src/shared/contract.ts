@@ -301,6 +301,8 @@ export interface Task {
   parents?: string[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
+  /** Automatic size recovery already attempted for this change. */
+  sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string }
   /** What must be true for the work to count as done. */

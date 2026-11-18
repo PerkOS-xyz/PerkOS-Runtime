@@ -59,6 +59,16 @@ export const PER_DAY = 20
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
 
+export const BUILD_SIZE_NOTICE = 'Waiting for you: change size before review'
+
+/** Score the result of size recovery once the task fits or needs a person. */
+export function recordSizeRepair(ctx: Context, task: Task, repaired: boolean, detail?: string): void {
+  ctx.get('log')?.write('info', repaired ? 'repair.size_fitted' : 'repair.asked', {
+    projectId: task.projectId, taskId: task.id, taskCode: task.code, msg: detail,
+    data: { reason: 'change size before review' },
+  })
+}
+
 type RepairKind = Exclude<ReviewExitKind, 'person' | 'none'>
 
 const CARD: Record<RepairKind, string> = {
@@ -138,7 +148,7 @@ export class Repair extends Service {
   private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
     if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
-    if (notice === undefined || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
+    if (notice === undefined || notice.startsWith(BUILD_SIZE_NOTICE) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
     const since = Date.parse(noticeAt.get(task.id) ?? '')
     if (!Number.isFinite(since)) return
     const rounds = task.reviewRounds ?? 0
