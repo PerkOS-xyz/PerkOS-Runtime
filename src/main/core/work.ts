@@ -5,6 +5,7 @@ import { buildContext, journalTrim, modelWindow, type ContextPart, type ContextT
 import { checkLine } from './check-line'
 import { ownerMergeLine } from '../../shared/merges'
 import { waitingFor } from '../../shared/tasks'
+import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 /**
  * The `work` service: agents doing the tasks on a project's board, and Sparky
  * planning them. A started task goes to In progress, its agent works on it
@@ -50,7 +51,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A task was queued, started, progressed or finished. */
-    'work/changed'(work: WorkState[]): void
+    'work/changed'(work: WorkState[], assignmentsChanged: boolean): void
     'work/activity'(taskId: string, text: string | undefined, ageMs: number): void
   }
 }
@@ -248,6 +249,7 @@ export const REVIEWER_WAIT_MAX_MS = 5 * 60_000
 export class Work extends Service {
   static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes']
 
+  private publishedAssignments: RunAssignment[] = []
   private readonly runs = new Map<string, Run>()
   private readonly deferred = new Set<string>()
   private readonly journal: string
@@ -314,6 +316,7 @@ export class Work extends Service {
     })
     ctx.on('nodes/changed', reviewersChanged)
     ctx.on('nodes/version', () => {
+      this.deferQueued()
       this.resumeDeferred()
       this.next()
     })
@@ -455,6 +458,10 @@ export class Work extends Service {
     }
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
+        if (this.ctx.projects.owns(task) && task.status === 'Review' && task.dispatchState === undefined && task.reviewNotice === 'Person decided.') {
+          this.ctx.projects.record(task.id, { reviewNotice: null, reviewRetry: null })
+          this.ctx.get('log')?.write('info', 'review.person_decided_cleared', { taskId: task.id, taskCode: task.code, projectId: project.id })
+        }
         if (this.ctx.projects.owns(task) && task.status === 'Review' && task.reviewAttempt !== undefined && !(task.reviews ?? []).some(record => record.id === task.reviewAttempt) && !this.reviewing.has(task.id)) {
           this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: 'Review was interrupted. The person needs to review this task.' })
         }
@@ -631,6 +638,19 @@ export class Work extends Service {
     this.ctx.get('log')?.write('warn', 'task.start_refused', { taskId, taskCode: task?.code, projectId: task?.projectId, by, msg: error instanceof Error ? error.message : String(error) })
   }
 
+  private deferQueued(): void {
+    if (!this.ctx.nodes.updater?.updating) return
+    for (const [id, run] of this.runs) {
+      if (run.state.state !== 'queued' || run.review) continue
+      const task = this.ctx.projects.task(id)
+      if (!task || !this.ctx.projects.owns(task)) continue
+      this.runs.delete(id)
+      this.deferred.add(id)
+      this.ctx.projects.record(id, { dispatchState: 'after_update' })
+    }
+    this.push(true)
+  }
+
   private resumeDeferred(): void {
     if (this.deferred.size === 0 || this.ctx.nodes.updater?.updating || this.braked()) return
     for (const taskId of this.deferred) {
@@ -768,7 +788,10 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
-    if (!reviewer) this.ctx.projects.decide(taskId, {})
+    if (!reviewer) {
+      // Approval already belongs to the person while shipping is still asynchronous.
+      this.ctx.projects.decide(taskId, { approval: true })
+    }
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
@@ -1438,9 +1461,9 @@ export class Work extends Service {
     try {
       if ((task.reviewRounds ?? 0) >= 3) throw new Error('Stopped after 3 reviewer rounds. The person needs to review this task.')
       const self = this.ctx.nodes.self()
-      const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name
+      const business = (project.sharedBusiness ?? this.ctx.orgs.list().find(org => org.id === project.orgId)?.name)?.trim().toLowerCase()
       const author = task.agentId === undefined ? undefined : this.ctx.bots.get(task.agentId)
-      const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || bot.orgId === project.orgId) }
+      const local = { nodeId: self.id, name: self.name, agents: this.ctx.bots.list().filter(bot => bot.orgId === undefined || this.ctx.orgs.list().find(org => org.id === bot.orgId)?.name.trim().toLowerCase() === business) }
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
       const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))]
       const activeReviews = this.ctx.projects.reviewSummaries(project.id).filter(r => r.state === 'queued' || r.state === 'reviewing')
@@ -1448,7 +1471,7 @@ export class Work extends Service {
       for (const r of activeReviews) { const k = `${r.nodeId}:${r.agentId}`; activeCount.set(k, (activeCount.get(k) ?? 0) + 1) }
       const waitingFor = (c: { node: { nodeId: string }; agent: { id: string } }): number => activeCount.get(`${c.node.nodeId}:${c.agent.id}`) ?? 0
       const localReviewNotice = task.repair?.localReviewNotice
-      const candidates = (localReviewNotice !== undefined ? [local] : nodes).flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business === business)).map(agent => ({ node, agent })))
+      const candidates = (localReviewNotice !== undefined ? [local] : nodes).flatMap(node => node.agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer' && !(node.nodeId === task.ownerNode && agent.id === task.agentId) && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
         .sort((a, b) => {
           const ownA = a.node.nodeId === self.id ? 1 : 0
           const ownB = b.node.nodeId === self.id ? 1 : 0
@@ -1465,7 +1488,7 @@ export class Work extends Service {
       if (task.reviewNotice?.includes('timed out') || task.reviewNotice?.includes('before the deadline') || task.reviewNotice?.startsWith('Waiting for you: diff too large') || task.reviewNotice === OLD_LOOK_VERDICT) candidates.sort((a, b) => Number(`${a.node.nodeId}:${a.agent.id}` === previous?.reviewer) - Number(`${b.node.nodeId}:${b.agent.id}` === previous?.reviewer))
       // A computer whose update waits goes after every other reviewer, so it is soon free to restart; the rules
       // above still order the reviewers within each group.
-      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined).map(node => node.id))
+      const updateWaits = new Set(this.ctx.nodes.list().filter(node => node.updatingTo !== undefined && !node.updatePending).map(node => node.id))
       if (this.ctx.nodes.updater?.updating === true) updateWaits.add(self.id)
       candidates.sort((a, b) => Number(updateWaits.has(a.node.nodeId)) - Number(updateWaits.has(b.node.nodeId)))
       if (uncounted) candidates.sort((a, b) => Number(a.node.nodeId === uncounted.nodeId && a.agent.id === uncounted.agentId) - Number(b.node.nodeId === uncounted.nodeId && b.agent.id === uncounted.agentId))
@@ -1865,11 +1888,11 @@ export class Work extends Service {
     clearTimeout(this.builderTimer)
     let updating: boolean | undefined
     try {
-      updating = await this.ctx.nodes.updater?.beforeWork(true)
+      updating = await this.ctx.nodes.updater?.beforeWork()
     } finally {
       this.dispatching = false
     }
-    if (updating || this.gone() || this.braked()) return
+    if (this.ctx.nodes.updater?.applying || this.gone() || this.braked()) return
 
     const busy = new Set<string>()
     let working = 0
@@ -1888,6 +1911,7 @@ export class Work extends Service {
         if (!reviews.has(agentId)) reviews.set(agentId, run)
         continue
       }
+      if (updating) continue
       const task = this.ctx.projects.task(id)
       if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || this.ctx.bots.get(agentId) === undefined) {
         this.runs.delete(id)
@@ -2301,7 +2325,11 @@ export class Work extends Service {
     if (this.gone()) return
     if (!now && Date.now() - this.lastPush < PROGRESS_MS) return
     this.lastPush = Date.now()
-    this.ctx.emit('work/changed', this.states())
+    const work = this.states()
+    const assignments = runAssignments(work)
+    const assignmentsChanged = !sameAssignments(this.publishedAssignments, assignments)
+    this.publishedAssignments = assignments
+    this.ctx.emit('work/changed', work, assignmentsChanged)
   }
 }
 

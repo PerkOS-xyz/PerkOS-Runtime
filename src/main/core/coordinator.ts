@@ -80,6 +80,7 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (typeof label !== 'string') return undefined
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
+  if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
   const parentId = field(value, 'parentId')
   if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
   return undefined
@@ -88,7 +89,7 @@ function readAction(value: unknown): CoordinationAction | undefined {
 /** What Sparky decided about a task the reviewer keeps sending back. */
 export type Rethink =
   | { action: 'rewrite'; prompt: string; acceptance: string; note: string }
-  | { action: 'split'; tasks: Array<{ name: string; prompt: string; acceptance: string }>; note: string }
+  | { action: 'split'; tasks: Array<{ name: string; prompt: string; acceptance: string; needs?: number[] }>; note: string }
   | { action: 'reassign'; agent: string; computer: string; note: string }
   | { action: 'ask'; question: string }
   | { action: 'continue' }
@@ -117,9 +118,16 @@ export function readRethink(reply: string): Rethink | undefined {
   if (action === 'split') {
     const parts = field(value, 'tasks')
     if (!Array.isArray(parts) || parts.length < 2 || parts.length > 3) return undefined
-    const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance') }))
+    const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance'), needs: field(part, 'needs') }))
     if (!tasks.every(part => typeof part.name === 'string' && part.name.trim() !== '' && typeof part.prompt === 'string' && typeof part.acceptance === 'string')) return undefined
-    return { action, tasks: tasks.map(part => ({ name: (part.name as string).trim(), prompt: (part.prompt as string).trim(), acceptance: (part.acceptance as string).trim() })), note }
+    return { action, tasks: tasks.map((part, index) => ({
+      name: (part.name as string).trim(),
+      prompt: (part.prompt as string).trim(),
+      acceptance: (part.acceptance as string).trim(),
+      ...(Array.isArray(part.needs) ? {
+        needs: part.needs.filter((position): position is number => typeof position === 'number' && Number.isInteger(position) && position >= 1 && position <= index),
+      } : {}),
+    })), note }
   }
   return undefined
 }
@@ -299,7 +307,14 @@ export class Coordinator extends Service {
   act(projectId: string, messageId: string, by?: Initiator): void {
     const message = this.messages(projectId).find(each => each.id === messageId)
     if (message === undefined) throw new Error('That message is gone.')
+    if (message.action?.kind === 'keep-latest' && (by?.kind !== 'person' || by.device !== undefined)) throw new Error('Only the person at this computer’s own window can keep it updated.')
     if (message.ok === true) return
+    if (message.action?.kind === 'keep-latest') {
+      const local = message.action.nodeId === this.ctx.nodes.self().id
+      if (local) this.ctx.nodes.keepLatest(true)
+      this.ctx.oplog.write(projectScope(projectId), MESSAGE, messageId, { ok: true, answer: 'Keep it updated requested.', ...(local ? {} : { carry: true }) })
+      return
+    }
     if (message.action?.kind === 'accept-rule') {
       const knowledge = this.ctx.get('knowledge')
       if (!knowledge) throw new Error('Knowledge is unavailable.')
@@ -383,7 +398,7 @@ export class Coordinator extends Service {
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
-      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
+      ...(part ? [] : ['- "split": the reviewer says the change is too big or only partly done. Give 2 or 3 smaller tasks that together do the whole task, in order. The first one is what the builder goes on with in the same folder, keeping the work already done; the others start after it and can run side by side by default. If a part also needs another earlier part, give it an optional "needs" array of 1-based positions, for example [2] on the third part. Each one must change code and stand on its own for review. Never make a task that only verifies, tests, documents or gathers proof: the app runs the checks on every task.']),
       APP_OWNS_GIT,
       'If the task requires any of those Git steps, choose "rewrite" and remove that requirement. Preserve the requested change and its checks.',
       'A failing test caused by the change itself or missing proof is never a reason to split; choose "continue" if that is the only issue.',
@@ -393,7 +408,7 @@ export class Coordinator extends Service {
       '- "continue": the notes are clear and the builder can fix it in one more round.',
       'Reply with JSON only, in one of these forms:',
       '{"action":"rewrite","prompt":"full new what to do","acceptance":"full new done when","note":"one sentence for the person: what changed and why"}',
-      ...(part ? [] : ['{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"..."}],"note":"one sentence for the person"}']),
+      ...(part ? [] : ['{"action":"split","tasks":[{"name":"...","prompt":"...","acceptance":"...","needs":[]}],"note":"one sentence for the person"}']),
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
@@ -418,29 +433,36 @@ export class Coordinator extends Service {
       // A part is not split again: its builder gets the note as usual.
       if (part) return false
       const removals: string[] = []
-      const [first, ...rest] = decision.tasks.map(each => stripGitInstructions(each, removals))
+      const [first, ...rest] = decision.tasks.map(each => ({ ...each, ...stripGitInstructions(each, removals) }))
       if (first === undefined || rest.length === 0) return false
       const splitNote = [decision.note, ...removals].join(' ')
       if ([first, ...rest].some(each => each.prompt === '')) {
         told([`Sparky kept ${task.name} together because a proposed part had an empty prompt.`, ...removals].join(' '))
         return false
       }
-      // What waited for the whole task waits for its last part too.
       const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
-      let previous = task.id
+      const partIds = [task.id]
       const codes: string[] = []
       for (const each of rest) {
-        const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents: [previous] })
+        const parents = [...new Set([task.id, ...(each.needs ?? []).map(position => partIds[position - 1]!)])]
+        const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, priority: task.priority, ...(task.agentId === undefined ? {} : { agentId: task.agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents })
         this.ctx.oplog.write(scope, RETHINK, made.id, { part: true })
-        previous = made.id
+        partIds.push(made.id)
         codes.push(made.code ?? made.name)
       }
-      for (const waiter of waiters) this.ctx.projects.updateTask(waiter.id, { parents: [...(waiter.parents ?? []), previous] })
+      for (const waiter of waiters) this.ctx.projects.updateTask(waiter.id, { parents: [...(waiter.parents ?? []), ...partIds.slice(1)] })
+      const [secondCode, thirdCode] = codes
+      // Splits have at most three parts, so only the third can have an extra parent.
+      const schedule = thirdCode === undefined
+        ? `${secondCode} can start after the first part.`
+        : rest[1]?.needs?.includes(2) === true
+          ? `${secondCode} can start after the first part. ${thirdCode} also waits for ${secondCode}.`
+          : `${secondCode} and ${thirdCode} can run side by side after the first part.`
       // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
       this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
       // A smaller task is a new start for the reviewer.
       this.ctx.projects.record(task.id, { reviewRounds: null, uncountedReviews: null, splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt } })
-      told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${splitNote}`)
+      told(`Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`)
       this.ctx.get('log')?.write('info', 'repair.split', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: splitNote, data: { into: codes, keeps: first.name } })
       back(`${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.`)
       return true
@@ -570,7 +592,7 @@ export class Coordinator extends Service {
    * health of a computer, as one question in the project.
    * @returns the message id.
    */
-  notify(projectId: string, text: string): string {
-    return this.send(projectId, { kind: 'question', to: 'person', text })
+  notify(projectId: string, text: string, action?: CoordinationAction): string {
+    return this.send(projectId, { kind: 'question', to: 'person', text, ...(action === undefined ? {} : { action }) })
   }
 }

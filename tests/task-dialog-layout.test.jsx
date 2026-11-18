@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
+
+const css = readFileSync('src/renderer/src/styles.css', 'utf8')
 
 let root, node
 beforeEach(() => {
@@ -185,7 +188,6 @@ it('header and footer are outside the scrolling body regardless of viewport', as
 
 it('a long reviewer notice is two lines high with its full text in the title, and the dialog has nothing before its Actions', async () => {
   const { WorkNotice } = await import('../src/renderer/src/work/WorkNotice')
-  const { readFileSync } = await import('node:fs')
   const long = 'The reviewer asks you to look: ' + Array.from({ length: 10 }, (_, i) => `line ${i} of the note`).join('\n')
   await mount({ id: 't1', code: 'TASK-86', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: long })
   expect(node.querySelector('.task-dialog-body').firstElementChild.className).toBe('task-dialog-actions')
@@ -201,7 +203,6 @@ it('a long reviewer notice is two lines high with its full text in the title, an
   expect(holder.querySelector('.option-tag').textContent).toBe('own tests')
   act(() => other.unmount())
   holder.remove()
-  const css = readFileSync('src/renderer/src/styles.css', 'utf8')
   expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
   expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
 })
@@ -230,4 +231,27 @@ it.each(['In progress', 'Review'])('shows the agent note controls and queued his
   const send = [...node.querySelectorAll('button')].find(button => button.textContent === 'Send note')
   await act(async () => send.click())
   expect(window.perkos.tasks.note).toHaveBeenCalledWith('t1', 'Use blue', false)
+})
+
+it('scrolls the wide Actions column independently and reserves 120px for the side column', () => {
+  const wide = css.split('@media (max-width: 900px) {')[0]
+  expect(wide).toMatch(/\.task-dialog-actions \{[^}]*overflow-y: auto/)
+  expect(wide).toMatch(/\.task-dialog-body \{[^}]*grid-template-rows: [^;]*minmax\(120px, 1fr\)/)
+})
+
+it('pins the wrapping Actions first in the narrow body and keeps its buttons in tab order', async () => {
+  await mount({ id: 't1', name: 'Fix', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: 'Reviewer stopped.' })
+  const narrow = css.split('@media (max-width: 900px) {')[1].split('@media')[0]
+  expect(narrow).toMatch(/\.task-dialog-actions \{[^}]*position: sticky; top: 0;[^}]*flex-flow: row wrap/)
+  const actions = node.querySelector('.task-dialog-body').firstElementChild
+  expect(actions.className).toBe('task-dialog-actions')
+  expect(actions.querySelector('#' + actions.getAttribute('aria-labelledby')).textContent).toBe('Actions')
+  const buttons = [...actions.querySelectorAll('button')]
+  expect(buttons.map(button => button.textContent)).toEqual(['Approve', 'Review again', 'Send back'])
+  for (const button of buttons) {
+    expect(button.tabIndex).toBe(0)
+    expect(button.disabled).toBe(false)
+    button.focus()
+    expect(document.activeElement).toBe(button)
+  }
 })

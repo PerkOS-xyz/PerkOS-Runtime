@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type IPty, spawn } from 'node-pty'
+import { projectEnvironment } from './project-env'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -28,10 +29,13 @@ function shell(): { file: string; args: string[] } {
   return { file: process.env['SHELL'] ?? '/bin/zsh', args: ['-l'] }
 }
 
-/** The app's environment without what belongs to Electron or the app itself. */
-function environment(): Record<string, string> {
+/**
+ * The app's environment without what belongs to Electron or the app itself, its build mode included: what the
+ * person runs in a terminal installs and tests a project as their own terminal app would.
+ */
+export function environment(): Record<string, string> {
   const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(projectEnvironment())) {
     if (value === undefined || key.startsWith('ELECTRON_') || key.startsWith('VITE_') || key === 'NODE_OPTIONS') continue
     env[key] = value
   }

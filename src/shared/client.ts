@@ -15,6 +15,11 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    reports: {
+      digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
+      dailyHour: () => call('reports.dailyHour'),
+      setDailyHour: hour => call('reports.setDailyHour', hour),
+    },
     notices: {
       test: () => {
         console.info('[notice] Sending test notice')
@@ -85,6 +90,18 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         stop: (id, botId) => call('projects.chat.stop', id, botId),
         clear: (id, botId) => call('projects.chat.clear', id, botId),
       },
+      sparky: {
+        history: id => call('projects.sparky.history', id),
+        send: (id, text) => call('projects.sparky.send', id, text),
+        status: id => call('projects.sparky.status', id),
+        did: (id, action, taskIds, failed, note) => call('projects.sparky.did', id, action, taskIds, failed, note),
+        read: id => call('projects.sparky.read', id),
+        unread: () => call('projects.sparky.unread'),
+        stop: id => call('projects.sparky.stop', id),
+        clear: id => call('projects.sparky.clear', id),
+      },
+      folder: (id, path) => call('projects.folder', id, path),
+      file: (id, path) => call('projects.file', id, path),
     },
     plans: {
       get: projectId => call('plans.get', projectId),
@@ -175,6 +192,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     health: {
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),
+      setWatchdog: enabled => call('health.setWatchdog', enabled),
     },
     remote: {
       status: () => call('remote.status'),
@@ -204,6 +222,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     nodes: {
       self: () => call('nodes.self'),
       rename: name => call('nodes.rename', name),
+      updateNow: () => call('nodes.updateNow'),
       keepLatest: enabled => call('nodes.keepLatest', enabled),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),

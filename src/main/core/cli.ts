@@ -4,6 +4,7 @@
  * binary; it never reads or copies the vendor's login.
  */
 import { agentEnvironment } from './agent-env'
+import { projectEnvironment } from './project-env'
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, fstatSync, constants, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -113,10 +114,13 @@ function preferredNodeBin(cwd: string): string | undefined {
   return version && version !== 'system' ? join(root, version, 'bin') : undefined
 }
 
-/** Agent work prefers the user Node; maintenance keeps the CLI runtime first. */
+/**
+ * Agent work prefers the user Node; maintenance keeps the CLI runtime first. Neither carries the app's own
+ * build mode: a vendor's program runs as it would from the person's terminal.
+ */
 function envFor(binary: string, cwd?: string): NodeJS.ProcessEnv {
   const nodeBin = cwd === undefined ? dirname(binary) : preferredNodeBin(cwd)
-  const env = { ...process.env }
+  const env = projectEnvironment()
   return { ...env, PATH: [nodeBin, process.env['PATH'] ?? '', ...binaryDirs(), dirname(binary)].filter(Boolean).join(delimiter), NO_COLOR: '1' }
 }
 
