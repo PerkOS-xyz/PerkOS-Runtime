@@ -313,6 +313,7 @@ export interface Task {
   ownerName?: string
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
+  placement?: { at: number }
   route?: {
     moves: number
     at: number

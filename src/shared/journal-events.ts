@@ -114,6 +114,7 @@ export const journalEvents = {
   'router.slow': ['durationMs'],
   'router.started': ['waitedMs', 'wouldMove'],
   'router.unreachable': ['nodeId'],
+  'router.placed': ['task', 'computer', 'reason'],
   'router.moved': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],
   'router.move_refused': ['taskId', 'from', 'to', 'rule', 'text', 'candidates', 'reason'],
   'router.would_move': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],

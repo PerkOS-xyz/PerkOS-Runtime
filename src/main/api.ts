@@ -1017,6 +1017,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }, {
         rule: explanation.rule, text: explanation.text,
         ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
+        ...(typeof explanation.expectedPlacementAt === 'number' ? { expectedPlacementAt: explanation.expectedPlacementAt } : {}),
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       })

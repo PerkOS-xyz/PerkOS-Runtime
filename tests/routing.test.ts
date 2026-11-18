@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { pickBuilder, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 
 const older = { id: 'z', runtime: 'local', free: true, idleSince: 1 }
 const newer = { id: 'a', runtime: 'remote', free: true, idleSince: 2 }
@@ -42,6 +42,42 @@ const input = (patch: Partial<RouteInput> = {}): RouteInput => ({
   statuses: { owner: status('owner', { working: 2, queued: 1 }), dest: status('dest') },
   agents: { owner: [{ id: 'original', runtime: 'local' }] }, promised: {}, refused: new Set(), now,
   ...patch,
+})
+
+it('places behind the first parent even when its computer is full and its builder is busy', () => {
+  const pending = task('new', { agentId: undefined, placement: { at: now }, parents: ['first', 'second'] })
+  const parent = status('dest', { working: 3, builders: [{ ...status('dest').builders[0]!, free: false }] })
+  const plan = input({
+    board: [pending, task('first', { ownerNode: 'dest' }), task('second')],
+    statuses: { owner: status('owner'), dest: parent },
+  })
+  expect(placeNew(plan)).toEqual([{ taskId: 'new', from: 'owner', to: { nodeId: 'dest', name: 'dest' }, reason: 'parent' }])
+})
+
+it('balances never-started Backlog tasks per slot, with deterministic ties', () => {
+  const pending = task('new', { agentId: undefined, placement: { at: now } })
+  const plan = input({
+    board: [pending, task('other'), task('dest-one', { ownerNode: 'dest' }), task('dest-two', { ownerNode: 'dest' }),
+      task('started', { ownerNode: 'dest', firstStartedAt: 2 }), task('done', { ownerNode: 'dest', status: 'Done' })],
+    statuses: { owner: status('owner', { limit: 2 }), dest: status('dest') },
+  })
+  const placements = placeNew(plan)
+  expect(placements).toMatchObject([{ to: { nodeId: 'dest' }, reason: 'count' }])
+  expect(placeNew(plan)).toEqual(placements)
+  expect(placeNew({ ...plan, statuses: { dest: status('dest'), owner: status('owner') } })).toEqual(placements)
+})
+
+it('skips computers that are excluded, updating, or not answering', () => {
+  const pending = task('new', { agentId: undefined, placement: { at: now }, parents: ['parent'] })
+  const plan = input({
+    board: [pending, task('parent', { ownerNode: 'excluded' })],
+    settings: { excluded: ['excluded'] },
+    statuses: { excluded: status('excluded'), updating: status('updating', { updating: true }), offline: undefined },
+  })
+  expect(placeNew(plan)).toEqual([])
+  expect(placeNew({ ...plan, statuses: { ...plan.statuses, owner: status('owner') } })).toMatchObject([
+    { to: { nodeId: 'owner' }, reason: 'count' },
+  ])
 })
 
 it.each([

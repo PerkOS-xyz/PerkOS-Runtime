@@ -4,7 +4,7 @@ import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { routeMoves, type RouterStatus } from '../../../shared/routing'
+import { placeNew, routeMoves, type RouterStatus } from '../../../shared/routing'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -49,6 +49,7 @@ export class RouterLook {
   private decisions: number[] = []
   private promises: Array<{ nodeId: string; agentId: string; until: number }> = []
   private readonly refused = new Map<string, number>()
+  private readonly placed = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly localStatus: () => RouterStatus) {
     ctx.on('tasks/changed', () => this.soon())
@@ -133,20 +134,23 @@ export class RouterLook {
   private async look(): Promise<void> {
     const at = Date.now()
     const self = this.ctx.nodes.self().id
-    const projects = this.ctx.projects.list().filter(project => project.autoRun === true && project.router?.nodeId === self)
+    const projects = this.ctx.projects.list().filter(project => project.router?.nodeId === self && (project.autoRun === true || project.router.moves === true))
     this.projects = projects.map(project => project.id)
     if (this.ctx.brakes.stopped || projects.length === 0) return
     this.lastStart = at
 
-    const eligible = projects.filter(project => project.rebalanceWaiting !== false).map(project => {
-      const board = this.ctx.projects.board(project.id)
-      return { project, board, hold: reviewHold(project, board) }
-    })
+    const boards = projects.map(project => ({ project, board: this.ctx.projects.board(project.id) }))
+    const placing = boards.filter(({ project, board }) => project.router?.moves === true && board.some(task => task.placement !== undefined))
+    const pending = new Set(placing.flatMap(({ board }) => board.filter(task => task.placement !== undefined).map(task => task.id)))
+    for (const id of this.placed.keys()) if (!pending.has(id)) this.placed.delete(id)
+    const eligible = boards.filter(({ project }) => project.autoRun === true && project.rebalanceWaiting !== false)
+      .map(({ project, board }) => ({ project, board, hold: reviewHold(project, board) }))
     const active = eligible.filter(({ hold }) => !hold.held)
-    const ids = active.length === 0 ? [] : this.ctx.nodes.list().filter(node => node.state === 'online' && node.id !== self).map(node => node.id)
+    const needsStatus = active.length > 0 || placing.length > 0
+    const ids = needsStatus ? this.ctx.nodes.list().filter(node => node.state === 'online' && node.id !== self).map(node => node.id) : []
     const statuses: Record<string, RouterStatus> = Object.create(null)
     const unanswered: string[] = []
-    if (active.length > 0) {
+    if (needsStatus) {
       const remote = ids.map(id => this.remoteStatus(id))
       statuses[self] = this.localStatus()
       const results = await Promise.all(remote)
@@ -211,6 +215,24 @@ export class RouterLook {
     for (const plan of plans) this.journalPlan(plan.project, plan.board, plan, ready, now)
     this.ready = ready
 
+    for (const { project, board } of placing) {
+      const byId = new Map(board.map(task => [task.id, task]))
+      for (const placement of placeNew({ project, board, statuses, agents, now, promised, refused })) {
+        if (this.disposed || this.ctx.brakes.stopped) return
+        const router = this.ctx.projects.router(project.id)
+        if (router?.nodeId !== self || router.moves !== true) break
+        const task = this.ctx.projects.task(placement.taskId)
+        const asked = task?.placement?.at
+        if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
+          || task.ownerNode !== placement.from || this.placed.get(task.id) === asked || statuses[placement.from] === undefined) continue
+        const reason = await this.handover({ ...placement, rule: 'placed', text: placement.reason }, self, undefined, asked)
+        if (reason !== undefined) continue
+        this.placed.set(task.id, asked)
+        this.write('router.placed', { projectId: project.id, taskId: task.id, taskCode: task.code,
+          data: { task: task.id, computer: placement.to.nodeId, reason: placement.reason } })
+      }
+    }
+
     for (const { project, board, moves } of plans) {
       if (project.router?.moves !== true) continue
       const byId = new Map(board.map(task => [task.id, task]))
@@ -244,9 +266,11 @@ export class RouterLook {
     }
   }
 
-  private async handover(move: ReturnType<typeof routeMoves>['moves'][number], self: string, agentId: string | undefined): Promise<string | undefined> {
+  private async handover(move: {
+    taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
+  }, self: string, agentId: string | undefined, expectedPlacementAt?: number): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
-    const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, deadline: Date.now() + HANDOVER_MS }
+    const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
     let timer: NodeJS.Timeout | undefined
     try {
       const result = move.from === self
