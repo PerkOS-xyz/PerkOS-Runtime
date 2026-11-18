@@ -853,7 +853,10 @@ export class Work extends Service {
 
   /** @returns the tasks agents are on now or waiting for. */
   states(): WorkState[] {
-    return [...this.runs.values()].map(run => ({ ...run.state }))
+    return [...this.runs.values()].map(run => ({
+      ...run.state,
+      ...(this.checkingForUpdate.has(run.state.taskId) ? { phase: 'checks' as const } : {}),
+    }))
   }
 
   /**
@@ -949,7 +952,7 @@ export class Work extends Service {
       return
     }
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
-    this.runs.set(taskId, { state: { taskId, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, ...(by === undefined ? {} : { by }) })
+    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId: task.agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
     this.next()
@@ -1918,7 +1921,7 @@ export class Work extends Service {
         }
         const task = this.ctx.projects.task(record.taskId)
         if (task?.reviewAttempt !== record.id || task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || task.reviewNotice === REVIEW_AGAIN || reviewSource(task) !== record.source) continue
-        this.runs.set(record.id, { state: { taskId: record.id, projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController(), review: true })
+        this.runs.set(record.id, { state: { taskId: record.id, taskLabel: task.code ?? task.name, phase: 'review', projectId: project.id, agentId: record.agentId, state: 'queued', text: '', activity: `Reviewing ${task.name}` }, controller: new AbortController(), review: true })
         this.push(true)
         this.next()
       }
@@ -2924,7 +2927,9 @@ export class Work extends Service {
           && await reviewedTree(worktree).catch(() => undefined) === tree
         return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...await runShots(worktree, this.dataDir, run.controller.signal, onFinished)]
       })
-    } finally { this.checkingForUpdate.delete(run.state.taskId) }
+    } finally {
+      if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)
+    }
   }
 
   /**

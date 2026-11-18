@@ -3,7 +3,7 @@ import { Check, Code, Laptop, MessageSquare, Monitor, Server, Sparkles, SquareTe
 import type { Bot } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { networkLayout, ORB } from './networkLayout'
-import { stateCounts, type AgentState, type DeviceKind, type NetworkAgent, type NetworkComputer, type NetworkModel, type RoleKind } from './networkModel'
+import { countsText, stateCounts, type AgentState, type DeviceKind, type NetworkAgent, type NetworkComputer, type NetworkModel, type RoleKind } from './networkModel'
 
 const DEVICE_ICON: Record<DeviceKind, LucideIcon> = { linux: SquareTerminal, desktop: Monitor, 'small-desktop': Server, laptop: Laptop }
 const ROLE_ICON: Record<RoleKind, LucideIcon> = { builder: Code, reviewer: Check, coordinator: Sparkles }
@@ -20,11 +20,6 @@ export function subLine(computer: NetworkComputer): string {
   return computer.facts.cores === undefined ? 'Connected now' : `Connected now · ${computer.facts.cores} cores`
 }
 
-function countsText(agents: NetworkAgent[]): string {
-  const counts = stateCounts(agents)
-  return `${counts.working} working · ${counts.review} in review · ${counts.free} free`
-}
-
 function StateBar({ agents }: { agents: NetworkAgent[] }) {
   const counts = stateCounts(agents)
   const total = counts.working + counts.review + counts.free
@@ -33,7 +28,7 @@ function StateBar({ agents }: { agents: NetworkAgent[] }) {
       <span className="netmap-bar" aria-hidden="true">
         {total > 0 && (['working', 'review', 'free'] as const).map(state => counts[state] > 0 && <i key={state} data-state={state} style={{ flexGrow: counts[state] }} />)}
       </span>
-      <span className="netmap-counts">{countsText(agents)}</span>
+      <span className="netmap-counts">{countsText(counts)}</span>
     </span>
   )
 }
@@ -112,7 +107,7 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
                     {isMerger && <span className="netmap-pill">MERGER</span>}
                   </span>
                   <span className="netmap-sub">{subLine(computer)}</span>
-                  <StateBar agents={computer.agents} />
+                  {computer.online && !computer.agents.some(agent => agent.state === undefined) && <StateBar agents={computer.agents} />}
                 </label>
               )
             })}
@@ -145,12 +140,13 @@ export function NetworkMap({ model, selectedId, onSelect, updatedAt }: {
 }
 
 /** The selected computer: its facts, its counts and each agent with what it does now. */
-export function NetworkPanel({ computer, merger, picked, canEdit, onChat, onEdit }: {
+export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat, onEdit }: {
   computer: NetworkComputer
   merger: boolean
   /** The agent chosen on the map, shown first in view. */
   picked?: string | undefined
   canEdit: boolean
+  onAdd?: (() => void) | undefined
   onChat: (bot: Bot) => void
   onEdit: (bot: Bot) => void
 }) {
@@ -181,7 +177,8 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onChat, onEdit
       </header>
       {chips.length > 0 && <ul className="netmap-facts" aria-label="Facts">{chips.map(chip => <li key={chip}>{chip}</li>)}</ul>}
       <h3>Right now</h3>
-      <StateBar agents={computer.agents} />
+      {computer.online && !computer.agents.some(agent => agent.state === undefined) && <StateBar agents={computer.agents} />}
+      {onAdd !== undefined && <button type="button" className="ghost" onClick={onAdd}>Add an agent</button>}
       {computer.agents.length === 0
         ? <p className="computer-empty">{computer.online ? `No agents on ${computer.name} yet.` : `Nothing saved from ${computer.name} yet. Its agents show once it is online.`}</p>
         : (
