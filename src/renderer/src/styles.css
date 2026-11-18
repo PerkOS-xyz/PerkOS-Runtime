@@ -811,6 +811,10 @@ button { cursor: pointer; }
 
 .review-round-folded > summary { cursor: pointer; color: var(--text-muted); font-size: 13.5px; list-style: revert; padding: 4px 0; }
 
+.look-after-merge { margin-bottom: 8px; }
+
+.look-after-merge-by { color: var(--text-muted); font-size: 13.5px; margin: 0 0 4px; }
+
 @media (max-width: 900px) {
   .task-dialog-scrim { padding: calc(var(--task-dialog-top, 0px) + 12px) 12px 12px; }
   .task-dialog { width: calc(100vw - 24px); height: calc(100dvh - var(--task-dialog-top, 0px) - 24px); max-height: calc(100dvh - var(--task-dialog-top, 0px) - 24px); }

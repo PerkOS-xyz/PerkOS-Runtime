@@ -5,7 +5,7 @@ import { TaskFiles } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
-import { isShipping, pullNumber } from '../../../shared/proof'
+import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { canReviewAgain, taskSummary } from '../../../shared/review'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -160,6 +160,19 @@ export function ProofThumbnail({ taskId, image }: { taskId: string; image: NonNu
 /** The fields of a task: open to edit, or folded under "Edit the task" when the task is finished and is mostly read. */
 function EditFields({ folded, children }: { folded: boolean; children: ReactNode }) {
   return folded ? <details className="task-edit"><summary>Edit the task</summary>{children}</details> : <>{children}</>
+}
+
+/** What the approving reviewer left for the person to look at after the merge: a report, never a question. */
+export function LookAfterMerge({ taskId, look, proof }: { taskId: string; look: NonNullable<Task['lookAfterMerge']>; proof?: TaskProof[] | undefined }) {
+  const shots = screenshotsOf(proof)
+  return (
+    <section className="look-after-merge" aria-label="To look at after the merge">
+      <h3>To look at after the merge</h3>
+      <p className="look-after-merge-by">From {look.reviewer}</p>
+      <pre className="work-text">{look.note}</pre>
+      {shots.map(line => <ProofThumbnail key={line.image.id} taskId={taskId} image={line.image} />)}
+    </section>
+  )
 }
 
 /** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
@@ -550,6 +563,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </div>
               )}
 
+              {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
               {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
               {task !== undefined && <TaskChanges key={task.id} taskId={task.id} working={run !== undefined || away !== undefined || task.status === 'In progress'} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}

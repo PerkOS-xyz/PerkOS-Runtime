@@ -13,6 +13,10 @@ export const isShipping = (line: Pick<TaskProof, 'label'>): boolean => SHIPPING.
 /** @returns the proof lines that are checks of the work. */
 export const checksOf = (proof: readonly TaskProof[] | undefined): TaskProof[] => (proof ?? []).filter(line => !isShipping(line))
 
+/** @returns the passing screenshots the app took of the work, each with its image. */
+export const screenshotsOf = (proof: readonly TaskProof[] | undefined): (TaskProof & { image: NonNullable<TaskProof['image']> })[] =>
+  (proof ?? []).filter((line): line is TaskProof & { image: NonNullable<TaskProof['image']> } => line.status === 'passed' && /^Screenshot \d+$/.test(line.label) && line.image !== undefined)
+
 /** @returns a pull request's number from its address, such as `12` from `…/pull/12`. */
 export const pullNumber = (url: string): string => /\/pull\/(\d+)/.exec(url)?.[1] ?? ''
 

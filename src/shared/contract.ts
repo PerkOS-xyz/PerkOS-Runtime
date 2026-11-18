@@ -98,6 +98,9 @@ export interface Project {
 /** A review as a task carries it to windows and other computers: without the prompt and diff the reviewer read. */
 export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff'>
 
+/** The decisions a reviewer may hand to the person. */
+export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+
 export interface ReviewRecord {
   observedRuntime?: RuntimeIdentity
   id: string
@@ -111,10 +114,14 @@ export interface ReviewRecord {
   nodeId: string
   nodeName: string
   /** Progress and verdict, written only by the reviewing computer. */
-  /** `asked the person`: the change reads right, and what is left only a person can confirm by looking at the running app. */
+  /** `asked the person`: the reviewer asks the person for a decision of that kind (see `decision`). */
   state: 'queued' | 'reviewing' | 'approved' | 'sent back' | 'asked the person' | 'failed'
   /** Feedback, or the actual failure reason for the person. */
   note: string
+  /** On an approval: what the person may look at after the merge, at most 600 characters. */
+  look?: string
+  /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
+  decision?: ReviewDecision
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
@@ -302,6 +309,8 @@ export interface Task {
   reviewedOn?: string
   /** Approval time in Unix milliseconds. */
   reviewedAt?: number
+  /** What the approving reviewer said to look at after the merge: a report for the person, never a question. */
+  lookAfterMerge?: { note: string; reviewer: string; at: number }
   /** Fields changed on two computers at once, waiting for the person. */
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
