@@ -132,6 +132,15 @@ export function DevicesSection() {
                   ))}
                 </div>
               )}
+              {device.scope === 'coordinate' && (
+                <label className="devices-agents" title="It can add agents and change their name, role, runtime, model, daily limit and instructions, here and on linked computers. It never removes agents or changes what they can reach.">
+                  <input type="checkbox" role="switch" checked={device.manageAgents === true} onChange={event => {
+                    const on = event.target.checked
+                    run(async () => window.perkos.remote.setManageAgents(device.id, on))
+                  }} />
+                  May create and edit agents
+                </label>
+              )}
               <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>Unpair</button>
             </li>
           ))}

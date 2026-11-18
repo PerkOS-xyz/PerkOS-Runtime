@@ -4,6 +4,7 @@
  * through the preload bridge.
  */
 import { AutoUpdate, runUpdateCommand } from './core/auto-update'
+import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -144,6 +145,7 @@ async function main(): Promise<void> {
         const updater = new AutoUpdate({
           port: remote.port,
           recoveryLog: join(dataDir, 'update-restart.log'),
+          backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.relaunched') ctx.log.flush() },
@@ -196,4 +198,7 @@ async function main(): Promise<void> {
   })
 }
 
-void main()
+void main().catch(error => {
+  console.error('PerkOS Runtime could not start:', error)
+  app.exit(1)
+})
