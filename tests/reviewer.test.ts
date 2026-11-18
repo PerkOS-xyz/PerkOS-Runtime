@@ -831,6 +831,10 @@ it('waits for a reviewer runtime that is still starting, and gives up on it once
   setTimeout(() => { ready = true }, 60)
   expect(await ctx.work.reviewAnswer(r.id, 'Review this.')).toContain('VERDICT: approve')
 })
+it('does not parse JSON-like summary paragraphs as review evidence', async () => {
+  const ctx = await machine(); const r = reviewer(ctx)
+  await expect(ctx.work.reviewAnswer(r.id, 'Summarize this.\n\n{incomplete', undefined, undefined, true)).resolves.toContain('VERDICT: approve')
+})
 it('resumes a review that a restart cut, once, and fails it the second time', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   const record = pending(ctx, t, { nodeId: ctx.nodes.self().id })

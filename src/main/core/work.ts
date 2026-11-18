@@ -596,7 +596,7 @@ export class Work extends Service {
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
-      await this.ctx.get('coordinator')?.proposeRule(task)
+      this.ctx.get('coordinator')?.proposeRule(task)
       this.ctx.projects.recordApproval(task, by)
       return this.done(this.ctx.projects.decide(taskId, { status: 'Done', feedback: null }, by))
     }
@@ -611,7 +611,7 @@ export class Work extends Service {
     const shipped = await shipTask(worktree, task, this.pullRequests, consult, window === undefined ? undefined : diffBudget(window))
     const checks = checksOf(task.proof)
     if (shipped.kind === 'pr') {
-      await this.ctx.get('coordinator')?.proposeRule(task)
+      this.ctx.get('coordinator')?.proposeRule(task)
       return this.ctx.projects.record(taskId, {
         ...await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree),
         pr: shipped.pr.url, approvedHead: shipped.head, approvalBy: reviewer ? 'reviewer' : 'person', dispatchState: 'awaiting_merge', feedback: null, error: null,
@@ -619,7 +619,7 @@ export class Work extends Service {
       }, by)
     }
     if (reviewer) return this.ctx.projects.record(taskId, { reviewNotice: 'Waiting for you: no GitHub destination' })
-    await this.ctx.get('coordinator')?.proposeRule(task)
+    this.ctx.get('coordinator')?.proposeRule(task)
     this.ctx.projects.recordApproval(task, by)
     return this.done(this.ctx.projects.record(taskId, {
       status: 'Done', feedback: null, error: null,
@@ -926,10 +926,12 @@ export class Work extends Service {
       if (limit?.stop !== undefined) throw new Error(limit.stop)
       if (signal.aborted) throw new Error('Review stopped.')
       const window = picked.runtime.contextWindow?.(picked.model) ?? (await picked.runtime.route?.(picked.model))?.contextWindow
+      let sentRules = ''
       if (!summaryOnly) {
         const data = prompt.split('\n\n').find(part => part.startsWith('{'))
         if (data !== undefined) {
           const evidence = JSON.parse(data) as Omit<Task, 'proof'> & { diff: string; proof: TaskProof[] | string; rules?: string }
+          sentRules = evidence.rules ?? ''
           // Use the full stored diff if the owner saved it for remote sizing; otherwise use the
           // already-trimmed diff from the prompt (local reviewers with known windows).
           prompt = reviewPrompt(evidence, fullDiff ?? evidence.diff, window, agent.runtime, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
@@ -943,11 +945,7 @@ export class Work extends Service {
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
       ], await modelWindow(picked.runtime, picked.model), undefined, journalTrim(this.ctx.get('log'), { agentId: agent.id }))
       prompt = reviewParts[1]!
-      const sentEvidence = prompt.split('\n\n').find(part => part.startsWith('{'))
-      if (sentEvidence) {
-        const evidence = JSON.parse(sentEvidence) as { rules?: string }
-        this.ctx.get('knowledge')?.journal(evidence.rules ?? '', { agentId: agent.id, ...subject, data: { phase: 'review' } })
-      }
+      if (!summaryOnly) this.ctx.get('knowledge')?.journal(sentRules, { agentId: agent.id, ...subject, data: { phase: 'review' } })
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: REVIEW_INSTRUCTIONS }, model: picked.model, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true })) {
         if (signal.aborted) throw new Error('Review stopped or timed out.')
         if (chunk.type === 'identity') { this.ctx.bots.observe(agent.id, chunk.identity); onIdentity?.(this.ctx.bots.get(agent.id)?.observedRuntime ?? chunk.identity) }
@@ -1387,7 +1385,7 @@ export class Work extends Service {
       throw error
     }
     // The person's own send back is a new start: the reviewer gets its three rounds again.
-    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)], feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
+    this.ctx.projects.record(taskId, { ...(by === 'person' ? { reviewRounds: null } : {}), sendBackNotes: [...(this.ctx.projects.task(taskId)?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null })
     const task = this.ctx.projects.task(taskId)!
     this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 200) } })
     this.start(taskId, from)

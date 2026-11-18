@@ -307,7 +307,7 @@ export interface Task {
   result?: string
   /** Why the last run stopped without a result. */
   error?: string
-  /** Recent send-back notes retained for project rule proposals after approval. */
+  /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
   sendBackNotes?: string[]
   /** The latest send-back note and its author. */
   feedback?: string
