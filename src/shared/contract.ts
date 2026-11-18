@@ -306,6 +306,7 @@ export interface Task {
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
+  changeSize?: { chars: number; lines: number; files: number }
   sizeRepair?: 'retried' | 'split' | 'handed'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }

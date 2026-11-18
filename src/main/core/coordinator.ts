@@ -722,6 +722,10 @@ export class Coordinator extends Service {
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
+  isSplitPart(task: Task): boolean {
+    return task.splitFrom !== undefined || this.ctx.oplog.get(projectScope(task.projectId), RETHINK, task.id)?.['part'] === true
+  }
+
   isRethinking(taskId: string): boolean {
     return this.rethinking.has(taskId)
   }
