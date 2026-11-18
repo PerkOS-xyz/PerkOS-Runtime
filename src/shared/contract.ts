@@ -6,6 +6,7 @@ import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
 import type { Digest } from './reports'
 import type { StatFacts } from './stats'
+import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 
@@ -1723,6 +1724,7 @@ export interface PerkosApi {
     cancel(nodeId: string, messageId: string): Promise<void>
   }
   router: {
+    overview(): Promise<RouterOverview>
     takes(): Promise<boolean>
     setTakes(takes: boolean): Promise<boolean>
   }

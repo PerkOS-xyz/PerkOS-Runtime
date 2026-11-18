@@ -170,7 +170,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'tasks.list', 'tasks.snapshot', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
   'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
@@ -1005,6 +1005,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
+    'router.overview': () => ctx.get('router')?.overview() ?? { projects: [], statuses: {}, decisionsLastHour: 0 },
     'router.takes': () => {
       const router = ctx.get('router')
       if (router === undefined) throw new Error('The router is off on this computer.')

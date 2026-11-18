@@ -17,6 +17,7 @@ import { NodeToday } from './NodeToday'
 import { nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
+import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -123,6 +124,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
   onTask?: (projectId: string, taskId: string) => void
 }) {
   const computer = useComputer()
+  const overview = useRouterOverview()
   const statsFor = useActivityStats(nodes)
   const [updateError, setUpdateError] = useState('')
   const [adding, setAdding] = useState(false)
@@ -211,6 +213,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
       </header>
       {mode === 'map' ? (
         <div className="overview-scroll">
+          {overview !== undefined && <RouterSummary overview={overview} />}
           {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={() => setAdding(false)} />}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
@@ -224,7 +227,10 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
                 onAdd={selectedComputer.here ? () => setAddingLocalAgent(true) : undefined}
                 stats={statsFor(selectedComputer.node)}
                 numbers={numbers}
-                today={<NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />}
+                today={<>
+                  {overview !== undefined && <ComputerRouting overview={overview} id={selectedComputer.here ? overview.computer.id : selectedComputer.id} />}
+                  <NodeToday stats={statsFor(selectedComputer.node)} offline={!selectedComputer.online} onFix={fix => fixFor(selectedComputer.node, fix)} />
+                </>}
                 onChat={bot => onChat(selectedComputer.here ? undefined : selectedComputer.id, bot.id)}
                 onEdit={bot => {
                   if (selectedComputer.here) onEditLocal?.(bot)
@@ -236,6 +242,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
         </div>
       ) : (
       <div className="overview-scroll">
+        {overview !== undefined && <RouterSummary overview={overview} />}
         <section className="computer" aria-label="This computer">
           <header className="computer-head">
             <div>
@@ -250,6 +257,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               {updateError && <p role="alert">{updateError}</p>}
             </div>
             {loads !== undefined && <NodeLoadPanel load={loads.local} />}
+            {overview !== undefined && <ComputerRouting overview={overview} id={overview.computer.id} />}
           </header>
           <NodeToday stats={statsFor()} onFix={fix => fixFor(undefined, fix)} />
           <div className="computer-empty">
@@ -271,6 +279,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, onCh
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               <UnlinkButton node={node} />
               {loads !== undefined && <NodeLoadPanel load={loads.linked[node.id]} offline={node.state !== 'online'} />}
+              {overview !== undefined && <ComputerRouting overview={overview} id={node.id} />}
             </header>
             <NodeToday stats={statsFor(node)} offline={node.state !== 'online'} onFix={fix => fixFor(node, fix)} />
             <div className="computer-empty">
