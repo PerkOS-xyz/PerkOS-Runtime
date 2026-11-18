@@ -60,7 +60,7 @@ it('takes away the folders and merged branches that finished and deleted tasks l
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { dataDir, tidyMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir, tidyMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   ctx.effect(() => ctx.runtimes.add(fake))
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Site', goal: '' })

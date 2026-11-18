@@ -3,6 +3,8 @@ import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
 
+export type BuilderLimit = 'auto' | number
+
 /**
  * The contract between the core (Electron main) and every client (the window
  * today, a web or remote client later). Types only: no runtime code here.
@@ -1436,6 +1438,8 @@ export interface PerkosApi {
     /** Give this computer another name, at the computer itself. Empty takes the system's own name again. */
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     keepLatest(enabled: boolean): Promise<void>
+    builderLimit(): Promise<BuilderLimit>
+    setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
     list(): Promise<NodeView[]>
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<NodeView>
