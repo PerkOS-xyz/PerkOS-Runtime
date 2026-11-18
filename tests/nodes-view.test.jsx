@@ -114,6 +114,11 @@ const renderAgents = (computers = nodes, current = teams, onDevice = false) => a
 ))
 const button = text => [...container.querySelectorAll('button')].find(item => item.textContent.trim() === text)
 const click = text => act(async () => button(text).click())
+const addAgent = computer => act(async () => {
+  const section = container.querySelector(`[aria-label="${computer}"]`)
+  const add = [...section.querySelectorAll('button')].find(item => item.textContent === 'Add an agent')
+  add.click()
+})
 const change = async (selector, value) => {
   const field = container.querySelector(selector)
   const prototype = field.tagName === 'SELECT' ? window.HTMLSelectElement.prototype : field.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
@@ -122,6 +127,43 @@ const change = async (selector, value) => {
     field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
   })
 }
+
+it('opens the shared creation dialog for this computer and saves locally', async () => {
+  await act(async () => root.render(<NodesView nodes={[]} teams={{}}
+    local={{ id: 'here', name: 'Here', bots: [], runtimes: [runtime] }} onChat={() => {}} />))
+  await addAgent('This computer')
+  expect(container.querySelector('[role="dialog"] h2').textContent).toBe('New agent')
+  await change('#bot-name', 'Local builder')
+  await click('Create agent')
+  expect(window.perkos.bots.create).toHaveBeenCalledWith(expect.objectContaining({ name: 'Local builder', runtime: runtime.id }))
+  expect(call).not.toHaveBeenCalled()
+  expect(container.querySelector('[role="dialog"]')).toBeNull()
+})
+
+it('counts the activity shown on each computer’s cards and omits offline totals', async () => {
+  const work = [
+    { agentId: existing.id, state: 'working', phase: 'review', taskLabel: 'TASK-7', activity: 'Thinking' },
+    { agentId: existing.id, state: 'queued', taskLabel: 'TASK-8' },
+    { agentId: existing.id, state: 'queued', taskLabel: 'TASK-9' },
+    { agentId: 'checker', state: 'working', phase: 'checks', taskLabel: 'TASK-10' },
+  ]
+  const snapshot = { work, loads: [], live: new Set() }
+  const studio = { ...teams.studio, bots: [existing, { ...existing, id: 'checker' }, { ...existing, id: 'idle' }] }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{ ...teams, studio }}
+    local={{ id: 'here', name: 'Here', bots: [existing], runtimes: [runtime],
+      activity: { ...snapshot, work: [{ agentId: existing.id, state: 'working', taskLabel: 'TASK-6' }] } }}
+    activity={{ studio: snapshot, laptop: snapshot }} onChat={() => {}} />))
+  const online = container.querySelector('[aria-label="Studio Mac"]')
+  const here = container.querySelector('[aria-label="This computer"]')
+  const offline = container.querySelector('[aria-label="Laptop"]')
+  expect([...online.querySelectorAll('.agent-card-doing')].map(card => card.textContent)).toEqual([
+    'Reviewing TASK-7 · +2 queued', 'Checks for TASK-10', 'Free',
+  ])
+  expect(online.querySelector('header').textContent).toContain('1 working · 1 reviewing · 1 free')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Working on TASK-6')
+  expect(here.querySelector('header').textContent).toContain('1 working · 0 reviewing · 0 free')
+  expect(offline.querySelector('header').textContent).not.toContain('reviewing')
+})
 
 it('offers creation on each linked computer, disabling it offline with an explanation', async () => {
   await render()
@@ -182,7 +224,7 @@ it.each(['Studio Mac went offline.', 'Studio Mac refused the update.'])('keeps r
 
 it('offers the target computer runtimes, sends the typed fields there, and shows its agent immediately', async () => {
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   expect(container.querySelector('[role="dialog"] h2').textContent).toBe('New agent on Studio Mac')
   expect(call).toHaveBeenCalledWith('studio', 'runtimes.list')
   expect([...container.querySelector('#bot-runtime').options].map(item => item.value)).toEqual(['remote-model'])
@@ -207,7 +249,7 @@ it('offers the target computer runtimes, sends the typed fields there, and shows
 
 it('shows the remote refusal and keeps the draft for retry', async () => {
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   await change('#bot-name', 'Keep this name')
   await change('#bot-instructions', 'Keep these instructions')
   call.mockRejectedValueOnce(new Error('Studio Mac refuses: agent limit reached.'))
@@ -267,7 +309,7 @@ it('shows a runtime-list failure in the dialog and prevents saving without targe
     ? Promise.reject(new Error('Studio Mac is no longer connected.'))
     : invoke(id, method, args))
   await render()
-  await click('Add an agent')
+  await addAgent('Studio Mac')
   await change('#bot-name', 'Waiting agent')
   expect(container.querySelector('[role="alert"]').textContent).toBe('Studio Mac is no longer connected.')
   expect(button('Create agent').disabled).toBe(true)

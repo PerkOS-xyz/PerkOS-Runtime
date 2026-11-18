@@ -416,6 +416,10 @@ export interface WorkState {
   projectId: string
   agentId: string
   state: 'queued' | 'working'
+  /** The task code, or its name for older tasks. */
+  taskLabel?: string
+  /** The kind of work, independent of the latest tool action. */
+  phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */

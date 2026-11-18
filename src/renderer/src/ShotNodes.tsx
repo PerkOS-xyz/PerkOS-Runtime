@@ -2,6 +2,7 @@ import { UserMenu } from './settings/UserMenu'
 import { shotActivity } from './shotActivity'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
+import type { AgentActivity } from './agents/agentActivity'
 import type { Bot, NodeLoad, NodeView, PerkosApi } from '../../shared/contract'
 
 const noop = () => {}
@@ -13,7 +14,11 @@ const nodes: NodeView[] = [
 const now = Date.now()
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
 const agentLoad = { botId: agent.id, backlog: 3, working: 1, review: 2, done: 7, current: 'Check the renderer' }
-const activity = { loads: [agentLoad], work: [], live: new Set<string>() }
+const activity: AgentActivity = { loads: [agentLoad], work: [
+  { agentId: agent.id, projectId: 'runtime', taskId: 'review', taskLabel: 'TASK-7', state: 'working', phase: 'review' },
+  { agentId: agent.id, projectId: 'runtime', taskId: 'next', taskLabel: 'TASK-8', state: 'queued' },
+  { agentId: agent.id, projectId: 'runtime', taskId: 'later', taskLabel: 'TASK-9', state: 'queued' },
+], live: new Set() }
 
 function history(at: number, cpu: number, memory: number, agents: number): NodeLoad {
   const series = Array.from({ length: 301 }, (_, i) => ({
@@ -49,7 +54,7 @@ export function ShotNodes() {
       onSignIn={noop}
       onTask={noop}
       teams={{ studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
-      activity={{ studio: { ...activity, loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
+      activity={{ studio: { ...activity, work: [], loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
         local: history(now, 99, 88, 3),
         linked: { studio: history(now, 24, 49, 0), mini: history(now - 90_000, 72, 69, 1) },

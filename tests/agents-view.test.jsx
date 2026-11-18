@@ -125,7 +125,7 @@ it('opens Nodes directly with local agents and refreshes linked activity while i
   const here = section('This computer')
   const studioSection = section('Mac Studio')
   expect(here.querySelector('.agent-card-name').textContent).toBe('Local Codex')
-  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free')
   expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Working on Fix the board')
   expect(section('Mac mini').textContent).toContain('Offline since 14:32')
   act(() => button(here, 'Chat').click())
@@ -135,8 +135,8 @@ it('opens Nodes directly with local agents and refreshes linked activity while i
 
   call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [] } : method === 'chats.live' ? [{ botId: bot.id }] : [])
   await act(async () => vi.advanceTimersByTimeAsync(5000))
-  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Answering in a chat')
-  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free for the next task')
+  expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Free')
+  expect(here.querySelector('.agent-card-doing').textContent).toBe('Free')
 })
 
 it('uses the same status line in both views for the same agent activity', async () => {
