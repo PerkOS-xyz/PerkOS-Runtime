@@ -55,8 +55,6 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   git(repo, 'worktree', 'add', '-qb', 'task', worktree)
   writeFileSync(join(worktree, 'feature.txt'), scenario === 'large diff' ? 'A feature '.repeat(4_000) + '\n' : 'A feature\n')
   scratchPush(dir, origin)
-  const transport = join(dir, 'transport/git')
-  writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
   // Read the remote head, so a late real push changes the API response too.
   writeFileSync(join(dir, 'gh'), `#!${process.execPath}

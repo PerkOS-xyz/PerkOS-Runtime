@@ -8,6 +8,8 @@ export function scratchPush(dir: string, origin: string): string {
   const binary = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
   const bin = join(dir, 'transport')
   mkdirSync(bin)
+  // The sandbox may place this fixture beneath the app's ESM package.
+  writeFileSync(join(bin, 'package.json'), JSON.stringify({ type: 'commonjs' }))
   const log = join(dir, 'push.json')
   const wrapper = join(bin, 'git')
   writeFileSync(wrapper, `#!${process.execPath}
