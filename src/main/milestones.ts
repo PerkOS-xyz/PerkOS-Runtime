@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
 import { taskReport } from '../shared/reports'
-import { reviewNotices, Told } from './notices'
+import { needsYou } from '../shared/needs-you'
 import { readJson, writeJson } from './core/store'
 import type {} from './core/log'
 import type {} from './core/project-chat'
@@ -28,8 +28,9 @@ export class Milestones {
     writeJson(this.file, this.state)
     return !seed
   }
-  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string): TaskMilestone {
+  private emit(projectId: string, task: Task | undefined, milestone: TaskMilestone['milestone'], at: number, by?: string, reason?: string): TaskMilestone {
     const event: TaskMilestone = { type: 'task/milestone', projectId, ...(task === undefined ? {} : { taskId: task.id, name: task.name, ...(task.code === undefined ? {} : { code: task.code }) }), milestone, at, ...(by === undefined ? {} : { by }) }
+    if (reason !== undefined) event.reason = reason.slice(0, 160)
     if (task !== undefined && (milestone === 'merged' || milestone === 'done')) {
       const report = taskReport(task)
       if (milestone === 'merged' || report.pr === undefined) {
@@ -45,19 +46,23 @@ export class Milestones {
     return event
   }
   board(project: Project, tasks: readonly Task[], seed = false): void {
+    // Questions have their own milestone. The full board supplies dependency state.
+    const reasons = new Map(needsYou(project, tasks, [], { owner: this.self }).map(item => [item.taskId, item.reason]))
     for (const task of tasks) {
       if (task.ownerNode !== this.self) continue
-      const person = reviewNotices({ projectId: project.id, projectName: project.name, tasks: [task], self: this.self, hub: false, told: new Told(), seeding: false, review: project.review, sparky: project.selfRepair !== false }).some(n => !n.body.startsWith('Merged by PerkOS Runtime'))
+      const reason = reasons.get(task.id)
       const flags = {
         started: task.status === 'In progress',
         finished: task.status === 'Review' && task.result !== undefined,
-        'needs-you': person,
+        'needs-you': reason !== undefined,
         'sent-back': task.status === 'Backlog' && task.feedback !== undefined,
         failed: task.error !== undefined || task.dispatchState === 'failed',
       }
       for (const [milestone, active] of Object.entries(flags)) {
-        const value = active && milestone === 'needs-you' ? task.reviewNotice ?? true : active
-        if (this.change(task.id + ':' + milestone, value, seed) && active) this.emit(project.id, task, milestone as TaskMilestone['milestone'], task.updatedAt, milestone === 'started' ? task.startedBy : undefined)
+        const detail = milestone === 'needs-you' ? reason : undefined
+        if (this.change(task.id + ':' + milestone, detail ?? active, seed) && active) {
+          this.emit(project.id, task, milestone as TaskMilestone['milestone'], task.updatedAt, milestone === 'started' ? task.startedBy : undefined, detail)
+        }
       }
       // Shared board fields cover decisions made by reviewers and mergers on other computers.
       this.edge(task, 'approved', task.approvedHead !== undefined || task.dispatchState === 'awaiting_merge', task.updatedAt, task.approvalBy, seed)

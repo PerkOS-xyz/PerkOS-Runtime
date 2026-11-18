@@ -150,11 +150,41 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   send(4, 'tools/list')
   const listed: Array<{ name: string; description: string }> = (await response(4)).result.tools
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
-  expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you and question')
+  expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')
   await client.connect()
   const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }
   peer.send(JSON.stringify({ seq: 2, event }))
   expect(JSON.parse((await response(3)).result.content[0].text)).toEqual([event])
   expect(printed).not.toContain(secret)
   lines.close()
+})
+
+it('requests a project digest with a default and capped range', async () => {
+  await client.pair('123456')
+  const before = Date.now()
+  await callTool(client, 'digest', {})
+  await callTool(client, 'digest', { project: 'project', hours: 2 })
+  await callTool(client, 'digest', { hours: 200 })
+  const after = Date.now()
+  expect(calls.map(call => [call.method, call.args[0]])).toEqual([
+    ['reports.digest', null], ['reports.digest', 'project'], ['reports.digest', null],
+  ])
+  for (const [index, hours] of [24, 2, 168].entries()) {
+    const since = Number(calls[index]?.args[1])
+    expect(since).toBeGreaterThanOrEqual(before - hours * 3_600_000)
+    expect(since).toBeLessThanOrEqual(after - hours * 3_600_000)
+  }
+})
+
+it('queues only the paired computer’s digest and still queues linked merges', async () => {
+  await client.pair('123456')
+  await client.connect()
+  const local = { type: 'task/milestone', milestone: 'digest', projectId: 'project', at: 2 }
+  const merge = { type: 'task/milestone', milestone: 'merged', code: 'TASK-1', at: 1 }
+  const waiting = client.wait([], ['digest'], 1000)
+  peer.send(JSON.stringify({ seq: 2, event: { type: 'node/event', nodeId: 'linked', event: { ...local, at: 1 } } }))
+  peer.send(JSON.stringify({ seq: 3, event: { type: 'node/event', nodeId: 'linked', event: merge } }))
+  peer.send(JSON.stringify({ seq: 4, event: local }))
+  expect(await waiting).toEqual([local])
+  expect(await client.wait([], ['merged'], 1000)).toEqual([merge])
 })

@@ -1,3 +1,4 @@
+import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
@@ -111,6 +112,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Coordinator)
   await ctx.plugin(ProjectChat)
   watchMilestones(ctx, options.dataDir)
+  watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.plugin(Stats, { dataDir: options.dataDir })

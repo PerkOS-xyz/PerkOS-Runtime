@@ -44,7 +44,7 @@ it('publishes startup changes after seeding the first board', async () => {
   current = { ...current, status: 'Review', result: 'result', updatedAt: 2 }
   await start()
   await start()
-  expect(events).toEqual([{ type: 'task/milestone', projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', milestone: 'finished', at: 2 }])
+  expect(events.map(event => [event.milestone, event.reason])).toEqual([['finished', undefined], ['needs-you', 'Ready for your review']])
   current = { ...current, status: 'Done', updatedAt: 3 }
   await start()
   await start()
@@ -73,7 +73,7 @@ it('announces lifecycle moments once, in order, with only card metadata', async 
   detector.decision(current, 'merged', 5)
   board({ status: 'Done', dispatchState: undefined })
   await Promise.resolve()
-  expect(events.map(e => e.milestone)).toEqual(['started', 'finished', 'approved', 'merged', 'done'])
+  expect(events.map(e => e.milestone)).toEqual(['started', 'finished', 'needs-you', 'approved', 'merged', 'done'])
   expect(events[0]).toMatchObject({ projectId: 'p', taskId: 't', code: 'TASK-1', name: 'Small task', by: 'person' })
   expect(events.find(e => e.milestone === 'approved')?.by).toBe('person')
   expect(events.find(e => e.milestone === 'merged')?.by).toBe('merger')
@@ -84,7 +84,7 @@ it('announces lifecycle moments once, in order, with only card metadata', async 
   restarted.decision(current, 'approved', 4)
   restarted.decision(current, 'merged', 5)
   await Promise.resolve()
-  expect(events).toHaveLength(5)
+  expect(events).toHaveLength(6)
 })
 
 it('shares decision edges with early journal entries and rearms after they clear', async () => {
@@ -159,7 +159,7 @@ it('announces a fresh review again after a send-back, without snapshot duplicate
   detector.board(project, [review])
   detector.board(project, [review])
   await Promise.resolve()
-  expect(events.map(e => e.milestone)).toEqual(['finished', 'sent-back', 'finished'])
+  expect(events.map(e => e.milestone)).toEqual(['finished', 'needs-you', 'sent-back', 'finished', 'needs-you'])
 })
 
 it('never announces tasks owned elsewhere or without a known owner', async () => {
@@ -198,7 +198,7 @@ it('announces sent-back and failed again only after a new transition', async () 
   detector.board(project, [task])
   detector.board(project, [failed])
   await Promise.resolve()
-  expect(events.map(e => e.milestone)).toEqual(['failed', 'sent-back', 'failed'])
+  expect(events.map(e => e.milestone)).toEqual(['needs-you', 'failed', 'sent-back', 'needs-you', 'failed'])
 })
 
 it('forwards local milestones and passes linked milestones in their existing envelope', async () => {
@@ -211,4 +211,20 @@ it('forwards local milestones and passes linked milestones in their existing env
   expect(sent).toEqual([event, { type: 'node/event', nodeId: 'other', event }])
   off()
   await ctx.fiber.dispose()
+})
+
+it('announces conflicts and new reasons, and leaves check waits and open questions alone', async () => {
+  const { detector, events, file } = setup()
+  const waiting = { ...task, status: 'Review' as const, reviewNotice: 'Waiting for checks on main' }
+  detector.board(project, [waiting], true)
+  detector.board(project, [waiting])
+  detector.questions('p', [{ id: 'q', kind: 'question', to: 'person', from: 'self', fromName: 'Here', taskId: 't', text: 'PRIVATE QUESTION', ts: 5 }], [waiting])
+  detector.board(project, [{ ...waiting, conflicts: [{} as NonNullable<Task['conflicts']>[number]] }])
+  detector.board(project, [{ ...waiting, reviewNotice: 'Waiting for you: ' + 'x'.repeat(200) }])
+  detector.board(project, [{ ...waiting, reviewNotice: 'Waiting for you: ' + 'x'.repeat(200) }])
+  await Promise.resolve()
+  expect(events.map(event => [event.milestone, event.reason])).toEqual([
+    ['question', undefined], ['needs-you', 'Changed on two computers'], ['needs-you', 'x'.repeat(160)],
+  ])
+  expect(readFileSync(file, 'utf8')).not.toContain('Changed on two computers')
 })
