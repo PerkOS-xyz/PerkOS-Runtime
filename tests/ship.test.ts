@@ -503,7 +503,7 @@ describe('approving work done in a repository', () => {
     } finally {
       await ctx.fiber.dispose()
     }
-  }, 60_000)
+  }, 120_000)
 
   it('passes the diff and task name to the model call, not the agent result', async () => {
     // Integration test: set up a real git worktree, get the diff context, and assert

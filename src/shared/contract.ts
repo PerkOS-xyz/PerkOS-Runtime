@@ -525,6 +525,8 @@ export interface TaskRepair {
   note: string
   /** The reviewer to ask last on the next review, as `nodeId:agentId`. */
   avoid?: string
+  /** This repair must run on the task owner’s computer. */
+  localReviewNotice?: string
 }
 
 /** A button on a message for the person, which Sparky carries out. */
@@ -926,6 +928,7 @@ export interface QueuedMessage {
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
+  largeReviewDiffs?: boolean
   versionCommit?: string
   versionDate?: string
   version?: string
