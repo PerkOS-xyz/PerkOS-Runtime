@@ -60,6 +60,58 @@ it('gives the next free slot to a merge check before an older build check', asyn
   expect(order).toEqual(['M1', 'M2', 'B', 'C'])
 })
 
+it('removes waiters whose notices throw and preserves the running result and queue order', async () => {
+  const line = lineOf(1), hold = latch()
+  const order: string[] = []
+  const broken = vi.fn(async () => {})
+  const a = line.run({ code: 'A' }, async () => { await hold.promise; return 42 })
+  const initial = line.run({ code: 'initial', kind: 'merge', waiting: () => { throw new Error('initial wait') } }, broken)
+  const initialRejected = expect(initial).rejects.toThrow('initial wait')
+  const b = line.run({ code: 'B' }, async () => { order.push('B') })
+  const updated = line.run({ code: 'updated', waiting: holder => {
+    if (holder === 'M') throw new Error('updated wait')
+  } }, broken)
+  const updatedRejected = expect(updated).rejects.toThrow('updated wait')
+  const c = line.run({ code: 'C' }, async () => { order.push('C') })
+  const merge = line.run({ code: 'M', kind: 'merge' }, async () => { order.push('M') })
+  hold.release()
+  await expect(a).resolves.toBe(42)
+  await Promise.all([initialRejected, updatedRejected, b, c, merge])
+  expect(broken).not.toHaveBeenCalled()
+  expect(order).toEqual(['M', 'B', 'C'])
+})
+
+it('runs checks and releases the slot when ready and log notices throw', async () => {
+  const line = lineOf(1), hold = latch()
+  const fail = () => { throw new Error('notice failed') }
+  const waiting = vi.fn(), ready = vi.fn(fail), write = vi.fn(fail)
+  const order: string[] = []
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const b = line.run({ code: 'B', waiting, ready, log: { write } as any }, async () => { order.push('B'); return 42 })
+  const c = line.run({ code: 'C' }, async () => { order.push('C') })
+  hold.release()
+  await expect(b).resolves.toBe(42)
+  await Promise.all([a, c])
+  expect(waiting).toHaveBeenCalledWith('A')
+  expect(ready).toHaveBeenCalledOnce()
+  expect(write.mock.calls).toHaveLength(2)
+  expect(order).toEqual(['B', 'C'])
+})
+
+it('releases a slot when its next turn is aborted during handoff', async () => {
+  const line = lineOf(1), hold = latch(), stop = new AbortController()
+  const a = line.run({ code: 'A' }, () => hold.promise)
+  const skipped = vi.fn(async () => {})
+  const b = line.run({ code: 'B', signal: stop.signal }, skipped)
+  const rejected = expect(b).rejects.toThrow('stopped during handoff')
+  const c = line.run({ code: 'C', waiting: holder => {
+    if (holder === 'B') stop.abort(new Error('stopped during handoff'))
+  } }, async () => 42)
+  hold.release()
+  await Promise.all([a, rejected, expect(c).resolves.toBe(42)])
+  expect(skipped).not.toHaveBeenCalled()
+})
+
 it('picks 1, 2 and 3 slots for 4, 12 and 14 cores, and one less under high load, never 0', () => {
   expect(autoSlots(4, 0.1)).toBe(1)
   expect(autoSlots(7, 0.1)).toBe(1)
