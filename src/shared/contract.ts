@@ -117,7 +117,7 @@ export interface ReviewRecord {
   part?: { group: string; index: number; total: number; files: string[]; retry?: boolean }
   /** Final results of a multipart review, retained on its first request. */
   parts?: Array<{ files: string[]; state: ReviewRecord['state']; reviewer: string; node: string; durationMs: number; note: string }>
-  alternate?: { agentId: string; agentName: string; nodeId: string; nodeName: string; prompt: string; deadlineMs?: number }
+  alternate?: { agentId: string; agentName: string; nodeId: string; nodeName: string; prompt: string; runtime?: string; deadlineMs?: number }
   /** Owner deadline, authoritative even if a disconnected reviewer answers later. */
   expiredAt?: number
   observedRuntime?: RuntimeIdentity

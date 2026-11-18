@@ -93,7 +93,8 @@ const MAX_NAME = 200
 export const MAX_VALUE = 64 * 1024
 /** Review evidence can fill a CLI model's reading window; other fields stay small. */
 export const MAX_REVIEW_VALUE = 2 * 1024 * 1024
-const valueLimit = (entity: string, field: string): number => entity === 'review' && (field === 'prompt' || field === 'diff') ? MAX_REVIEW_VALUE : MAX_VALUE
+const valueLimit = (entity: string, field: string): number =>
+  entity === 'review' && (field === 'prompt' || field === 'diff' || field === 'alternate') ? MAX_REVIEW_VALUE : MAX_VALUE
 /** Most changes in one `since` or `apply`. */
 export const MAX_BATCH = 1000
 
