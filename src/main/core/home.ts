@@ -14,7 +14,8 @@ import { projectChatId } from '../../shared/chats'
 import { handbookFor } from '../../shared/handbook'
 import { actionBrief } from '../../shared/sparky-actions'
 import { personAndComputer } from '../../shared/sparky-knows'
-import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat } from '../../shared/contract'
+import type { AgentLoad, Bot, GraphLink, GraphNode, HomeSummary, ProjectOverview, ProjectProgress, ProjectThread, RecentChat, WorkState } from '../../shared/contract'
+import { scopeProject } from './board'
 import type {} from './coordinator'
 import type {} from './nodes'
 import type {} from './profile'
@@ -35,11 +36,39 @@ const shorten = (text: string, length = 120): string => {
   return flat.length <= length ? flat : `${flat.slice(0, length - 1)}…`
 }
 
+function workingProjects(work: WorkState[]): string {
+  return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
+}
+
 export class Home extends Service {
   static readonly inject = ['orgs', 'bots', 'chats', 'projects', 'runtimes']
 
+  private overviewCache: ProjectOverview[] | undefined
+  private workingProjects = ''
+  private summaryCache: Promise<HomeSummary> | undefined
+
   constructor(ctx: Context) {
     super(ctx, 'home')
+    const invalidateBoards = (): void => {
+      this.overviewCache = undefined
+      this.summaryCache = undefined
+    }
+    ctx.on('oplog/changed', scope => { if (scopeProject(scope) !== undefined) invalidateBoards() })
+    ctx.on('projects/changed', invalidateBoards)
+    ctx.on('bots/changed', invalidateBoards)
+    ctx.on('chats/changed', invalidateBoards)
+    ctx.on('work/changed', work => {
+      this.summaryCache = undefined
+      if (this.workingProjects !== workingProjects(work)) this.overviewCache = undefined
+    })
+    ctx.on('orgs/changed', () => { this.summaryCache = undefined })
+    ctx.on('runtimes/changed', () => { this.summaryCache = undefined })
+    ctx.on('turn/event', event => {
+      this.summaryCache = undefined
+      if (event.type === 'turn/start' || event.type === 'turn/done' || event.type === 'turn/error' || event.type === 'turn/approval') {
+        this.overviewCache = undefined
+      }
+    })
     // What Sparky knows about the app itself, so that he answers questions about it from what this version does.
     // It goes first: where it is the whole handbook it never changes, and a model server keeps what it already read.
     ctx.effect(() => ctx.chats.brief((bot, asked, runs) => (bot.avatar === SPARKY_AVATAR ? this.aboutTheApp(bot, asked, runs) : '')))
@@ -103,7 +132,6 @@ export class Home extends Service {
     ].join('\n\n')
   }
 
-  /** @returns where to pick up, and the system graph. */
   /**
    * Every project at a glance, for a list of projects across computers: its
    * conversations with what happens in each now, how many agents work on it,
@@ -111,9 +139,11 @@ export class Home extends Service {
    * @returns the projects, the ones with something happening first.
    */
   projects(): ProjectOverview[] {
+    if (this.overviewCache !== undefined) return this.overviewCache
     const bots = this.ctx.bots.list()
     const live = this.ctx.get('live')?.list() ?? []
     const work = this.ctx.get('work')?.states() ?? []
+    this.workingProjects = workingProjects(work)
     const overviews = this.ctx.projects.list().map(project => {
       const prefix = projectChatId(project.id)
       const threads: ProjectThread[] = []
@@ -139,10 +169,21 @@ export class Home extends Service {
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
       return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, threads, updatedAt }
     })
-    return overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
+    return this.overviewCache = overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
   }
 
-  async summary(): Promise<HomeSummary> {
+  /** @returns where to pick up, and the system graph. */
+  summary(): Promise<HomeSummary> {
+    if (this.summaryCache !== undefined) return this.summaryCache
+    const pending = this.readSummary().catch((error: unknown) => {
+      if (this.summaryCache === pending) this.summaryCache = undefined
+      throw error
+    })
+    this.summaryCache = pending
+    return pending
+  }
+
+  private async readSummary(): Promise<HomeSummary> {
     const bots = this.ctx.bots.list()
     const projects = this.ctx.projects.list()
     const statuses = await this.ctx.runtimes.statuses()

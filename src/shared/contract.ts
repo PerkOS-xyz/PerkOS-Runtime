@@ -1,3 +1,4 @@
+import type { BoardDelta, BoardSnapshot } from './board-events'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { StatFacts } from './stats'
@@ -1163,7 +1164,8 @@ export type CoreEvent =
   | { type: 'connections'; connections: ConnectionView[] }
   | { type: 'orgs'; orgs: Org[]; activeOrgId: string }
   | { type: 'projects'; projects: Project[] }
-  | { type: 'tasks'; projectId: string; tasks: Task[] }
+  | BoardSnapshot
+  | BoardDelta
   | { type: 'plan'; projectId: string; plan?: ProjectPlan }
   | { type: 'coordination'; projectId: string; lead?: ProjectLead; messages: CoordinationMessage[] }
   | { type: 'brakes'; brakes: EmergencyStop }
@@ -1341,6 +1343,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     list(projectId: string): Promise<Task[]>
+    snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
