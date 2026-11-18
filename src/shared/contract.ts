@@ -310,7 +310,7 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
-  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergedBy?: string; mergedAt?: number }
+  mergeRequest?: { id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergedBy?: string; mergedAt?: number }
   reviews?: TaskReview[]
   /** Number of reviewer send-backs; approvals do not consume a round. */
   reviewRounds?: number
