@@ -19,7 +19,7 @@ describe('renderer color tokens', () => {
     const css = readFileSync(join(renderer, 'styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
     const rootTokens = /:root, \.theme-preview\s*\{[^}]*\}/
     expect(css).toMatch(rootTokens)
-    expect(literals(css.replace(rootTokens, '').replace(/^(?:\[data-theme='[\w-]+'\](?:, )?)+\s*\{[^}]*\}/gm, ''), namedCssColor)).toEqual([])
+    expect(literals(css.replace(rootTokens, '').replace(/^(?:\[data-theme(?:-scheme)?='[\w-]+'\](?:, )?)+\s*\{[^}]*\}/gm, ''), namedCssColor)).toEqual([])
   })
 
   it('keeps color literals out of renderer source except for avatar art', () => {
